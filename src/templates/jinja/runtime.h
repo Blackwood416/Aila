@@ -54,7 +54,11 @@ struct context {
     bool is_get_stats = false; // whether to collect stats
 
     // src is optional, used for error reporting
-    context(std::string src = "") : src(std::make_shared<std::string>(std::move(src))) {
+    context(std::string src = "")
+        : context(std::make_shared<std::string>(std::move(src))) {}
+
+    explicit context(std::shared_ptr<std::string> src_ptr)
+        : src(src_ptr ? std::move(src_ptr) : std::make_shared<std::string>()) {
         env = mk_val<value_object>();
         env->has_builtins = false; // context object has no builtins
         env->insert("true",  mk_val<value_bool>(true));

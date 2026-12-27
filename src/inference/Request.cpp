@@ -181,6 +181,7 @@ StepResult RequestState::Finish(RequestStatus status, std::string_view error,
     verifiedBonus.reset();
     verifiedExtraBonusCount = 0;
     verifiedExtraBonusIdx = 0;
+    tokenFrequencies.clear();
     decodeBatchReady.store(false, std::memory_order_release);
     // B4-5 opt-in accounting probe: records the session boundary at terminal
     // time so the MTP window path can be compared with plain T1 decode.
@@ -255,6 +256,7 @@ StepResult RequestState::PublishSample(ExecutionResult result, bool closeExceeds
     }
 
     snapshot.generatedIds.push_back(result.tokenId);
+    tokenFrequencies.record(result.tokenId);
     if (options.thinkingBudget && !forcedToken) {
         const auto& budget = *options.thinkingBudget;
         if (result.tokenId == budget.openTokenId) insideThinking = true;
@@ -307,7 +309,8 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
              toolCallTokensUsed < options.toolCallGuard->maxToolTokens);
         SamplingInput sampling{options.generation, snapshot.generatedIds, rng,
                                options.forceHostSampling, options.legacyPrefillLogits,
-                               suppressToolEos ? &options.stopTokenIds : nullptr};
+                               suppressToolEos ? &options.stopTokenIds : nullptr,
+                               &tokenFrequencies};
         const bool closeExceedsRemaining = PrepareThinkingClose();
         const SamplingInput* nextSample = options.prefillOnly || forcingThinkingClose || closeExceedsRemaining ? nullptr : &sampling;
         if (snapshot.status == RequestStatus::Queued ||
@@ -521,7 +524,8 @@ std::vector<StepResult> RequestState::StepDecodeBatch(
                  request.toolCallTokensUsed < request.options.toolCallGuard->maxToolTokens);
             sampling[i].emplace(SamplingInput{request.options.generation, request.snapshot.generatedIds,
                 request.rng, request.options.forceHostSampling, request.options.legacyPrefillLogits,
-                suppressToolEos ? &request.options.stopTokenIds : nullptr});
+                suppressToolEos ? &request.options.stopTokenIds : nullptr,
+                &request.tokenFrequencies});
             const SamplingInput* nextSample =
                 request.snapshot.status == RequestStatus::Finalizing || request.forcingThinkingClose ||
                 closeExceedsRemaining[i] ? nullptr : &*sampling[i];
@@ -688,7 +692,8 @@ std::vector<StepResult> RequestState::StepPipelinePingPongBeat(
                 tailSampling[r].emplace(SamplingInput{
                     req.options.generation, req.snapshot.generatedIds, req.rng,
                     req.options.forceHostSampling, req.options.legacyPrefillLogits,
-                    inflightTailState->suppressToolEos[r] ? &req.options.stopTokenIds : nullptr});
+                    inflightTailState->suppressToolEos[r] ? &req.options.stopTokenIds : nullptr,
+                    &req.tokenFrequencies});
                 sampPtr = &*tailSampling[r];
             }
             tailRows.push_back({req.session.get(), inflightTailState->tokenIds[r], sampPtr, false});
@@ -916,7 +921,8 @@ std::vector<StepResult> RequestState::StepPipelineSpecPingPongBeat(
             s0Sampling.emplace(SamplingInput{
                 req.options.generation, req.snapshot.generatedIds, req.rng,
                 req.options.forceHostSampling, req.options.legacyPrefillLogits,
-                suppressToolEos ? &req.options.stopTokenIds : nullptr});
+                suppressToolEos ? &req.options.stopTokenIds : nullptr,
+                &req.tokenFrequencies});
         }
         outStage0State.request = stage0Req;
         outStage0State.pendingToken = req.pendingToken;
@@ -943,7 +949,8 @@ std::vector<StepResult> RequestState::StepPipelineSpecPingPongBeat(
             tailSampling.emplace(SamplingInput{
                 req.options.generation, req.snapshot.generatedIds, req.rng,
                 req.options.forceHostSampling, req.options.legacyPrefillLogits,
-                inflightTailState->suppressToolEos ? &req.options.stopTokenIds : nullptr});
+                inflightTailState->suppressToolEos ? &req.options.stopTokenIds : nullptr,
+                &req.tokenFrequencies});
         }
         tailInput.session = req.session.get();
         tailInput.pendingToken = inflightTailState->pendingToken;
@@ -971,7 +978,8 @@ std::vector<StepResult> RequestState::StepPipelineSpecPingPongBeat(
             pdSamplings[i].emplace(SamplingInput{
                 req.options.generation, req.snapshot.generatedIds, req.rng,
                 req.options.forceHostSampling, req.options.legacyPrefillLogits,
-                suppressToolEos ? &req.options.stopTokenIds : nullptr});
+                suppressToolEos ? &req.options.stopTokenIds : nullptr,
+                &req.tokenFrequencies});
         }
         SessionSpecPingPongInput in{};
         in.session = req.session.get();

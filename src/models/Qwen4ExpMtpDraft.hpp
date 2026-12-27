@@ -17,6 +17,7 @@
 #include <aurex/ops_hc_moe.hpp>
 
 #include <array>
+#include <optional>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -126,7 +127,7 @@ private:
 
     void InitExpertCache();
     void ReleaseExpertCache() noexcept;
-    sycl::event AcquireExperts(const int* expert_ids, int count, int* out_slots);
+    std::optional<sycl::event> AcquireExperts(const int* expert_ids, int count, int* out_slots);
     void StageExpert(uint8_t* dst, int expert) const;
     void BuildSlotDev(int slot, int expert, ops::MoeExpertSlotDev& out) const;
     void RecordSlotReaders(const int* slots, int count, const sycl::event& consumer);
@@ -190,6 +191,9 @@ private:
     std::unique_ptr<L0DraftCache> l0_cache_;
     aurex::MoeNf4NestedSlotDesc* d_draft_slots_ = nullptr;
     int32_t* d_draft_slot_map_ = nullptr;
+    std::vector<aurex::MoeNf4NestedSlotDesc> h_draft_slots_;
+    std::vector<int32_t> h_draft_slot_map_;
+    bool draft_slot_map_dirty_ = false;
     bool TryStepL0(State& state, const sycl::ext::oneapi::bfloat16* hidden, int token,
                    int position, bool kvOnly,
                    void (*onBeforeCpuCold)(void*), void* onBeforeCpuColdCtx,
@@ -215,4 +219,6 @@ private:
     std::array<int, kMaxDraftPendingSwaps> pendingSwapExperts_{};
     sycl::event pendingSwapEvent_{};
     void CompletePendingDraftSwaps();
+    void ScheduleDraftSwaps(const std::vector<bool>& used_slot,
+                            const std::array<bool, kMaxMtpExperts>& resident_expert);
 };

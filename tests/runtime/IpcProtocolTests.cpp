@@ -379,6 +379,67 @@ void test_pipe_rejects_truncated_frame_at_eof() {
 }
 #endif
 
+void test_encoded_header_size_escaping_and_minification_parity() {
+    constexpr const char* name = "encoded header size escaping and minification parity";
+    const std::string control_chars = std::string("a\b\f\n\r\t\"\\") + std::string("\0\x01\x1f", 3) + "z";
+    const std::vector<Frame> fixtures = [&] {
+        std::vector<Frame> items;
+
+        Frame f1;
+        f1.header.protocol = 2;
+        f1.header.abi = 1;
+        f1.header.request_id = 0;
+        f1.header.kind = "event";
+        f1.header.method = "request.event";
+        f1.header.payload_json = R"( { "a" : [ 1 , -42 , -9223372036854775808 , 18446744073709551615 , true , false , null , 0.625 ] , "s" : "hi\n\"\\\u0000\u001f" } )";
+        items.push_back(f1);
+
+        Frame f2;
+        f2.header.protocol = 1;
+        f2.header.abi = 1;
+        f2.header.request_id = 18446744073709551615ULL;
+        f2.header.kind = control_chars;
+        f2.header.method = control_chars;
+        f2.header.payload_json = R"({"nested":{"empty_arr":[],"empty_obj":{},"utf8":"こんにちは"}})";
+        items.push_back(f2);
+
+        return items;
+    }();
+
+    for (const auto& frame : fixtures) {
+        size_t computed_size = 0;
+        expect(aila::ipc::encoded_header_size(frame.header, computed_size),
+               name, "encoded_header_size rejected valid fixture");
+        const std::vector<std::byte> encoded = aila::ipc::encode_frame(frame);
+        expect(!encoded.empty(), name, "encode_frame rejected valid fixture");
+        const uint32_t actual_size = aila::ipc::read_u32_le(encoded.data());
+        expect(computed_size == actual_size,
+               name,
+               "computed size " + std::to_string(computed_size) +
+                   " disagreed with encoded size " + std::to_string(actual_size));
+    }
+
+    Frame bad_utf8;
+    bad_utf8.header.kind = std::string("\xc0\xaf", 2);
+    bad_utf8.header.method = "test";
+    bad_utf8.header.payload_json = "{}";
+    size_t bad_size = 99;
+    expect(!aila::ipc::encoded_header_size(bad_utf8.header, bad_size) && bad_size == 0,
+           name, "invalid UTF-8 kind was accepted by encoded_header_size");
+    expect(aila::ipc::encode_frame(bad_utf8).empty(),
+           name, "invalid UTF-8 kind was accepted by encode_frame");
+
+    Frame bad_json;
+    bad_json.header.kind = "request";
+    bad_json.header.method = "test";
+    bad_json.header.payload_json = "{invalid";
+    bad_size = 99;
+    expect(!aila::ipc::encoded_header_size(bad_json.header, bad_size) && bad_size == 0,
+           name, "invalid payload JSON was accepted by encoded_header_size");
+    expect(aila::ipc::encode_frame(bad_json).empty(),
+           name, "invalid payload JSON was accepted by encode_frame");
+}
+
 } // namespace
 
 int main() {
@@ -386,6 +447,7 @@ int main() {
         test_little_endian_helpers();
         test_round_trip();
         test_header_preflight_exactly_matches_encoder_boundary();
+        test_encoded_header_size_escaping_and_minification_parity();
         test_truncated_frame_is_rejected();
         test_oversized_header_is_rejected_from_prefix();
         test_malformed_json_is_rejected();

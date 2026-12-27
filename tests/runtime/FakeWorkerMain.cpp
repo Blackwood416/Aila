@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include "ipc/IpcProtocol.hpp"
 #include "ipc/Win32Pipe.hpp"
@@ -308,8 +309,66 @@ void send_frame(HANDLE handle, const aila::ipc::Frame& frame) {
     }
 }
 
+HANDLE open_parent_process_handle() {
+    const DWORD current_pid = GetCurrentProcessId();
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return nullptr;
+    }
+    DWORD parent_pid = 0;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (entry.th32ProcessID == current_pid) {
+                parent_pid = entry.th32ParentProcessID;
+                break;
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    if (parent_pid == 0) {
+        return nullptr;
+    }
+    return OpenProcess(SYNCHRONIZE, FALSE, parent_pid);
+}
+
+void wait_for_client_disconnect_or_timeout(HANDLE command_read, DWORD timeout_ms) {
+    HANDLE parent_process = open_parent_process_handle();
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    for (;;) {
+        if (command_read != INVALID_HANDLE_VALUE && command_read != nullptr) {
+            DWORD available = 0;
+            if (!PeekNamedPipe(command_read, nullptr, 0, nullptr, &available, nullptr)) {
+                const DWORD err = GetLastError();
+                if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED ||
+                    err == ERROR_INVALID_HANDLE) {
+                    break;
+                }
+            }
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            break;
+        }
+        const DWORD remaining = static_cast<DWORD>(deadline - now);
+        const DWORD slice_ms = remaining < 10 ? remaining : 10;
+        if (parent_process != nullptr) {
+            if (WaitForSingleObject(parent_process, slice_ms) == WAIT_OBJECT_0) {
+                break;
+            }
+        } else {
+            Sleep(slice_ms);
+        }
+    }
+    if (parent_process != nullptr) {
+        CloseHandle(parent_process);
+    }
+}
+
 void send_partial_frame_and_exit(
-    HANDLE handle,
+    HANDLE response_write,
+    HANDLE command_read,
     const aila::ipc::Frame& frame,
     UINT exit_code) {
     const std::vector<std::byte> encoded = aila::ipc::encode_frame(frame);
@@ -317,10 +376,10 @@ void send_partial_frame_and_exit(
         throw std::runtime_error("encoded fake frame was unexpectedly short");
     }
     std::string error;
-    if (!aila::ipc::write_all(handle, encoded.data(), 12, error)) {
+    if (!aila::ipc::write_all(response_write, encoded.data(), 12, error)) {
         throw std::runtime_error(error);
     }
-    Sleep(3000);
+    wait_for_client_disconnect_or_timeout(command_read, 3000);
     ExitProcess(exit_code);
 }
 
@@ -341,7 +400,7 @@ int run(const Handles& handles) {
     handshake.header.kind = "handshake";
     handshake.header.payload_json = inspection_payload();
     if (environment_value(L"AILA_FAKE_WORKER_MODE") == L"partial-handshake") {
-        send_partial_frame_and_exit(handles.response_write, handshake, 87);
+        send_partial_frame_and_exit(handles.response_write, handles.command_read, handshake, 87);
     }
     send_frame(handles.response_write, handshake);
 
@@ -352,7 +411,7 @@ int run(const Handles& handles) {
     send_frame(handles.event_write, event);
 
     if (environment_value(L"AILA_FAKE_WORKER_MODE") == L"stop-reading") {
-        Sleep(3000);
+        wait_for_client_disconnect_or_timeout(handles.command_read, 3000);
         ExitProcess(89);
     }
 
@@ -383,7 +442,7 @@ int run(const Handles& handles) {
         aila::ipc::Frame response = command;
         response.header.kind = "result";
         if (command.header.method == "test.partial-response") {
-            send_partial_frame_and_exit(handles.response_write, response, 88);
+            send_partial_frame_and_exit(handles.response_write, handles.command_read, response, 88);
         }
         if (command.header.method == "test.inspect") {
             response.header.payload_json = inspection_payload();
@@ -862,7 +921,7 @@ int run(const Handles& handles) {
             }
             if (command.header.payload_json.find("__aila_proxy_partial_response__") !=
                 std::string::npos) {
-                send_partial_frame_and_exit(handles.response_write, response, 88);
+                send_partial_frame_and_exit(handles.response_write, handles.command_read, response, 88);
             }
             if (command.header.payload_json.find("__aila_malformed_attachment__") !=
                 std::string::npos) {

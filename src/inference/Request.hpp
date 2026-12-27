@@ -183,6 +183,7 @@ private:
     mutable std::mutex stepMutex;
     std::atomic<bool> cancelRequested{false};
     RequestSnapshot snapshot;
+    ops::TokenFrequencyTracker tokenFrequencies;
     int pendingToken = -1;
     // Verified but unpublished and uncached. The preceding output was already
     // committed by ExecuteWindow, so it must never be forwarded a second time.

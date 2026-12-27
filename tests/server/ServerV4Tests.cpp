@@ -2,6 +2,7 @@
 #include "server/ChatCodec.hpp"
 #include "server/EnvCatalog.hpp"
 #include "server/HttpServer.hpp"
+#include "server/HttpMediaParsers.hpp"
 #include "server/HttpServerHelpers.hpp"
 #include "server/MediaWorkerClient.hpp"
 #include "server/ServerConfig.hpp"
@@ -100,22 +101,44 @@ void TestServerLog() {
     Expect(sinceTwo.size() == 2, "since=2 & level>=warning should return 2 entries");
     Expect(sinceTwo[0].seq == 3 && sinceTwo[1].seq == 4, "Filtered seq mismatch");
 
-    const auto tmpFile = std::filesystem::temp_directory_path() / "aila_server_log_test.log";
+    const auto tmpLogDir = std::filesystem::temp_directory_path() / "aila_server_log_test_dir";
     std::error_code ec;
-    std::filesystem::remove(tmpFile, ec);
+    std::filesystem::remove_all(tmpLogDir, ec);
+    log.SetAllowedLogDirectory(tmpLogDir);
     std::string err;
-    Expect(log.OpenFile(tmpFile, &err), "OpenFile failed: " + err);
+    Expect(log.OpenFile(std::filesystem::path("aila_server_log_test.log"), &err), "OpenFile failed: " + err);
     log.Info("server", "disk line hello");
     log.CloseFile();
 
+    const auto tmpFile = tmpLogDir / "aila_server_log_test.log";
     std::ifstream in(tmpFile, std::ios::binary);
     std::ostringstream ss;
     ss << in.rdbuf();
     in.close();
-    std::filesystem::remove(tmpFile, ec);
     const std::string content = ss.str();
     Expect(content.find("] [INFO] [server] disk line hello\n") != std::string::npos,
            "Log file line format mismatch: " + content);
+
+    // Reject path traversal, subdirectories, and outside absolute paths.
+    Expect(!log.OpenFile(std::filesystem::path("../escape.log"), &err), "OpenFile must reject '..' traversal");
+    Expect(!log.OpenFile(std::filesystem::path("sub/nested.log"), &err), "OpenFile must reject subdirectories");
+    Expect(!log.OpenFile(std::filesystem::temp_directory_path() / "outside_escape.log", &err),
+           "OpenFile must reject absolute paths outside allowed log directory");
+#ifndef _WIN32
+    {
+        const auto outsideTarget = std::filesystem::temp_directory_path() / "aila_symlink_target.log";
+        const auto symlinkPath = tmpLogDir / "link.log";
+        std::filesystem::remove(outsideTarget, ec);
+        std::filesystem::remove(symlinkPath, ec);
+        std::filesystem::create_symlink(outsideTarget, symlinkPath, ec);
+        if (!ec) {
+            Expect(!log.OpenFile(std::filesystem::path("link.log"), &err), "OpenFile must reject symlinks");
+        }
+        std::filesystem::remove(symlinkPath, ec);
+        std::filesystem::remove(outsideTarget, ec);
+    }
+#endif
+    std::filesystem::remove_all(tmpLogDir, ec);
 
     Expect(TryParseLogLevel("VERBOSE") == aila::LogLevel::Verbose, "TryParseLogLevel verbose");
     Expect(TryParseLogLevel("warn") == aila::LogLevel::Warning, "TryParseLogLevel warn");
@@ -134,12 +157,12 @@ void TestServerConfigAndEnv() {
         "restart_required": {
             "model": "",
             "yolo_model": "models/yolo26",
-            "log_file": "logs/server.log",
+            "log_file": "server.log",
             "asr_max_seq": 2048,
             "tts_max_seq": 1024,
             "env": {
                 "AILA_Q4E_MTP_WIDTH": "3",
-                "UR_L0_BATCH_SIZE": "64"
+                "ONEAPI_DEVICE_SELECTOR": "level_zero:0"
             }
         }
     })";
@@ -148,9 +171,9 @@ void TestServerConfigAndEnv() {
     ApplyConfigPatch(root, cfg, 4096, false, &presence);
     Expect(presence.logLevel && cfg.immediate.logLevel == "debug", "log_level patch failed");
     Expect(presence.yoloModel && cfg.restartRequired.yoloModel == "models/yolo26", "yolo_model patch failed");
-    Expect(presence.logFile && cfg.restartRequired.logFile == "logs/server.log", "log_file patch failed");
+    Expect(presence.logFile && cfg.restartRequired.logFile == "server.log", "log_file patch failed");
     Expect(cfg.restartRequired.asrMaxSeq == 2048 && cfg.restartRequired.ttsMaxSeq == 1024, "max_seq patch failed");
-    Expect(cfg.restartRequired.env.size() == 2 && cfg.restartRequired.env.at("UR_L0_BATCH_SIZE") == "64", "env patch failed");
+    Expect(cfg.restartRequired.env.size() == 2 && cfg.restartRequired.env.at("ONEAPI_DEVICE_SELECTOR") == "level_zero:0", "env patch failed");
 
     // Empty all 4 models must fail when allowEmptyModel=false.
     PersistentServerConfig emptyModels;
@@ -164,6 +187,39 @@ void TestServerConfigAndEnv() {
     const Json::Value badEnvPatch = ParseStrictConfigJson(R"({"restart_required":{"env":{"BAD=KEY":"1"}}})");
     ExpectThrows([&] { ApplyConfigPatch(badEnvPatch, badEnv, 4096, false, nullptr); },
                  "Env key with '=' must fail");
+
+    // Loader, runtime-layer, passthrough, and unlisted env keys must be rejected in ApplyConfigPatch.
+    for (const char* forbiddenKey : {
+             "LD_PRELOAD",
+             "LD_LIBRARY_PATH",
+             "DYLD_INSERT_LIBRARIES",
+             "XPTI_SUBSCRIBERS",
+             "UR_L0_BATCH_SIZE",
+             "ZES_ENABLE_SYSMAN",
+             "ZET_ENABLE_PROGRAM_INSTRUMENTATION",
+             "ZE_ENABLE_TRACING_LAYER",
+             "OCL_ICD_FILENAMES",
+             "PATH",
+             "AILA_WORKER_ENV_PASSTHROUGH",
+             "UNLISTED_CUSTOM_KEY",
+         }) {
+        const Json::Value forbiddenPatch = ParseStrictConfigJson(
+            std::string(R"({"restart_required":{"env":{")") + forbiddenKey + R"(":"1"}}})");
+        ExpectThrows([&] { ApplyConfigPatch(forbiddenPatch, badEnv, 4096, false, nullptr); },
+                     std::string("Forbidden restart_required.env key must fail: ") + forbiddenKey);
+    }
+
+    // Disallowed log_file paths must be rejected in ApplyConfigPatch.
+    for (const char* badLogPath : {
+             "../escape.log",
+             "subdir/server.log",
+             "/tmp/outside_server.log",
+         }) {
+        const Json::Value badLogPatch = ParseStrictConfigJson(
+            std::string(R"({"restart_required":{"log_file":")") + badLogPath + R"("}})");
+        ExpectThrows([&] { ApplyConfigPatch(badLogPatch, badEnv, 4096, false, nullptr); },
+                     std::string("Forbidden restart_required.log_file must fail: ") + badLogPath);
+    }
 
     const Json::Value badLvPatch = ParseStrictConfigJson(R"({"immediate":{"log_level":"trace"}})");
     ExpectThrows([&] { ApplyConfigPatch(badLvPatch, badEnv, 4096, false, nullptr); },
@@ -198,27 +254,28 @@ void TestServerConfigAndEnv() {
     Expect(foundDgSteps, "AILA_DIFFUSION_STEPS missing from EnvCatalog");
     Expect(!foundDead, "Dead/CLI-only keys must not remain in EnvCatalog");
 
-    // Precedence & passthrough test using unique test variable names.
-    _wputenv_s(L"AILA_TEST_V4_OS", L"from_os");
-    _wputenv_s(L"AILA_TEST_V4_CFG", L"");
+    // Precedence & passthrough test: configEnv must NEVER add keys to AILA_WORKER_ENV_PASSTHROUGH.
+    _wputenv_s(L"AILA_Q4E_MTP_WIDTH", L"from_os");
+    _wputenv_s(L"AILA_Q4E_MAX_SWAPS", L"");
     _wputenv_s(L"UR_TEST_V4_SCRUB", L"");
     _wputenv_s(L"AILA_WORKER_ENV_PASSTHROUGH", L"");
     const std::map<std::string, std::string> cfgEnv = {
-        {"AILA_TEST_V4_OS", "from_cfg"},
-        {"AILA_TEST_V4_CFG", "from_cfg"},
+        {"AILA_Q4E_MTP_WIDTH", "from_cfg"},
+        {"AILA_Q4E_MAX_SWAPS", "6"},
         {"UR_TEST_V4_SCRUB", "1"},
     };
     const std::map<std::string, std::string> cliEnv = {
-        {"AILA_TEST_V4_OS", "from_cli"},
+        {"AILA_Q4E_MTP_WIDTH", "from_cli"},
     };
     ApplyStartupEnvOverrides(cfgEnv, cliEnv);
-    Expect(ReadProcessEnvUtf8("AILA_TEST_V4_OS") == "from_cli", "--env must override OS and config");
-    Expect(ReadProcessEnvUtf8("AILA_TEST_V4_CFG") == "from_cfg", "config env must apply when unset in OS");
+    Expect(ReadProcessEnvUtf8("AILA_Q4E_MTP_WIDTH") == "from_cli", "--env must override OS and config");
+    Expect(ReadProcessEnvUtf8("AILA_Q4E_MAX_SWAPS") == "6", "allowlisted config env must apply when unset in OS");
+    Expect(!ReadProcessEnvUtf8("UR_TEST_V4_SCRUB").has_value(), "scrubbed config env key must not be applied");
     const auto pt = ReadProcessEnvUtf8("AILA_WORKER_ENV_PASSTHROUGH");
-    Expect(pt.has_value() && pt->find("UR_TEST_V4_SCRUB") != std::string::npos,
-           "Scrubbed key must auto-append to AILA_WORKER_ENV_PASSTHROUGH");
-    _wputenv_s(L"AILA_TEST_V4_OS", L"");
-    _wputenv_s(L"AILA_TEST_V4_CFG", L"");
+    Expect(!pt.has_value() || pt->find("UR_TEST_V4_SCRUB") == std::string::npos,
+           "configEnv key must NEVER be auto-appended to AILA_WORKER_ENV_PASSTHROUGH");
+    _wputenv_s(L"AILA_Q4E_MTP_WIDTH", L"");
+    _wputenv_s(L"AILA_Q4E_MAX_SWAPS", L"");
     _wputenv_s(L"UR_TEST_V4_SCRUB", L"");
     _wputenv_s(L"AILA_WORKER_ENV_PASSTHROUGH", L"");
 }
@@ -415,6 +472,15 @@ void TestCorsAndApiKeyAuth() {
     Expect(IsValidCorsOrigin("OFF") && !IsCorsEnabled("OFF"), "OFF disables CORS");
     Expect(!IsValidCorsOrigin("") && !IsValidCorsOrigin("http://bad origin") && !IsValidCorsOrigin("http://bad\n"),
            "Invalid CORS origins rejected");
+    Expect(IsAuthorizedRequest("", "", ""), "Empty expectedApiKey allows all");
+    Expect(IsAuthorizedRequest("Bearer secret123", "", "secret123"), "Valid Bearer accepted");
+    Expect(!IsAuthorizedRequest("Bearer wrong", "", "secret123"), "Wrong Bearer rejected");
+    Expect(!IsAuthorizedRequest("", "", "secret123"), "Missing auth rejected when key set");
+    Expect(IsAuthorizedRequest("", "secret123", "secret123"), "Valid X-API-Key accepted when Authorization omitted");
+    Expect(IsAuthorizedRequest("", "  secret123  ", "secret123"), "Trimmed X-API-Key accepted");
+    Expect(!IsAuthorizedRequest("", "wrong", "secret123"), "Wrong X-API-Key rejected");
+    Expect(!IsAuthorizedRequest("Bearer wrong", "secret123", "secret123"),
+           "Wrong Authorization must not fall back to X-API-Key");
     Expect(IsValidApiKey("") && IsValidApiKey("sk-aila-123"), "Valid API keys accepted");
     Expect(!IsValidApiKey("bad\nkey") && !IsValidApiKey("bad\rkey") && !IsValidApiKey(std::string_view("bad\0key", 7)),
            "Control chars in API key rejected");
@@ -422,7 +488,112 @@ void TestCorsAndApiKeyAuth() {
     // CLI value flag parsing.
     ServerOptions opts;
     ConfigPresence cli;
-    Expect(opts.corsOrigin == "*" && opts.apiKey.empty(), "ServerOptions CORS/API key defaults");
+    Expect(opts.corsOrigin == "none" && opts.apiKey.empty(), "ServerOptions CORS/API key defaults");
+
+    // Host, Origin, and CORS attachment policy helpers.
+    Expect(IsAllowedHostHeader("127.0.0.1:8080", "127.0.0.1", 8080), "Matching IPv4 Host allowed");
+    Expect(IsAllowedHostHeader("localhost:8080", "127.0.0.1", 8080), "Loopback alias Host allowed");
+    Expect(IsAllowedHostHeader("[::1]:8080", "127.0.0.1", 8080), "IPv6 loopback alias Host allowed");
+    Expect(IsAllowedHostHeader("127.0.0.1:8080", "::1", 8080), "IPv4 loopback alias allowed on ::1 bind");
+    Expect(IsAllowedHostHeader("lan.example:8080", "0.0.0.0", 8080), "Custom Host allowed on 0.0.0.0 wildcard bind");
+    Expect(IsAllowedHostHeader("lan.example:8080", "::", 8080), "Custom Host allowed on :: wildcard bind");
+    Expect(!IsAllowedHostHeader("lan.example:9999", "0.0.0.0", 8080), "Mismatched port rejected on 0.0.0.0 wildcard bind");
+    Expect(!IsAllowedHostHeader("127.0.0.1:9999", "127.0.0.1", 8080), "Mismatched port Host rejected");
+    Expect(!IsAllowedHostHeader("evil.example:8080", "127.0.0.1", 8080), "Foreign Host rejected");
+    Expect(!IsAllowedHostHeader("rebind.invalid:8080", "127.0.0.1", 8080), "DNS rebinding Host rejected");
+    Expect(!IsAllowedHostHeader("", "127.0.0.1", 8080), "Empty Host rejected");
+
+    // Path-scoped Host header validation (blocks DNS rebinding across read-only admin,
+    // health, /v1/* inference/media, and WebUI routes; keeps /healthz host-agnostic).
+    Expect(!RequiresHostHeaderValidation("/healthz"), "/healthz remains exempt for minimal liveness probes");
+    Expect(IsHostHeaderAllowedForPath("/healthz", "rebind.invalid:8080", "127.0.0.1", 8080),
+           "/healthz allows foreign Host for liveness probes");
+    for (const std::string_view protectedPath : {
+             std::string_view("/api/config"),
+             std::string_view("/api/logs"),
+             std::string_view("/api/telemetry"),
+             std::string_view("/api/restart"),
+             std::string_view("/api/cache/lock"),
+             std::string_view("/health"),
+             std::string_view("/v1/models"),
+             std::string_view("/v1/chat/completions"),
+             std::string_view("/v1/completions"),
+             std::string_view("/v1/audio/transcriptions"),
+             std::string_view("/"),
+             std::string_view("/app.js"),
+         }) {
+        Expect(RequiresHostHeaderValidation(protectedPath),
+               std::string("Host validation required for ") + std::string(protectedPath));
+        Expect(!IsHostHeaderAllowedForPath(protectedPath, "rebind.invalid:8080", "127.0.0.1", 8080),
+               std::string("Foreign Host rejected on ") + std::string(protectedPath));
+        Expect(IsHostHeaderAllowedForPath(protectedPath, "127.0.0.1:8080", "127.0.0.1", 8080),
+               std::string("127.0.0.1 Host allowed on ") + std::string(protectedPath));
+        Expect(IsHostHeaderAllowedForPath(protectedPath, "localhost:8080", "127.0.0.1", 8080),
+               std::string("localhost Host allowed on ") + std::string(protectedPath));
+        Expect(IsHostHeaderAllowedForPath(protectedPath, "[::1]:8080", "127.0.0.1", 8080),
+               std::string("[::1] Host allowed on ") + std::string(protectedPath));
+        Expect(IsHostHeaderAllowedForPath(protectedPath, "lan.example:8080", "0.0.0.0", 8080),
+               std::string("Wildcard 0.0.0.0 allows custom Host on ") + std::string(protectedPath));
+        Expect(IsHostHeaderAllowedForPath(protectedPath, "lan.example:8080", "::", 8080),
+               std::string("Wildcard :: allows custom Host on ") + std::string(protectedPath));
+    }
+
+    Expect(IsAllowedOriginHeader("http://127.0.0.1:8080", "127.0.0.1", 8080, "none", true), "Same-origin allowed");
+    Expect(!IsAllowedOriginHeader("https://evil.example", "127.0.0.1", 8080, "none", true), "Foreign Origin rejected");
+    Expect(!IsAllowedOriginHeader("null", "127.0.0.1", 8080, "none", true), "Null Origin rejected");
+    Expect(IsAllowedOriginHeader("http://localhost:5173", "127.0.0.1", 8080, "http://localhost:5173", true),
+           "Allowlisted explicit Origin allowed");
+    Expect(!IsAllowedOriginHeader("https://evil.example", "127.0.0.1", 8080, "*", true),
+           "Wildcard CORS must never allow foreign Origin on admin endpoints");
+    Expect(!ShouldAttachCorsHeaders("/v1/models", "none", "https://evil.example", "127.0.0.1", 8080),
+           "Default 'none' omits CORS headers");
+    Expect(!ShouldAttachCorsHeaders("/api/config", "*", "https://evil.example", "127.0.0.1", 8080),
+           "Wildcard CORS must never attach to /api/config");
+    Expect(!ShouldAttachCorsHeaders("/api/restart", "*", "https://evil.example", "127.0.0.1", 8080),
+           "Wildcard CORS must never attach to /api/restart");
+    Expect(ShouldAttachCorsHeaders("/v1/models", "*", "https://client.example", "127.0.0.1", 8080),
+           "Wildcard CORS attaches to /v1/models when explicitly enabled");
+
+    // Wildcard bind (0.0.0.0 and ::) must compare Origin against the request Host header.
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "0.0.0.0", 8080, "none", true, "127.0.0.1:8080"),
+           "Wildcard IPv4 bind must reject mismatched Origin vs Host");
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "::", 8080, "none", true, "127.0.0.1:8080"),
+           "Wildcard IPv6 bind must reject mismatched Origin vs Host");
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "0.0.0.0", 8080, "none", true, ""),
+           "Wildcard IPv4 bind must reject empty Host header");
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "::", 8080, "none", true, "bad host"),
+           "Wildcard IPv6 bind must reject malformed Host header");
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "0.0.0.0", 8080, "none", true, "0.0.0.0:8080"),
+           "Wildcard bind must not treat Host 0.0.0.0 as wildcard for foreign Origin");
+    Expect(!IsAllowedOriginHeader("http://192.168.1.50:8080", "0.0.0.0", 8080, "none", true, "192.168.1.50:9090"),
+           "Wildcard bind must reject mismatched Host port");
+    Expect(IsAllowedOriginHeader("http://192.168.1.50:8080", "0.0.0.0", 8080, "none", true, "192.168.1.50:8080"),
+           "Wildcard IPv4 bind allows matching LAN Origin and Host");
+    Expect(IsAllowedOriginHeader("http://192.168.1.50:8080", "::", 8080, "none", true, "192.168.1.50:8080"),
+           "Wildcard IPv6 bind allows matching LAN Origin and Host");
+    Expect(IsAllowedOriginHeader("http://localhost:8080", "0.0.0.0", 8080, "none", true, "127.0.0.1:8080"),
+           "Wildcard bind allows loopback equivalence between Origin and Host");
+    Expect(IsAllowedOriginHeader("http://[::1]:8080", "::", 8080, "none", true, "[::1]:8080"),
+           "Wildcard IPv6 bind allows matching IPv6 loopback Origin and Host");
+    Expect(!ShouldAttachCorsHeaders("/api/config", "http://localhost:5173", "http://untrusted.invalid:8080",
+                                    "0.0.0.0", 8080, "127.0.0.1:8080"),
+           "Wildcard bind omits CORS headers for mismatched Origin vs Host");
+    Expect(ShouldAttachCorsHeaders("/api/config", "http://localhost:5173", "http://localhost:5173",
+                                   "0.0.0.0", 8080, "127.0.0.1:8080"),
+           "Wildcard bind attaches CORS headers for explicitly allowlisted Origin");
+
+    // Wildcard cors_origin '*' must be rejected when enable_webui is true, allowed when false.
+    {
+        PersistentServerConfig wildcardCfg;
+        wildcardCfg.restartRequired.model = "models/qwen3";
+        const Json::Value badWildcard = ParseStrictConfigJson(R"({"restart_required":{"cors_origin":"*","enable_webui":true}})");
+        ExpectThrows([&] { ApplyConfigPatch(badWildcard, wildcardCfg, 4096, false, nullptr); },
+                     "Wildcard cors_origin '*' with enable_webui=true must fail");
+        const Json::Value okWildcard = ParseStrictConfigJson(R"({"restart_required":{"cors_origin":"*","enable_webui":false}})");
+        ApplyConfigPatch(okWildcard, wildcardCfg, 4096, false, nullptr);
+        Expect(wildcardCfg.restartRequired.corsOrigin == "*" && !wildcardCfg.restartRequired.enableWebUi,
+               "Wildcard cors_origin '*' with enable_webui=false should succeed");
+    }
     Expect(TryApplyValueCliFlag("--cors-origin", "https://webui.local", opts, cli), "--cors-origin handled");
     Expect(cli.corsOrigin && opts.corsOrigin == "https://webui.local", "--cors-origin stored");
     Expect(TryApplyValueCliFlag("--api-key", "cli-secret", opts, cli), "--api-key handled");
@@ -493,6 +664,104 @@ void TestCorsAndApiKeyAuth() {
     const Json::Value badPatch = ParseStrictConfigJson(R"({"restart_required":{"api_key":"bad\nsecret"}})");
     ExpectThrows([&] { ApplyConfigPatch(badPatch, saved, 4096, false, nullptr); },
                  "Control chars in restart_required.api_key must fail");
+}
+
+void TestActiveEnvEffectiveCatalogAllowlist() {
+    using namespace aila::server;
+
+    struct ScopedEnvRestore {
+        std::string key;
+        std::optional<std::string> prev;
+        explicit ScopedEnvRestore(std::string k) : key(std::move(k)), prev(ReadProcessEnvUtf8(key)) {}
+        ~ScopedEnvRestore() {
+            if (prev.has_value()) {
+                SetProcessEnvUtf8(key, *prev);
+            } else {
+                UnsetProcessEnvUtf8(key);
+            }
+        }
+    };
+
+    const ScopedEnvRestore restoreSecret("AILA_TEST_HOST_SECRET");
+    const ScopedEnvRestore restoreActiveSecret("AILA_TEST_ACTIVE_HOST_SECRET");
+    const ScopedEnvRestore restoreApiKey("AILA_SERVER_API_KEY");
+    const ScopedEnvRestore restoreCataloged("AILA_LOG_LEVEL");
+
+    Expect(SetProcessEnvUtf8("AILA_TEST_HOST_SECRET", "host-secret-value-42"),
+           "Set uncataloged host secret env var");
+    Expect(SetProcessEnvUtf8("AILA_TEST_ACTIVE_HOST_SECRET", "active-host-secret-84"),
+           "Set active uncataloged host secret env var");
+    Expect(SetProcessEnvUtf8("AILA_SERVER_API_KEY", "env-api-key-secret-99"),
+           "Set AILA_SERVER_API_KEY host env var");
+    Expect(SetProcessEnvUtf8("AILA_LOG_LEVEL", "debug"),
+           "Set cataloged AILA_LOG_LEVEL host env var");
+
+    PersistentServerConfig active;
+    active.restartRequired.model = "models/qwen3";
+    active.restartRequired.env["AILA_TEST_ACTIVE_HOST_SECRET"] = "configured-active-placeholder";
+    PersistentServerConfig saved = active;
+
+    const Json::Value uncatalogedEnvPatch = ParseStrictConfigJson(R"({
+        "restart_required": {
+            "env": {
+                "AILA_TEST_HOST_SECRET": "configured-saved-placeholder",
+                "AILA_LOG_LEVEL": "warning"
+            }
+        }
+    })");
+    ExpectThrows([&] { ApplyConfigPatch(uncatalogedEnvPatch, saved, 4096, false, nullptr); },
+                 "Uncataloged env key must be rejected in ApplyConfigPatch");
+
+    const Json::Value catalogedEnvPatch = ParseStrictConfigJson(R"({
+        "restart_required": {
+            "env": {
+                "AILA_LOG_LEVEL": "warning"
+            }
+        }
+    })");
+    ApplyConfigPatch(catalogedEnvPatch, saved, 4096, false, nullptr);
+    Expect(saved.restartRequired.env.at("AILA_LOG_LEVEL") == "warning",
+           "Cataloged env key remains editable in saved config");
+    // Simulate a legacy/manually-edited saved config containing an uncataloged key
+    // to verify BuildApiConfigPayload defense-in-depth still omits it from active_env_effective.
+    saved.restartRequired.env["AILA_TEST_HOST_SECRET"] = "configured-saved-placeholder";
+
+    const Json::Value apiPayload = BuildApiConfigPayload(
+        TestPath(L"C:\\Aila\\aila-server.json"),
+        true, true, active, saved, 32768, 4096);
+    const Json::Value& effective = apiPayload["active_env_effective"];
+    Expect(effective.isObject(), "active_env_effective must be a JSON object");
+    Expect(!effective.isMember("AILA_TEST_HOST_SECRET"),
+           "active_env_effective must omit uncataloged saved env key");
+    Expect(!effective.isMember("AILA_TEST_ACTIVE_HOST_SECRET"),
+           "active_env_effective must omit uncataloged active env key");
+    Expect(!effective.isMember("AILA_SERVER_API_KEY"),
+           "active_env_effective must omit AILA_SERVER_API_KEY");
+    Expect(effective.isMember("AILA_LOG_LEVEL") && effective["AILA_LOG_LEVEL"].asString() == "debug",
+           "active_env_effective must still return live value for cataloged keys");
+
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    const std::string apiJsonText = Json::writeString(writer, apiPayload);
+    Expect(apiJsonText.find("host-secret-value-42") == std::string::npos,
+           "BuildApiConfigPayload must never emit uncataloged saved host env secret");
+    Expect(apiJsonText.find("active-host-secret-84") == std::string::npos,
+           "BuildApiConfigPayload must never emit uncataloged active host env secret");
+    Expect(apiJsonText.find("env-api-key-secret-99") == std::string::npos,
+           "BuildApiConfigPayload must never emit AILA_SERVER_API_KEY host env secret");
+
+    // Reserved auth key must be rejected case-insensitively in ApplyConfigPatch and ValidateRestartRequiredConfig.
+    for (const char* reservedKey : {"AILA_SERVER_API_KEY", "aila_server_api_key", "Aila_Server_Api_Key"}) {
+        const Json::Value reservedPatch = ParseStrictConfigJson(
+            std::string(R"({"restart_required":{"env":{")") + reservedKey + R"(":"override"}}})");
+        ExpectThrows([&] { ApplyConfigPatch(reservedPatch, saved, 4096, false, nullptr); },
+                     std::string("ApplyConfigPatch must reject reserved env key ") + reservedKey);
+
+        RestartRequiredConfig directCfg = saved.restartRequired;
+        directCfg.env[reservedKey] = "override";
+        ExpectThrows([&] { ValidateRestartRequiredConfig(directCfg, false); },
+                     std::string("ValidateRestartRequiredConfig must reject reserved env key ") + reservedKey);
+    }
 }
 
 void TestForcedAlignerConfigAndPayload() {
@@ -2247,6 +2516,118 @@ void TestMultiGpuTopologyGuard() {
         std::filesystem::remove_all(tempDir);
     }
 }
+
+void TestTelemetryMutexDecouplingAndHealthFields() {
+    const std::filesystem::path httpServerPath =
+        std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "src" / "server" / "HttpServer.cpp";
+    std::ifstream in(httpServerPath, std::ios::binary);
+    Expect(in.is_open(), "Failed to open src/server/HttpServer.cpp for telemetry lock regression check");
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    // 1. Verify TelemetryReport splits snapshot capture from static JSON serialization.
+    const size_t capPos = src.find("TelemetrySnapshot CaptureTelemetrySnapshot(");
+    const size_t serPos = src.find("static Json::Value SerializeTelemetrySnapshot(const TelemetrySnapshot& snap)");
+    const size_t repPos = src.find("Json::Value TelemetryReport() const {");
+    Expect(capPos != std::string::npos, "CaptureTelemetrySnapshot must exist in HttpServer.cpp");
+    Expect(serPos != std::string::npos && serPos > capPos, "static SerializeTelemetrySnapshot must exist after CaptureTelemetrySnapshot");
+    Expect(repPos != std::string::npos && repPos > serPos, "TelemetryReport must delegate to CaptureTelemetrySnapshot and SerializeTelemetrySnapshot");
+
+    const std::string capBody = src.substr(capPos, serPos - capPos);
+    Expect(capBody.find("std::lock_guard<std::mutex> lock(mutex);") != std::string::npos,
+           "CaptureTelemetrySnapshot must acquire service->mutex to copy state");
+    Expect(capBody.find("Json::Value") == std::string::npos,
+           "CaptureTelemetrySnapshot must not construct Json::Value while holding service->mutex");
+
+    const std::string repBody = src.substr(repPos, 700);
+    Expect(repBody.find("CaptureTelemetrySnapshot(") != std::string::npos,
+           "TelemetryReport must call CaptureTelemetrySnapshot");
+    Expect(repBody.find("SerializeTelemetrySnapshot(") != std::string::npos,
+           "TelemetryReport must call SerializeTelemetrySnapshot outside mutex");
+    Expect(repBody.find("std::lock_guard<std::mutex>") == std::string::npos,
+           "TelemetryReport must not lock service->mutex directly across JSON serialization");
+
+    // 2. Verify /health Report() emits compact topbar status fields.
+    const size_t reportPos = src.find("Json::Value Report() const {");
+    Expect(reportPos != std::string::npos && reportPos < capPos, "Report() must exist in HttpServer.cpp");
+    const std::string reportBody = src.substr(reportPos, capPos - reportPos);
+    Expect(reportBody.find("value[\"model_state\"]") != std::string::npos,
+           "/health Report() must include model_state");
+    Expect(reportBody.find("value[\"queued_requests\"]") != std::string::npos,
+           "/health Report() must include queued_requests");
+    Expect(reportBody.find("value[\"decode_tok_per_s\"]") != std::string::npos,
+           "/health Report() must include decode_tok_per_s");
+}
+
+void TestVoxCpm2BackendAndHttpParsing() {
+    using namespace aila::server;
+    const auto tempDir = std::filesystem::temp_directory_path() / "aila_voxcpm2_server_test";
+    std::filesystem::remove_all(tempDir);
+    std::filesystem::create_directories(tempDir);
+    const auto voxDir = tempDir / "my_custom_tts_dir";
+    std::filesystem::create_directories(voxDir);
+    const auto fakeWorker = tempDir / "AilaWorker.exe";
+    const auto emptyCfg = tempDir / "empty.json";
+    {
+        std::ofstream(voxDir / "config.json") << R"({"architecture":"voxcpm2","hidden_size":2048})";
+        std::ofstream(fakeWorker) << "stub";
+        std::ofstream(emptyCfg) << "{}";
+    }
+    std::string detail;
+    const auto inferred = InferServerBackendFromModelDir(voxDir, &detail);
+    Expect(inferred.has_value() && *inferred == "voxcpm2",
+           "InferServerBackendFromModelDir must detect voxcpm2 regardless of directory name");
+
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+            "--worker", fakeWorker.u8string(),
+            "--tts-model", voxDir.u8string(),
+            "--config", emptyCfg.u8string(),
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        Expect(opts.backend == "voxcpm2", "--tts-model pointing to VoxCPM2 must resolve backend=voxcpm2");
+    }
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+            "--worker", fakeWorker.u8string(),
+            "--model", voxDir.u8string(),
+            "--config", emptyCfg.u8string(),
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        Expect(opts.backend == "voxcpm2", "--model pointing to VoxCPM2 with --backend auto must resolve voxcpm2");
+        Expect(opts.ttsModelDirectory == voxDir, "Single-modality VoxCPM2 --model must map to ttsModelDirectory");
+    }
+
+    // ParseTtsHttpRequest VoxCPM2 + seed fields
+    {
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setMethod(drogon::Post);
+        req->addHeader("Content-Type", "application/json");
+        req->setBody(R"({"input":"Hello VoxCPM2","seed":42,"inference_timesteps":12,"cfg_value":2.5,"max_patches":300})");
+        const auto parsed = aila::server::detail::ParseTtsHttpRequest(req);
+        Expect(parsed.useFixedSeed && parsed.samplingSeed == 42, "seed=42 must parse");
+        Expect(parsed.inferenceTimesteps.has_value() && *parsed.inferenceTimesteps == 12, "inference_timesteps=12 must parse");
+        Expect(parsed.cfgValue.has_value() && std::abs(*parsed.cfgValue - 2.5) < 1e-6, "cfg_value=2.5 must parse");
+        Expect(parsed.maxPatches.has_value() && *parsed.maxPatches == 300, "max_patches=300 must parse");
+    }
+    {
+        auto badReq = drogon::HttpRequest::newHttpRequest();
+        badReq->setMethod(drogon::Post);
+        badReq->addHeader("Content-Type", "application/json");
+        badReq->setBody(R"({"input":"Bad","inference_timesteps":101})");
+        ExpectThrows([&] { (void)aila::server::detail::ParseTtsHttpRequest(badReq); }, "inference_timesteps > 100 must throw");
+    }
+    {
+        auto badCfg = drogon::HttpRequest::newHttpRequest();
+        badCfg->setMethod(drogon::Post);
+        badCfg->addHeader("Content-Type", "application/json");
+        badCfg->setBody(R"({"input":"Bad","cfg_value":0})");
+        ExpectThrows([&] { (void)aila::server::detail::ParseTtsHttpRequest(badCfg); }, "cfg_value <= 0 must throw");
+    }
+
+    std::filesystem::remove_all(tempDir);
+}
 } // namespace
 
 int main() {
@@ -2256,6 +2637,7 @@ int main() {
         TestMediaHelpers();
         TestCliOpenAndRestartHelpers();
         TestCorsAndApiKeyAuth();
+        TestActiveEnvEffectiveCatalogAllowlist();
         TestForcedAlignerConfigAndPayload();
         TestModelSpecBackendInference();
         TestCliUsageAlignmentModelIdAndResolution();
@@ -2273,6 +2655,8 @@ int main() {
         TestTelemetryDrmFdinfoParsingAndLoad();
         TestIssue48MultiGpuTelemetryAndStageExperts();
         TestMultiGpuTopologyGuard();
+        TestTelemetryMutexDecouplingAndHealthFields();
+        TestVoxCpm2BackendAndHttpParsing();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

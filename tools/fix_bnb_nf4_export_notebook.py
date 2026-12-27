@@ -13,15 +13,12 @@ verification cell that prints one tensor's recovered QuantState.
 
 from __future__ import annotations
 
+import argparse
 import json
 import shutil
 import sys
 from pathlib import Path
 
-
-DEFAULT_NOTEBOOK = Path(
-    r"D:\Downloads\DiffusionGemma_True14GB_BNB_NF4_Export.ipynb"
-)
 
 OLD_BLOCK = """    quant_state_dict[name] = quant_w.cpu()
     quant_state_dict[f"{name}.absmax"] = qstate.absmax.cpu()
@@ -59,7 +56,16 @@ with safe_open(export_dir / "model.safetensors", framework="pt", device="cpu") a
 
 
 def main() -> int:
-    path = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_NOTEBOOK
+    parser = argparse.ArgumentParser(
+        description="Patch a DiffusionGemma NF4 export notebook to keep full bnb QuantState."
+    )
+    parser.add_argument(
+        "notebook",
+        type=Path,
+        help="Path to the .ipynb notebook file to patch.",
+    )
+    args = parser.parse_args()
+    path = args.notebook
     if not path.exists():
         print(f"notebook not found: {path}", file=sys.stderr)
         return 1

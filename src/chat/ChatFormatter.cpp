@@ -5,12 +5,29 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
+#include <cstdint>
 #include <fstream>
 #include <iterator>
+#include <list>
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace aila::chat {
 namespace {
+
+constexpr size_t kMaxCachedCapabilities = 64;
+
+uint64_t fnv1a_hash(std::string_view text) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char ch : text) {
+        hash ^= static_cast<uint64_t>(ch);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
 
 void set_error(std::string* error, const std::string& message) {
     if (error) {
@@ -26,13 +43,15 @@ std::string read_file_text(const std::string& path) {
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
-std::string chatml_fallback_template() {
-    return "{%- for message in messages -%}\n"
-           "{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}\n"
-           "{%- endfor -%}\n"
-           "{%- if add_generation_prompt -%}\n"
-           "{{- '<|im_start|>assistant\\n' -}}\n"
-           "{%- endif -%}";
+const std::string& chatml_fallback_template() {
+    static const std::string tmpl =
+        "{%- for message in messages -%}\n"
+        "{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}\n"
+        "{%- endfor -%}\n"
+        "{%- if add_generation_prompt -%}\n"
+        "{{- '<|im_start|>assistant\\n' -}}\n"
+        "{%- endif -%}";
+    return tmpl;
 }
 
 std::string to_lower_ascii(std::string value) {
@@ -48,11 +67,14 @@ bool is_known_effort_token(const std::string& value) {
            value == "xhigh" || value == "max";
 }
 
-} // namespace
+bool ends_with(std::string_view text, std::string_view suffix) {
+    return text.size() >= suffix.size() &&
+           text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
 
-ReasoningEffortCapabilities inspect_reasoning_effort_capabilities(const std::string& template_source) {
+ReasoningEffortCapabilities compute_reasoning_effort_capabilities(std::string_view template_source) {
     ReasoningEffortCapabilities caps;
-    if (template_source.find("reasoning_effort") == std::string::npos) {
+    if (template_source.find("reasoning_effort") == std::string_view::npos) {
         return caps;
     }
 
@@ -62,7 +84,7 @@ ReasoningEffortCapabilities inspect_reasoning_effort_capabilities(const std::str
     size_t search_pos = 0;
     while (true) {
         const size_t hit = template_source.find("reasoning_effort", search_pos);
-        if (hit == std::string::npos) break;
+        if (hit == std::string_view::npos) break;
         const size_t window_end = std::min(template_source.size(), hit + 320);
         const std::string_view window(template_source.data() + hit, window_end - hit);
 
@@ -142,6 +164,125 @@ ReasoningEffortCapabilities inspect_reasoning_effort_capabilities(const std::str
     return caps;
 }
 
+class ReasoningCapabilitiesCache {
+public:
+    ReasoningEffortCapabilities get_or_compute(std::string_view template_source) {
+        const uint64_t hash = fnv1a_hash(template_source);
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (auto found = find_locked(hash, template_source)) {
+                return *found;
+            }
+        }
+
+        ReasoningEffortCapabilities computed = compute_reasoning_effort_capabilities(template_source);
+
+        std::lock_guard<std::mutex> lock(mu_);
+        if (auto existing = find_locked(hash, template_source)) {
+            return *existing;
+        }
+        if (lru_.size() >= kMaxCachedCapabilities) {
+            const auto& victim = lru_.back();
+            auto range = index_.equal_range(victim.hash);
+            for (auto it = range.first; it != range.second; ++it) {
+                if (it->second == std::prev(lru_.end())) {
+                    index_.erase(it);
+                    break;
+                }
+            }
+            lru_.pop_back();
+        }
+        lru_.push_front(Entry{hash, std::string(template_source), computed});
+        index_.emplace(hash, lru_.begin());
+        return computed;
+    }
+
+private:
+    struct Entry {
+        uint64_t hash = 0;
+        std::string source;
+        ReasoningEffortCapabilities caps;
+    };
+    using ListType = std::list<Entry>;
+
+    const ReasoningEffortCapabilities* find_locked(uint64_t hash, std::string_view source) {
+        auto range = index_.equal_range(hash);
+        for (auto it = range.first; it != range.second; ++it) {
+            auto list_it = it->second;
+            if (list_it->source == source) {
+                if (list_it != lru_.begin()) {
+                    lru_.splice(lru_.begin(), lru_, list_it);
+                }
+                return &list_it->caps;
+            }
+        }
+        return nullptr;
+    }
+
+    std::mutex mu_;
+    ListType lru_;
+    std::unordered_multimap<uint64_t, ListType::iterator> index_;
+};
+
+ReasoningEffortCapabilities inspect_reasoning_effort_capabilities_view(std::string_view template_source) {
+    static ReasoningCapabilitiesCache cache;
+    return cache.get_or_compute(template_source);
+}
+
+std::string_view match_recognized_generation_suffix(std::string_view rendered_text) {
+    // Ordered longest-first so suffixes sharing a prefix match the most specific form.
+    static constexpr std::string_view kRecognizedSuffixes[] = {
+        "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "<|im_start|>assistant\n<think>\n</think>\n\n",
+        "<|im_start|>assistant\n<think>\r\n</think>\r\n",
+        "<|im_start|>assistant\n<think>\n</think>\n",
+        "<|im_start|>assistant\n<think></think>\n",
+        "<|im_start|>assistant\n<think></think>",
+        "<|im_start|>assistant\n<think>\r\n",
+        "<|im_start|>assistant\n<think>\n",
+        "<|im_start|>assistant\n<think>",
+        "<|im_start|>assistant\n",
+    };
+
+    for (std::string_view suffix : kRecognizedSuffixes) {
+        if (rendered_text.size() > suffix.size() && ends_with(rendered_text, suffix)) {
+            const std::string_view prefix = rendered_text.substr(0, rendered_text.size() - suffix.size());
+            if (ends_with(prefix, "<|im_end|>\n") ||
+                ends_with(prefix, "<|im_end|>\r\n") ||
+                ends_with(prefix, "<|im_end|>")) {
+                return suffix;
+            }
+        }
+    }
+    return {};
+}
+
+size_t advance_anchor_over_assistant_header(
+    size_t stable_len,
+    const std::vector<int>& full_ids,
+    int im_start_id,
+    const std::function<std::vector<int>(const std::string&)>& encode_fn) {
+    size_t anchor = stable_len;
+    std::vector<int> assistant_header;
+    assistant_header.push_back(im_start_id);
+    const std::vector<int> assistant_header_text = encode_fn("assistant\n");
+    assistant_header.insert(assistant_header.end(),
+                            assistant_header_text.begin(),
+                            assistant_header_text.end());
+    if (stable_len + assistant_header.size() < full_ids.size() &&
+        std::equal(assistant_header.begin(), assistant_header.end(),
+                   full_ids.begin() + static_cast<std::ptrdiff_t>(stable_len))) {
+        anchor += assistant_header.size();
+    }
+    return anchor;
+}
+
+} // namespace
+
+ReasoningEffortCapabilities inspect_reasoning_effort_capabilities(const std::string& template_source) {
+    return inspect_reasoning_effort_capabilities_view(template_source);
+}
+
 std::optional<std::string> resolve_template_reasoning_effort(
     const ReasoningEffortCapabilities& caps,
     const std::string& requested_effort) {
@@ -184,93 +325,109 @@ bool ChatFormatter::render_text(const ChatFormatInput& input,
         return false;
     }
 
-    ChatRequest request_copy = *input.request;
-    if (request_copy.tool_choice == ToolChoice::None) {
-        request_copy.tools.clear();
-    } else if (request_copy.tool_choice == ToolChoice::Function &&
-               !request_copy.tool_choice_function_name.empty()) {
-        auto keep = [&](const ChatTool& tool) {
-            return tool.name == request_copy.tool_choice_function_name;
-        };
-        request_copy.tools.erase(
-            std::remove_if(request_copy.tools.begin(), request_copy.tools.end(),
-                           [&](const ChatTool& tool) { return !keep(tool); }),
-            request_copy.tools.end());
+    const ChatRequest& req = *input.request;
+    static const std::vector<ChatTool> kEmptyTools;
+    std::vector<ChatTool> filtered_tools;
+    const std::vector<ChatTool>* tools_override = nullptr;
+    if (req.tool_choice == ToolChoice::None) {
+        tools_override = &kEmptyTools;
+    } else if (req.tool_choice == ToolChoice::Function &&
+               !req.tool_choice_function_name.empty()) {
+        for (const auto& tool : req.tools) {
+            if (tool.name == req.tool_choice_function_name) {
+                filtered_tools.push_back(tool);
+            }
+        }
+        tools_override = &filtered_tools;
     }
 
-    if (request_copy.generation_config.thinking_budget_tokens == 0) {
-        request_copy.template_options.enable_thinking = false;
+    ChatTemplateOptions resolved_options;
+    resolved_options.enable_thinking = req.template_options.enable_thinking;
+    resolved_options.reasoning_effort = req.template_options.reasoning_effort;
+    resolved_options.preserve_thinking = req.template_options.preserve_thinking;
+    resolved_options.auto_disable_thinking_with_tools = req.template_options.auto_disable_thinking_with_tools;
+    resolved_options.max_tool_arg_chars = req.template_options.max_tool_arg_chars;
+    resolved_options.max_tool_response_chars = req.template_options.max_tool_response_chars;
+
+    if (req.generation_config.thinking_budget_tokens == 0) {
+        resolved_options.enable_thinking = false;
     }
 
-    if (!request_copy.template_options.enable_thinking.has_value() &&
+    if (!resolved_options.enable_thinking.has_value() &&
         input.family == ModelFamily::Qwen35Hybrid) {
-        request_copy.template_options.enable_thinking = !input.is_qwen35_0p8b;
+        resolved_options.enable_thinking = !input.is_qwen35_0p8b;
     }
 
-    std::string source;
+    std::string owned_source;
+    std::string_view source_view;
     std::string name;
-    if (!request_copy.template_options.template_override_text.empty()) {
-        source = request_copy.template_options.template_override_text;
+    if (!req.template_options.template_override_text.empty()) {
+        source_view = req.template_options.template_override_text;
         name = "request-override";
-    } else if (!request_copy.template_options.template_override_path.empty()) {
-        source = read_file_text(request_copy.template_options.template_override_path);
-        name = request_copy.template_options.template_override_path;
+    } else if (!req.template_options.template_override_path.empty()) {
+        owned_source = read_file_text(req.template_options.template_override_path);
+        source_view = owned_source;
+        name = req.template_options.template_override_path;
     } else {
         const std::string env_template = input.environment_template_text
             ? *input.environment_template_text : aila::env::read_string("AILA_CHAT_TEMPLATE", "");
         const std::string env_path = input.environment_template_path
             ? *input.environment_template_path : aila::env::read_string("AILA_CHAT_TEMPLATE_PATH", "");
         if (!env_template.empty()) {
-            source = env_template;
+            owned_source = env_template;
+            source_view = owned_source;
             name = "AILA_CHAT_TEMPLATE";
         } else if (!env_path.empty()) {
-            source = read_file_text(env_path);
+            owned_source = read_file_text(env_path);
+            source_view = owned_source;
             name = env_path;
         } else if (input.family == ModelFamily::Qwen35Hybrid) {
-            source = qwen35_fixed_chat_template();
+            source_view = qwen35_fixed_chat_template();
             name = "qwen35-fixed-v20";
         } else if (input.family == ModelFamily::DiffusionGemma) {
-            source = diffusion_gemma_text_chat_template();
+            source_view = diffusion_gemma_text_chat_template();
             name = "diffusion-gemma-text";
         } else if (!input.tokenizer_chat_template.empty()) {
-            source = input.tokenizer_chat_template;
+            source_view = input.tokenizer_chat_template;
             name = "tokenizer_config";
         } else {
-            source = chatml_fallback_template();
+            source_view = chatml_fallback_template();
             name = "chatml-fallback";
         }
     }
 
-    if (source.empty()) {
+    if (source_view.empty()) {
         set_error(error_message, "selected chat template is empty");
         return false;
     }
 
-    if (request_copy.template_options.reasoning_effort.has_value()) {
-        const std::string req_effort = to_lower_ascii(*request_copy.template_options.reasoning_effort);
+    if (resolved_options.reasoning_effort.has_value()) {
+        const std::string req_effort = to_lower_ascii(*resolved_options.reasoning_effort);
         if (req_effort.empty()) {
-            request_copy.template_options.reasoning_effort.reset();
+            resolved_options.reasoning_effort.reset();
         } else if (req_effort == "off" || req_effort == "none") {
-            request_copy.template_options.enable_thinking = false;
-            request_copy.template_options.reasoning_effort.reset();
-        } else if (request_copy.template_options.enable_thinking.has_value() &&
-                   !*request_copy.template_options.enable_thinking) {
+            resolved_options.enable_thinking = false;
+            resolved_options.reasoning_effort.reset();
+        } else if (resolved_options.enable_thinking.has_value() &&
+                   !*resolved_options.enable_thinking) {
             // Thinking is explicitly disabled (e.g. enable_thinking=false or thinking_budget=0);
             // drop the effort level so strict templates (e.g. Qwen4) do not raise a conflict error.
-            request_copy.template_options.reasoning_effort.reset();
+            resolved_options.reasoning_effort.reset();
         } else {
-            const auto caps = inspect_reasoning_effort_capabilities(source);
-            request_copy.template_options.reasoning_effort =
+            const auto caps = inspect_reasoning_effort_capabilities_view(source_view);
+            resolved_options.reasoning_effort =
                 resolve_template_reasoning_effort(caps, req_effort);
         }
     }
 
     ChatTemplateRenderInput render_input;
-    render_input.template_source = source;
-    render_input.request = &request_copy;
+    render_input.template_source_view = source_view;
+    render_input.request = &req;
     render_input.add_generation_prompt = add_generation_prompt;
     render_input.bos_token = input.bos_token;
     render_input.eos_token = input.eos_token;
+    render_input.template_options_override = &resolved_options;
+    render_input.tools_override = tools_override;
 
     ChatTemplateRenderOutput render_output;
     ChatTemplateEngine engine;
@@ -278,9 +435,62 @@ bool ChatFormatter::render_text(const ChatFormatInput& input,
         return false;
     }
 
-    output.text = render_output.text;
-    output.template_name = name;
+    output.text = std::move(render_output.text);
+    output.template_name = std::move(name);
+    output.has_generation_prompt_guard = render_output.has_generation_prompt_guard;
     return true;
+}
+
+RecurrentPrefillAnchorResult resolve_recurrent_prefill_anchor(
+    const ChatFormatter& formatter,
+    const ChatFormatInput& format_input,
+    const ChatFormatTextResult& rendered,
+    const std::vector<int>& full_ids,
+    int im_start_id,
+    const std::function<std::vector<int>(const std::string&)>& encode_fn,
+    std::string* fallback_error) {
+    RecurrentPrefillAnchorResult result;
+    if (fallback_error) {
+        fallback_error->clear();
+    }
+    if (rendered.text.empty() || full_ids.empty() || !encode_fn) {
+        return result;
+    }
+
+    if (rendered.has_generation_prompt_guard && im_start_id >= 0) {
+        const std::string_view suffix = match_recognized_generation_suffix(rendered.text);
+        if (!suffix.empty()) {
+            const std::vector<int> suffix_ids = encode_fn(std::string(suffix));
+            if (!suffix_ids.empty() &&
+                suffix_ids.size() < full_ids.size() &&
+                suffix_ids.front() == im_start_id &&
+                std::equal(suffix_ids.begin(), suffix_ids.end(),
+                           full_ids.end() - static_cast<std::ptrdiff_t>(suffix_ids.size()))) {
+                const size_t stable_len = full_ids.size() - suffix_ids.size();
+                result.used_single_pass = true;
+                if (suffix == "<|im_start|>assistant\n") {
+                    result.anchor = stable_len;
+                } else {
+                    result.anchor = advance_anchor_over_assistant_header(
+                        stable_len, full_ids, im_start_id, encode_fn);
+                }
+                return result;
+            }
+        }
+    }
+
+    // Fallback for custom templates that do not expose a recognized generation-prompt
+    // suffix boundary (or when tokenization crosses the suffix boundary).
+    ChatFormatTextResult stable_rendered;
+    if (formatter.render_text(format_input, false, stable_rendered, fallback_error)) {
+        const std::vector<int> stable_ids = encode_fn(stable_rendered.text);
+        if (!stable_ids.empty() && stable_ids.size() < full_ids.size() &&
+            std::equal(stable_ids.begin(), stable_ids.end(), full_ids.begin())) {
+            result.anchor = advance_anchor_over_assistant_header(
+                stable_ids.size(), full_ids, im_start_id, encode_fn);
+        }
+    }
+    return result;
 }
 
 } // namespace aila::chat

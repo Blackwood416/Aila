@@ -44,6 +44,7 @@ inline int _putenv_s(const char* name, const char* value) {
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -340,6 +341,9 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
         case ModelFamily::Qwen3TTS:
             if (detail) *detail = "model_type=" + spec.model_type;
             return std::string("qwen3_tts");
+        case ModelFamily::VoxCPM2:
+            if (detail) *detail = "model_type=" + spec.model_type;
+            return std::string("voxcpm2");
         case ModelFamily::Yolo26:
             if (detail) *detail = "yolo26";
             return std::string("yolo26");
@@ -362,6 +366,19 @@ std::string LowerAsciiCopy(std::string_view value) {
 
 bool ContainsAsciiInsensitive(std::string_view haystack, std::string_view needle) {
     return LowerAsciiCopy(haystack).find(LowerAsciiCopy(needle)) != std::string::npos;
+}
+
+bool IsReservedRestartEnvKey(std::string_view key) noexcept {
+    constexpr std::string_view kReservedApiKey = "aila_server_api_key";
+    if (key.size() != kReservedApiKey.size()) return false;
+    for (size_t i = 0; i < key.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(key[i]);
+        const unsigned char lower = (ch >= 'A' && ch <= 'Z')
+            ? static_cast<unsigned char>(ch + ('a' - 'A'))
+            : ch;
+        if (lower != static_cast<unsigned char>(kReservedApiKey[i])) return false;
+    }
+    return true;
 }
 
 bool IsGenericDirectoryName(std::string_view lowerName) noexcept {
@@ -405,6 +422,7 @@ std::string DefaultFallbackModelId(std::string_view backend) {
     if (backend == "qwen3_asr") return "qwen3-asr";
     if (backend == "qwen3_forced_aligner") return "qwen3-forced-aligner";
     if (backend == "qwen3_tts") return "qwen3-tts";
+    if (backend == "voxcpm2") return "voxcpm2";
     if (backend == "yolo26") return "yolo26";
     if (backend == "multimodal") return "aila-multimodal";
     return "qwen3.5";
@@ -483,7 +501,7 @@ bool IsValidHost(std::string_view value) noexcept {
 bool IsConcreteBackend(std::string_view value) noexcept {
     return value == "qwen3_nf4" || value == "qwen3_bf16" || value == "qwen35_nf4" ||
            value == "qwen35_bf16" || value == "qwen4exp_nf4" || value == "diffusion_gemma_nf4" ||
-           value == "qwen3_asr" || value == "qwen3_forced_aligner" || value == "qwen3_tts" ||
+           value == "qwen3_asr" || value == "qwen3_forced_aligner" || value == "qwen3_tts" || value == "voxcpm2" ||
            value == "yolo26";
 }
 
@@ -691,6 +709,255 @@ bool IsAuthorizedBearerHeader(std::string_view authHeader, std::string_view expe
     return ConstantTimeEqual(*token, expectedApiKey);
 }
 
+bool IsAuthorizedRequest(std::string_view authHeader, std::string_view xApiKeyHeader, std::string_view expectedApiKey) noexcept {
+    if (expectedApiKey.empty()) return true;
+    // If Authorization header is present, validate it strictly so a wrong Bearer token
+    // is never silently overridden by another header.
+    if (!authHeader.empty()) {
+        return IsAuthorizedBearerHeader(authHeader, expectedApiKey);
+    }
+    if (!xApiKeyHeader.empty()) {
+        size_t begin = 0;
+        size_t end = xApiKeyHeader.size();
+        while (begin < end && (xApiKeyHeader[begin] == ' ' || xApiKeyHeader[begin] == '	')) ++begin;
+        while (end > begin && (xApiKeyHeader[end - 1] == ' ' || xApiKeyHeader[end - 1] == '	')) --end;
+        const std::string_view key = xApiKeyHeader.substr(begin, end - begin);
+        if (!key.empty()) return ConstantTimeEqual(key, expectedApiKey);
+    }
+    return false;
+}
+
+bool IsStateChangingApiPath(std::string_view path) noexcept {
+    return path == "/api/config" || path == "/api/restart" || path == "/api/cache/lock";
+}
+
+bool RequiresHostHeaderValidation(std::string_view path) noexcept {
+    // /healthz is a minimal unauthenticated liveness probe exposing only
+    // status/initializing/auth_required; every other matched endpoint requires
+    // Host header validation to prevent DNS rebinding.
+    return path != "/healthz";
+}
+
+namespace {
+
+std::string_view TrimOws(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+    return s;
+}
+
+bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + ('a' - 'A')) : ca;
+        const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + ('a' - 'A')) : cb;
+        if (la != lb) return false;
+    }
+    return true;
+}
+
+std::string_view UnwrapIpv6Brackets(std::string_view host) noexcept {
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        return host.substr(1, host.size() - 2);
+    }
+    return host;
+}
+
+bool IsLoopbackHost(std::string_view host) noexcept {
+    const std::string_view bare = UnwrapIpv6Brackets(host);
+    return bare == "127.0.0.1" || bare == "::1" || AsciiEqualsIgnoreCase(bare, "localhost");
+}
+
+bool IsWildcardBindHost(std::string_view host) noexcept {
+    const std::string_view bare = UnwrapIpv6Brackets(host);
+    return bare == "0.0.0.0" || bare == "::";
+}
+
+struct ParsedAuthority {
+    std::string_view host; // unwrapped IPv6 or hostname/IPv4
+    uint16_t port = 0;
+};
+
+bool ParseHostAndPort(std::string_view authority, uint16_t defaultPort, ParsedAuthority& out) noexcept {
+    authority = TrimOws(authority);
+    if (authority.empty() || authority.size() > 512) return false;
+    for (const unsigned char ch : authority) {
+        if (ch <= 0x20 || ch == 0x7f || ch == '/' || ch == '?' || ch == '#' || ch == '@' || ch == '\\') {
+            return false;
+        }
+    }
+
+    std::string_view hostPart;
+    std::string_view portPart;
+    if (authority.front() == '[') {
+        const size_t close = authority.find(']');
+        if (close == std::string_view::npos || close == 1) return false;
+        hostPart = authority.substr(1, close - 1);
+        const std::string_view rest = authority.substr(close + 1);
+        if (!rest.empty()) {
+            if (rest.front() != ':' || rest.size() == 1) return false;
+            portPart = rest.substr(1);
+        }
+    } else {
+        const size_t colon = authority.rfind(':');
+        if (colon != std::string_view::npos && authority.find(':') == colon) {
+            hostPart = authority.substr(0, colon);
+            portPart = authority.substr(colon + 1);
+            if (portPart.empty()) return false;
+        } else if (colon != std::string_view::npos) {
+            // Unbracketed IPv6 in Host/Origin header is invalid per RFC 3986.
+            return false;
+        } else {
+            hostPart = authority;
+        }
+    }
+
+    if (hostPart.empty()) return false;
+    uint16_t parsedPort = defaultPort;
+    if (!portPart.empty()) {
+        uint32_t acc = 0;
+        for (const char ch : portPart) {
+            if (ch < '0' || ch > '9') return false;
+            acc = acc * 10u + static_cast<uint32_t>(ch - '0');
+            if (acc > 65535u) return false;
+        }
+        if (acc == 0u) return false;
+        parsedPort = static_cast<uint16_t>(acc);
+    }
+
+    out.host = hostPart;
+    out.port = parsedPort;
+    return true;
+}
+
+bool ParseOriginUrl(std::string_view origin, std::string_view& schemeOut, ParsedAuthority& authOut) noexcept {
+    origin = TrimOws(origin);
+    if (origin.empty() || AsciiEqualsIgnoreCase(origin, "null")) return false;
+    const size_t sep = origin.find("://");
+    if (sep == std::string_view::npos || sep == 0) return false;
+    const std::string_view scheme = origin.substr(0, sep);
+    uint16_t defaultPort = 0;
+    if (AsciiEqualsIgnoreCase(scheme, "http")) {
+        defaultPort = 80;
+    } else if (AsciiEqualsIgnoreCase(scheme, "https")) {
+        defaultPort = 443;
+    } else {
+        return false;
+    }
+    const std::string_view authority = origin.substr(sep + 3);
+    if (!ParseHostAndPort(authority, defaultPort, authOut)) {
+        return false;
+    }
+    schemeOut = scheme;
+    return true;
+}
+
+bool HostMatchesBoundHost(std::string_view requestHost, std::string_view boundHost) noexcept {
+    const std::string_view bareBound = UnwrapIpv6Brackets(boundHost);
+    if (bareBound.empty()) return false;
+    if (IsWildcardBindHost(bareBound)) {
+        return true;
+    }
+    if (AsciiEqualsIgnoreCase(requestHost, bareBound)) {
+        return true;
+    }
+    if (IsLoopbackHost(bareBound) && IsLoopbackHost(requestHost)) {
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+bool IsAllowedHostHeader(std::string_view hostHeader,
+                         std::string_view boundHost,
+                         uint16_t boundPort) noexcept {
+    ParsedAuthority parsed;
+    if (!ParseHostAndPort(hostHeader, 80, parsed)) {
+        return false;
+    }
+    if (parsed.port != boundPort) {
+        return false;
+    }
+    return HostMatchesBoundHost(parsed.host, boundHost);
+}
+
+bool IsHostHeaderAllowedForPath(std::string_view path,
+                                std::string_view hostHeader,
+                                std::string_view boundHost,
+                                uint16_t boundPort) noexcept {
+    if (!RequiresHostHeaderValidation(path)) {
+        return true;
+    }
+    return IsAllowedHostHeader(hostHeader, boundHost, boundPort);
+}
+
+bool IsAllowedOriginHeader(std::string_view originHeader,
+                           std::string_view boundHost,
+                           uint16_t boundPort,
+                           std::string_view corsOrigin,
+                           bool isAdminEndpoint,
+                           std::string_view hostHeader) noexcept {
+    std::string_view reqScheme;
+    ParsedAuthority reqAuth;
+    if (!ParseOriginUrl(originHeader, reqScheme, reqAuth)) {
+        return false;
+    }
+    // Same-origin match against the plaintext HTTP/1.1 bound listener.
+    if (AsciiEqualsIgnoreCase(reqScheme, "http") && reqAuth.port == boundPort) {
+        if (IsWildcardBindHost(boundHost)) {
+            ParsedAuthority hostAuth;
+            if (ParseHostAndPort(hostHeader, 80, hostAuth) &&
+                hostAuth.port == boundPort &&
+                (AsciiEqualsIgnoreCase(reqAuth.host, hostAuth.host) ||
+                 (IsLoopbackHost(hostAuth.host) && IsLoopbackHost(reqAuth.host)))) {
+                return true;
+            }
+        } else if (HostMatchesBoundHost(reqAuth.host, boundHost)) {
+            return true;
+        }
+    }
+    // Configured explicit CORS allowlist match.
+    if (IsCorsEnabled(corsOrigin)) {
+        if (corsOrigin == "*") {
+            return !isAdminEndpoint;
+        }
+        std::string_view cfgScheme;
+        ParsedAuthority cfgAuth;
+        if (ParseOriginUrl(corsOrigin, cfgScheme, cfgAuth)) {
+            if (AsciiEqualsIgnoreCase(reqScheme, cfgScheme) &&
+                reqAuth.port == cfgAuth.port &&
+                AsciiEqualsIgnoreCase(reqAuth.host, cfgAuth.host)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool ShouldAttachCorsHeaders(std::string_view path,
+                             std::string_view corsOrigin,
+                             std::string_view requestOrigin,
+                             std::string_view boundHost,
+                             uint16_t boundPort,
+                             std::string_view hostHeader) noexcept {
+    if (!IsCorsEnabled(corsOrigin)) {
+        return false;
+    }
+    const bool isAdminPath = IsStateChangingApiPath(path) ||
+        (path.size() >= 5 && path.substr(0, 5) == "/api/");
+    if (corsOrigin == "*" && isAdminPath) {
+        return false;
+    }
+    const std::string_view trimmedOrigin = TrimOws(requestOrigin);
+    if (!trimmedOrigin.empty()) {
+        return IsAllowedOriginHeader(trimmedOrigin, boundHost, boundPort, corsOrigin, isAdminPath, hostHeader);
+    }
+    return true;
+}
+
 Json::Value ParseStrictConfigJson(std::string_view body) {
     if (body.size() > kMaxConfigBytes) {
         throw ApiError(413, "request_too_large", "Config payload exceeds maximum allowed size");
@@ -744,7 +1011,7 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     }
     if (!IsValidBackend(config.backend)) {
         InvalidParam("restart_required.backend",
-                     "backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
+                     "backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2 or yolo26");
     }
     if (!IsValidKvType(config.kvType)) {
         InvalidParam("restart_required.kv_type", "kv_type must be auto, bf16 or int8");
@@ -793,8 +1060,20 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     if (!IsValidCorsOrigin(config.corsOrigin)) {
         InvalidParam("restart_required.cors_origin", "cors_origin must be non-empty without whitespace or control characters");
     }
+    if (config.enableWebUi && config.corsOrigin == "*") {
+        InvalidParam("restart_required.cors_origin",
+                     "Wildcard cors_origin '*' cannot be used when enable_webui is true; use 'none' or an explicit origin");
+    }
     if (!IsValidApiKey(config.apiKey)) {
         InvalidParam("restart_required.api_key", "api_key must not contain control characters or exceed 512 bytes");
+    }
+    if (!config.logFile.empty()) {
+        std::string logErr;
+        if (!ResolveAllowedLogFilePath(std::filesystem::u8path(config.logFile),
+                                       DefaultServerLogDirectory(), nullptr, &logErr)) {
+            InvalidParam("restart_required.log_file",
+                         logErr.empty() ? "log_file must be a regular filename inside the server log directory" : logErr);
+        }
     }
     if (config.asrMaxSeq < 32 || config.asrMaxSeq > 262144) {
         InvalidParam("restart_required.asr_max_seq", "asr_max_seq must be in 32..262144");
@@ -832,6 +1111,14 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     for (const auto& [k, v] : config.env) {
         if (!IsValidEnvKey(k)) {
             InvalidParam("restart_required.env", "Invalid environment variable name: " + k);
+        }
+        if (IsReservedRestartEnvKey(k)) {
+            InvalidParam("restart_required.env",
+                         "Reserved environment variable cannot be set in restart_required.env (use restart_required.api_key instead): " + k);
+        }
+        if (!IsAllowedConfigEnvKey(k)) {
+            InvalidParam("restart_required.env",
+                         "Environment variable is not permitted in persisted config: " + k);
         }
         if (!IsValidEnvValue(v)) {
             InvalidParam("restart_required.env", "Invalid environment variable value for: " + k);
@@ -1046,7 +1333,16 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             if (presence) presence->enableWebUi = true;
         }
         if (rr.isMember("log_file")) {
-            target.restartRequired.logFile = RequireString(rr["log_file"], "restart_required.log_file", true, 4096);
+            auto value = RequireString(rr["log_file"], "restart_required.log_file", true, 4096);
+            if (!value.empty()) {
+                std::string logErr;
+                if (!ResolveAllowedLogFilePath(std::filesystem::u8path(value),
+                                               DefaultServerLogDirectory(), nullptr, &logErr)) {
+                    InvalidParam("restart_required.log_file",
+                                 logErr.empty() ? "log_file must be a regular filename inside the server log directory" : logErr);
+                }
+            }
+            target.restartRequired.logFile = std::move(value);
             if (presence) presence->logFile = true;
         }
         if (rr.isMember("asr_model")) {
@@ -1155,6 +1451,14 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             for (const auto& k : names) {
                 if (!IsValidEnvKey(k)) {
                     InvalidParam("restart_required.env", "Invalid environment variable name: " + k);
+                }
+                if (IsReservedRestartEnvKey(k)) {
+                    InvalidParam("restart_required.env",
+                                 "Reserved environment variable cannot be set in restart_required.env (use restart_required.api_key instead): " + k);
+                }
+                if (!IsAllowedConfigEnvKey(k)) {
+                    InvalidParam("restart_required.env",
+                                 "Environment variable is not permitted in persisted config: " + k);
                 }
                 const auto val = RequireString(envObj[k], "restart_required.env." + k, true, 4096);
                 if (!IsValidEnvValue(val)) {
@@ -1523,7 +1827,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--config", {}, CliArgKind::Required, "--config PATH",
      "Persistent JSON config file (default: aila-server.json beside " AILA_SERVER_TEXT ")"},
     {"--backend", {}, CliArgKind::Required, "--backend NAME",
-     "auto (default: infer from --model), qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, yolo26"},
+     "auto (default: infer from --model), qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2, yolo26"},
     {"--model-id", {}, CliArgKind::Required, "--model-id NAME",
      "HTTP model name (default: sanitized model directory name; fallback per backend)"},
     {"--asr-model", {}, CliArgKind::Required, "--asr-model PATH",
@@ -1553,7 +1857,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--port", {}, CliArgKind::Required, "--port N",
      "Listen port, 1..65535 (8080)"},
     {"--cors-origin", {}, CliArgKind::Required, "--cors-origin VALUE",
-     "CORS Allow-Origin header (*, origin URL, or none/off) (*)"},
+     "CORS Allow-Origin header (none/off, origin URL, or * with --no-webui) (none)"},
     {"--api-key", {}, CliArgKind::Required, "--api-key VALUE",
      "Optional Bearer API key (or AILA_SERVER_API_KEY env; pass \"\" to disable)"},
     {"--log-level", {}, CliArgKind::Required, "--log-level LEVEL",
@@ -2372,6 +2676,10 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (!IsValidCorsOrigin(options.corsOrigin)) {
         throw std::invalid_argument("Invalid --cors-origin");
     }
+    if (options.enableWebUi && options.corsOrigin == "*") {
+        throw std::invalid_argument(
+            "Wildcard --cors-origin '*' cannot be used when WebUI is enabled; pass --no-webui or an explicit origin");
+    }
     if (!IsValidApiKey(options.apiKey)) {
         throw std::invalid_argument("Invalid --api-key");
     }
@@ -2406,7 +2714,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     }
     if (!IsValidBackend(options.configuredBackend)) {
         throw std::invalid_argument(
-            "--backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
+            "--backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2 or yolo26");
     }
 
     if (options.tui && !options.enableWebUi) {
@@ -2453,7 +2761,10 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             if (mediaCount == 1) {
                 if (!options.asrModelDirectory.empty()) options.backend = "qwen3_asr";
                 else if (!options.alignModelDirectory.empty()) options.backend = "qwen3_forced_aligner";
-                else if (!options.ttsModelDirectory.empty()) options.backend = "qwen3_tts";
+                else if (!options.ttsModelDirectory.empty()) {
+                    const auto inferredTts = InferServerBackendFromModelDir(options.ttsModelDirectory);
+                    options.backend = (inferredTts && *inferredTts == "voxcpm2") ? "voxcpm2" : "qwen3_tts";
+                }
                 else if (!options.yoloModelDirectory.empty()) options.backend = "yolo26";
             } else {
                 options.backend = "multimodal";
@@ -2463,7 +2774,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
 
     // Single-modality convenience: --backend qwen3_asr|qwen3_forced_aligner|qwen3_tts|yolo26 with --model PATH
     if ((options.backend == "qwen3_asr" || options.backend == "qwen3_forced_aligner" ||
-         options.backend == "qwen3_tts" || options.backend == "yolo26") &&
+         options.backend == "qwen3_tts" || options.backend == "voxcpm2" || options.backend == "yolo26") &&
         !options.modelDirectory.empty()) {
         auto assignSingleMedia = [&](std::filesystem::path& targetDir, const char* conflictFlag) {
             if (!targetDir.empty()) {
@@ -2475,7 +2786,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         };
         if (options.backend == "qwen3_asr") assignSingleMedia(options.asrModelDirectory, "--asr-model");
         else if (options.backend == "qwen3_forced_aligner") assignSingleMedia(options.alignModelDirectory, "--align-model");
-        else if (options.backend == "qwen3_tts") assignSingleMedia(options.ttsModelDirectory, "--tts-model");
+        else if (options.backend == "qwen3_tts" || options.backend == "voxcpm2") assignSingleMedia(options.ttsModelDirectory, "--tts-model");
         else if (options.backend == "yolo26") assignSingleMedia(options.yoloModelDirectory, "--yolo-model");
     }
 

@@ -22,6 +22,7 @@ inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(::getpid()); }
 #include "server/ChatCodec.hpp"
 #include "server/EnvCatalog.hpp"
 #include "server/MediaWorkerClient.hpp"
+#include "server/MediaJobTracker.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerLog.hpp"
 #include "server/SystemTelemetry.hpp"
@@ -80,10 +81,7 @@ constexpr std::string_view kSseKeepaliveFrame = ": keepalive\n\n";
 constexpr uint64_t kSessionReuseMinPercent = 90;
 
 bool IsWebUiPath(std::string_view path) noexcept {
-    return path == "/" || path == "/index.html" || path == "/app.css" ||
-           path == "/i18n.js" || path == "/markdown.js" || path == "/extras.js" ||
-           path == "/monitor.js" || path == "/app.js" ||
-           path == "/logo.svg" || path == "/banner.svg" || path == "/favicon.svg" || path == "/favicon.ico";
+    return path == "/favicon.ico" || FindWebUiAsset(path) != nullptr;
 }
 
 int64_t NowUnixMs() noexcept {
@@ -134,7 +132,7 @@ class Service;
 class RequestRun final : public std::enable_shared_from_this<RequestRun> {
 public:
     RequestRun(std::shared_ptr<Service> owner, const trantor::TcpConnectionPtr& connection,
-               Reply reply, std::string body, ChatIdentity identity);
+               Reply reply, std::string body, ChatIdentity identity, bool isTextCompletion = false);
     void Execute() noexcept;
     void ArmDeadline();
     void Cancel(const std::string& reason);
@@ -146,6 +144,18 @@ public:
     bool UsesInferenceSlot() const { return !inferenceDone.load(); }
     void SetSessionLocked(bool locked) noexcept { sessionLocked.store(locked, std::memory_order_release); }
     bool SessionLocked() const noexcept { return sessionLocked.load(std::memory_order_acquire); }
+    void ObserveTransport(size_t pending, bool paused) noexcept;
+    bool HasRecordedFirstToken() const noexcept { return firstTokenRecorded; }
+    void MarkFirstTokenRecorded(Clock::time_point now) noexcept {
+        firstTokenRecorded = true;
+        firstTokenAt = now;
+    }
+    void RecordToken(Clock::time_point now, double& outLiveTps);
+    uint64_t PeakPendingBytes() const noexcept { return peakPendingBytes.load(std::memory_order_relaxed); }
+    uint64_t PauseCount() const noexcept { return pauseCount.load(std::memory_order_relaxed); }
+    uint64_t LiveTokens() const noexcept { return liveTokenCount.load(std::memory_order_relaxed); }
+    int64_t LastTokenAtNs() const noexcept { return lastTokenAtNs.load(std::memory_order_acquire); }
+    double LiveDecodeTokPerS() const noexcept { return liveDecodeTps.load(std::memory_order_relaxed); }
 
 private:
     bool HasTimeout() const noexcept { return idleTimeout > 0ms; }
@@ -167,6 +177,7 @@ private:
     void Pump();
     void SchedulePump();
     void EndStream();
+    void BeginDrainOnLoop();
     void DrainOnLoop();
     void CloseOnLoop(bool force);
     void MarkIoDone();
@@ -179,14 +190,26 @@ private:
     Reply reply;
     std::string body;
     ChatIdentity identity;
+    bool isTextCompletion = false;
     std::chrono::milliseconds idleTimeout{0};
     std::atomic<int64_t> deadlineNs{0};
     mutable std::mutex mutex;
     std::condition_variable changed;
-    std::string stagedFrame;
+    std::deque<std::string> pendingFrames;
+    size_t pendingFrameBytes = 0;
     std::string cancellationReason;
-    bool framePending = false;
+    bool pumpScheduled = false;
+    bool streamEndRequested = false;
+    bool drainStarted = false;
     std::atomic<bool> cancelled{false}, timedOut{false}, jobDone{false}, ioDone{false}, ioFailed{false}, deliveryComplete{false}, inferenceDone{false}, sessionLocked{false};
+    std::atomic<uint64_t> peakPendingBytes{0};
+    std::atomic<uint64_t> pauseCount{0};
+    std::atomic<uint64_t> liveTokenCount{0};
+    std::atomic<int64_t> lastTokenAtNs{0};
+    std::atomic<double> liveDecodeTps{0.0};
+    bool firstTokenRecorded = false; // Request job only.
+    Clock::time_point firstTokenAt{}; // Request job only.
+    std::deque<Clock::time_point> recentTokenTimes; // Request job only.
     bool responseStarted = false; // Request job only.
     bool streaming = false;       // Request job only.
     // These fields are accessed only on the connection's I/O loop.
@@ -216,8 +239,6 @@ struct Record {
     bool sessionLocked = false;
     uint64_t maxNewTokens = 0;
     uint64_t liveTokens = 0;
-    std::deque<Clock::time_point> recentTokenTimes;
-    double liveDecodeTokPerS = 0.0;
     double decodeTokPerS = 0.0;
     double prefillTokPerS = 0.0;
     double ttftMs = 0.0;
@@ -354,7 +375,7 @@ public:
 
     Service(ServerOptions options, uint32_t maxNewTokensCeiling)
         : options(std::move(options)),
-          pool(this->options.TotalMaxSessions()), mediaPool(4),
+          mediaJobs(), pool(this->options.TotalMaxSessions()), mediaPool(4),
           maxNewTokensCeiling(maxNewTokensCeiling) {
         if (this->options.configFile.empty()) {
             this->options.configFile = DefaultConfigPath();
@@ -388,6 +409,8 @@ public:
             savedConfig.restartRequired = ExtractRestartRequiredConfig(this->options);
         }
         restartPending = false;
+        cachedStreamBufferBytes.store(this->options.streamBufferBytes, std::memory_order_relaxed);
+        cachedStreamStallTimeoutMs.store(this->options.streamStallTimeout.count(), std::memory_order_relaxed);
         serviceStartedAt = Clock::now();
         engineTelemetry.isMoe = (this->options.backend == "qwen4exp_nf4" || this->options.backend == "diffusion_gemma_nf4");
         std::string dfModel;
@@ -703,9 +726,11 @@ public:
         return options.requestTimeout;
     }
 
-    std::pair<size_t, std::chrono::milliseconds> SnapshotTransportLimits() const {
-        std::lock_guard<std::mutex> lock(mutex);
-        return {options.streamBufferBytes, options.streamStallTimeout};
+    std::pair<size_t, std::chrono::milliseconds> SnapshotTransportLimits() const noexcept {
+        return {
+            cachedStreamBufferBytes.load(std::memory_order_acquire),
+            std::chrono::milliseconds(cachedStreamStallTimeoutMs.load(std::memory_order_acquire))
+        };
     }
 
     Json::Value GetConfigReport() const {
@@ -739,6 +764,8 @@ public:
             SaveConfigFileAtomic(options.configFile, nextSaved);
             const std::string prevLogLevel = options.logLevel;
             ApplyImmediateConfig(nextSaved.immediate, options, chat, maxNewTokensCeiling);
+            cachedStreamBufferBytes.store(options.streamBufferBytes, std::memory_order_release);
+            cachedStreamStallTimeoutMs.store(options.streamStallTimeout.count(), std::memory_order_release);
             if (options.maxNewTokens > 0 && options.maxNewTokens > maxNewTokensCeiling) {
                 options.maxNewTokens = std::max<uint32_t>(1, maxNewTokensCeiling);
                 chat.maxNewTokens = EffectiveMaxNewTokens(options.maxNewTokens, maxNewTokensCeiling);
@@ -863,7 +890,8 @@ public:
                                            bool forceEvict = false,
                                            const RequestRun* requester = nullptr,
                                            const std::vector<bool>& skipWorkers = {},
-                                           std::optional<WorkerRole> requiredRole = std::nullopt) {
+                                           std::optional<WorkerRole> requiredRole = std::nullopt,
+                                           bool allowReuse = true) {
         // Snapshot worker health outside `mutex` to preserve strict lock ordering.
         const auto snapClients = SnapshotLlmClients();
         std::vector<bool> workerHealthy(snapClients.size(), false);
@@ -915,7 +943,7 @@ public:
             bool strongBestExact = false;
             size_t strongWorkerLoad = std::numeric_limits<size_t>::max();
 
-            if (options.reuseSessions) {
+            if (options.reuseSessions && allowReuse) {
                 for (size_t wi = 0; wi < W; ++wi) {
                     if (requiredRole && workers[wi].role != *requiredRole) continue;
                     if (!(wi < workerHealthy.size() && workerHealthy[wi] && workers[wi].model)) continue;
@@ -1340,12 +1368,11 @@ public:
         lastCachedTokens = cachedTokens;
     }
 
-    void ObserveToken(const RequestRun* run) {
+    void ObserveFirstToken(RequestRun* run, Clock::time_point now) {
         std::lock_guard<std::mutex> lock(mutex);
         const auto found = active.find(run);
         if (found == active.end()) return;
         auto& rec = found->second.record;
-        const auto now = Clock::now();
         if (!rec.hasFirstToken) {
             rec.hasFirstToken = true;
             rec.firstTokenAt = now;
@@ -1362,25 +1389,20 @@ public:
                 pendingPrefillPeakTps = std::max(pendingPrefillPeakTps, rec.prefillTokPerS);
             }
         }
-        ++rec.liveTokens;
-        ++totalTokensGenerated;
-        rec.recentTokenTimes.push_back(now);
-        const auto cutoff = now - 1200ms;
-        while (rec.recentTokenTimes.size() > 2 && rec.recentTokenTimes.front() < cutoff) {
-            rec.recentTokenTimes.pop_front();
+        run->MarkFirstTokenRecorded(now);
+    }
+
+    void ObserveToken(RequestRun* run) {
+        if (!run) return;
+        const auto now = Clock::now();
+        if (!run->HasRecordedFirstToken()) {
+            ObserveFirstToken(run, now);
         }
-        if (rec.recentTokenTimes.size() >= 2) {
-            const double spanSec = std::chrono::duration<double>(
-                rec.recentTokenTimes.back() - rec.recentTokenTimes.front()).count();
-            if (spanSec > 0.01) {
-                rec.liveDecodeTokPerS = static_cast<double>(rec.recentTokenTimes.size() - 1) / spanSec;
-            }
-        } else if (rec.hasFirstToken) {
-            const double spanSec = std::chrono::duration<double>(now - rec.firstTokenAt).count();
-            if (spanSec > 0.01) rec.liveDecodeTokPerS = static_cast<double>(rec.liveTokens) / spanSec;
-        }
-        if (rec.liveDecodeTokPerS > 0.0) {
-            lastDecodeTokPerS = rec.liveDecodeTokPerS;
+        double liveTps = 0.0;
+        run->RecordToken(now, liveTps);
+        totalTokensGenerated.fetch_add(1, std::memory_order_relaxed);
+        if (liveTps > 0.0) {
+            lastDecodeTokPerS.store(liveTps, std::memory_order_relaxed);
         }
     }
 
@@ -1563,16 +1585,23 @@ public:
         return {};
     }
 
-    Json::Value BuildPpDeviceLuidsLocked(const std::vector<std::string>& ppDevices) const {
-        Json::Value arr(Json::arrayValue);
+    std::vector<std::string> BuildPpDeviceLuidStringsLocked(const std::vector<std::string>& ppDevices) const {
+        std::vector<std::string> out;
+        out.reserve(ppDevices.size());
         for (size_t s = 0; s < ppDevices.size(); ++s) {
-            std::string luid;
             const auto it = engineTelemetry.ppStageLuids.find(static_cast<int>(s));
             if (it != engineTelemetry.ppStageLuids.end()) {
-                luid = it->second;
+                out.push_back(it->second);
             } else {
-                luid = ResolveLuidForSelectorLocked(ppDevices[s]);
+                out.push_back(ResolveLuidForSelectorLocked(ppDevices[s]));
             }
+        }
+        return out;
+    }
+
+    Json::Value BuildPpDeviceLuidsLocked(const std::vector<std::string>& ppDevices) const {
+        Json::Value arr(Json::arrayValue);
+        for (const auto& luid : BuildPpDeviceLuidStringsLocked(ppDevices)) {
             arr.append(luid);
         }
         return arr;
@@ -1609,9 +1638,12 @@ public:
                     const auto now = Clock::now();
                     for (const auto& entry : active) {
                         const auto& rec = entry.second.record;
-                        if (rec.status == "running" && rec.hasFirstToken && !rec.recentTokenTimes.empty() &&
-                            (now - rec.recentTokenTimes.back()) < 2500ms) {
-                            liveDecode += rec.liveDecodeTokPerS;
+                        const auto& run = entry.second.run;
+                        if (rec.status == "running" && rec.hasFirstToken && run) {
+                            const int64_t lastNs = run->LastTokenAtNs();
+                            if (lastNs > 0 && (now - Clock::time_point(Clock::duration(lastNs))) < 2500ms) {
+                                liveDecode += run->LiveDecodeTokPerS();
+                            }
                         }
                     }
                     TelemetryHistoryPoint pt;
@@ -1702,13 +1734,14 @@ public:
                 std::optional<wire::RuntimeMemoryInfo> aggSample;
                 const char* aggError = nullptr;
                 bool anyBusy = false;
+                bool anyUninitialized = false;
                 bool anyUsage = false;
                 wire::RuntimeMemoryInfo combined{};
-                combined.state = wire::RuntimeMemoryState::Ready;
                 wire::RuntimeMemoryUsage sumUsage{};
                 for (const auto& s : perWorker) {
                     if (s.info) {
                         if (s.info->state == wire::RuntimeMemoryState::Busy) anyBusy = true;
+                        else if (s.info->state == wire::RuntimeMemoryState::Uninitialized) anyUninitialized = true;
                         if (s.info->usage) {
                             anyUsage = true;
                             sumUsage.deviceBytes += s.info->usage->deviceBytes;
@@ -1724,9 +1757,15 @@ public:
                         aggError = s.error;
                     }
                 }
-                if (anyUsage || (!aggError && !perWorker.empty())) {
-                    combined.state = anyBusy ? wire::RuntimeMemoryState::Busy : wire::RuntimeMemoryState::Ready;
-                    if (anyUsage) combined.usage = sumUsage;
+                if (anyBusy && !aggError) {
+                    combined.state = wire::RuntimeMemoryState::Busy;
+                    aggSample = combined;
+                } else if (anyUsage) {
+                    combined.state = wire::RuntimeMemoryState::Ready;
+                    combined.usage = sumUsage;
+                    aggSample = combined;
+                } else if (anyUninitialized && !aggError) {
+                    combined.state = wire::RuntimeMemoryState::Uninitialized;
                     aggSample = combined;
                 }
 
@@ -1831,7 +1870,7 @@ public:
         else { minSendBuffer = minSendBuffer == 0 ? actual : std::min(minSendBuffer, actual); maxSendBuffer = std::max(maxSendBuffer, actual); }
     }
 
-    void Handle(const drogon::HttpRequestPtr& request, Reply callback) {
+    void Handle(const drogon::HttpRequestPtr& request, Reply callback, bool isTextCompletion = false) {
         if (stopping.load())
             throw ApiError(503, "worker_unavailable", "The inference service is stopping");
         if (!ready.load())
@@ -1871,12 +1910,13 @@ public:
             throw ApiError(413, "request_too_large", "The JSON body exceeds the configured limit");
         ChatIdentity identity;
         const std::string epochTag = hasSharedLlm ? primaryEpoch.substr(0, 12) : "diffusionv1";
-        identity.id = "chatcmpl-" + epochTag + "-" + std::to_string(++nextId);
+        identity.id = (isTextCompletion ? std::string("cmpl-") : std::string("chatcmpl-")) +
+                      epochTag + "-" + std::to_string(++nextId);
         identity.model = snap.options.modelId;
         identity.createdUnixSeconds = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         auto run = std::make_shared<RequestRun>(shared_from_this(), connection, std::move(callback),
-                                               std::string(request->body()), std::move(identity));
+                                               std::string(request->body()), std::move(identity), isTextCompletion);
         {
             std::lock_guard<std::mutex> lock(mutex);
             // A completed response can still be draining its TCP connection.
@@ -1913,16 +1953,17 @@ public:
         }
     }
 
-    void Observe(const RequestRun* run, size_t pending, size_t handoff, bool paused) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (pending != std::numeric_limits<size_t>::max()) peakPending = std::max<uint64_t>(peakPending, pending);
-        peakHandoff = std::max<uint64_t>(peakHandoff, handoff);
-        if (paused) ++pauseTicks;
-        const auto found = active.find(run);
-        if (found != active.end()) {
-            if (pending != std::numeric_limits<size_t>::max()) found->second.record.peakPending = std::max<uint64_t>(found->second.record.peakPending, pending);
-            if (paused) ++found->second.record.pauses;
+    static void AtomicMax(std::atomic<uint64_t>& target, uint64_t value) noexcept {
+        uint64_t cur = target.load(std::memory_order_relaxed);
+        while (cur < value && !target.compare_exchange_weak(cur, value, std::memory_order_relaxed, std::memory_order_relaxed)) {
         }
+    }
+
+    void Observe(RequestRun* run, size_t pending, size_t handoff, bool paused) noexcept {
+        if (pending != std::numeric_limits<size_t>::max()) AtomicMax(peakPending, pending);
+        AtomicMax(peakHandoff, handoff);
+        if (paused) pauseTicks.fetch_add(1, std::memory_order_relaxed);
+        if (run) run->ObserveTransport(pending, paused);
     }
 
     void Outcome(const RequestRun* run, std::string status, std::optional<uint64_t> generated,
@@ -1931,6 +1972,11 @@ public:
         const auto found = active.find(run);
         if (found == active.end() || found->second.record.status != "running") return;
         auto& rec = found->second.record;
+        if (found->second.run) {
+            rec.liveTokens = std::max(rec.liveTokens, found->second.run->LiveTokens());
+            rec.peakPending = std::max(rec.peakPending, found->second.run->PeakPendingBytes());
+            rec.pauses = std::max(rec.pauses, found->second.run->PauseCount());
+        }
         rec.status = std::move(status);
         rec.generated = generated;
         if (!finishReason.empty()) rec.finishReason = std::move(finishReason);
@@ -1947,7 +1993,7 @@ public:
                 ? std::max(1.0, static_cast<double>(rec.durationMs) - rec.ttftMs)
                 : std::max(1.0, static_cast<double>(rec.durationMs));
             rec.decodeTokPerS = static_cast<double>(genCount) / (decodeMs / 1000.0);
-            lastDecodeTokPerS = rec.decodeTokPerS;
+            lastDecodeTokPerS.store(rec.decodeTokPerS, std::memory_order_relaxed);
         }
         rec.vramHitRate = engineTelemetry.vramHitRate;
         const auto& result = rec.status;
@@ -1970,8 +2016,12 @@ public:
             std::lock_guard<std::mutex> lock(mutex);
             const auto found = active.find(run);
             if (found == active.end() || !found->second.run->Reclaimable()) return;
+            auto& rec = found->second.record;
+            rec.liveTokens = std::max(rec.liveTokens, found->second.run->LiveTokens());
+            rec.peakPending = std::max(rec.peakPending, found->second.run->PeakPendingBytes());
+            rec.pauses = std::max(rec.pauses, found->second.run->PauseCount());
             if (recent.size() == RecentRecords) recent.pop_front();
-            recent.push_back(found->second.record);
+            recent.push_back(rec);
             active.erase(found);
         }
         idle.notify_all();
@@ -2161,6 +2211,12 @@ public:
         value["modalities"]["asr"] = static_cast<bool>(snapAsr);
         value["modalities"]["align"] = static_cast<bool>(snapAlign);
         value["modalities"]["tts"] = static_cast<bool>(snapTts);
+        if (snapTts) {
+            value["tts_backend"] = snapTts->TtsBackendName();
+        } else if (!options.ttsModelDirectory.empty()) {
+            const auto inferredTts = InferServerBackendFromModelDir(options.ttsModelDirectory);
+            value["tts_backend"] = (inferredTts && *inferredTts == "voxcpm2") ? "voxcpm2" : "qwen3_tts";
+        }
         value["modalities"]["yolo"] = static_cast<bool>(snapYolo);
         value["modality_models"]["llm"] = llmLoaded ? options.modelDirectory.u8string() : "";
         value["modality_models"]["asr"] = snapAsr ? snapAsr->ModelDirectory().u8string() : "";
@@ -2216,12 +2272,41 @@ public:
         value["dflash2"]["block_size"] = engineTelemetry.dflash2BlockSize;
         value["dflash2"]["greedy_only"] = false;
         value["dflash2"]["sampling_max_top_k"] = 64;
+        const auto healthNow = Clock::now();
         uint64_t healthLockedSessions = 0;
+        bool healthAnyReading = false;
+        bool healthAnyGenerating = false;
+        double healthDecodeTokPerS = 0.0;
         for (const auto& entry : active) {
-            if (entry.second.record.status == "running" && entry.second.record.sessionLocked) {
-                ++healthLockedSessions;
+            const auto& rec = entry.second.record;
+            const auto& run = entry.second.run;
+            if (rec.status != "running") continue;
+            if (rec.sessionLocked) ++healthLockedSessions;
+            if (rec.hasFirstToken) {
+                healthAnyGenerating = true;
+                if (run) {
+                    const int64_t lastNs = run->LastTokenAtNs();
+                    if (lastNs > 0 && (healthNow - Clock::time_point(Clock::duration(lastNs))) < 2500ms) {
+                        healthDecodeTokPerS += run->LiveDecodeTokPerS();
+                    }
+                }
+            } else {
+                healthAnyReading = true;
             }
         }
+        std::string healthModelState = "idle";
+        if (initFailed) {
+            healthModelState = "error";
+        } else if (!isReady) {
+            healthModelState = "initializing";
+        } else if (healthAnyGenerating) {
+            healthModelState = "generating";
+        } else if (healthAnyReading) {
+            healthModelState = "reading";
+        }
+        value["model_state"] = healthModelState;
+        value["queued_requests"] = Json::UInt64(0);
+        value["decode_tok_per_s"] = healthDecodeTokPerS;
         size_t totalIdleSessions = 0;
         for (const auto& w : workers) {
             totalIdleSessions += w.cachedSessions.size();
@@ -2302,7 +2387,11 @@ public:
                 data["pinned_host_limit_bytes"] = Json::UInt64(usage.pinnedHostLimitBytes);
             }
         }
+        Json::Value mediaReport = mediaJobs.ToJson();
+        const uint64_t mediaActive = mediaReport["active_requests"].asUInt64();
         value["active_requests"] = Json::UInt64(active.size());
+        value["active_requests_total"] = Json::UInt64(active.size() + mediaActive);
+        value["media"] = std::move(mediaReport);
         value["active_requests_detail"] = Json::Value(Json::arrayValue);
         for (const auto& entry : active) {
             Json::Value detail(Json::objectValue);
@@ -2312,8 +2401,14 @@ public:
                 detail["worker_index"] = Json::UInt64(*entry.second.record.workerIndex);
             }
             detail["cached_prompt_tokens"] = Json::UInt64(entry.second.record.cachedPromptTokens);
-            detail["peak_pending_bytes"] = Json::UInt64(entry.second.record.peakPending);
-            detail["pause_ticks"] = Json::UInt64(entry.second.record.pauses);
+            const uint64_t reqPeakPending = entry.second.run
+                ? std::max(entry.second.record.peakPending, entry.second.run->PeakPendingBytes())
+                : entry.second.record.peakPending;
+            const uint64_t reqPauses = entry.second.run
+                ? std::max(entry.second.record.pauses, entry.second.run->PauseCount())
+                : entry.second.record.pauses;
+            detail["peak_pending_bytes"] = Json::UInt64(reqPeakPending);
+            detail["pause_ticks"] = Json::UInt64(reqPauses);
             value["active_requests_detail"].append(std::move(detail));
         }
         auto& counters = value["counters"];
@@ -2325,9 +2420,9 @@ public:
         auto& transport = value["transport"];
         transport["stream_limit_bytes"] = Json::UInt64(options.streamBufferBytes);
         transport["frame_limit_bytes"] = Json::UInt64(MaxFrameBytes);
-        transport["peak_pending_bytes"] = Json::UInt64(peakPending);
-        transport["peak_handoff_bytes"] = Json::UInt64(peakHandoff);
-        transport["pause_ticks"] = Json::UInt64(pauseTicks);
+        transport["peak_pending_bytes"] = Json::UInt64(peakPending.load(std::memory_order_relaxed));
+        transport["peak_handoff_bytes"] = Json::UInt64(peakHandoff.load(std::memory_order_relaxed));
+        transport["pause_ticks"] = Json::UInt64(pauseTicks.load(std::memory_order_relaxed));
         auto& ipc = value["ipc"];
         ipc["status"] = (hasLlmClients || snapDiffusion) ? std::string(wire::to_string(llmStatus)) : std::string("disabled");
         ipc["epoch"] = llmEpoch;
@@ -2347,65 +2442,319 @@ public:
         return value;
     }
 
-    Json::Value TelemetryReport() const {
-        const bool isReady = ready.load();
-        const auto latestLog = DefaultServerLog().LatestEntry();
-        const auto snapClients = SnapshotLlmClients();
-        std::vector<host::InferenceClientSnapshot> workerIpcSnaps(snapClients.size());
-        for (size_t i = 0; i < snapClients.size(); ++i) {
-            if (snapClients[i]) workerIpcSnaps[i] = snapClients[i]->Snapshot();
-            else workerIpcSnaps[i].status = wire::DomainStatus::Closed;
-        }
+    struct TelemetryActiveSnap {
+        std::optional<size_t> workerIndex;
+        bool hasFirstToken = false;
+        std::string requestId;
+        uint64_t sessionId = 0;
+        bool sessionLocked = false;
+        uint64_t liveTokens = 0;
+        uint64_t maxNewTokens = 0;
+        uint64_t promptTokens = 0;
+        uint64_t cachedPromptTokens = 0;
+        double liveDecodeTps = 0.0;
+        double prefillTokPerS = 0.0;
+        double ttftMs = 0.0;
+        int64_t elapsedMs = 0;
+    };
+
+    struct TelemetryCachedSlotSnap {
+        size_t workerIndex = 0;
+        uint64_t sessionId = 0;
+        bool locked = false;
+        uint64_t ctxUsed = 0;
+    };
+
+    struct TelemetryWorkerSnap {
+        size_t index = 0;
+        WorkerRole role = WorkerRole::Unified;
+        std::string deviceSelector;
+        std::string deviceLuid;
+        std::string status;
+        uint64_t activeRequests = 0;
+        uint32_t maxSessions = 0;
+        uint64_t cachedSessions = 0;
+        uint64_t prefixHits = 0;
+        uint64_t reusedTokens = 0;
+        uint64_t totalServed = 0;
+        uint64_t totalFailed = 0;
+        double liveDecodeTokPerS = 0.0;
+        uint64_t usmDeviceBytes = 0;
+    };
+
+    struct TelemetrySnapshot {
+        bool isReady = false;
+        bool initFailed = false;
+        std::string initStage;
+        std::string initDetail;
+        int64_t timestampMs = 0;
+        int64_t uptimeS = 0;
+
+        std::string modelId;
+        std::string backend;
+        std::string kvType;
+        uint32_t maxContextTokens = 0;
+        uint32_t maxNewTokens = 0;
+        uint32_t totalMaxSessions = 0;
+        uint32_t perWorkerSessions = 0;
+        uint32_t totalSlotCap = 0;
+        uint64_t dpSize = 0;
+        bool ppEnabled = false;
+        std::vector<std::string> ppDevices;
+        std::vector<std::string> ppDeviceLuids;
+        std::string ppStageLayers;
+        bool pdMode = false;
+        uint64_t prefillWorkers = 0;
+        uint64_t decodeWorkers = 0;
+        uint64_t healthyPrefillWorkers = 0;
+        uint64_t healthyDecodeWorkers = 0;
+        uint64_t pdMinPrefillTokens = 0;
+        uint64_t pdRouted = 0;
+        uint64_t pdBypassed = 0;
+        uint64_t pdFallback = 0;
+        uint64_t pdLastTransferBytes = 0;
+        double pdLastTransferMs = 0.0;
+        uint32_t maxDecodeBatchSize = 1;
+        uint32_t prefillChunkSize = 0;
+        std::string host;
+        uint16_t port = 0;
+        bool reuseSessions = false;
+
+        double lastDecodeSnap = 0.0;
+        double lastPrefillTokPerS = 0.0;
+        double lastTtftMs = 0.0;
+        uint64_t lastPromptTokens = 0;
+        uint64_t lastCachedTokens = 0;
+        uint64_t totalRequestsServed = 0;
+        uint64_t totalTokensGenerated = 0;
+        uint64_t prefixHits = 0;
+        uint64_t cachedPromptTokens = 0;
+        size_t totalIdleCached = 0;
+        size_t workerCount = 0;
+
+        HardwareSnapshot latestHardware;
+        std::vector<std::string> effectiveL0LuidOrder;
+        bool hasUserTelemetryGpuOverride = false;
+        uint64_t usmDevice = 0;
+        int configuredCpuThreads = 0;
+        EngineTelemetryState engineTelemetry;
+
+        std::vector<TelemetryActiveSnap> activeSlots;
+        std::vector<TelemetryCachedSlotSnap> cachedSlots;
+        std::vector<TelemetryWorkerSnap> workers;
+        std::vector<TelemetryHistoryPoint> history;
+        std::vector<Record> recentReversed;
+        std::optional<ServerLogEntry> latestLog;
+    };
+
+    TelemetrySnapshot CaptureTelemetrySnapshot(
+        bool isReady,
+        std::optional<ServerLogEntry> latestLog,
+        const std::vector<host::InferenceClientSnapshot>& workerIpcSnaps) const {
+        TelemetrySnapshot snap;
+        snap.isReady = isReady;
+        snap.latestLog = std::move(latestLog);
+        snap.lastDecodeSnap = lastDecodeTokPerS.load(std::memory_order_relaxed);
+        snap.totalTokensGenerated = totalTokensGenerated.load(std::memory_order_relaxed);
+        snap.pdRouted = pdRoutedRequests.load();
+        snap.pdBypassed = pdBypassedRequests.load();
+        snap.pdFallback = pdFallbackRequests.load();
+        snap.pdLastTransferBytes = pdLastTransferBytes.load();
+        snap.pdLastTransferMs = static_cast<double>(pdLastTransferUs.load()) / 1000.0;
+
+        // Hold service->mutex strictly while copying plain C++ state; all JSON
+        // construction happens after the lock is released.
         std::lock_guard<std::mutex> lock(mutex);
         const auto now = Clock::now();
-        Json::Value root(Json::objectValue);
-        root["timestamp_ms"] = Json::Int64(NowUnixMs());
-        root["uptime_s"] = Json::Int64(
-            std::chrono::duration_cast<std::chrono::seconds>(now - serviceStartedAt).count());
+        snap.timestampMs = NowUnixMs();
+        snap.uptimeS = std::chrono::duration_cast<std::chrono::seconds>(now - serviceStartedAt).count();
+        snap.initFailed = initFailed;
+        snap.initStage = initStage;
+        snap.initDetail = initDetail;
 
-        auto& mdl = root["model"];
-        mdl["id"] = options.modelId;
-        mdl["backend"] = options.backend;
-        mdl["kv_type"] = options.kvType;
-        mdl["context_tokens"] = chat.maxContextTokens;
-        mdl["max_sessions"] = options.TotalMaxSessions();
-        mdl["per_worker_sessions"] = options.maxSessions;
+        snap.modelId = options.modelId;
+        snap.backend = options.backend;
+        snap.kvType = options.kvType;
+        snap.maxContextTokens = chat.maxContextTokens;
+        snap.maxNewTokens = chat.maxNewTokens;
+        snap.totalMaxSessions = options.TotalMaxSessions();
+        snap.perWorkerSessions = options.maxSessions;
+        snap.totalSlotCap = options.TotalSessionCapacity();
+        snap.workerCount = workers.size();
+        snap.dpSize = workers.empty() ? options.WorkerCount() : workers.size();
         const auto ppInfo = detail::ReadPpTopologyEnv(options.env);
-        mdl["dp_size"] = Json::UInt64(workers.empty() ? options.WorkerCount() : workers.size());
-        mdl["pp_mode"] = ppInfo.Enabled();
-        if (ppInfo.Enabled()) {
-            mdl["pp_stages"] = Json::UInt64(ppInfo.devices.size());
-            Json::Value ppArr(Json::arrayValue);
-            for (const auto& dev : ppInfo.devices) ppArr.append(dev);
-            mdl["pp_devices"] = std::move(ppArr);
-            mdl["pp_device_luids"] = BuildPpDeviceLuidsLocked(ppInfo.devices);
-            if (!ppInfo.stageLayers.empty()) mdl["pp_stage_layers"] = ppInfo.stageLayers;
+        snap.ppEnabled = ppInfo.Enabled();
+        if (snap.ppEnabled) {
+            snap.ppDevices = ppInfo.devices;
+            snap.ppDeviceLuids = BuildPpDeviceLuidStringsLocked(ppInfo.devices);
+            snap.ppStageLayers = ppInfo.stageLayers;
         }
-        mdl["pd_mode"] = options.IsPdMode();
-        if (options.IsPdMode()) {
-            size_t healthyPrefill = 0;
-            size_t healthyDecode = 0;
+        snap.pdMode = options.IsPdMode();
+        if (snap.pdMode) {
+            snap.prefillWorkers = options.pdPrefillDeviceSelectors.size();
+            snap.decodeWorkers = options.pdDecodeDeviceSelectors.size();
+            snap.pdMinPrefillTokens = options.pdMinPrefillTokens;
             for (size_t wi = 0; wi < workers.size(); ++wi) {
                 if (wi < workerIpcSnaps.size() && workerIpcSnaps[wi].status == wire::DomainStatus::Ready) {
-                    if (workers[wi].role == WorkerRole::Prefill) ++healthyPrefill;
-                    if (workers[wi].role == WorkerRole::Decode) ++healthyDecode;
+                    if (workers[wi].role == WorkerRole::Prefill) ++snap.healthyPrefillWorkers;
+                    if (workers[wi].role == WorkerRole::Decode) ++snap.healthyDecodeWorkers;
                 }
             }
-            mdl["prefill_workers"] = Json::UInt64(options.pdPrefillDeviceSelectors.size());
-            mdl["decode_workers"] = Json::UInt64(options.pdDecodeDeviceSelectors.size());
-            mdl["healthy_prefill_workers"] = Json::UInt64(healthyPrefill);
-            mdl["healthy_decode_workers"] = Json::UInt64(healthyDecode);
-            mdl["pd_min_prefill_tokens"] = Json::UInt64(options.pdMinPrefillTokens);
-            mdl["pd_routed_requests"] = Json::UInt64(pdRoutedRequests.load());
-            mdl["pd_bypassed_requests"] = Json::UInt64(pdBypassedRequests.load());
-            mdl["pd_fallback_requests"] = Json::UInt64(pdFallbackRequests.load());
-            mdl["pd_last_transfer_bytes"] = Json::UInt64(pdLastTransferBytes.load());
-            mdl["pd_last_transfer_ms"] = static_cast<double>(pdLastTransferUs.load()) / 1000.0;
         }
-        mdl["max_decode_batch_size"] = options.maxDecodeBatchSize;
-        mdl["prefill_chunk_size"] = chat.prefillChunkSize;
-        mdl["host"] = options.host;
-        mdl["port"] = Json::UInt(options.port);
+        snap.maxDecodeBatchSize = options.maxDecodeBatchSize;
+        snap.prefillChunkSize = chat.prefillChunkSize;
+        snap.host = options.host;
+        snap.port = options.port;
+        snap.reuseSessions = options.reuseSessions;
+
+        snap.lastPrefillTokPerS = lastPrefillTokPerS;
+        snap.lastTtftMs = lastTtftMs;
+        snap.lastPromptTokens = lastPromptTokens;
+        snap.lastCachedTokens = lastCachedTokens;
+        snap.totalRequestsServed = completed + failed;
+        snap.prefixHits = prefixHits;
+        snap.cachedPromptTokens = cachedPromptTokens;
+
+        snap.activeSlots.reserve(active.size());
+        for (const auto& entry : active) {
+            const auto& rec = entry.second.record;
+            const auto& run = entry.second.run;
+            if (rec.status != "running") continue;
+            TelemetryActiveSnap a;
+            a.workerIndex = rec.workerIndex;
+            a.hasFirstToken = rec.hasFirstToken;
+            a.requestId = rec.id;
+            a.sessionId = rec.sessionId;
+            a.sessionLocked = rec.sessionLocked;
+            a.liveTokens = run ? std::max(rec.liveTokens, run->LiveTokens()) : rec.liveTokens;
+            a.maxNewTokens = rec.maxNewTokens;
+            a.promptTokens = rec.promptTokens;
+            a.cachedPromptTokens = rec.cachedPromptTokens;
+            if (rec.hasFirstToken && run) {
+                const int64_t lastNs = run->LastTokenAtNs();
+                if (lastNs > 0 && (now - Clock::time_point(Clock::duration(lastNs))) < 2500ms) {
+                    a.liveDecodeTps = run->LiveDecodeTokPerS();
+                }
+            }
+            a.prefillTokPerS = rec.prefillTokPerS;
+            a.ttftMs = rec.ttftMs;
+            a.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - rec.startedAt).count();
+            snap.activeSlots.push_back(std::move(a));
+        }
+
+        snap.workers.reserve(workers.size());
+        for (size_t wi = 0; wi < workers.size(); ++wi) {
+            const auto& w = workers[wi];
+            snap.totalIdleCached += w.cachedSessions.size();
+            for (const auto& cs : w.cachedSessions) {
+                TelemetryCachedSlotSnap c;
+                c.workerIndex = wi;
+                c.sessionId = cs.session ? EncodePublicSessionIdLocked(wi, cs.session->Info().sessionId) : 0;
+                c.locked = cs.locked;
+                c.ctxUsed = static_cast<uint64_t>(cs.tokens.size());
+                snap.cachedSlots.push_back(c);
+            }
+            double wLiveTps = 0.0;
+            for (const auto& a : snap.activeSlots) {
+                if (a.workerIndex && *a.workerIndex == wi && a.hasFirstToken) {
+                    wLiveTps += a.liveDecodeTps;
+                }
+            }
+            uint64_t wUsmBytes = 0;
+            if (w.memoryInfo && w.memoryInfo->usage) {
+                wUsmBytes = w.memoryInfo->usage->deviceBytes;
+            } else if (w.model && w.model->Info().memory) {
+                wUsmBytes = w.model->Info().memory->residentDeviceBytes;
+            }
+            TelemetryWorkerSnap ws;
+            ws.index = wi;
+            ws.role = w.role;
+            ws.deviceSelector = w.deviceSelector;
+            const auto wLuidIt = engineTelemetry.workerSourceToLuid.find(w.logSource);
+            if (wLuidIt != engineTelemetry.workerSourceToLuid.end()) {
+                ws.deviceLuid = wLuidIt->second;
+            } else {
+                ws.deviceLuid = ResolveLuidForSelectorLocked(w.deviceSelector);
+            }
+            ws.status = wi < workerIpcSnaps.size()
+                ? std::string(wire::to_string(workerIpcSnaps[wi].status))
+                : std::string("unknown");
+            ws.activeRequests = w.activeSlots;
+            ws.maxSessions = w.maxSessions;
+            ws.cachedSessions = w.cachedSessions.size();
+            ws.prefixHits = w.prefixHits;
+            ws.reusedTokens = w.cachedPromptTokens;
+            ws.totalServed = w.totalServed;
+            ws.totalFailed = w.totalFailed;
+            ws.liveDecodeTokPerS = wLiveTps;
+            ws.usmDeviceBytes = wUsmBytes;
+            snap.workers.push_back(std::move(ws));
+        }
+
+        snap.latestHardware = latestHardware;
+        snap.effectiveL0LuidOrder = BuildEffectiveL0LuidOrderLocked();
+        snap.hasUserTelemetryGpuOverride = HasUserTelemetryGpuOverride();
+        if (memoryInfo && memoryInfo->usage) {
+            snap.usmDevice = memoryInfo->usage->deviceBytes;
+        } else {
+            for (const auto& w : workers) {
+                if (w.model && w.model->Info().memory) {
+                    snap.usmDevice += w.model->Info().memory->residentDeviceBytes;
+                }
+            }
+        }
+        snap.configuredCpuThreads = configuredCpuThreads;
+        snap.engineTelemetry = engineTelemetry;
+
+        snap.history.assign(telemetryHistory.begin(), telemetryHistory.end());
+        snap.recentReversed.reserve(recent.size());
+        for (auto it = recent.rbegin(); it != recent.rend(); ++it) {
+            snap.recentReversed.push_back(*it);
+        }
+        return snap;
+    }
+
+    static Json::Value SerializeTelemetrySnapshot(const TelemetrySnapshot& snap) {
+        Json::Value root(Json::objectValue);
+        root["timestamp_ms"] = Json::Int64(snap.timestampMs);
+        root["uptime_s"] = Json::Int64(snap.uptimeS);
+
+        auto& mdl = root["model"];
+        mdl["id"] = snap.modelId;
+        mdl["backend"] = snap.backend;
+        mdl["kv_type"] = snap.kvType;
+        mdl["context_tokens"] = snap.maxContextTokens;
+        mdl["max_sessions"] = snap.totalMaxSessions;
+        mdl["per_worker_sessions"] = snap.perWorkerSessions;
+        mdl["dp_size"] = Json::UInt64(snap.dpSize);
+        mdl["pp_mode"] = snap.ppEnabled;
+        if (snap.ppEnabled) {
+            mdl["pp_stages"] = Json::UInt64(snap.ppDevices.size());
+            Json::Value ppArr(Json::arrayValue);
+            for (const auto& dev : snap.ppDevices) ppArr.append(dev);
+            mdl["pp_devices"] = std::move(ppArr);
+            Json::Value ppLuidArr(Json::arrayValue);
+            for (const auto& luid : snap.ppDeviceLuids) ppLuidArr.append(luid);
+            mdl["pp_device_luids"] = std::move(ppLuidArr);
+            if (!snap.ppStageLayers.empty()) mdl["pp_stage_layers"] = snap.ppStageLayers;
+        }
+        mdl["pd_mode"] = snap.pdMode;
+        if (snap.pdMode) {
+            mdl["prefill_workers"] = Json::UInt64(snap.prefillWorkers);
+            mdl["decode_workers"] = Json::UInt64(snap.decodeWorkers);
+            mdl["healthy_prefill_workers"] = Json::UInt64(snap.healthyPrefillWorkers);
+            mdl["healthy_decode_workers"] = Json::UInt64(snap.healthyDecodeWorkers);
+            mdl["pd_min_prefill_tokens"] = Json::UInt64(snap.pdMinPrefillTokens);
+            mdl["pd_routed_requests"] = Json::UInt64(snap.pdRouted);
+            mdl["pd_bypassed_requests"] = Json::UInt64(snap.pdBypassed);
+            mdl["pd_fallback_requests"] = Json::UInt64(snap.pdFallback);
+            mdl["pd_last_transfer_bytes"] = Json::UInt64(snap.pdLastTransferBytes);
+            mdl["pd_last_transfer_ms"] = snap.pdLastTransferMs;
+        }
+        mdl["max_decode_batch_size"] = snap.maxDecodeBatchSize;
+        mdl["prefill_chunk_size"] = snap.prefillChunkSize;
+        mdl["host"] = snap.host;
+        mdl["port"] = Json::UInt(snap.port);
 
         uint64_t activeRunning = 0;
         uint64_t activeTokens = 0;
@@ -2421,86 +2770,72 @@ public:
 
         Json::Value slotsArr(Json::arrayValue);
         uint32_t slotNum = 1;
-        for (const auto& entry : active) {
-            const auto& rec = entry.second.record;
-            if (rec.status != "running") continue;
+        for (const auto& a : snap.activeSlots) {
             ++activeRunning;
-            const bool isGen = rec.hasFirstToken;
-            if (isGen) anyGenerating = true;
+            if (a.hasFirstToken) anyGenerating = true;
             else anyReading = true;
-            activeTokens += rec.liveTokens;
-            activePrompt += rec.promptTokens;
-            activeCached += rec.cachedPromptTokens;
-            activeMaxNew += rec.maxNewTokens;
-            double slotLiveTps = 0.0;
-            if (isGen && !rec.recentTokenTimes.empty() && (now - rec.recentTokenTimes.back()) < 2500ms) {
-                slotLiveTps = rec.liveDecodeTokPerS;
-                liveDecodeTps += slotLiveTps;
-            }
-            if (rec.prefillTokPerS > 0.0) activePrefillTps = rec.prefillTokPerS;
-            const uint64_t ctxUsed = rec.promptTokens + rec.liveTokens;
+            activeTokens += a.liveTokens;
+            activePrompt += a.promptTokens;
+            activeCached += a.cachedPromptTokens;
+            activeMaxNew += a.maxNewTokens;
+            liveDecodeTps += a.liveDecodeTps;
+            if (a.prefillTokPerS > 0.0) activePrefillTps = a.prefillTokPerS;
+            const uint64_t ctxUsed = a.promptTokens + a.liveTokens;
             maxContextUsed = std::max(maxContextUsed, ctxUsed);
 
             Json::Value s(Json::objectValue);
-            if (rec.sessionLocked) ++lockedSessions;
+            if (a.sessionLocked) ++lockedSessions;
             s["slot"] = Json::UInt(slotNum++);
-            if (rec.workerIndex) s["worker_index"] = Json::UInt64(*rec.workerIndex);
-            s["state"] = isGen ? "generating" : "reading";
-            s["request_id"] = rec.id;
-            s["session_id"] = Json::UInt64(rec.sessionId);
-            s["locked"] = rec.sessionLocked;
+            if (a.workerIndex) s["worker_index"] = Json::UInt64(*a.workerIndex);
+            s["state"] = a.hasFirstToken ? "generating" : "reading";
+            s["request_id"] = a.requestId;
+            s["session_id"] = Json::UInt64(a.sessionId);
+            s["locked"] = a.sessionLocked;
             s["mode"] = "chat";
-            s["live_tok_per_s"] = slotLiveTps;
-            s["last_tok_per_s"] = isGen ? slotLiveTps : lastDecodeTokPerS;
-            s["output_tokens"] = Json::UInt64(rec.liveTokens);
-            s["max_new_tokens"] = Json::UInt64(rec.maxNewTokens);
-            s["prompt_tokens"] = Json::UInt64(rec.promptTokens);
-            s["cached_tokens"] = Json::UInt64(rec.cachedPromptTokens);
+            s["live_tok_per_s"] = a.liveDecodeTps;
+            s["last_tok_per_s"] = a.hasFirstToken ? a.liveDecodeTps : snap.lastDecodeSnap;
+            s["output_tokens"] = Json::UInt64(a.liveTokens);
+            s["max_new_tokens"] = Json::UInt64(a.maxNewTokens);
+            s["prompt_tokens"] = Json::UInt64(a.promptTokens);
+            s["cached_tokens"] = Json::UInt64(a.cachedPromptTokens);
             s["context_used"] = Json::UInt64(ctxUsed);
-            s["context_capacity"] = chat.maxContextTokens;
-            s["cache_hit_pct"] = rec.promptTokens > 0
-                ? (100.0 * static_cast<double>(rec.cachedPromptTokens) / static_cast<double>(rec.promptTokens))
+            s["context_capacity"] = snap.maxContextTokens;
+            s["cache_hit_pct"] = a.promptTokens > 0
+                ? (100.0 * static_cast<double>(a.cachedPromptTokens) / static_cast<double>(a.promptTokens))
                 : 0.0;
-            s["prefill_tok_per_s"] = rec.prefillTokPerS;
-            s["ttft_ms"] = rec.ttftMs;
-            s["elapsed_ms"] = Json::Int64(
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - rec.startedAt).count());
+            s["prefill_tok_per_s"] = a.prefillTokPerS;
+            s["ttft_ms"] = a.ttftMs;
+            s["elapsed_ms"] = Json::Int64(a.elapsedMs);
             slotsArr.append(std::move(s));
         }
 
-        size_t totalIdleCached = 0;
-        const uint32_t totalSlotCap = options.TotalSessionCapacity();
-        for (size_t wi = 0; wi < workers.size(); ++wi) {
-            totalIdleCached += workers[wi].cachedSessions.size();
-            for (const auto& cs : workers[wi].cachedSessions) {
-                if (slotNum > totalSlotCap) break;
-                const uint64_t ctxUsed = static_cast<uint64_t>(cs.tokens.size());
-                maxContextUsed = std::max(maxContextUsed, ctxUsed);
-                Json::Value s(Json::objectValue);
-                if (cs.locked) ++lockedSessions;
-                s["slot"] = Json::UInt(slotNum++);
-                if (workers.size() > 1) s["worker_index"] = Json::UInt64(wi);
-                s["state"] = "idle";
-                s["request_id"] = "";
-                s["session_id"] = Json::UInt64(cs.session ? EncodePublicSessionIdLocked(wi, cs.session->Info().sessionId) : 0);
-                s["locked"] = cs.locked;
-                s["mode"] = "cached";
-                s["live_tok_per_s"] = 0.0;
-                s["last_tok_per_s"] = lastDecodeTokPerS;
-                s["output_tokens"] = Json::UInt64(0);
-                s["max_new_tokens"] = Json::UInt64(chat.maxNewTokens);
-                s["prompt_tokens"] = Json::UInt64(ctxUsed);
-                s["cached_tokens"] = Json::UInt64(ctxUsed);
-                s["context_used"] = Json::UInt64(ctxUsed);
-                s["context_capacity"] = chat.maxContextTokens;
-                s["cache_hit_pct"] = ctxUsed > 0 ? 100.0 : 0.0;
-                s["prefill_tok_per_s"] = lastPrefillTokPerS;
-                s["ttft_ms"] = lastTtftMs;
-                s["elapsed_ms"] = Json::Int64(0);
-                slotsArr.append(std::move(s));
-            }
+        for (const auto& cs : snap.cachedSlots) {
+            if (slotNum > snap.totalSlotCap) break;
+            maxContextUsed = std::max(maxContextUsed, cs.ctxUsed);
+            Json::Value s(Json::objectValue);
+            if (cs.locked) ++lockedSessions;
+            s["slot"] = Json::UInt(slotNum++);
+            if (snap.workerCount > 1) s["worker_index"] = Json::UInt64(cs.workerIndex);
+            s["state"] = "idle";
+            s["request_id"] = "";
+            s["session_id"] = Json::UInt64(cs.sessionId);
+            s["locked"] = cs.locked;
+            s["mode"] = "cached";
+            s["live_tok_per_s"] = 0.0;
+            s["last_tok_per_s"] = snap.lastDecodeSnap;
+            s["output_tokens"] = Json::UInt64(0);
+            s["max_new_tokens"] = Json::UInt64(snap.maxNewTokens);
+            s["prompt_tokens"] = Json::UInt64(cs.ctxUsed);
+            s["cached_tokens"] = Json::UInt64(cs.ctxUsed);
+            s["context_used"] = Json::UInt64(cs.ctxUsed);
+            s["context_capacity"] = snap.maxContextTokens;
+            s["cache_hit_pct"] = cs.ctxUsed > 0 ? 100.0 : 0.0;
+            s["prefill_tok_per_s"] = snap.lastPrefillTokPerS;
+            s["ttft_ms"] = snap.lastTtftMs;
+            s["elapsed_ms"] = Json::Int64(0);
+            slotsArr.append(std::move(s));
         }
-        while (slotNum <= totalSlotCap) {
+        while (slotNum <= snap.totalSlotCap) {
             Json::Value s(Json::objectValue);
             s["slot"] = Json::UInt(slotNum++);
             s["state"] = "idle";
@@ -2511,11 +2846,11 @@ public:
             s["live_tok_per_s"] = 0.0;
             s["last_tok_per_s"] = 0.0;
             s["output_tokens"] = Json::UInt64(0);
-            s["max_new_tokens"] = Json::UInt64(chat.maxNewTokens);
+            s["max_new_tokens"] = Json::UInt64(snap.maxNewTokens);
             s["prompt_tokens"] = Json::UInt64(0);
             s["cached_tokens"] = Json::UInt64(0);
             s["context_used"] = Json::UInt64(0);
-            s["context_capacity"] = chat.maxContextTokens;
+            s["context_capacity"] = snap.maxContextTokens;
             s["cache_hit_pct"] = 0.0;
             s["prefill_tok_per_s"] = 0.0;
             s["ttft_ms"] = 0.0;
@@ -2525,11 +2860,11 @@ public:
 
         std::string modelState = "idle";
         std::string phase = "idle";
-        if (initFailed) {
+        if (snap.initFailed) {
             modelState = "error";
-        } else if (!isReady) {
+        } else if (!snap.isReady) {
             modelState = "initializing";
-            phase = initStage;
+            phase = snap.initStage;
         } else if (anyGenerating) {
             modelState = "generating";
             phase = "generating";
@@ -2550,41 +2885,31 @@ public:
         st["active_progress_pct"] = (activeMaxNew > 0 && activeTokens > 0)
             ? std::min(100.0, 100.0 * static_cast<double>(activeTokens) / static_cast<double>(activeMaxNew))
             : 0.0;
-        st["error_message"] = initFailed ? initDetail : "";
+        st["error_message"] = snap.initFailed ? snap.initDetail : "";
 
         auto& spd = root["speed"];
         spd["decode_tok_per_s"] = liveDecodeTps;
-        spd["last_decode_tok_per_s"] = lastDecodeTokPerS;
-        spd["prefill_tok_per_s"] = (activePrefillTps > 0.0) ? activePrefillTps : lastPrefillTokPerS;
-        spd["last_ttft_ms"] = lastTtftMs;
-        spd["last_prompt_tokens"] = Json::UInt64(lastPromptTokens);
-        spd["last_cached_tokens"] = Json::UInt64(lastCachedTokens);
-        spd["total_requests_served"] = Json::UInt64(completed + failed);
-        spd["total_tokens_generated"] = Json::UInt64(totalTokensGenerated);
+        spd["last_decode_tok_per_s"] = snap.lastDecodeSnap;
+        spd["prefill_tok_per_s"] = (activePrefillTps > 0.0) ? activePrefillTps : snap.lastPrefillTokPerS;
+        spd["last_ttft_ms"] = snap.lastTtftMs;
+        spd["last_prompt_tokens"] = Json::UInt64(snap.lastPromptTokens);
+        spd["last_cached_tokens"] = Json::UInt64(snap.lastCachedTokens);
+        spd["total_requests_served"] = Json::UInt64(snap.totalRequestsServed);
+        spd["total_tokens_generated"] = Json::UInt64(snap.totalTokensGenerated);
 
         const HardwareSnapshot effectiveHardware = FilterAndOrderHardwareGpus(
-            latestHardware, BuildEffectiveL0LuidOrderLocked(), HasUserTelemetryGpuOverride());
+            snap.latestHardware, snap.effectiveL0LuidOrder, snap.hasUserTelemetryGpuOverride);
         auto& hw = root["hardware"];
         hw["gpu_name"] = effectiveHardware.gpuName;
         hw["gpu_load_pct"] = effectiveHardware.gpuLoadPct ? Json::Value(*effectiveHardware.gpuLoadPct) : Json::Value();
-        uint64_t usmDevice = 0;
-        if (memoryInfo && memoryInfo->usage) {
-            usmDevice = memoryInfo->usage->deviceBytes;
-        } else {
-            for (const auto& w : workers) {
-                if (w.model && w.model->Info().memory) {
-                    usmDevice += w.model->Info().memory->residentDeviceBytes;
-                }
-            }
-        }
-        hw["vram_used_bytes"] = Json::UInt64(effectiveHardware.vramUsedBytes > 0 ? effectiveHardware.vramUsedBytes : usmDevice);
+        hw["vram_used_bytes"] = Json::UInt64(effectiveHardware.vramUsedBytes > 0 ? effectiveHardware.vramUsedBytes : snap.usmDevice);
         hw["vram_budget_bytes"] = Json::UInt64(effectiveHardware.vramBudgetBytes);
         hw["vram_total_bytes"] = Json::UInt64(effectiveHardware.vramTotalBytes);
-        hw["usm_device_bytes"] = Json::UInt64(usmDevice);
+        hw["usm_device_bytes"] = Json::UInt64(snap.usmDevice);
         hw["cpu_pct"] = effectiveHardware.cpuPct;
         hw["cpu_physical_cores"] = effectiveHardware.cpuPhysicalCores;
         hw["cpu_logical_cores"] = effectiveHardware.cpuLogicalCores;
-        hw["cpu_configured_threads"] = configuredCpuThreads;
+        hw["cpu_configured_threads"] = snap.configuredCpuThreads;
         hw["ram_used_bytes"] = Json::UInt64(effectiveHardware.ramUsedBytes);
         hw["ram_total_bytes"] = Json::UInt64(effectiveHardware.ramTotalBytes);
         hw["ram_avail_bytes"] = Json::UInt64(effectiveHardware.ramAvailBytes);
@@ -2606,80 +2931,55 @@ public:
         hw["gpus"] = std::move(gpusArr);
 
         auto& eng = root["engine"];
-        eng["is_moe"] = engineTelemetry.isMoe;
-        eng["experts_vram"] = Json::Int64(engineTelemetry.expertsVram);
-        eng["experts_ram"] = Json::Int64(engineTelemetry.expertsRam);
-        eng["experts_total"] = Json::Int64(engineTelemetry.expertsTotal);
-        eng["experts_ram_gib"] = engineTelemetry.expertsRamGib;
-        eng["vram_hit_rate"] = engineTelemetry.vramHitRate ? Json::Value(*engineTelemetry.vramHitRate) : Json::Value();
-        eng["ple_host_ram"] = engineTelemetry.pleHostRam;
-        eng["ple_ram_gib"] = engineTelemetry.pleRamGib;
-        eng["mtp_enabled"] = engineTelemetry.mtpEnabled;
-        eng["mtp_width"] = engineTelemetry.mtpWidth;
-        eng["mtp_draft_slots"] = engineTelemetry.mtpDraftSlots;
-        eng["mtp_accept_rate"] = engineTelemetry.mtpAcceptRate ? Json::Value(*engineTelemetry.mtpAcceptRate) : Json::Value();
-        eng["mtp_avg_window"] = engineTelemetry.mtpAvgWindow ? Json::Value(*engineTelemetry.mtpAvgWindow) : Json::Value();
-        eng["dflash2_enabled"] = engineTelemetry.dflash2Enabled;
-        eng["dflash2_quant"] = engineTelemetry.dflash2Quant;
-        eng["dflash2_block_size"] = engineTelemetry.dflash2BlockSize;
-        eng["dflash2_codebooks_on_host"] = engineTelemetry.dflash2CodebooksOnHost;
-        eng["dflash2_draft_vram_mb"] = engineTelemetry.dflash2DraftVramMb;
-        eng["dflash2_session_kv_mb"] = engineTelemetry.dflash2SessionKvMb;
-        eng["layers"] = engineTelemetry.layers;
-        eng["linear_layers"] = engineTelemetry.linearLayers;
-        eng["prefix_cache_enabled"] = options.reuseSessions;
-        eng["prefix_cache_capacity"] = options.reuseSessions ? options.TotalSessionCapacity() : 0u;
-        eng["prefix_cache_hits"] = Json::UInt64(prefixHits);
-        eng["prefix_cache_reused_tokens"] = Json::UInt64(cachedPromptTokens);
-        eng["prefix_cache_idle_sessions"] = Json::UInt64(totalIdleCached);
+        eng["is_moe"] = snap.engineTelemetry.isMoe;
+        eng["experts_vram"] = Json::Int64(snap.engineTelemetry.expertsVram);
+        eng["experts_ram"] = Json::Int64(snap.engineTelemetry.expertsRam);
+        eng["experts_total"] = Json::Int64(snap.engineTelemetry.expertsTotal);
+        eng["experts_ram_gib"] = snap.engineTelemetry.expertsRamGib;
+        eng["vram_hit_rate"] = snap.engineTelemetry.vramHitRate ? Json::Value(*snap.engineTelemetry.vramHitRate) : Json::Value();
+        eng["ple_host_ram"] = snap.engineTelemetry.pleHostRam;
+        eng["ple_ram_gib"] = snap.engineTelemetry.pleRamGib;
+        eng["mtp_enabled"] = snap.engineTelemetry.mtpEnabled;
+        eng["mtp_width"] = snap.engineTelemetry.mtpWidth;
+        eng["mtp_draft_slots"] = snap.engineTelemetry.mtpDraftSlots;
+        eng["mtp_accept_rate"] = snap.engineTelemetry.mtpAcceptRate ? Json::Value(*snap.engineTelemetry.mtpAcceptRate) : Json::Value();
+        eng["mtp_avg_window"] = snap.engineTelemetry.mtpAvgWindow ? Json::Value(*snap.engineTelemetry.mtpAvgWindow) : Json::Value();
+        eng["dflash2_enabled"] = snap.engineTelemetry.dflash2Enabled;
+        eng["dflash2_quant"] = snap.engineTelemetry.dflash2Quant;
+        eng["dflash2_block_size"] = snap.engineTelemetry.dflash2BlockSize;
+        eng["dflash2_codebooks_on_host"] = snap.engineTelemetry.dflash2CodebooksOnHost;
+        eng["dflash2_draft_vram_mb"] = snap.engineTelemetry.dflash2DraftVramMb;
+        eng["dflash2_session_kv_mb"] = snap.engineTelemetry.dflash2SessionKvMb;
+        eng["layers"] = snap.engineTelemetry.layers;
+        eng["linear_layers"] = snap.engineTelemetry.linearLayers;
+        eng["prefix_cache_enabled"] = snap.reuseSessions;
+        eng["prefix_cache_capacity"] = snap.reuseSessions ? snap.totalSlotCap : 0u;
+        eng["prefix_cache_hits"] = Json::UInt64(snap.prefixHits);
+        eng["prefix_cache_reused_tokens"] = Json::UInt64(snap.cachedPromptTokens);
+        eng["prefix_cache_idle_sessions"] = Json::UInt64(snap.totalIdleCached);
         eng["prefix_cache_locked_sessions"] = Json::UInt64(lockedSessions);
         eng["context_used_tokens"] = Json::UInt64(maxContextUsed);
-        eng["context_capacity_tokens"] = chat.maxContextTokens;
+        eng["context_capacity_tokens"] = snap.maxContextTokens;
 
         root["slots"] = std::move(slotsArr);
 
         Json::Value workersArr(Json::arrayValue);
-        for (size_t wi = 0; wi < workers.size(); ++wi) {
-            const auto& w = workers[wi];
-            double wLiveTps = 0.0;
-            for (const auto& entry : active) {
-                const auto& rec = entry.second.record;
-                if (rec.status == "running" && rec.workerIndex && *rec.workerIndex == wi &&
-                    rec.hasFirstToken && !rec.recentTokenTimes.empty() &&
-                    (now - rec.recentTokenTimes.back()) < 2500ms) {
-                    wLiveTps += rec.liveDecodeTokPerS;
-                }
-            }
-            uint64_t wUsmBytes = 0;
-            if (w.memoryInfo && w.memoryInfo->usage) {
-                wUsmBytes = w.memoryInfo->usage->deviceBytes;
-            } else if (w.model && w.model->Info().memory) {
-                wUsmBytes = w.model->Info().memory->residentDeviceBytes;
-            }
+        for (const auto& ws : snap.workers) {
             Json::Value wj(Json::objectValue);
-            wj["index"] = Json::UInt64(wi);
-            wj["role"] = WorkerRoleName(w.role);
-            wj["device_selector"] = w.deviceSelector;
-            std::string wLuid;
-            const auto wLuidIt = engineTelemetry.workerSourceToLuid.find(w.logSource);
-            if (wLuidIt != engineTelemetry.workerSourceToLuid.end()) {
-                wLuid = wLuidIt->second;
-            } else {
-                wLuid = ResolveLuidForSelectorLocked(w.deviceSelector);
-            }
-            if (!wLuid.empty()) wj["device_luid"] = wLuid;
-            wj["status"] = wi < workerIpcSnaps.size()
-                ? std::string(wire::to_string(workerIpcSnaps[wi].status))
-                : std::string("unknown");
-            wj["active_requests"] = Json::UInt64(w.activeSlots);
-            wj["max_sessions"] = w.maxSessions;
-            wj["cached_sessions"] = Json::UInt64(w.cachedSessions.size());
-            wj["prefix_hits"] = Json::UInt64(w.prefixHits);
-            wj["reused_tokens"] = Json::UInt64(w.cachedPromptTokens);
-            wj["total_served"] = Json::UInt64(w.totalServed);
-            wj["total_failed"] = Json::UInt64(w.totalFailed);
-            wj["live_decode_tok_per_s"] = wLiveTps;
-            wj["usm_device_bytes"] = Json::UInt64(wUsmBytes);
+            wj["index"] = Json::UInt64(ws.index);
+            wj["role"] = WorkerRoleName(ws.role);
+            wj["device_selector"] = ws.deviceSelector;
+            if (!ws.deviceLuid.empty()) wj["device_luid"] = ws.deviceLuid;
+            wj["status"] = ws.status;
+            wj["active_requests"] = Json::UInt64(ws.activeRequests);
+            wj["max_sessions"] = ws.maxSessions;
+            wj["cached_sessions"] = Json::UInt64(ws.cachedSessions);
+            wj["prefix_hits"] = Json::UInt64(ws.prefixHits);
+            wj["reused_tokens"] = Json::UInt64(ws.reusedTokens);
+            wj["total_served"] = Json::UInt64(ws.totalServed);
+            wj["total_failed"] = Json::UInt64(ws.totalFailed);
+            wj["live_decode_tok_per_s"] = ws.liveDecodeTokPerS;
+            wj["usm_device_bytes"] = Json::UInt64(ws.usmDeviceBytes);
             workersArr.append(std::move(wj));
         }
         root["workers"] = std::move(workersArr);
@@ -2689,7 +2989,7 @@ public:
         Json::Value hDecode(Json::arrayValue), hPrefill(Json::arrayValue), hGpu(Json::arrayValue);
         Json::Value hVram(Json::arrayValue), hCpu(Json::arrayValue), hRam(Json::arrayValue);
         Json::Value hDiskR(Json::arrayValue), hDiskW(Json::arrayValue);
-        for (const auto& pt : telemetryHistory) {
+        for (const auto& pt : snap.history) {
             hDecode.append(pt.decodeTps);
             hPrefill.append(pt.prefillTps);
             hGpu.append(pt.gpuLoadPct ? Json::Value(*pt.gpuLoadPct) : Json::Value());
@@ -2709,22 +3009,35 @@ public:
         hist["disk_write_mbs"] = std::move(hDiskW);
 
         Json::Value recArr(Json::arrayValue);
-        for (auto it = recent.rbegin(); it != recent.rend(); ++it) {
-            recArr.append(it->ToJson());
+        for (const auto& rec : snap.recentReversed) {
+            recArr.append(rec.ToJson());
         }
         root["recent_requests"] = std::move(recArr);
 
-        if (latestLog) {
+        if (snap.latestLog) {
             auto& lg = root["latest_log"];
-            lg["seq"] = Json::UInt64(latestLog->seq);
-            lg["timestamp"] = latestLog->timestamp;
-            lg["level"] = latestLog->level;
-            lg["source"] = latestLog->source;
-            lg["message"] = latestLog->message;
+            lg["seq"] = Json::UInt64(snap.latestLog->seq);
+            lg["timestamp"] = snap.latestLog->timestamp;
+            lg["level"] = snap.latestLog->level;
+            lg["source"] = snap.latestLog->source;
+            lg["message"] = snap.latestLog->message;
         } else {
             root["latest_log"] = Json::Value();
         }
         return root;
+    }
+
+    Json::Value TelemetryReport() const {
+        const bool isReady = ready.load();
+        auto latestLog = DefaultServerLog().LatestEntry();
+        const auto snapClients = SnapshotLlmClients();
+        std::vector<host::InferenceClientSnapshot> workerIpcSnaps(snapClients.size());
+        for (size_t i = 0; i < snapClients.size(); ++i) {
+            if (snapClients[i]) workerIpcSnaps[i] = snapClients[i]->Snapshot();
+            else workerIpcSnaps[i].status = wire::DomainStatus::Closed;
+        }
+        const TelemetrySnapshot snap = CaptureTelemetrySnapshot(isReady, std::move(latestLog), workerIpcSnaps);
+        return SerializeTelemetrySnapshot(snap);
     }
 
     struct ModelListState {
@@ -2812,7 +3125,7 @@ public:
 
         addMediaEntry(asrWorker, "qwen3_asr", "asr", options.asrMaxSeq, out.asrId);
         addMediaEntry(alignWorker, "qwen3_forced_aligner", "align", options.alignMaxSeq, out.alignId);
-        addMediaEntry(ttsWorker, "qwen3_tts", "tts", options.ttsMaxSeq, out.ttsId);
+        addMediaEntry(ttsWorker, ttsWorker ? ttsWorker->TtsBackendName() : "qwen3_tts", "tts", options.ttsMaxSeq, out.ttsId);
         addMediaEntry(yoloWorker, "yolo26", "vision", std::nullopt, out.yoloId);
         return out;
     }
@@ -2908,6 +3221,8 @@ public:
         return mediaPool.Post(std::move(job));
     }
 
+    aila::server::MediaJobTracker mediaJobs;
+
 private:
     struct Connection { std::weak_ptr<trantor::TcpConnection> connection; std::weak_ptr<RequestRun> run; uint64_t requests; };
     struct Active { std::shared_ptr<RequestRun> run; Record record; };
@@ -2938,7 +3253,9 @@ private:
     std::atomic<uint64_t> nextId{0};
     uint64_t admitted = 0, rejected = 0, completed = 0, failed = 0, cancelled = 0;
     uint64_t disconnectCancellations = 0, slowCancellations = 0;
-    uint64_t peakPending = 0, peakHandoff = 0, pauseTicks = 0;
+    std::atomic<uint64_t> peakPending{0}, peakHandoff{0}, pauseTicks{0};
+    std::atomic<size_t> cachedStreamBufferBytes{524288};
+    std::atomic<int64_t> cachedStreamStallTimeoutMs{30000};
     uint64_t connectionsAccepted = 0, connectionsClosed = 0, reusedRejected = 0;
     uint64_t socketOptionCallbacks = 0, socketOptionFailures = 0;
     int minSendBuffer = 0, maxSendBuffer = 0;
@@ -2963,16 +3280,18 @@ private:
     EngineTelemetryState engineTelemetry;
     std::deque<TelemetryHistoryPoint> telemetryHistory;
     int configuredCpuThreads = 0;
-    uint64_t totalTokensGenerated = 0;
+    std::atomic<uint64_t> totalTokensGenerated{0};
     uint64_t lastPromptTokens = 0, lastCachedTokens = 0;
-    double lastDecodeTokPerS = 0.0, lastPrefillTokPerS = 0.0, lastTtftMs = 0.0;
+    std::atomic<double> lastDecodeTokPerS{0.0};
+    double lastPrefillTokPerS = 0.0, lastTtftMs = 0.0;
     double pendingPrefillPeakTps = 0.0;
 };
 
 RequestRun::RequestRun(std::shared_ptr<Service> service, const trantor::TcpConnectionPtr& connection,
-                       Reply reply, std::string body, ChatIdentity identity)
+                       Reply reply, std::string body, ChatIdentity identity, bool textCompletion)
     : owner(service), connection(connection), key(connection.get()), loop(connection->getLoop()),
       reply(std::move(reply)), body(std::move(body)), identity(std::move(identity)),
+      isTextCompletion(textCompletion),
       idleTimeout(service->SnapshotRequestTimeout()) {
     TouchActivity();
 }
@@ -3071,6 +3390,40 @@ void RequestRun::JobFinished() {
     if (auto service = owner.lock()) service->Retire(this);
 }
 
+void RequestRun::ObserveTransport(size_t pending, bool paused) noexcept {
+    if (pending != std::numeric_limits<size_t>::max()) {
+        Service::AtomicMax(peakPendingBytes, pending);
+    }
+    if (paused) {
+        pauseCount.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void RequestRun::RecordToken(Clock::time_point now, double& outLiveTps) {
+    const uint64_t count = liveTokenCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    recentTokenTimes.push_back(now);
+    const auto cutoff = now - 1200ms;
+    while (recentTokenTimes.size() > 2 && recentTokenTimes.front() < cutoff) {
+        recentTokenTimes.pop_front();
+    }
+    double tps = liveDecodeTps.load(std::memory_order_relaxed);
+    if (recentTokenTimes.size() >= 2) {
+        const double spanSec = std::chrono::duration<double>(
+            recentTokenTimes.back() - recentTokenTimes.front()).count();
+        if (spanSec > 0.01) {
+            tps = static_cast<double>(recentTokenTimes.size() - 1) / spanSec;
+        }
+    } else if (firstTokenRecorded) {
+        const double spanSec = std::chrono::duration<double>(now - firstTokenAt).count();
+        if (spanSec > 0.01) {
+            tps = static_cast<double>(count) / spanSec;
+        }
+    }
+    outLiveTps = tps;
+    liveDecodeTps.store(tps, std::memory_order_relaxed);
+    lastTokenAtNs.store(now.time_since_epoch().count(), std::memory_order_release);
+}
+
 bool RequestRun::Offer(std::string frame, bool allowAfterTimeout) {
     if (allowAfterTimeout) {
         if (cancelled.load() || ioFailed.load()) return false;
@@ -3079,25 +3432,36 @@ bool RequestRun::Offer(std::string frame, bool allowAfterTimeout) {
     }
     if (frame.size() > MaxFrameBytes) throw ApiError(500, "stream_frame_too_large", "A formatted stream event exceeds the frame limit");
     const auto bytes = frame.size();
+    auto service = owner.lock();
+    const size_t limit = service ? service->SnapshotTransportLimits().first : MaxFrameBytes;
+    const size_t highWater = std::min(limit, MaxFrameBytes);
+    size_t queuedBytes = 0;
+    bool shouldSchedulePump = false;
     {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
+        while (!pendingFrames.empty() && pendingFrameBytes + bytes > highWater &&
+               !cancelled.load() && !ioFailed.load() && (allowAfterTimeout || !timedOut.load())) {
+            changed.wait_for(lock, 10ms);
+            if (!allowAfterTimeout && HasTimeout() && !timedOut.load() && Clock::now() >= Deadline()) {
+                lock.unlock();
+                MarkTimedOut();
+                lock.lock();
+            }
+        }
         if (cancelled.load() || ioFailed.load() || (!allowAfterTimeout && timedOut.load())) return false;
-        if (framePending) throw std::logic_error("Only one HTTP handoff frame is permitted");
-        stagedFrame = std::move(frame);
-        framePending = true;
-    }
-    if (auto service = owner.lock()) service->Observe(this, 0, bytes, false);
-    // One job waits for acceptance before queuing another callback or reading
-    // another IPC token. This also bounds the cross-thread loop handoff.
-    loop->queueInLoop([self = shared_from_this()] { self->Pump(); });
-    std::unique_lock<std::mutex> lock(mutex);
-    while (framePending && !cancelled.load() && !ioFailed.load() && (allowAfterTimeout || !timedOut.load())) {
-        changed.wait_for(lock, 10ms);
-        if (!allowAfterTimeout && HasTimeout() && !timedOut.load() && Clock::now() >= Deadline()) {
-            lock.unlock(); MarkTimedOut(); lock.lock();
+        pendingFrames.push_back(std::move(frame));
+        pendingFrameBytes += bytes;
+        queuedBytes = pendingFrameBytes;
+        if (!pumpScheduled) {
+            pumpScheduled = true;
+            shouldSchedulePump = true;
         }
     }
-    return !cancelled.load() && !ioFailed.load() && (allowAfterTimeout || !timedOut.load());
+    if (service) service->Observe(this, 0, queuedBytes, false);
+    if (shouldSchedulePump) {
+        loop->queueInLoop([self = shared_from_this()] { self->Pump(); });
+    }
+    return true;
 }
 
 bool RequestRun::OfferAll(std::vector<std::string> frames, bool allowAfterTimeout) {
@@ -3211,13 +3575,13 @@ void RequestRun::SendError(const ApiError& error, ChatOutput* output) {
         bool busyPending = false;
         {
             std::unique_lock<std::mutex> lock(mutex);
-            if (framePending) {
+            if (!pendingFrames.empty()) {
                 changed.wait_for(lock, 500ms, [&] {
-                    return !framePending || cancelled.load() || ioFailed.load();
+                    return pendingFrames.empty() || cancelled.load() || ioFailed.load();
                 });
             }
             if (cancelled.load() || ioFailed.load()) return;
-            busyPending = framePending;
+            busyPending = !pendingFrames.empty();
         }
         if (busyPending) {
             Cancel(timedOut.load() ? "request_timeout" : "response_failed");
@@ -3240,72 +3604,146 @@ void RequestRun::Pump() {
     loop->assertInLoopThread();
     if (cancelled.load() || ioFailed.load()) { CloseOnLoop(true); return; }
     if (draining) { DrainOnLoop(); return; }
-    if (!stream) return;
+    if (!stream) {
+        std::lock_guard<std::mutex> lock(mutex);
+        pumpScheduled = false;
+        return;
+    }
     auto conn = connection.lock();
     auto service = owner.lock();
     if (!conn || !conn->connected() || !service) { Cancel("disconnect"); return; }
-    std::string frame;
-    { std::lock_guard<std::mutex> lock(mutex); if (!framePending) return; frame = stagedFrame; }
-    const size_t pending = conn->pendingWriteBytes();
+
     const auto [limit, stallTimeout] = service->SnapshotTransportLimits();
-    service->Observe(this, pending, frame.size(), false);
-    // Unsupported TLS/file/synchronous-stream nodes fail closed. The getter
-    // counts actual ordinary/async buffer bytes, including earlier HTTP writes.
-    if (pending == std::numeric_limits<size_t>::max() || pending > limit) { Cancel("transport_limit"); return; }
-    const size_t required = ChunkBytes(frame.size()) + ClosingChunkBytes;
-    if (required > limit - pending) {
-        service->Observe(this, pending, frame.size(), true);
-        if (stalledAt == Clock::time_point{}) stalledAt = Clock::now();
-        if (Clock::now() - stalledAt >= stallTimeout) { Cancel("slow_client"); return; }
-        SchedulePump();
-        return;
+    bool wokeProducer = false;
+    bool shouldFinishStream = false;
+
+    for (;;) {
+        const size_t pending = conn->pendingWriteBytes();
+        // Unsupported TLS/file/synchronous-stream nodes fail closed. The getter
+        // counts actual ordinary/async buffer bytes, including earlier HTTP writes.
+        if (pending == std::numeric_limits<size_t>::max() || pending > limit) {
+            service->Observe(this, pending, 0, false);
+            Cancel("transport_limit");
+            return;
+        }
+
+        std::string frame;
+        size_t frameBytes = 0;
+        bool stalled = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (cancelled.load() || ioFailed.load()) {
+                pumpScheduled = false;
+                break;
+            }
+            if (pendingFrames.empty()) {
+                pumpScheduled = false;
+                shouldFinishStream = streamEndRequested;
+                break;
+            }
+            frameBytes = pendingFrames.front().size();
+            const size_t required = ChunkBytes(frameBytes) + ClosingChunkBytes;
+            if (required > limit - pending) {
+                pumpScheduled = true;
+                stalled = true;
+            } else {
+                frame = std::move(pendingFrames.front());
+                pendingFrames.pop_front();
+                pendingFrameBytes -= frameBytes;
+            }
+        }
+
+        if (stalled) {
+            if (wokeProducer) changed.notify_all();
+            service->Observe(this, pending, frameBytes, true);
+            if (stalledAt == Clock::time_point{}) stalledAt = Clock::now();
+            if (Clock::now() - stalledAt >= stallTimeout) { Cancel("slow_client"); return; }
+            SchedulePump();
+            return;
+        }
+
+        stalledAt = Clock::time_point{};
+        service->Observe(this, pending, frameBytes, false);
+        const bool isDoneFrame = (frame == "data: [DONE]\n\n");
+        if (cancelled.load() || ioFailed.load()) {
+            CloseOnLoop(true);
+            return;
+        }
+        if (!stream->send(frame)) {
+            ioFailed.store(true);
+            CloseOnLoop(true);
+            return;
+        }
+        service->Observe(this, conn->pendingWriteBytes(), 0, false);
+        if (isDoneFrame) {
+            std::lock_guard<std::mutex> lock(mutex);
+            // Mark terminal delivery complete only after stream->send(frame) succeeds.
+            if (!cancelled.load() && !ioFailed.load()) {
+                deliveryComplete.store(true);
+            }
+        }
+        wokeProducer = true;
     }
-    stalledAt = Clock::time_point{};
-    const bool isDoneFrame = (frame == "data: [DONE]\n\n");
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (cancelled.load() || ioFailed.load()) return;
-    }
-    if (!stream->send(frame)) {
-        ioFailed.store(true);
+
+    if (cancelled.load() || ioFailed.load()) {
         CloseOnLoop(true);
         return;
     }
-    service->Observe(this, conn->pendingWriteBytes(), 0, false);
+    if (shouldFinishStream) {
+        BeginDrainOnLoop();
+        return;
+    }
+    if (wokeProducer) {
+        changed.notify_all();
+    }
+}
+
+void RequestRun::BeginDrainOnLoop() {
+    loop->assertInLoopThread();
+    if (cancelled.load() || ioFailed.load()) { CloseOnLoop(true); return; }
+    if (draining) { DrainOnLoop(); return; }
+    draining = true;
+    if (stream) { stream->close(); stream.reset(); }
+    auto service = owner.lock();
+    if (!service) { CloseOnLoop(true); return; }
+    const auto now = Clock::now();
+    const auto [limit, stallTimeout] = service->SnapshotTransportLimits();
+    (void)limit;
+    drainStallWindow = service->options.drainTimeout;
+    drainDeadline = now + drainStallWindow;
+    drainMaxDeadline = now + std::max(drainStallWindow, stallTimeout);
+    if (auto conn = connection.lock()) {
+        lastDrainPendingBytes = conn->pendingWriteBytes();
+        conn->shutdown();
+    } else {
+        lastDrainPendingBytes = 0;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex);
-        // Mark terminal delivery complete only after stream->send(frame) succeeds.
-        if (isDoneFrame && !cancelled.load() && !ioFailed.load()) {
-            deliveryComplete.store(true);
-        }
-        stagedFrame.clear();
-        framePending = false;
+        drainStarted = true;
     }
     changed.notify_all();
+    DrainOnLoop();
 }
 
 void RequestRun::EndStream() {
-    loop->queueInLoop([self = shared_from_this()] {
-        self->loop->assertInLoopThread();
-        if (self->cancelled.load()) { self->CloseOnLoop(true); return; }
-        self->draining = true;
-        if (self->stream) { self->stream->close(); self->stream.reset(); }
-        auto service = self->owner.lock();
-        if (!service) { self->CloseOnLoop(true); return; }
-        const auto now = Clock::now();
-        const auto [limit, stallTimeout] = service->SnapshotTransportLimits();
-        (void)limit;
-        self->drainStallWindow = service->options.drainTimeout;
-        self->drainDeadline = now + self->drainStallWindow;
-        self->drainMaxDeadline = now + std::max(self->drainStallWindow, stallTimeout);
-        if (auto conn = self->connection.lock()) {
-            self->lastDrainPendingBytes = conn->pendingWriteBytes();
-            conn->shutdown();
-        } else {
-            self->lastDrainPendingBytes = 0;
+    bool shouldSchedulePump = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (cancelled.load() || ioFailed.load() || ioDone.load()) return;
+        streamEndRequested = true;
+        if (!pumpScheduled && !drainStarted) {
+            pumpScheduled = true;
+            shouldSchedulePump = true;
         }
-        self->DrainOnLoop();
-    });
+    }
+    if (shouldSchedulePump) {
+        loop->queueInLoop([self = shared_from_this()] { self->Pump(); });
+    }
+    std::unique_lock<std::mutex> lock(mutex);
+    while (!drainStarted && !cancelled.load() && !ioFailed.load() && !ioDone.load()) {
+        changed.wait_for(lock, 10ms);
+    }
 }
 
 void RequestRun::DrainOnLoop() {
@@ -3341,7 +3779,13 @@ void RequestRun::CloseOnLoop(bool force) {
     if (timer != trantor::InvalidTimerId) loop->invalidateTimer(timer);
     timer = trantor::InvalidTimerId;
     if (stream) { stream->close(); stream.reset(); }
-    { std::lock_guard<std::mutex> lock(mutex); stagedFrame.clear(); framePending = false; }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        pendingFrames.clear();
+        pendingFrameBytes = 0;
+        pumpScheduled = false;
+        streamEndRequested = false;
+    }
     if (force) if (auto conn = connection.lock()) if (!conn->disconnected()) conn->forceClose();
     MarkIoDone();
 }
@@ -3489,6 +3933,9 @@ void RequestRun::Execute() noexcept {
         }
         const auto configSnap = service->SnapshotConfig();
         if (service->diffusionWorker) {
+            if (isTextCompletion) {
+                throw ApiError(400, "unsupported_endpoint", "DiffusionGemma only supports /v1/chat/completions");
+            }
             auto prepared = PrepareDiffusionChat(body, configSnap.chat);
             body.clear(); body.shrink_to_fit();
             streaming = prepared.stream;
@@ -3587,7 +4034,9 @@ void RequestRun::Execute() noexcept {
             if (streaming) { if (OfferAll(std::move(completion.sseFrames))) EndStream(); }
             else SendJson(std::move(completion.json), completion.httpStatus);
         } else {
-        auto prepared = PrepareChat(body, *service->tokenizer, configSnap.chat);
+        auto prepared = isTextCompletion
+            ? PrepareCompletion(body, *service->tokenizer, configSnap.chat)
+            : PrepareChat(body, *service->tokenizer, configSnap.chat);
         body.clear(); body.shrink_to_fit();
         streaming = prepared.stream;
         hasVisionRequest = !prepared.images.empty();
@@ -3678,10 +4127,12 @@ void RequestRun::Execute() noexcept {
         // 1-token final prompt decode on D-worker. Short continuations hitting D-worker prefix
         // cache bypass P-worker completely with zero state migration.
         if (isPdMode && !hasVisionRequest && prepared.promptIds.size() >= 2) {
-            const size_t bestDecodeLcp = service->EstimateBestPrefixLcp(
-                Service::WorkerRole::Decode, prepared.promptIds, {});
-            const size_t bestPrefillLcp = service->EstimateBestPrefixLcp(
-                Service::WorkerRole::Prefill, prepared.promptIds, {});
+            const size_t bestDecodeLcp = prepared.cachePrompt
+                ? service->EstimateBestPrefixLcp(Service::WorkerRole::Decode, prepared.promptIds, {})
+                : 0u;
+            const size_t bestPrefillLcp = prepared.cachePrompt
+                ? service->EstimateBestPrefixLcp(Service::WorkerRole::Prefill, prepared.promptIds, {})
+                : 0u;
             // A short prompt normally prefills locally on the Decode worker. Under
             // concurrent load that local prefill (cold expert staging ~0.5 s) would
             // interrupt active decode streams, so offload it to the Prefill worker
@@ -3738,7 +4189,7 @@ void RequestRun::Execute() noexcept {
                         const auto budget = RemainingBudget();
                         auto pAcq = service->AcquireWorkerSession(
                             pdPrefix, {}, true, pForceEvict, this, skipPrefillWorkers,
-                            Service::WorkerRole::Prefill);
+                            Service::WorkerRole::Prefill, prepared.cachePrompt);
                         if (pAcq.noHealthyWorkers) {
                             lastPdError = "No healthy Prefill workers available";
                             break;
@@ -3827,7 +4278,7 @@ void RequestRun::Execute() noexcept {
                         exportOwnerClient = service->WorkerClientAt(*pWorkerIdx);
                         TouchActivity();
 
-                        if (service->options.reuseSessions) {
+                        if (service->options.reuseSessions && prepared.cachePrompt) {
                             Service::CachedSession pKeep;
                             pKeep.session = std::move(pSession);
                             pKeep.tokens = pdPrefix;
@@ -3978,13 +4429,13 @@ void RequestRun::Execute() noexcept {
                 const auto budget = RemainingBudget();
                 Service::TakeSessionResult acquired;
                 if (!hasVisionRequest) {
-                    acquired = service->AcquireWorkerSession(prepared.promptIds, {}, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter);
+                    acquired = service->AcquireWorkerSession(prepared.promptIds, {}, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter, prepared.cachePrompt);
                 } else if (visionMetaAllCached) {
-                    acquired = service->AcquireWorkerSession(prepared.promptIds, requestImageSpans, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter);
+                    acquired = service->AcquireWorkerSession(prepared.promptIds, requestImageSpans, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter, prepared.cachePrompt);
                 } else {
                     acquired = visionProbeIds.empty()
-                        ? service->AcquireWorkerSession({}, {}, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter)
-                        : service->AcquireWorkerSession(visionProbeIds, visionProbeSpans, true, forceWeakEvict, this, skipWorkers, decodeRoleFilter);
+                        ? service->AcquireWorkerSession({}, {}, false, forceWeakEvict, this, skipWorkers, decodeRoleFilter, prepared.cachePrompt)
+                        : service->AcquireWorkerSession(visionProbeIds, visionProbeSpans, true, forceWeakEvict, this, skipWorkers, decodeRoleFilter, prepared.cachePrompt);
                 }
                 if (acquired.noHealthyWorkers) {
                     throw ApiError(503, "worker_unavailable", "No healthy LLM workers are available");
@@ -4127,15 +4578,26 @@ void RequestRun::Execute() noexcept {
             }
         }
         const size_t totalPromptTokens = prepared.promptIds.size();
-        keepableSession = service->options.reuseSessions &&
+        keepableSession = service->options.reuseSessions && prepared.cachePrompt &&
             (!hasVisionRequest || requestImageSpans.size() == prepared.images.size());
         if (keepableSession) {
             completedTokens = prepared.promptIds;
             completedTokens.reserve(prepared.promptIds.size() + prepared.options.generation.maxNewTokens);
             completedImageSpans = std::move(requestImageSpans);
         }
+        std::string ignoredSummary;
+        if (!prepared.ignoredFields.empty()) {
+            ignoredSummary = " ignored=[";
+            for (size_t i = 0; i < prepared.ignoredFields.size(); ++i) {
+                if (i > 0) ignoredSummary += ",";
+                ignoredSummary += prepared.ignoredFields[i];
+            }
+            ignoredSummary += "]";
+        }
         DefaultServerLog().Info("http",
-            "admitted id=" + identity.id + " method=POST path=/v1/chat/completions model=" + identity.model +
+            "admitted id=" + identity.id + " method=POST path=" +
+            std::string(isTextCompletion ? "/v1/completions" : "/v1/chat/completions") +
+            " model=" + identity.model +
             (service->options.WorkerCount() > 1 && boundWorkerIndex
                 ? (" worker=" + std::to_string(*boundWorkerIndex))
                 : std::string{}) +
@@ -4144,7 +4606,7 @@ void RequestRun::Execute() noexcept {
             " prompt_tokens=" + std::to_string(totalPromptTokens) +
             " cached_tokens=" + std::to_string(cachedPromptTokens) +
             " lcp=" + std::to_string(lcpTokens) +
-            " trunc_restored=" + std::to_string(truncRestored));
+            " trunc_restored=" + std::to_string(truncRestored) + ignoredSummary);
         // P-worker prefix hits (p_cached) remain internal to the P-worker; OpenAI usage
         // cached_tokens continues to report only D-worker prefix cache reuse.
         const uint64_t reportedCachedTokens = pdImportedOnDecode ? 0u : cachedPromptTokens;
@@ -4342,6 +4804,10 @@ int RunHttpServer(const ServerOptions& options,
     if (options.memorySampleInterval < 0ms || options.memorySampleInterval > 60000ms ||
         (options.memorySampleInterval != 0ms && options.memorySampleInterval < 100ms))
         throw std::invalid_argument("--memory-sample-ms must be 0 or 100..60000");
+    if (options.enableWebUi && options.corsOrigin == "*") {
+        throw std::invalid_argument(
+            "Wildcard --cors-origin '*' cannot be used when WebUI is enabled; pass --no-webui or an explicit origin");
+    }
 
     const auto initialLogLevel = TryParseLogLevel(options.logLevel).value_or(aila::LogLevel::Info);
     if (!options.logFile.empty()) {
@@ -4453,14 +4919,24 @@ int RunHttpServer(const ServerOptions& options,
         if (request->version() != drogon::Version::kHttp11 || !request->getHeader("upgrade").empty()) {
             reply(JsonResponse(ApiError(400, "unsupported_protocol", "Use plaintext HTTP/1.1 without Upgrade").ToJson(), 400)); return;
         }
+        const auto& path = request->path();
         if (request->method() == drogon::Options) {
+            const std::string origin = request->getHeader("origin");
+            const std::string hostHeader = request->getHeader("host");
+            const bool isAdminPath = IsStateChangingApiPath(path) ||
+                (path.size() >= 5 && path.substr(0, 5) == "/api/");
+            if (!origin.empty() &&
+                !IsAllowedOriginHeader(origin, service->options.host, service->options.port,
+                                       service->options.corsOrigin, isAdminPath, hostHeader)) {
+                reply(JsonResponse(ApiError(403, "forbidden_origin", "Cross-origin preflight denied").ToJson(), 403));
+                return;
+            }
             auto response = drogon::HttpResponse::newHttpResponse();
             response->setStatusCode(drogon::k204NoContent);
             response->addHeader("Cache-Control", "no-store");
             reply(response);
             return;
         }
-        const auto& path = request->path();
         const bool allowWebUiAsset = service->options.enableWebUi && IsWebUiPath(path);
         const bool allowWebUiApi = service->options.enableWebUi &&
             (path == "/api/config" || path == "/api/logs" || path == "/api/restart" || path == "/api/telemetry" ||
@@ -4468,15 +4944,42 @@ int RunHttpServer(const ServerOptions& options,
         const bool allowMediaPath =
             path == "/v1/audio/transcriptions" || path == "/v1/audio/alignments" ||
             path == "/v1/audio/speech" || path == "/v1/vision/detections";
-        if (path != "/health" && path != "/v1/models" && path != "/v1/chat/completions" &&
+        if (path != "/health" && path != "/healthz" && path != "/v1/models" &&
+            path != "/v1/chat/completions" && path != "/v1/completions" &&
             !allowMediaPath && !allowWebUiAsset && !allowWebUiApi) {
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404)); return;
         }
+        const std::string hostHeader = request->getHeader("host");
+        if (!IsHostHeaderAllowedForPath(path, hostHeader, service->options.host, service->options.port)) {
+            reply(JsonResponse(ApiError(403, "invalid_host", "Host header does not match server listener").ToJson(), 403));
+            return;
+        }
+        if (request->method() == drogon::Post && IsStateChangingApiPath(path)) {
+            const std::string originHeader = request->getHeader("origin");
+            bool originExplicitlyAllowed = false;
+            if (!originHeader.empty()) {
+                if (!IsAllowedOriginHeader(originHeader, service->options.host, service->options.port,
+                                           service->options.corsOrigin, /*isAdminEndpoint=*/true, hostHeader)) {
+                    reply(JsonResponse(ApiError(403, "forbidden_origin", "Origin header is not allowed for administrative API").ToJson(), 403));
+                    return;
+                }
+                originExplicitlyAllowed = true;
+            }
+            const std::string fetchSite = request->getHeader("sec-fetch-site");
+            if (!originExplicitlyAllowed && fetchSite == "cross-site") {
+                reply(JsonResponse(ApiError(403, "forbidden_origin", "Cross-site administrative request denied").ToJson(), 403));
+                return;
+            }
+        }
         if (!service->options.apiKey.empty()) {
-            const bool isPublicPath = (path == "/health") || allowWebUiAsset;
+            // /health requires the same API key as /v1/* so client connectivity tests
+            // never report a false positive; /healthz remains a minimal unauthenticated
+            // liveness probe exposing no sensitive telemetry.
+            const bool isPublicPath = (path == "/healthz") || allowWebUiAsset;
             if (!isPublicPath) {
                 const std::string authHeader = request->getHeader("authorization");
-                if (!IsAuthorizedBearerHeader(authHeader, service->options.apiKey)) {
+                const std::string xApiKeyHeader = request->getHeader("x-api-key");
+                if (!IsAuthorizedRequest(authHeader, xApiKeyHeader, service->options.apiKey)) {
                     auto response = JsonResponse(
                         ApiError(401, "invalid_api_key", "Invalid or missing API key").ToJson(), 401);
                     response->addHeader("WWW-Authenticate", "Bearer realm=\"AilaServer\"");
@@ -4487,16 +4990,23 @@ int RunHttpServer(const ServerOptions& options,
         }
         next();
     });
-    app.registerPreSendingAdvice([service](const drogon::HttpRequestPtr&, const drogon::HttpResponsePtr& response) {
+    app.registerPreSendingAdvice([service](const drogon::HttpRequestPtr& request, const drogon::HttpResponsePtr& response) {
         // Drogon 1.9.11 skips asyncStreamCallback when its internal close flag
         // is true. Own the final close in RequestRun, including callers that
         // explicitly send Connection: close; advertise that ownership on wire.
         response->setCloseConnection(!response->asyncStreamCallback());
         response->addHeader("Connection", "close");
-        if (IsCorsEnabled(service->options.corsOrigin)) {
+        const std::string path = request ? request->path() : std::string{};
+        const std::string reqOrigin = request ? request->getHeader("origin") : std::string{};
+        const std::string reqHost = request ? request->getHeader("host") : std::string{};
+        if (ShouldAttachCorsHeaders(path, service->options.corsOrigin, reqOrigin,
+                                    service->options.host, service->options.port, reqHost)) {
             response->addHeader("Access-Control-Allow-Origin", service->options.corsOrigin);
+            if (service->options.corsOrigin != "*") {
+                response->addHeader("Vary", "Origin");
+            }
             response->addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-            response->addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+            response->addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Requested-With");
             response->addHeader("Access-Control-Max-Age", "86400");
         }
     });
@@ -4515,6 +5025,16 @@ int RunHttpServer(const ServerOptions& options,
         }
         reply(JsonResponse(JsonText(report), status));
     }, {drogon::Get});
+    app.registerHandler("/healthz", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
+        auto report = service->Report();
+        const std::string healthState = report["status"].asString();
+        const int status = (healthState == "ok" || healthState == "degraded") ? 200 : 503;
+        Json::Value out(Json::objectValue);
+        out["status"] = healthState;
+        out["initializing"] = report["initializing"].asBool();
+        out["auth_required"] = !service->options.apiKey.empty();
+        reply(JsonResponse(JsonText(out), status));
+    }, {drogon::Get});
     app.registerHandler("/v1/models", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
         if (!service->ready.load()) {
             reply(JsonResponse(ApiError(503, "server_initializing", "Models are still loading; please wait").ToJson(), 503));
@@ -4523,15 +5043,30 @@ int RunHttpServer(const ServerOptions& options,
         reply(JsonResponse(JsonText(service->BuildModelsJson())));
     }, {drogon::Get});
     app.registerHandler("/v1/chat/completions", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
-        try { service->Handle(request, reply); }
+        try { service->Handle(request, reply, false); }
         catch (const ApiError& error) {
             DefaultServerLog().Warn("http",
                 "rejected POST /v1/chat/completions status=" + std::to_string(error.httpStatus) +
-                " code=" + error.code + " msg=" + error.what());
+                " code=" + error.code + (error.param.empty() ? std::string{} : (" param=" + error.param)) +
+                " msg=" + error.what());
             reply(JsonResponse(error.ToJson(), error.httpStatus));
         }
         catch (const std::exception& e) {
             DefaultServerLog().Error("http", std::string("dispatch_failed POST /v1/chat/completions: ") + e.what());
+            reply(JsonResponse(ApiError(500, "request_dispatch_failed", "Could not dispatch the request").ToJson(), 500));
+        }
+    }, {drogon::Post});
+    app.registerHandler("/v1/completions", [service](const drogon::HttpRequestPtr& request, Reply&& reply) {
+        try { service->Handle(request, reply, true); }
+        catch (const ApiError& error) {
+            DefaultServerLog().Warn("http",
+                "rejected POST /v1/completions status=" + std::to_string(error.httpStatus) +
+                " code=" + error.code + (error.param.empty() ? std::string{} : (" param=" + error.param)) +
+                " msg=" + error.what());
+            reply(JsonResponse(error.ToJson(), error.httpStatus));
+        }
+        catch (const std::exception& e) {
+            DefaultServerLog().Error("http", std::string("dispatch_failed POST /v1/completions: ") + e.what());
             reply(JsonResponse(ApiError(500, "request_dispatch_failed", "Could not dispatch the request").ToJson(), 500));
         }
     }, {drogon::Post});
@@ -4547,7 +5082,9 @@ int RunHttpServer(const ServerOptions& options,
             auto parsed = std::make_shared<ParsedAsrHttp>(ParseAsrHttpRequest(request));
             const size_t audioBytesCount = parsed->audioBytes.size();
             auto sharedReply = std::make_shared<Reply>(std::move(reply));
-            if (!service->PostMediaJob([service, parsed, sharedReply, audioBytesCount] {
+            const auto jobId = service->mediaJobs.Reserve(aila::server::MediaKind::Asr, "/v1/audio/transcriptions");
+            if (!service->PostMediaJob([service, parsed, sharedReply, audioBytesCount, jobId] {
+                service->mediaJobs.MarkRunning(jobId);
                 const auto t0 = Clock::now();
                 DefaultServerLog().Info("http",
                     "admitted POST /v1/audio/transcriptions bytes=" + std::to_string(audioBytesCount) +
@@ -4561,6 +5098,7 @@ int RunHttpServer(const ServerOptions& options,
                         "finished POST /v1/audio/transcriptions status=200 language=" + res.language +
                         " text_bytes=" + std::to_string(res.text.size()) +
                         " duration_ms=" + std::to_string(ms));
+                    service->mediaJobs.MarkCompleted(jobId);
                     if (parsed->responseFormat == "text") {
                         auto resp = drogon::HttpResponse::newHttpResponse();
                         resp->setStatusCode(drogon::k200OK);
@@ -4577,15 +5115,18 @@ int RunHttpServer(const ServerOptions& options,
                     }
                 } catch (const MediaWorkerError& err) {
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    service->mediaJobs.MarkFailed(jobId, err.Code());
                     DefaultServerLog().Warn("http",
                         "failed POST /v1/audio/transcriptions status=" + std::to_string(err.HttpStatus()) +
                         " duration_ms=" + std::to_string(ms) + " error=" + err.what());
                     (*sharedReply)(JsonResponse(ApiError(err.HttpStatus(), err.Code(), err.what()).ToJson(), err.HttpStatus()));
                 } catch (const std::exception& err) {
+                    service->mediaJobs.MarkFailed(jobId, "asr_failed");
                     DefaultServerLog().Error("http", std::string("failed POST /v1/audio/transcriptions: ") + err.what());
                     (*sharedReply)(JsonResponse(ApiError(500, "asr_failed", err.what()).ToJson(), 500));
                 }
             })) {
+                service->mediaJobs.MarkRejected(jobId, "server_busy");
                 throw ApiError(429, "server_busy", "Media worker queue is full; retry shortly");
             }
         } catch (const ApiError& error) {
@@ -4610,7 +5151,9 @@ int RunHttpServer(const ServerOptions& options,
             const size_t audioBytesCount = parsed->audioBytes.size();
             const size_t textLen = parsed->text.size();
             auto sharedReply = std::make_shared<Reply>(std::move(reply));
-            if (!service->PostMediaJob([service, parsed, sharedReply, audioBytesCount, textLen] {
+            const auto jobId = service->mediaJobs.Reserve(aila::server::MediaKind::Align, "/v1/audio/alignments");
+            if (!service->PostMediaJob([service, parsed, sharedReply, audioBytesCount, textLen, jobId] {
+                service->mediaJobs.MarkRunning(jobId);
                 const auto t0 = Clock::now();
                 DefaultServerLog().Info("http",
                     "admitted POST /v1/audio/alignments bytes=" + std::to_string(audioBytesCount) +
@@ -4639,18 +5182,22 @@ int RunHttpServer(const ServerOptions& options,
                         arr.append(std::move(item));
                     }
                     out["items"] = std::move(arr);
+                    service->mediaJobs.MarkCompleted(jobId);
                     (*sharedReply)(JsonResponse(JsonText(out), 200));
                 } catch (const MediaWorkerError& err) {
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    service->mediaJobs.MarkFailed(jobId, err.Code());
                     DefaultServerLog().Warn("http",
                         "failed POST /v1/audio/alignments status=" + std::to_string(err.HttpStatus()) +
                         " duration_ms=" + std::to_string(ms) + " error=" + err.what());
                     (*sharedReply)(JsonResponse(ApiError(err.HttpStatus(), err.Code(), err.what()).ToJson(), err.HttpStatus()));
                 } catch (const std::exception& err) {
+                    service->mediaJobs.MarkFailed(jobId, "align_failed");
                     DefaultServerLog().Error("http", std::string("failed POST /v1/audio/alignments: ") + err.what());
                     (*sharedReply)(JsonResponse(ApiError(500, "align_failed", err.what()).ToJson(), 500));
                 }
             })) {
+                service->mediaJobs.MarkRejected(jobId, "server_busy");
                 throw ApiError(429, "server_busy", "Media worker queue is full; retry shortly");
             }
         } catch (const ApiError& error) {
@@ -4674,7 +5221,9 @@ int RunHttpServer(const ServerOptions& options,
             auto params = std::make_shared<TtsRequestParams>(ParseTtsHttpRequest(request));
             const size_t textLen = params->text.size();
             auto sharedReply = std::make_shared<Reply>(std::move(reply));
-            if (!service->PostMediaJob([service, params, sharedReply, textLen] {
+            const auto jobId = service->mediaJobs.Reserve(aila::server::MediaKind::Tts, "/v1/audio/speech");
+            if (!service->PostMediaJob([service, params, sharedReply, textLen, jobId] {
+                service->mediaJobs.MarkRunning(jobId);
                 const auto t0 = Clock::now();
                 DefaultServerLog().Info("http",
                     "admitted POST /v1/audio/speech chars=" + std::to_string(textLen) +
@@ -4691,18 +5240,22 @@ int RunHttpServer(const ServerOptions& options,
                     resp->setContentTypeString(params->format == "pcm" ? "application/octet-stream" : "audio/wav");
                     resp->addHeader("Cache-Control", "no-store");
                     resp->setBody(std::move(res.audioBytes));
+                    service->mediaJobs.MarkCompleted(jobId);
                     (*sharedReply)(resp);
                 } catch (const MediaWorkerError& err) {
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    service->mediaJobs.MarkFailed(jobId, err.Code());
                     DefaultServerLog().Warn("http",
                         "failed POST /v1/audio/speech status=" + std::to_string(err.HttpStatus()) +
                         " duration_ms=" + std::to_string(ms) + " error=" + err.what());
                     (*sharedReply)(JsonResponse(ApiError(err.HttpStatus(), err.Code(), err.what()).ToJson(), err.HttpStatus()));
                 } catch (const std::exception& err) {
+                    service->mediaJobs.MarkFailed(jobId, "tts_failed");
                     DefaultServerLog().Error("http", std::string("failed POST /v1/audio/speech: ") + err.what());
                     (*sharedReply)(JsonResponse(ApiError(500, "tts_failed", err.what()).ToJson(), 500));
                 }
             })) {
+                service->mediaJobs.MarkRejected(jobId, "server_busy");
                 throw ApiError(429, "server_busy", "Media worker queue is full; retry shortly");
             }
         } catch (const ApiError& error) {
@@ -4726,7 +5279,9 @@ int RunHttpServer(const ServerOptions& options,
             auto parsed = std::make_shared<ParsedVisionHttp>(ParseVisionHttpRequest(request));
             const size_t imgBytes = parsed->imageBytes.size();
             auto sharedReply = std::make_shared<Reply>(std::move(reply));
-            if (!service->PostMediaJob([service, parsed, sharedReply, imgBytes] {
+            const auto jobId = service->mediaJobs.Reserve(aila::server::MediaKind::Vision, "/v1/vision/detections");
+            if (!service->PostMediaJob([service, parsed, sharedReply, imgBytes, jobId] {
+                service->mediaJobs.MarkRunning(jobId);
                 const auto t0 = Clock::now();
                 DefaultServerLog().Info("http",
                     "admitted POST /v1/vision/detections bytes=" + std::to_string(imgBytes) +
@@ -4757,18 +5312,22 @@ int RunHttpServer(const ServerOptions& options,
                         arr.append(std::move(item));
                     }
                     out["detections"] = std::move(arr);
+                    service->mediaJobs.MarkCompleted(jobId);
                     (*sharedReply)(JsonResponse(JsonText(out), 200));
                 } catch (const MediaWorkerError& err) {
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+                    service->mediaJobs.MarkFailed(jobId, err.Code());
                     DefaultServerLog().Warn("http",
                         "failed POST /v1/vision/detections status=" + std::to_string(err.HttpStatus()) +
                         " duration_ms=" + std::to_string(ms) + " error=" + err.what());
                     (*sharedReply)(JsonResponse(ApiError(err.HttpStatus(), err.Code(), err.what()).ToJson(), err.HttpStatus()));
                 } catch (const std::exception& err) {
+                    service->mediaJobs.MarkFailed(jobId, "vision_failed");
                     DefaultServerLog().Error("http", std::string("failed POST /v1/vision/detections: ") + err.what());
                     (*sharedReply)(JsonResponse(ApiError(500, "vision_failed", err.what()).ToJson(), 500));
                 }
             })) {
+                service->mediaJobs.MarkRejected(jobId, "server_busy");
                 throw ApiError(429, "server_busy", "Media worker queue is full; retry shortly");
             }
         } catch (const ApiError& error) {
@@ -4798,13 +5357,18 @@ int RunHttpServer(const ServerOptions& options,
             auto response = drogon::HttpResponse::newHttpResponse();
             response->setStatusCode(drogon::k200OK);
             response->setContentTypeString(std::string(asset->contentType));
-            response->addHeader("Cache-Control", "no-cache");
+            if (asset->contentType == "font/woff2") {
+                response->addHeader("Cache-Control", "public, max-age=86400, immutable");
+            } else {
+                response->addHeader("Cache-Control", "no-cache");
+            }
             response->setBody(std::string(asset->body));
             reply(response);
         };
-        for (const char* route : {"/", "/index.html", "/app.css", "/i18n.js", "/markdown.js", "/extras.js", "/monitor.js", "/app.js", "/logo.svg", "/banner.svg", "/favicon.svg", "/favicon.ico"}) {
-            app.registerHandler(route, serveWebUi, {drogon::Get});
+        for (const std::string_view route : AllWebUiAssetPaths()) {
+            app.registerHandler(std::string(route), serveWebUi, {drogon::Get});
         }
+        app.registerHandler("/favicon.ico", serveWebUi, {drogon::Get});
         app.registerHandler("/api/telemetry", [service](const drogon::HttpRequestPtr&, Reply&& reply) {
             DefaultServerLog().Verbose("http", "GET /api/telemetry");
             reply(JsonResponse(JsonText(service->TelemetryReport())));
@@ -4815,7 +5379,7 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_initializing", "Models are still loading; please wait");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                if (ContentTypeBase(contentType) != "application/json") {
                     throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 simdjson::dom::parser parser;
@@ -4905,7 +5469,7 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_initializing", "Models are still loading; please wait");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                if (ContentTypeBase(contentType) != "application/json") {
                     throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 reply(JsonResponse(JsonText(service->UpdateConfig(request->body()))));
@@ -4926,7 +5490,7 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_stopping", "Server is stopping");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                if (ContentTypeBase(contentType) != "application/json") {
                     throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 const Json::Value out = service->RequestRestart(request->body());
@@ -5360,6 +5924,37 @@ int RunHttpServer(const ServerOptions& options,
                                     } catch (const std::exception& preErr) {
                                         DefaultServerLog().Warn(pw.logSource,
                                             "[PD] Pre-create idle session stopped after " + std::to_string(created) +
+                                            "/" + std::to_string(prewarmCount) + ": " + preErr.what());
+                                    }
+                                }
+                            } else if (options.IsPipelineMode() && options.reuseSessions) {
+                                const int defaultPrewarm = std::min<int>(4, static_cast<int>(pw.sessionCapacity));
+                                const int prewarmSessions = std::max(0, aila::env::read_int_raw(
+                                    "AILA_PP_PREWARM_SESSIONS", defaultPrewarm));
+                                size_t prewarmCount = 0;
+                                if (pw.sessionCapacity > 0) {
+                                    prewarmCount = std::min<size_t>(
+                                        static_cast<size_t>(prewarmSessions), pw.sessionCapacity);
+                                }
+                                if (prewarmCount > 0) {
+                                    const auto preT0 = Clock::now();
+                                    size_t created = 0;
+                                    try {
+                                        for (size_t si = 0; si < prewarmCount; ++si) {
+                                            auto preSess = wModel->CreateSession(30s);
+                                            Service::CachedSession idle{};
+                                            idle.session = std::move(preSess);
+                                            loadedWorkers[wi].cachedSessions.push_back(std::move(idle));
+                                            ++created;
+                                        }
+                                        const auto preMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            Clock::now() - preT0).count();
+                                        DefaultServerLog().Info(pw.logSource,
+                                            "[PP] Pre-created " + std::to_string(created) +
+                                            " idle session(s) in " + std::to_string(preMs) + " ms");
+                                    } catch (const std::exception& preErr) {
+                                        DefaultServerLog().Warn(pw.logSource,
+                                            "[PP] Pre-create idle session stopped after " + std::to_string(created) +
                                             "/" + std::to_string(prewarmCount) + ": " + preErr.what());
                                     }
                                 }

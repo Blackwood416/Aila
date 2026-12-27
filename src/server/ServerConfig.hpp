@@ -51,7 +51,7 @@ struct RestartRequiredConfig {
     std::string processPriority = "normal";
     std::string host = "127.0.0.1";
     uint16_t port = 8080;
-    std::string corsOrigin = "*";
+    std::string corsOrigin = "none";
     std::string apiKey;
     bool enableWebUi = true;
     std::string logFile;
@@ -161,6 +161,28 @@ bool IsValidApiKey(std::string_view value) noexcept;
 bool ConstantTimeEqual(std::string_view a, std::string_view b) noexcept;
 std::optional<std::string_view> ExtractBearerToken(std::string_view authHeader) noexcept;
 bool IsAuthorizedBearerHeader(std::string_view authHeader, std::string_view expectedApiKey) noexcept;
+bool IsAuthorizedRequest(std::string_view authHeader, std::string_view xApiKeyHeader, std::string_view expectedApiKey) noexcept;
+bool IsStateChangingApiPath(std::string_view path) noexcept;
+bool RequiresHostHeaderValidation(std::string_view path) noexcept;
+bool IsAllowedHostHeader(std::string_view hostHeader,
+                         std::string_view boundHost,
+                         uint16_t boundPort) noexcept;
+bool IsHostHeaderAllowedForPath(std::string_view path,
+                                std::string_view hostHeader,
+                                std::string_view boundHost,
+                                uint16_t boundPort) noexcept;
+bool IsAllowedOriginHeader(std::string_view originHeader,
+                           std::string_view boundHost,
+                           uint16_t boundPort,
+                           std::string_view corsOrigin,
+                           bool isAdminEndpoint,
+                           std::string_view hostHeader = {}) noexcept;
+bool ShouldAttachCorsHeaders(std::string_view path,
+                             std::string_view corsOrigin,
+                             std::string_view requestOrigin,
+                             std::string_view boundHost,
+                             uint16_t boundPort,
+                             std::string_view hostHeader = {}) noexcept;
 
 Json::Value ParseStrictConfigJson(std::string_view body);
 void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool allowEmptyModel);

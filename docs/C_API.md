@@ -611,6 +611,8 @@ int rc = aila_synthesize_ex(engine, "Hello!", ref_wav, NULL, NULL, "english",
 
 - `AILA_VOICE_CLONE_ICL` requires both `reference_audio_path` and non-empty `options->reference_text`.
 - `aila_synthesize_stream_ex` accepts the same `const AilaTTSOptions* options` parameter alongside `callback` and `user_data`.
+- Set `options->use_fixed_seed = 1` and `options->sampling_seed = <uint64>` to reproduce the TTS sampling stream; leave `use_fixed_seed = 0` for the engine default.
+- For VoxCPM2, `use_fixed_seed = 0` selects a fresh random seed (the worker logs it). Optional trailing fields `inference_timesteps`, `cfg_value`, and `max_patches` select CFM steps (default 10), CFG scale (default 2.0), and the auto-length patch cap (0 = automatic); zero leaves each default unchanged. Qwen3TTS ignores these three fields. VoxCPM2 output is 48 kHz mono.
 
 #### Low-Level APIs
 
@@ -856,7 +858,7 @@ Returns `0` (`AILA_OK`) on success, non-zero on error.
 
 ### Forced Alignment
 
-Aila supports forced alignment (word-level timestamp alignment from audio + text) when loaded with a Qwen3-ForceAligner model.
+Aila supports forced alignment (word-level timestamp alignment from audio + text) when loaded with a Qwen3-ForcedAligner model.
 
 #### `AilaAlignedWord`
 
@@ -916,7 +918,7 @@ void aila_free_aligned_words(AilaAlignedWord* words, int count);
 
 Frees the aligned word array returned by `aila_align` or `aila_align_words`. Passing `NULL` or `count=0` is safe.
 
-#### ForceAligner Example (Python)
+#### ForcedAligner Example (Python)
 
 ```python
 class AilaAlignedWord(ctypes.Structure):
@@ -1258,7 +1260,7 @@ lib.aila_decode_mimi_vocoder.argtypes = [
 ]
 lib.aila_decode_mimi_vocoder.restype = ctypes.c_int
 
-# ForceAligner
+# ForcedAligner
 class AilaAlignedWord(ctypes.Structure):
     _fields_ = [("text", ctypes.c_char_p), ("start_ms", ctypes.c_int), ("end_ms", ctypes.c_int)]
 
@@ -1434,7 +1436,7 @@ class Aila {
     [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern void aila_free_samples(IntPtr samples);
     [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern int aila_decode_mimi_vocoder(IntPtr e, int[] codes, int nFrames, out IntPtr outSamples, out int outSampleCount);
 
-    // ForceAligner (for aila_align_words, marshal each word manually to UTF-8 IntPtr[] and free after the call)
+    // ForcedAligner (for aila_align_words, marshal each word manually to UTF-8 IntPtr[] and free after the call)
     [StructLayout(LayoutKind.Sequential)] struct AilaAlignedWord { public IntPtr text; public int start_ms; public int end_ms; }
     [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern int aila_align(IntPtr e, float[] samples, int n, int sr, [MarshalAs(UnmanagedType.LPUTF8Str)] string text, [MarshalAs(UnmanagedType.LPUTF8Str)] string lang, out IntPtr outWords, out int outCount);
     [DllImport("AilaShared.dll", CallingConvention = CallingConvention.Cdecl)] static extern int aila_align_words(IntPtr e, float[] samples, int n, int sr, IntPtr[] utf8Words, int nWords, out IntPtr outWords, out int outCount);
@@ -1587,7 +1589,7 @@ extern "C" {
         out_sample_count: *mut c_int,
     ) -> c_int;
 
-    // ForceAligner
+    // ForcedAligner
     fn aila_align(
         engine: *mut c_void,
         audio_samples: *const f32,

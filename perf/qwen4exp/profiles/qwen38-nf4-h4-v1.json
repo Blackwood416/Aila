@@ -8,15 +8,15 @@
   "corpus": [
     {
       "sha256": "2F7A766918BC0B0ED42B26EF0555EBEF247D1C2C59ED9B40FBCE1DD1AF5D0583",
-      "path": "E:\\RiderProjects\\Aila\\perf\\qwen4exp\\prompts\\hotset-calibration-code.json"
+      "path": "perf/qwen4exp/prompts/hotset-calibration-code.json"
     },
     {
       "sha256": "04CE30A2AFC2FEFD88D0CD9E68EF733D8D2F28A7AA08D9891109E758DDF41C0D",
-      "path": "E:\\RiderProjects\\Aila\\perf\\qwen4exp\\prompts\\hotset-calibration-reasoning.json"
+      "path": "perf/qwen4exp/prompts/hotset-calibration-reasoning.json"
     },
     {
       "sha256": "02A3038F38A1025D03B546866590CF8DC7E273B130B2B67CB07F9B1784A99CD4",
-      "path": "E:\\RiderProjects\\Aila\\perf\\qwen4exp\\prompts\\hotset-calibration-planning.json"
+      "path": "perf/qwen4exp/prompts/hotset-calibration-planning.json"
     }
   ],
   "source_trace_sha256": "DE78FD431767D7EECC464F728FC5B30658ADD9C67DC80BEE252D29A2747F4274",

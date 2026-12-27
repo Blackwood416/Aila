@@ -1,4 +1,5 @@
 #include "AudioPreprocessor.hpp"
+#include <array>
 #include <fstream>
 #include <cstring>
 #include <cmath>
@@ -217,6 +218,227 @@ bool load_flac_from_memory_dr(const uint8_t* data, size_t size, AudioBuffer& aud
     return true;
 }
 
+constexpr int kWhisperNFft = 400;
+constexpr int kWhisperHalfFft = kWhisperNFft / 2;   // 200
+constexpr int kWhisperNFreq = kWhisperNFft / 2 + 1; // 201
+
+struct ComplexF32 {
+    float re;
+    float im;
+};
+
+struct Fft400Tables {
+    // Periodic Hann window (matches PyTorch hann_window(400, periodic=True))
+    std::array<float, kWhisperNFft> hann{};
+    // Stage 1 twiddles for 200 = 8 * 5 * 5 FFT: W_200^(k3 * p), k3 in [1, 4], p in [0, 39]
+    std::array<std::array<ComplexF32, 40>, 4> twiddle_s1{};
+    // Stage 2 twiddles: W_40^(k2 * m1), k2 in [1, 4], m1 in [0, 7]
+    std::array<std::array<ComplexF32, 8>, 4> twiddle_s2{};
+    // Real-to-complex unpack twiddles: W_400^k, k in [0, 99] (k = 1..99 used)
+    std::array<ComplexF32, 100> twiddle_rfft{};
+
+    Fft400Tables() {
+        for (int n = 0; n < kWhisperNFft; ++n) {
+            hann[n] = static_cast<float>(
+                0.5 * (1.0 - std::cos(2.0 * M_PI * n / kWhisperNFft)));
+        }
+        for (int k3 = 1; k3 <= 4; ++k3) {
+            for (int p = 0; p < 40; ++p) {
+                const double angle = -2.0 * M_PI * (k3 * p) / static_cast<double>(kWhisperHalfFft);
+                twiddle_s1[k3 - 1][p] = {
+                    static_cast<float>(std::cos(angle)),
+                    static_cast<float>(std::sin(angle))
+                };
+            }
+        }
+        for (int k2 = 1; k2 <= 4; ++k2) {
+            for (int m1 = 0; m1 < 8; ++m1) {
+                const double angle = -2.0 * M_PI * (k2 * m1) / 40.0;
+                twiddle_s2[k2 - 1][m1] = {
+                    static_cast<float>(std::cos(angle)),
+                    static_cast<float>(std::sin(angle))
+                };
+            }
+        }
+        for (int k = 0; k < 100; ++k) {
+            const double angle = -2.0 * M_PI * k / static_cast<double>(kWhisperNFft);
+            twiddle_rfft[k] = {
+                static_cast<float>(std::cos(angle)),
+                static_cast<float>(std::sin(angle))
+            };
+        }
+    }
+};
+
+const Fft400Tables& get_fft400_tables() {
+    static const Fft400Tables tables;
+    return tables;
+}
+
+inline ComplexF32 cmul(ComplexF32 a, ComplexF32 b) {
+    return {a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re};
+}
+
+inline void radix5_forward(
+    ComplexF32 x0, ComplexF32 x1, ComplexF32 x2, ComplexF32 x3, ComplexF32 x4,
+    ComplexF32& y0, ComplexF32& y1, ComplexF32& y2, ComplexF32& y3, ComplexF32& y4) {
+    constexpr float kC1 =  0.30901699437494742410f; // cos(2*pi/5)
+    constexpr float kC2 = -0.80901699437494742410f; // cos(4*pi/5)
+    constexpr float kS1 =  0.95105651629515357212f; // sin(2*pi/5)
+    constexpr float kS2 =  0.58778525229247312917f; // sin(4*pi/5)
+
+    const float t1_re = x1.re + x4.re;
+    const float t1_im = x1.im + x4.im;
+    const float t2_re = x2.re + x3.re;
+    const float t2_im = x2.im + x3.im;
+    const float t3_re = x1.re - x4.re;
+    const float t3_im = x1.im - x4.im;
+    const float t4_re = x2.re - x3.re;
+    const float t4_im = x2.im - x3.im;
+
+    y0 = {x0.re + t1_re + t2_re, x0.im + t1_im + t2_im};
+
+    const float r1_re = x0.re + kC1 * t1_re + kC2 * t2_re;
+    const float r1_im = x0.im + kC1 * t1_im + kC2 * t2_im;
+    const float i1_re = kS1 * t3_re + kS2 * t4_re;
+    const float i1_im = kS1 * t3_im + kS2 * t4_im;
+
+    y1 = {r1_re + i1_im, r1_im - i1_re};
+    y4 = {r1_re - i1_im, r1_im + i1_re};
+
+    const float r2_re = x0.re + kC2 * t1_re + kC1 * t2_re;
+    const float r2_im = x0.im + kC2 * t1_im + kC1 * t2_im;
+    const float i2_re = kS2 * t3_re - kS1 * t4_re;
+    const float i2_im = kS2 * t3_im - kS1 * t4_im;
+
+    y2 = {r2_re + i2_im, r2_im - i2_re};
+    y3 = {r2_re - i2_im, r2_im + i2_re};
+}
+
+inline void radix8_forward(const ComplexF32 x[8], ComplexF32 y[8]) {
+    constexpr float kInvSqrt2 = 0.70710678118654752440f; // sqrt(2)/2
+
+    const ComplexF32 a0 = {x[0].re + x[4].re, x[0].im + x[4].im};
+    const ComplexF32 a1 = {x[0].re - x[4].re, x[0].im - x[4].im};
+    const ComplexF32 a2 = {x[2].re + x[6].re, x[2].im + x[6].im};
+    const ComplexF32 a3 = {x[2].re - x[6].re, x[2].im - x[6].im};
+
+    const ComplexF32 e0 = {a0.re + a2.re, a0.im + a2.im};
+    const ComplexF32 e2 = {a0.re - a2.re, a0.im - a2.im};
+    const ComplexF32 e1 = {a1.re + a3.im, a1.im - a3.re};
+    const ComplexF32 e3 = {a1.re - a3.im, a1.im + a3.re};
+
+    const ComplexF32 b0 = {x[1].re + x[5].re, x[1].im + x[5].im};
+    const ComplexF32 b1 = {x[1].re - x[5].re, x[1].im - x[5].im};
+    const ComplexF32 b2 = {x[3].re + x[7].re, x[3].im + x[7].im};
+    const ComplexF32 b3 = {x[3].re - x[7].re, x[3].im - x[7].im};
+
+    const ComplexF32 o0 = {b0.re + b2.re, b0.im + b2.im};
+    const ComplexF32 o2 = {b0.re - b2.re, b0.im - b2.im};
+    const ComplexF32 o1 = {b1.re + b3.im, b1.im - b3.re};
+    const ComplexF32 o3 = {b1.re - b3.im, b1.im + b3.re};
+
+    y[0] = {e0.re + o0.re, e0.im + o0.im};
+    y[4] = {e0.re - o0.re, e0.im - o0.im};
+
+    const ComplexF32 t1 = {
+        kInvSqrt2 * (o1.re + o1.im),
+        kInvSqrt2 * (o1.im - o1.re)
+    };
+    y[1] = {e1.re + t1.re, e1.im + t1.im};
+    y[5] = {e1.re - t1.re, e1.im - t1.im};
+
+    const ComplexF32 t2 = {o2.im, -o2.re};
+    y[2] = {e2.re + t2.re, e2.im + t2.im};
+    y[6] = {e2.re - t2.re, e2.im - t2.im};
+
+    const ComplexF32 t3 = {
+        kInvSqrt2 * (o3.im - o3.re),
+        kInvSqrt2 * (-o3.re - o3.im)
+    };
+    y[3] = {e3.re + t3.re, e3.im + t3.im};
+    y[7] = {e3.re - t3.re, e3.im - t3.im};
+}
+
+// Self-contained 400-point real-to-complex FFT using even/odd packing into a
+// 200-point mixed-radix (8 * 5 * 5) complex FFT, outputting power_spec[0..200].
+void rfft400_power_spectrum(const float frame[kWhisperNFft],
+                            float power_spec[kWhisperNFreq],
+                            const Fft400Tables& tables) {
+    ComplexF32 z[kWhisperHalfFft];
+    for (int m = 0; m < kWhisperHalfFft; ++m) {
+        z[m] = {frame[2 * m], frame[2 * m + 1]};
+    }
+
+    // Stage 1: 40 radix-5 DFTs along m3 in [0, 4], with W_200^(k3 * p) twiddles.
+    ComplexF32 stage1[kWhisperHalfFft];
+    for (int p = 0; p < 40; ++p) {
+        ComplexF32 y0, y1, y2, y3, y4;
+        radix5_forward(
+            z[p], z[p + 40], z[p + 80], z[p + 120], z[p + 160],
+            y0, y1, y2, y3, y4);
+        const int base = p * 5;
+        stage1[base]     = y0;
+        stage1[base + 1] = cmul(y1, tables.twiddle_s1[0][p]);
+        stage1[base + 2] = cmul(y2, tables.twiddle_s1[1][p]);
+        stage1[base + 3] = cmul(y3, tables.twiddle_s1[2][p]);
+        stage1[base + 4] = cmul(y4, tables.twiddle_s1[3][p]);
+    }
+
+    // Stage 2: 40 radix-5 DFTs along m2 in [0, 4], with W_40^(k2 * m1) twiddles.
+    // Stored as stage2[(k3 + 5 * k2) * 8 + m1] so Stage 3 reads contiguous 8-element blocks.
+    ComplexF32 stage2[kWhisperHalfFft];
+    for (int m1 = 0; m1 < 8; ++m1) {
+        for (int k3 = 0; k3 < 5; ++k3) {
+            ComplexF32 y0, y1, y2, y3, y4;
+            radix5_forward(
+                stage1[(m1 +  0) * 5 + k3],
+                stage1[(m1 +  8) * 5 + k3],
+                stage1[(m1 + 16) * 5 + k3],
+                stage1[(m1 + 24) * 5 + k3],
+                stage1[(m1 + 32) * 5 + k3],
+                y0, y1, y2, y3, y4);
+            stage2[(k3 +  0) * 8 + m1] = y0;
+            stage2[(k3 +  5) * 8 + m1] = cmul(y1, tables.twiddle_s2[0][m1]);
+            stage2[(k3 + 10) * 8 + m1] = cmul(y2, tables.twiddle_s2[1][m1]);
+            stage2[(k3 + 15) * 8 + m1] = cmul(y3, tables.twiddle_s2[2][m1]);
+            stage2[(k3 + 20) * 8 + m1] = cmul(y4, tables.twiddle_s2[3][m1]);
+        }
+    }
+
+    // Stage 3: 25 radix-8 DFTs along m1 in [0, 7] -> Z[r + 25 * k1].
+    for (int r = 0; r < 25; ++r) {
+        ComplexF32 y8[8];
+        radix8_forward(&stage2[r * 8], y8);
+        for (int k1 = 0; k1 < 8; ++k1) {
+            z[r + 25 * k1] = y8[k1];
+        }
+    }
+
+    // Unpack 200-point complex DFT Z[0..199] into 201 real-FFT power bins.
+    const float dc = z[0].re + z[0].im;
+    const float nyq = z[0].re - z[0].im;
+    power_spec[0] = dc * dc;
+    power_spec[kWhisperHalfFft] = nyq * nyq;
+    power_spec[100] = z[100].re * z[100].re + z[100].im * z[100].im;
+
+    for (int k = 1; k < 100; ++k) {
+        const ComplexF32 zk = z[k];
+        const ComplexF32 zmk = z[kWhisperHalfFft - k];
+        const ComplexF32 ek = {0.5f * (zk.re + zmk.re), 0.5f * (zk.im - zmk.im)};
+        const ComplexF32 ok = {0.5f * (zk.im + zmk.im), 0.5f * (zmk.re - zk.re)};
+        const ComplexF32 t = cmul(tables.twiddle_rfft[k], ok);
+
+        const float xk_re = ek.re + t.re;
+        const float xk_im = ek.im + t.im;
+        power_spec[k] = xk_re * xk_re + xk_im * xk_im;
+
+        const float xmk_re = ek.re - t.re;
+        const float xmk_im = ek.im - t.im;
+        power_spec[kWhisperHalfFft - k] = xmk_re * xmk_re + xmk_im * xmk_im;
+    }
+}
+
 } // anonymous namespace
 
 // ============================================================
@@ -363,10 +585,10 @@ void resample_to_24k(const std::vector<float>& input, int src_rate, std::vector<
 bool compute_mel_spectrogram(const std::vector<float>& samples_16k,
                              MelSpectrogram& mel,
                              std::string* error) {
-    const int n_fft = 400;
+    const int n_fft = kWhisperNFft;
     const int hop_length = 160;
     const int n_mels = 128;
-    const int n_freq = n_fft / 2 + 1;  // 201
+    const int n_freq = kWhisperNFreq;  // 201
     const size_t n_samples = samples_16k.size();
     if (n_samples == 0) {
         if (error) *error = "Input samples vector is empty";
@@ -377,15 +599,14 @@ bool compute_mel_spectrogram(const std::vector<float>& samples_16k,
     int n_frames = static_cast<int>(n_samples / hop_length + 1);
     int actual_frames = n_frames;
 
-    // Hann window (PyTorch default: periodic, cos(2*pi*n/N))
-    std::vector<float> hann(n_fft);
-    for (int i = 0; i < n_fft; ++i)
-        hann[i] = 0.5f * (1.0f - std::cos(2.0f * M_PI * i / n_fft));
+    // Precomputed periodic Hann window and 400-point FFT twiddle tables (thread-safe static const)
+    const Fft400Tables& fft_tables = get_fft400_tables();
 
     // Mel filterbank: kMelFbData from embedded inc file (201 freqs x 128 mels)
 
     // Compute mel spectrogram
-    std::vector<float> power_spec(n_freq);
+    float windowed_frame[kWhisperNFft];
+    float power_spec[kWhisperNFreq];
     std::vector<float> mel_full(static_cast<size_t>(n_mels) * n_frames);
     // Reflect padding: mirrors PyTorch F.pad mode='reflect'
     // Left:  idx < 0        → signal[-idx]     (idx=-200→200, idx=-1→1)
@@ -401,28 +622,20 @@ bool compute_mel_spectrogram(const std::vector<float>& samples_16k,
     };
 
     for (int frm = 0; frm < n_frames; ++frm) {
-        power_spec.assign(n_freq, 0.0f);
         // With center=True, frame center is at frm * hop
         int center = frm * hop_length;
         int start = center - n_fft / 2;
 
-        for (int k = 0; k < n_freq; ++k) {
-            float real_sum = 0.0f;
-            float imag_sum = 0.0f;
-            float angle_step = -2.0f * static_cast<float>(M_PI) * k / n_fft;
-            for (int n = 0; n < n_fft; ++n) {
-                int idx = reflect_idx(start + n);
-                // 边界保护：以防反射后仍然越界（在极其短的音频上可能出现）
-                if (idx < 0) idx = 0;
-                else if (idx >= static_cast<int>(n_samples)) idx = static_cast<int>(n_samples) - 1;
+        for (int n = 0; n < n_fft; ++n) {
+            int idx = reflect_idx(start + n);
+            // 边界保护：以防反射后仍然越界（在极其短的音频上可能出现）
+            if (idx < 0) idx = 0;
+            else if (idx >= static_cast<int>(n_samples)) idx = static_cast<int>(n_samples) - 1;
 
-                float sample = samples_16k[idx] * hann[n];
-                float angle = angle_step * n;
-                real_sum += sample * std::cos(angle);
-                imag_sum += sample * std::sin(angle);
-            }
-            power_spec[k] = real_sum * real_sum + imag_sum * imag_sum;
+            windowed_frame[n] = samples_16k[idx] * fft_tables.hann[n];
         }
+
+        rfft400_power_spectrum(windowed_frame, power_spec, fft_tables);
 
         for (int m = 0; m < n_mels; ++m) {
             float mel_energy = 0.0f;

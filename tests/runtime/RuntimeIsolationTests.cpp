@@ -499,7 +499,10 @@ void test_isolated_environment_replaces_path() {
 void test_isolated_environment_scrubs_runtime_instrumentation() {
     constexpr const char* name = "isolated child environment runtime instrumentation scrub";
     aila::runtime::EnvironmentMap inherited{
-        // torch.xpu-style host instrumentation that must not reach the worker.
+        // Dynamic linker overrides and torch.xpu-style host instrumentation that must not reach the worker.
+        {L"LD_PRELOAD", L"/tmp/evil.so"},
+        {L"LD_LIBRARY_PATH", L"/tmp/evil_libs"},
+        {L"DYLD_INSERT_LIBRARIES", L"/tmp/evil.dylib"},
         {L"XPTI_TRACE_ENABLE", L"1"},
         {L"XPTI_FRAMEWORK_DISPATCHER", L"xptifw.dll"},
         {L"XPTI_SUBSCRIBERS", L"C:\\HostPython\\Library\\bin\\pti_view-0.dll"},
@@ -530,6 +533,9 @@ void test_isolated_environment_scrubs_runtime_instrumentation() {
         name);
 
     for (const wchar_t* scrubbed : {
+             L"LD_PRELOAD",
+             L"LD_LIBRARY_PATH",
+             L"DYLD_INSERT_LIBRARIES",
              L"XPTI_TRACE_ENABLE",
              L"XPTI_FRAMEWORK_DISPATCHER",
              L"XPTI_SUBSCRIBERS",
@@ -567,7 +573,9 @@ void test_isolated_environment_scrubs_runtime_instrumentation() {
         name,
         "non-prefix SYCL variable was scrubbed");
     expect(
-        aila::runtime::is_scrubbed_runtime_variable(L"xpti_subscribers") &&
+        aila::runtime::is_scrubbed_runtime_variable(L"ld_preload") &&
+            aila::runtime::is_scrubbed_runtime_variable(L"dyld_insert_libraries") &&
+            aila::runtime::is_scrubbed_runtime_variable(L"xpti_subscribers") &&
             aila::runtime::is_scrubbed_runtime_variable(L"Ur_Enable_Layers") &&
             aila::runtime::is_scrubbed_runtime_variable(L"sycl_cache_persistent") &&
             !aila::runtime::is_scrubbed_runtime_variable(L"ZE_AFFINITY_MASK") &&

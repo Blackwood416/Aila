@@ -73,8 +73,8 @@ load the host's profiling DLLs into the isolated process, which has crashed the
 worker under ComfyUI and other torch-based hosts. `SYCL_CACHE_PERSISTENT=1`
 (commonly exported for llama.cpp-SYCL or torch XPU startup speedups) crashes
 the bundled DPC++ runtime outright (issue #4). The proxy therefore removes
-variables matching these prefixes from the worker environment: `XPTI_`, `UR_`,
-`ZES_`, `ZET_`, `ZE_ENABLE_`, `OCL_ICD_`, `SYCL_CACHE_`, and
+variables matching these prefixes from the worker environment: `LD_`, `DYLD_`,
+`XPTI_`, `UR_`, `ZES_`, `ZET_`, `ZE_ENABLE_`, `OCL_ICD_`, `SYCL_CACHE_`, and
 `__KMP_REGISTERED_LIB_`. All other variables — including `AILA_*`,
 `ONEAPI_DEVICE_SELECTOR`, `ZE_AFFINITY_MASK`, and `ZE_FLAT_DEVICE_HIERARCHY` —
 are inherited unchanged. To forward a scrubbed variable deliberately, list its
@@ -289,8 +289,9 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | `AILA_Q4E_LM_HEAD_Q8` | bool | `1` | Quantize the LM head to block-64 INT8 at load, saving ~50% static VRAM and halving decode LM-head memory traffic. |
 | `AILA_Q4E_LM_HEAD_NF4` | bool | `0` | Opt-in block-64 NF4 LM head quantization (`Aurex::quantize_bf16_to_nf4_64`), saving an extra ~242 MB static VRAM on `Qwen4-35B-A3B` and cutting decode `lm_head` latency further (takes precedence over `AILA_Q4E_LM_HEAD_Q8` when set to `1`). |
 | `AILA_Q4E_HC_W8A16` | bool | `1` | Quantize Hyper-Connection `down`/`up` projection weights to block-64 INT8 (`W8A16`), halving HC decode bandwidth (`hc_decode_*_w8a16_bf16`), routing large-M prefill through Aurex XMX GEMM (`41.4 TFLOPs`), and reclaiming ~314 MB static VRAM on `Qwen4-35B-A3B`. |
-| `AILA_Q4E_MTP_DRAFT_SLOTS` | int | `num_experts` (`<=256`) / `64` (`>256`) | Resident GPU expert slot count for `Qwen4ExpMtpDraft` (defaults to full `256` GPU-resident draft experts on `Qwen4-35B-A3B`, `64` on 512-expert models). |
-| `AILA_Q4E_MTP_L0_DRAFT` | bool | `1` | Execute single-token `Qwen4ExpMtpDraft::Step` via a closed native Level Zero Regular Command List with fused `append_argmax_margin_rows_bf16_l0` (across all greedy unbanned widths `2..4`) and async L0 `kvOnly` tail slots (`0..2`) on `ze_compute_queue()`. |
+| `AILA_Q4E_HOTSET_EXPORT` | path | empty | Collect full 48x512 routing counts during a run and write a legacy `AILA_Q4E_HOTSET` profile at clean shutdown (warmup is skipped while export is enabled so calibration counts stay clean). In PP mode the head backend merges every follower stage's decode/prefill/unique counts via `Qwen4ExpHotsetPolicy::MergeFrom()` before the single `Save()` and disables follower exports, so Stage 1 teardown cannot overwrite Stage 0's layers. |
+| `AILA_Q4E_MTP_DRAFT_SLOTS` | int | `num_experts` (`<=256`) / `64` (`>256`) | Resident GPU expert slot count for `Qwen4ExpMtpDraft` (defaults to full `256` GPU-resident draft experts on `Qwen4-35B-A3B`, `64` on 512-expert models). On PP=2 Qwen3.8-Flash-Next, `512` enables `TryStepL0()` and cuts `draft_ms` by ~33% (5.0 -> 2.8 ms) with ~+4-5% steady decode, but it consumes 448 Stage 1 expert slots (`3382 -> 2934`) and slows `verify_ms` by ~10-16%; default remains `64` and `512` is opt-in. |
+| `AILA_Q4E_MTP_L0_DRAFT` | bool | `1` | Execute single-token `Qwen4ExpMtpDraft::Step` via a closed native Level Zero Regular Command List with fused `append_argmax_margin_rows_bf16_l0` (across all greedy unbanned widths `2..4`) and async L0 `kvOnly` tail slots (`0..2`) on `ze_compute_queue()`. Supports both full-resident (`num_slots == num_experts`, zero-sync fast path) and partial-slot hybrid execution (`num_slots < num_experts`, e.g., default `64/512` on Qwen3.8-Flash-Next, overlapping GPU resident/shared experts with CPU cold experts via `ev_route`/`ev_cpu_done`). |
 | `AILA_Q4E_MTP_L0_COPY_CAPTURE` | bool | `1` | Execute MTP recurrent checkpoint capture (`linear_state`, `linear_conv_state`, `ple_conv`) via a static native Level Zero Regular Command List on the dedicated Main Copy Engine (`ordinal 1`), overlapping `draft_cl` on `ordinal 0` in hardware. |
 | `AILA_Q4E_MTP_L0_ROLLBACK` | bool | `1` | Execute MTP rejected-window rollback (`linear_conv` restore + pipelined 30/36-layer ESIMD GDN 1/2/3-step replay + PLE row restore) via a cached native Level Zero Regular Command List on `ze_compute_queue()`. |
 | `AILA_Q4E_STAGING_SLOTS` | int | `16` | Number of expert slots per GPU staging bank (2 banks by default). |
@@ -434,16 +435,30 @@ Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3
 | `AILA_TTS_STREAM_BATCH` | int | `4` | CLI streaming TTS (`--stream-tts`) fallback batch size (audio frames per chunk when `--stream-batch` is not passed on CLI; higher values reduce callback overhead at the cost of latency) |
 | `AILA_TTS_MIMI_TRANSPOSE_CONV_VEC8` | bool | `1` | Reorder Mimi transpose-conv weights for contiguous vec8 input/weight loads |
 | `AILA_TTS_MIMI_DECODER_FUSED_CONV2_RESIDUAL` | bool | `1` | Fuse Mimi decoder kernel-1 conv2 output with residual accumulation |
+| `AILA_TTS_VOICE_CACHE` | bool | `1` | Device-resident cache of prepared ICL reference codec embeddings. `0` bypasses cache for controlled A/B comparison |
+| `AILA_TTS_VOICE_CACHE_BYTES` | int | `16777216` | Hard byte budget for cached device tensors (0..1 GiB); one entry larger than the budget is served without caching |
+| `AILA_TTS_VOICE_CACHE_ENTRIES` | int | `4` | Maximum cache entries (0..256); least-recently-used unpinned entry is evicted first |
+| `AILA_TTS_VOICE_CACHE_TTL_MS` | int | `300000` | Idle TTL; expired unpinned entries are reclaimed on the next cache access. `0` disables expiry |
 
 ## TTS Reference Embedding Cache (AILA_REF_*)
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_REF_CACHE_DIR` | string | `""` | Directory for persistent speaker embedding cache. When set, cache files are stored as `<dir>/<basename>.dim<dim>.ref.bin` (keyed by basename, so avoid basename collisions across directories; ICL caches additionally include a path hash). When empty (default), cache files are stored alongside the reference audio (`<audio_path>.dim<dim>.ref.bin`). |
+| `AILA_REF_CACHE_DIR` | string | `""` | Directory for the optional persistent speaker-embedding cache. In-memory caches are content-addressed by SHA-256, so HTTP temporary filenames do not defeat reuse. Persistent files keep their legacy naming; avoid basename collisions across directories. |
 
-The speaker embedding cache avoids re-extracting the same reference audio on every TTS run.
-Embeddings are cached in memory (session-lifetime) and persisted to disk.
-Set `AILA_REF_CACHE_DIR` to a shared directory to reuse embeddings across different reference audio locations.
+Speaker embeddings and Mimi reference codes are cached in memory by audio content
+(not by the temporary upload path). The first ICL request also places the prepared
+BF16 codec embeddings in the bounded device cache described above; later requests
+with the same audio, reference text, and clone mode reuse that tensor directly.
+The legacy optional disk cache remains for cross-process embedding reuse.
+
+---
+
+## VoxCPM2 (`AILA_VOXCPM2_*`)
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_VOXCPM2_DISABLE_WARMUP` | bool | `0` | Set to `1` to skip the one-time VoxCPM2 load-time warmup (one zero-shot patch through CFM + AudioVAE decode, plus a silent VAE encode). Keep it at `0` for production; it is only for cold-start diagnostics. |
 
 ---
 
@@ -533,6 +548,7 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 | `AILA_PP_SPEC_PINGPONG` | bool | `1` | Enable PP ping-pong scheduling during speculative decoding. |
 | `AILA_PP_SHARED_CTX` | bool | platform default | Allow shared Level Zero context across PP stages. |
 | `AILA_PP_PROFILE` | bool | `0` | Emit per-stage PP timing diagnostics. |
+| `AILA_PP_PREWARM_SESSIONS` | int | `min(4, sessions)` | Number of empty idle sessions pre-created at startup on PP workers when `--reuse-sessions 1` is enabled (`0` disables prewarm), eliminating first-burst `CreateSession` serialization against `LifecycleLock`/`StepLock` during concurrent prefill arrival. |
 | `AILA_DP_DEVICES` | string | unset | Comma-separated GPU list for `AilaServer` Data Parallelism (e.g. `0,1` or `level_zero:0,level_zero:1`); CLI equivalent `--dp-devices`. |
 | `AILA_DP_PARALLEL_LOAD` | bool | `0` | Set to `1` to launch/load DP workers in parallel instead of sequentially. |
 | `AILA_PD_PREFILL_DEVICES` | string | unset | Prefill-worker GPU list for PD disaggregation (must pair with `AILA_PD_DECODE_DEVICES`); CLI equivalent `--pd-prefill-devices`. |

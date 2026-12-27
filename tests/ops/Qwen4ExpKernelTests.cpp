@@ -8064,6 +8064,87 @@ static void test_attention_decode_qsa_rows(Context& ctx) {
 
 } // namespace
 
+
+void test_sampling_nonfinite_sentinel(Context& ctx) {
+    std::cout << "Running test_sampling_nonfinite_sentinel..." << std::endl;
+    const int V = 256;
+    auto bf16_from_bits = [](uint16_t raw) {
+        sycl::ext::oneapi::bfloat16 out{};
+        std::memcpy(&out, &raw, sizeof(out));
+        return out;
+    };
+    const auto b_qnan = bf16_from_bits(0x7FC0u);
+    const auto b_pinf = bf16_from_bits(0x7F80u);
+    const auto b_ninf = bf16_from_bits(0xFF80u);
+
+    auto make_cfg = [](int top_k) {
+        GenerationConfig cfg;
+        cfg.do_sample = true;
+        cfg.temperature = 0.7f;
+        cfg.top_k = top_k;
+        cfg.top_p = 0.95f;
+        return cfg;
+    };
+
+    // Case 1: all-NaN / non-finite logits must return -1 across device (k<=64) and host (k>64 / k==0) paths
+    Tensor all_nan_t = Tensor::allocate(ctx, {int64_t(V)}, aila::DType::bf16);
+    {
+        std::vector<sycl::ext::oneapi::bfloat16> h(V, b_qnan);
+        h[0] = b_pinf;
+        h[1] = b_ninf;
+        ctx.memcpy_h2d(all_nan_t.data(), h.data(), size_t(V) * sizeof(uint16_t));
+    }
+    std::vector<int> empty_gen;
+    std::mt19937 rng(42);
+    for (int k : {20, 128, 0}) {
+        int id = ops::sample_with_config(ctx, all_nan_t, V, make_cfg(k), empty_gen, rng);
+        if (id != -1) {
+            throw std::runtime_error("sample_with_config(all nonfinite, k=" + std::to_string(k) +
+                                     ") expected -1, got " + std::to_string(id));
+        }
+    }
+    // Also exercise device-side Aurex ESIMD sampling path directly
+    {
+        int* d_res = static_cast<int*>(ctx.alloc_device(sizeof(int)));
+        int h_res = 999;
+        ctx.memcpy_h2d(d_res, &h_res, sizeof(int));
+        ops::sample_with_config_device(ctx, all_nan_t, V, make_cfg(20), 0.37f, d_res);
+        ctx.memcpy_d2h(&h_res, d_res, sizeof(int));
+        ctx.free_device(d_res);
+        if (h_res != -1) {
+            throw std::runtime_error("sample_with_config_device(all nonfinite, k=20) expected -1, got " +
+                                     std::to_string(h_res));
+        }
+    }
+
+    // Case 2: mixed NaN + single finite logit must deterministically pick the finite token
+    Tensor mixed_t = Tensor::allocate(ctx, {int64_t(V)}, aila::DType::bf16);
+    {
+        std::vector<sycl::ext::oneapi::bfloat16> h(V, b_qnan);
+        h[137] = sycl::ext::oneapi::bfloat16(2.5f);
+        ctx.memcpy_h2d(mixed_t.data(), h.data(), size_t(V) * sizeof(uint16_t));
+    }
+    for (int k : {20, 128}) {
+        int id = ops::sample_with_config(ctx, mixed_t, V, make_cfg(k), empty_gen, rng);
+        if (id != 137) {
+            throw std::runtime_error("sample_with_config(mixed, k=" + std::to_string(k) +
+                                     ") expected 137, got " + std::to_string(id));
+        }
+    }
+    {
+        int* d_res = static_cast<int*>(ctx.alloc_device(sizeof(int)));
+        int h_res = -999;
+        ops::sample_with_config_device(ctx, mixed_t, V, make_cfg(20), 0.37f, d_res);
+        ctx.memcpy_d2h(&h_res, d_res, sizeof(int));
+        ctx.free_device(d_res);
+        if (h_res != 137) {
+            throw std::runtime_error("sample_with_config_device(mixed, k=20) expected 137, got " +
+                                     std::to_string(h_res));
+        }
+    }
+    std::cout << "  test_sampling_nonfinite_sentinel PASSED" << std::endl;
+}
+
 int main(int argc, char** argv) {
     aila::env::enable_l0_copy_engine();
     try {
@@ -8349,6 +8430,7 @@ int main(int argc, char** argv) {
         test_attention_prefill_qsa_batched(ctx);
         test_qsa_kv_stream(ctx);
         test_attention_decode_qsa_rows(ctx);
+        test_sampling_nonfinite_sentinel(ctx);
 
         ctx.synchronize();
         ctx.release_execution_resources();

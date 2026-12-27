@@ -787,14 +787,14 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
         if (close) FinishTransport();
     }
 
-    void ProcessEvent(const ipc::Frame& frame) {
+    void ProcessEvent(const ipc::Frame& frame, const wire::Limits& limitsSnapshot) {
+        wire::Event event;
+        wire::ValidationError error;
+        require(wire::parse_event(frame, event, error, limitsSnapshot), error.message);
         bool close = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (dead) return;
-            wire::Event event;
-            wire::ValidationError error;
-            require(wire::parse_event(frame, event, error, limits), error.message);
             require(helloSeen && event.epoch == hello.epoch, "Worker event epoch mismatch");
             require(lastOrdinal != std::numeric_limits<uint64_t>::max() && event.eventOrdinal == lastOrdinal + 1,
                     "Worker eventOrdinal is duplicated or discontinuous");
@@ -917,6 +917,7 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
             ipc::Frame frame;
             std::string error;
             const bool ok = event ? transport->ReadEvent(frame, error) : transport->ReadResponse(frame, error);
+            wire::Limits limitsSnapshot;
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 if (dead) return;
@@ -927,9 +928,10 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
                     if (dead) return;
                     require(lastOrdinal == shutdownOrdinal, "Event pipe closed before the shutdown fence");
                 }
+                limitsSnapshot = limits;
             }
             if (!ok) throw InferenceClientError(ClientErrorCode::Closed, "Inference reader failed: " + error);
-            if (event) ProcessEvent(frame);
+            if (event) ProcessEvent(frame, limitsSnapshot);
             else ProcessResponse(frame);
         }
     }

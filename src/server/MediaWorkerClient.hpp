@@ -72,6 +72,11 @@ struct TtsRequestParams {
     std::optional<int> topK;
     std::optional<double> repetitionPenalty;
     std::optional<int> maxTokens;
+    std::optional<int> inferenceTimesteps;
+    std::optional<double> cfgValue;
+    std::optional<int> maxPatches;
+    uint64_t samplingSeed = 0;
+    bool useFixedSeed = false;
 };
 
 struct TtsResult {
@@ -132,6 +137,8 @@ public:
     bool IsHealthy() const;
     const std::string& Modality() const noexcept { return modality_; }
     const std::filesystem::path& ModelDirectory() const noexcept { return modelDirectory_; }
+    bool IsVoxCpm2() const noexcept { return voxcpm2Model_; }
+    const char* TtsBackendName() const noexcept { return voxcpm2Model_ ? "voxcpm2" : "qwen3_tts"; }
     std::string LastError() const;
 
     AsrResult Transcribe(std::string_view audioBytes,
@@ -181,6 +188,7 @@ private:
     std::atomic<bool> shuttingDown_{false};
     std::atomic<int> pendingLogLevel_{-1};
     uint64_t nextRequestId_ = 1;
+    bool voxcpm2Model_ = false;
 };
 
 } // namespace aila::server

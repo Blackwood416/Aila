@@ -33,7 +33,7 @@ python tests/server/socket_tests.py --server build-server/AilaServer.exe --worke
 
 For `Qwen4Exp` or GPU kernel changes, also run the relevant GPU unit tests (never disable warmup during real-model validation unless specifically diagnosing warmup itself):
 ```powershell
-pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier fast
+pwsh -NoProfile -File tools/verify-q4e.ps1 -BuildDir build-aot -Tier fast
 ```
 
 ### Linux
@@ -52,7 +52,17 @@ ctest --test-dir build-server --output-on-failure
 python3 tests/server/socket_tests.py --server build-server/AilaServer --worker build-server/AilaFakeInferenceWorker --mode fake --output tmp/server-sockets-fake
 ```
 
-> Tip: `python scripts/aila.py build --profile dev-aot --with-server` wraps both Windows and Linux build steps. Direct `cmake --preset win-*` invocations require a shell with oneAPI + MSVC already initialized; on Windows prefer `build.ps1` or `scripts/aila.py`.
+> Tip: `python scripts/aila.py build --profile dev-aot --with-server` wraps both Windows and Linux build steps, and `python scripts/aila.py test --suite <suite>` runs standardized verification suites matching `.github/workflows/ci.yml`:
+> - `python` — Python tool unit tests
+> - `cmake-scripts` — CMake script tests
+> - `portable` — `python` + `cmake-scripts` + `server` + `socket-fake`
+> - `cpu` — Worker CPU/ABI CTest (`cpu|abi` on Windows, `cpu` on Linux)
+> - `server` — Full `AilaServer` CTest suite
+> - `socket-fake` — Fake-worker HTTP/SSE socket suite
+> - `qwen4exp` — Worker `qwen4_exp` CTest suite
+> - `all` — `python` + `cmake-scripts` + `cpu` + `server` + `socket-fake` (pass `--build-dir` / `--server-dir` to override directories)
+>
+> Direct `cmake --preset win-*` invocations require a shell with oneAPI + MSVC already initialized; on Windows prefer `build.ps1` or `scripts/aila.py`.
 
 ## Engineering & Documentation Standards
 

@@ -102,7 +102,7 @@ Artifacts produced in `build-refactor-server/`:
 - 0.5 bytes/weight provides a fundamental 4× memory bandwidth advantage over BF16 for memory-bound decode GEMV.
 
 ### Continuous Decode Batching & Aurex Decode Graphs
-- **Batch Bounds**: Configurable via `--decode-batch-size 1..4` (default 1) for `qwen3_nf4`, `qwen3_bf16`, `qwen35_nf4`, and `qwen35_bf16` (`qwen4exp_nf4` keeps `SupportsDecodeBatch() == false`).
+- **Batch Bounds**: Configurable via `--decode-batch-size 1..4` (default `4` in `AilaServer`) for `qwen3_nf4`, `qwen3_bf16`, `qwen35_nf4`, and `qwen35_bf16` (`qwen4exp_nf4` keeps `SupportsDecodeBatch() == false`).
 - **Aurex Level Zero Decode Graphs**: Single-row text decode on `Qwen3Backend` (`AILA_Q3_DECODE_GRAPH=1`) and `Qwen35HybridBackend` (`AILA_Q35_DECODE_GRAPH=1`) captures the full layer stack into a closed native Level Zero Regular Command List (`aurex::ExecutableGraph`) with fixed-address `GraphControl` indirect replay and dedicated fixed-address `decode_logits`, automatically guarded against unsupported modes (quantized KV, decode window/sink, LoRA, multimodal/MRoPE).
 - **Multi-Row Decode Projections & LM Head**:
   - NF4: `Bnb4BitLinear::ForwardDecodeRows` routes standard packed NF4 projections through Aurex NF4 GEMV (`Aurex::aurex`) when packed weight / blocksize / K alignment checks pass, and uses Aila's `packed_nf4_decode_rows_bf16<2..4>` weight-reuse path for Qwen4Exp verification windows; `try_forward_decode_gate_up_swiglu` dispatches fused `rows=1..4` `Gate+Up+SwiGLU`.
@@ -142,38 +142,47 @@ pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier build -Targets Aila,AilaQwen4Ex
 # Tier 1 (Fast Inner Loop, ~2 min): Operator & kernel unit suites (Bnb4BitLinear, GDN, MoeExpertXmx, HostArena, ArenaVerify, ExpertReader)
 pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier fast
 
-# Tier 2 (Pre-Commit Gate, ~6 min): Tier 1 + Qwen4ExpKernelTests + CTest 'qwen4_exp' (11 suites) + CTest 'cpu|abi' (20 suites)
+# Tier 2 (Pre-Commit Gate, ~6 min): Bnb4BitLinearKernelTests + CTest 'qwen4_exp' (17 suites) + CTest 'cpu|abi' (32 suites)
 pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier ctest
 
 # Tier 3 (Real-Model & Preset Promotion Gate, ~5 min): Real-model E2E tolerance (--model), preset interior-checkpoint parity (--preset-model), and 8K prefill benchmark
 pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier real
 ```
 
-### 1. CPU & ABI Unit Tests (Fast CI)
+### 1. Unified Portable & CI Test Coordinator (`scripts/aila.py test`)
+Matches `.github/workflows/ci.yml` across Windows and Linux (`--suite`: `python`, `cmake-scripts`, `portable`, `cpu`, `server`, `socket-fake`, `qwen4exp`, `all`; use `--build-dir` / `--server-dir` to override defaults):
+```powershell
+python scripts/aila.py test --suite python
+python scripts/aila.py test --suite cmake-scripts
+python scripts/aila.py test --suite portable --server-dir build-refactor-server --build-dir build-refactor
+python scripts/aila.py test --suite all --build-dir build-refactor --server-dir build-refactor-server
+```
+
+### 2. CPU & ABI Unit Tests (Fast CI)
 ```powershell
 ctest --test-dir build-refactor -L 'cpu|abi' --output-on-failure
 ```
 
-### 2. Full CTest Suite
+### 3. Full CTest Suite
 ```powershell
 ctest --test-dir build-refactor --output-on-failure
 ```
 
-### 3. Server CTest & Socket Concurrency Tests (CPU Fake Worker)
+### 4. Server CTest & Socket Concurrency Tests (CPU Fake Worker)
 ```powershell
-ctest --test-dir build-refactor-server -C Release -E AilaServerPipeTests --output-on-failure
+ctest --test-dir build-refactor-server -C Release --output-on-failure
 python tests/server/socket_tests.py --server build-refactor-server/AilaServer.exe --worker build-refactor/AilaFakeInferenceWorker.exe --mode fake --output tmp/socket-fake
 python tests/server/batching_socket_tests.py --server build-refactor-server/AilaServer.exe --worker build-refactor/AilaFakeInferenceWorker.exe --output tmp/batch-fake
 python tests/server/tool_socket_tests.py --server build-refactor-server/AilaServer.exe --worker build-refactor/AilaFakeInferenceWorker.exe --mode fake --output tmp/tool-fake
 ```
 
-### 4. GPU Real HTTP & Concurrency Acceptance
+### 5. GPU Real HTTP & Concurrency Acceptance
 ```powershell
 python tests/server/socket_tests.py --server build-refactor-server/AilaServer.exe --worker build-refactor/AilaWorker.exe --model models/qwen3-0.6B-bnb-nf4-offline --mode gpu --case incremental_utf8_json_sse --output tmp/gpu-http
 python tests/server/batching_gpu_tests.py --server build-refactor-server/AilaServer.exe --worker build-refactor/AilaWorker.exe --backend qwen3_nf4 --model models/qwen3-0.6B-bnb-nf4-offline --output tmp/gpu-batching
 ```
 
-### 5. Service Benchmark & DXGI Memory Profiling
+### 6. Service Benchmark & DXGI Memory Profiling
 ```powershell
 python tools/server/service_benchmark.py --server build-refactor-server/AilaServer.exe --worker build-refactor/AilaWorker.exe --model models/qwen3-0.6B-bnb-nf4-offline --output tmp/bench-probe --mode probe
 ```

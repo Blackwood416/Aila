@@ -1,0 +1,132 @@
+[Test] Running expert cache LRU and dequantization unit tests (nested codes=0)...
+[Q4E ExpertCache] slots=4 slot_bytes=27648 pool=0.1MB nested_codes=0 fill_threads=8 fill_parts=8
+[PASS] Expert cache LRU and dequantization tests passed. Final hit rate: 41.1765%
+[Test] Running expert cache LRU and dequantization unit tests (nested codes=1)...
+[Q4E ExpertCache] slots=4 slot_bytes=25344 pool=0.1MB nested_codes=1 fill_threads=8 fill_parts=8
+[PASS] Expert cache LRU and dequantization tests passed. Final hit rate: 41.1765%
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=8 pool=0.4MB
+[Q4E ExpertCache] slots=4 slot_bytes=50688 pool=0.2MB nested_codes=1 fill_threads=8 fill_parts=8
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=4 pool=0.2MB
+[Q4E ExpertCache] slots=8 slot_bytes=50688 pool=0.4MB nested_codes=1 fill_threads=8 fill_parts=8
+[PASS] Hot Host RAM Pool & Prefetch verified successfully.
+[Test] Running Prefill speculative next-layer prefetch test...
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=16 pool=0.4MB
+[Q4E ExpertCache] slots=8 slot_bytes=25344 pool=0.2MB nested_codes=1 fill_threads=8 fill_parts=8
+[PASS] Prefill speculative next-layer prefetch verified successfully.
+[Test] Running Phase S2 fine-grained demand prefetch & GPU hit bypass test...
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=16 pool=0.4MB
+[Q4E ExpertCache] slots=8 slot_bytes=25344 pool=0.2MB nested_codes=1 fill_threads=8 fill_parts=8
+[PASS] Phase S2 fine-grained demand prefetch & GPU hit bypass verified successfully.
+[Test] Running Phase S3 2-tier SLRU host cache & anti-thrashing test...
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=4 pool=0.1MB
+[Q4E ExpertCache] slots=2 slot_bytes=25344 pool=0.0MB nested_codes=1 fill_threads=8 fill_parts=8
+[PASS] Phase S3 2-tier SLRU host cache & anti-thrashing verified successfully.
+[Test] Running Phase S2 host slot reservation & demand fill priority test...
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=4 pool=0.1MB
+[Q4E ExpertCache] slots=4 slot_bytes=25344 pool=0.1MB nested_codes=1 fill_threads=8 fill_parts=8
+[PASS] Phase S2 host slot reservation & demand fill priority verified successfully.
+[Test] Running Phase S2 host slot contention & DMA protection test...
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=1 pool=0.0MB
+[Q4E ExpertCache] slots=2 slot_bytes=25344 pool=0.0MB nested_codes=1 fill_threads=8 fill_parts=8
+[PASS] Phase S2 host slot contention & DMA protection verified successfully.
+[Test] Running Phase S2/N0 prefetch hit DMA protection test...
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=1 pool=0.0MB
+[Q4E ExpertCache] slots=2 slot_bytes=25344 pool=0.0MB nested_codes=1 fill_threads=8 fill_parts=8
+[PASS] Phase S2/N0 prefetch hit DMA protection verified successfully.
+[Test] Running Phase S2/N0 expert cache move lifecycle test...
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=4 pool=0.1MB
+[Q4E ExpertCache] slots=2 slot_bytes=25344 pool=0.0MB nested_codes=1 fill_threads=8 fill_parts=8
+[PASS] Phase S2/N0 expert cache move lifecycle verified successfully.
+[Test] Running Phase S2/N0 64-part bitmap CPU boundary & prefetch test...
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=2 pool=0.0MB
+[Q4E ExpertCache] slots=2 slot_bytes=25344 pool=0.0MB nested_codes=1 fill_threads=8 fill_parts=64
+[PASS] Phase S2/N0 64-part bitmap CPU boundary & prefetch verified successfully.
+[Test] Running small GPU cache token fallback reader protection test...
+[Q4E ExpertCache] slots=2 slot_bytes=25344 pool=0.0MB nested_codes=1 fill_threads=8 fill_parts=8
+[PASS] Small GPU cache token fallback reader protection verified successfully.
+[Test] Running ExpertFillPool handoff and stale prefetch cleanup test...
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=4 pool=0.1MB
+[Q4E ExpertCache] slots=4 slot_bytes=25344 pool=0.1MB nested_codes=1 fill_threads=8 fill_parts=8
+[PASS] ExpertFillPool handoff and stale prefetch cleanup verified successfully.
+[Test] Running B1 slot state machine, generation, and reader fence tests...
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=4 pool=0.1MB
+[Q4E ExpertCache] slots=2 slot_bytes=25344 pool=0.0MB nested_codes=1 fill_threads=8 fill_parts=8
+[PASS] B1 slot state machine, generation, and reader fence tests passed.
+[Test] Running B2 route and prediction event decoupling tests...
+[PASS] B2 route and prediction event decoupling tests passed.
+[Test] Running B3 utility-aware prefetch filtering and byte-level metrics tests...
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=4 pool=0.1MB
+[Q4E ExpertCache] slots=2 slot_bytes=25344 pool=0.0MB nested_codes=1 fill_threads=8 fill_parts=8
+[PASS] B3 utility-aware prefetch filtering and byte-level metrics tests passed.
+[Test] Running B4 cost-aware two-tier eviction tests...
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=4 pool=0.1MB
+[Q4E ExpertCache] slots=2 slot_bytes=25344 pool=0.0MB nested_codes=1 fill_threads=8 fill_parts=8
+  Cost-aware eviction successfully prioritized evicting host-backed expert 1 over expert 0.
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=4 pool=0.1MB
+[Q4E ExpertCache] slots=2 slot_bytes=25344 pool=0.0MB nested_codes=1 fill_threads=8 fill_parts=8
+  Pure LRU baseline successfully evicted LRU expert 0 as expected.
+[PASS] B4 cost-aware two-tier eviction tests passed.
+[Test] Running B6 demand microbatch double-buffered pipeline tests...
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=8 pool=0.2MB
+[Q4E ExpertCache] slots=4 slot_bytes=25344 pool=0.1MB nested_codes=1 fill_threads=8 fill_parts=8
+  Sub-test 1: Microbatch acquire metrics and reader fence protection verified.
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=16 pool=0.4MB
+[Q4E ExpertCache] slots=8 slot_bytes=25344 pool=0.2MB nested_codes=1 fill_threads=8 fill_parts=8
+  Sub-test 2: Monolithic vs Microbatched prefill bit-exact equivalence verified (max_diff = 0).
+[PASS] B6 demand microbatch double-buffered pipeline tests passed.
+
+======================================================================
+  [Test] Running W4 C1/C2 prefill weight reuse backend alignment tests
+======================================================================
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=16 pool=0.4MB
+[Q4E ExpertCache] slots=8 slot_bytes=25344 pool=0.2MB nested_codes=1 fill_threads=8 fill_parts=8
+  [PASS] Scenario: Mixed distribution (5, 4, 3, 6 acts -> 8 pairs, 2 singles) (tokens=6, acts=18, pairs=8, max_diff_mono=0, max_diff_mb=0)
+  [PASS] Scenario: Pure sparse single activations (1, 1, 1, 1 acts -> 0 pairs, 4 singles) (tokens=2, acts=4, pairs=0, max_diff_mono=0, max_diff_mb=0)
+  [PASS] Scenario: All odd activation counts (3, 3, 3, 3 acts -> 4 pairs, 4 singles) (tokens=4, acts=12, pairs=4, max_diff_mono=0, max_diff_mb=0)
+  [PASS] Scenario: Pure even activation counts (4, 4, 2, 2 acts -> 6 pairs, 0 singles) (tokens=4, acts=12, pairs=6, max_diff_mono=0, max_diff_mb=0)
+  [PASS] Scenario: Asymmetric distribution with 0-count expert (0, 2, 3, 1 acts -> 2 pairs, 2 singles) (tokens=3, acts=6, pairs=2, max_diff_mono=0, max_diff_mb=0)
+[PASS] All W4 prefill weight reuse scenarios verified with bit-exact match.
+
+[Test] Running Phase S5 batched async snapshot capture & truncate test...
+[PASS] Phase S5 batched async snapshot capture & truncate verified successfully.
+[Test] Running PLE n-gram IDs calculation unit tests...
+[PASS] PLE n-gram IDs calculation tests passed.
+[Test] Running PLE lookup and dequantization unit tests...
+[PASS] PLE lookup and dequantization tests passed.
+[SafeTensors] Lazily indexing sharded weights from 131 shard(s)
+[Test] Running PLE Ticket Pipeline (prepare / cancel / double buffering / commit) unit tests...
+[PASS] PLE Ticket Pipeline tests passed.
+[Test] Loading real model lazy index from C:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2...
+[SafeTensors] Lazy index complete: 4997 host tensors indexed across 131 shards
+[PASS] Real model PLE initialized successfully. 128 shards indexed.
+[PASS] Real model PLE Ticket pipeline bit-exact parity with forward verified.
+[Q4E ExpertCache] Hot Host RAM Pool initialized: slots=16 pool=38.7MB
+[Q4E ExpertCache] slots=26 slot_bytes=2534400 pool=62.8MB nested_codes=1 fill_threads=8 fill_parts=8
+[Q4E MoE] layer=0 hit=10/20 (50%) bytes=25344000
+[PASS] Real model Expert Cache verified successfully.
+[Test] Running QSA Indexer Long Context (>2048) Dispatch Unit Test...
+[PASS] QSA Indexer Long Context Dispatch verified: 2400 tokens, 2051/2052/2055 boundary transitions, 100% matched.
+[Test] Running QSA causal prefill append-chunk boundary test...
+[PASS] QSA append chunk uses per-query causal prefixes across visible lengths 2051..2054, including incomplete tails.
+[Test] Verifying QSA Indexer weights on real model from C:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2...
+[SafeTensors] Lazily indexing sharded weights from 131 shard(s)
+[SafeTensors] Lazy index complete: 4997 host tensors indexed across 131 shards
+[PASS] Verified all 12 QSA Indexer weight tensors (index_qk_proj [640, 2560], q_layernorm [128], k_layernorm [128]).
+[Test] Running real-checkpoint layer 11 QSA indexer fixture test (F4 precision & margin audit)...
+[SafeTensors] Lazily indexing sharded weights from 131 shard(s)
+[SafeTensors] Lazy index complete: 4997 host tensors indexed across 131 shards
+[PASS] Real-model QSA fixture (Layer 11): 100% GPU-Host bitwise match (2049 tokens), Upstream score max|dS|=0.0123582 mean|dS|=0.00240645, Top-512 set agreement=99.8047%, upstream cutoff margin=0.000364274
+[PASS] Real-model QSA fixture with Compressed K: Top-512 set agreement with upstream=100%
+[Test] Verifying D1 dense prefill scratchpad upper bounds at 32K context...
+[PASS] Dense attention buffers strictly bounded: scores shape=[24, 2052, 2052], incr_scores shape=[24, 2052, 64] (6-96 GiB OOM hazard completely eliminated).
+[Test] Verifying A2 K-only separated projection alignment...
+[PASS] Decode K-only GEMV projection matches QK projection 100% bit-exact (512 Q rows saved).
+[PASS] Prefill K-only projection matches QK projection across all rows (80% compute saved).
+[Test] Verifying QSA Session compressed K state lifecycle & rollback...
+[PASS] QSA Session compressed K state lifecycle, snapshot capture, rollback & reset verified.
+[Test] Running QSA Indexer End-to-End Pipeline (>2048 Context) Integration Test...
+[P2 Debug] Before ops::qsa_select_topk_and_expand_tokens
+[P2 Debug] After ops::qsa_select_topk_and_expand_tokens: num_active=2048
+[P2 Debug] Before ops::attention_decode
+[JM] mode=1, supported=1, tile_id=0, decode_wg=512, decode_window=0, decode_window_start=512, decode_sink=0 -> enabled
+[P2 Debug] After ops::attention_decode

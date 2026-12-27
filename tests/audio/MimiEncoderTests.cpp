@@ -1,11 +1,15 @@
+#include "../TestCommon.hpp"
 #include "audio/MimiEncoder.hpp"
 #include "simdjson.h"
 #include <iostream>
 #include <fstream>
+#include <filesystem>
 #include <vector>
 #include <string>
 #include <cmath>
 #include <cstdlib>
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -36,9 +40,24 @@ TestContext g_ctx;
         } \
     } while (0)
 
+std::string resolve_mimi_weights_path(const std::string& cli_model) {
+    const std::string resolved = aila::test::resolve_fixture_path(
+        cli_model,
+        {"AILA_MIMI_MODEL_PATH", "AILA_TTS_MODEL_DIR"},
+        "models/Qwen3-TTS-12Hz-0.6B-Base/speech_tokenizer/model.safetensors");
+    if (resolved.empty()) {
+        return {};
+    }
+    const fs::path path(resolved);
+    if (fs::is_directory(path)) {
+        return (path / "speech_tokenizer" / "model.safetensors").string();
+    }
+    return resolved;
+}
+
 } // anonymous namespace
 
-void test_error_handling() {
+bool test_error_handling(const std::string& model_safetensors) {
     std::cout << "[Test] MimiEncoder: error handling..." << std::endl;
     aila::audio::MimiEncoder enc;
     TTSReferenceCodes codes;
@@ -51,8 +70,14 @@ void test_error_handling() {
     // 2. Load from invalid path
     EXPECT_TRUE(!enc.loadWeights("invalid_path/model.safetensors", &err));
 
+    if (model_safetensors.empty() || !fs::exists(model_safetensors)) {
+        std::cout << "[SKIP] Mimi model weights not found at '" << model_safetensors
+                  << "' (set AILA_MIMI_MODEL_PATH or AILA_TTS_MODEL_DIR, or pass --model <path>)."
+                  << std::endl;
+        return false;
+    }
+
     // 3. Load actual model weights
-    std::string model_safetensors = "models/Qwen3-TTS-12Hz-0.6B-Base/speech_tokenizer/model.safetensors";
     bool loaded = enc.loadWeights(model_safetensors, &err);
     if (!loaded) {
         std::cerr << "Failed to load " << model_safetensors << ": " << err << std::endl;
@@ -63,35 +88,52 @@ void test_error_handling() {
     // 4. Short audio (< 1024 samples)
     std::vector<float> short_audio(500, 0.0f);
     EXPECT_TRUE(!enc.encode(short_audio.data(), short_audio.size(), codes, &err));
+    return true;
 }
 
-void test_golden_alignment() {
+bool test_golden_alignment(const std::string& model_safetensors,
+                           const std::string& golden_path,
+                           const std::string& wav24k_path,
+                           const std::string& ref_wav_path) {
     std::cout << "[Test] MimiEncoder: golden codes 368/368 alignment..." << std::endl;
+    if (model_safetensors.empty() || !fs::exists(model_safetensors)) {
+        std::cout << "[SKIP] Mimi model weights not found: " << model_safetensors << std::endl;
+        return false;
+    }
+    if (wav24k_path.empty() || !fs::exists(wav24k_path)) {
+        std::cout << "[SKIP] 24kHz PCM oracle fixture not found at '" << wav24k_path
+                  << "' (set AILA_MIMI_WAV24K_PATH or pass --wav24k <path>)." << std::endl;
+        return false;
+    }
+    if (ref_wav_path.empty() || !fs::exists(ref_wav_path)) {
+        std::cout << "[SKIP] Reference WAV fixture not found at '" << ref_wav_path
+                  << "' (set AILA_TTS_REF_WAV or pass --ref-wav <path>)." << std::endl;
+        return false;
+    }
+
     aila::audio::MimiEncoder enc;
     std::string err;
-    std::string model_safetensors = "models/Qwen3-TTS-12Hz-0.6B-Base/speech_tokenizer/model.safetensors";
     if (!enc.loadWeights(model_safetensors, &err)) {
         std::cerr << "Failed to load weights: " << err << std::endl;
         g_ctx.failed++;
-        return;
+        return true;
     }
 
     // Load golden json
-    std::string golden_path = "tests/audio/data/ref_codes_golden.json";
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
     auto json_err = parser.load(golden_path).get(doc);
     if (json_err) {
         std::cerr << "CRITICAL: Failed to load golden json " << golden_path << ": " << simdjson::error_message(json_err) << std::endl;
         g_ctx.failed++;
-        return;
+        return true;
     }
 
     simdjson::dom::element root_elem;
     if (doc["ref_test.wav"].get(root_elem)) {
         std::cerr << "CRITICAL: Malformed golden json (missing ref_test.wav key)" << std::endl;
         g_ctx.failed++;
-        return;
+        return true;
     }
 
     int64_t expected_frames = 0;
@@ -99,7 +141,7 @@ void test_golden_alignment() {
     if (root_elem["frames"].get(expected_frames) || root_elem["codebooks"].get(expected_codebooks)) {
         std::cerr << "CRITICAL: Malformed golden json" << std::endl;
         g_ctx.failed++;
-        return;
+        return true;
     }
     EXPECT_EQ(expected_frames, 23);
     EXPECT_EQ(expected_codebooks, 16);
@@ -117,7 +159,7 @@ void test_golden_alignment() {
     EXPECT_EQ(golden_codes.size(), 368);
 
     // 1. Test with exact 24kHz samples (PCM direct)
-    std::ifstream bin_file("tmp/icl_oracle/ref_test_wav24k.bin", std::ios::binary);
+    std::ifstream bin_file(wav24k_path, std::ios::binary);
     if (bin_file.is_open()) {
         std::vector<float> wav24k(43200);
         bin_file.read(reinterpret_cast<char*>(wav24k.data()), 43200 * sizeof(float));
@@ -135,17 +177,17 @@ void test_golden_alignment() {
         }
         EXPECT_EQ(mismatch_count, 0);
     } else {
-        std::cerr << "Could not open tmp/icl_oracle/ref_test_wav24k.bin" << std::endl;
+        std::cerr << "Could not open " << wav24k_path << std::endl;
         g_ctx.failed++;
     }
 
     // 2. Test encodeFromFile with 32kHz ref_test.wav
     TTSReferenceCodes file_codes;
-    bool ok_file = enc.encodeFromFile("ref_test.wav", file_codes, &err);
+    bool ok_file = enc.encodeFromFile(ref_wav_path, file_codes, &err);
     if (!ok_file) {
-        std::cerr << "Failed to encode ref_test.wav: " << err << std::endl;
+        std::cerr << "Failed to encode " << ref_wav_path << ": " << err << std::endl;
         g_ctx.failed++;
-        return;
+        return true;
     }
     EXPECT_EQ(file_codes.frames, 23);
     EXPECT_EQ(file_codes.codebooks, 16);
@@ -157,14 +199,51 @@ void test_golden_alignment() {
             file_mismatch_count++;
         }
     }
-    std::cout << "[Test] ref_test.wav (32k -> 24k) mismatch vs golden: " << file_mismatch_count << " / 368" << std::endl;
+    std::cout << "[Test] " << ref_wav_path << " (32k -> 24k) mismatch vs golden: " << file_mismatch_count << " / 368" << std::endl;
     EXPECT_EQ(file_mismatch_count, 0);
+    return true;
 }
 
-int main() {
-    test_error_handling();
-    test_golden_alignment();
+int main(int argc, char** argv) {
+    std::string cli_model;
+    std::string cli_golden;
+    std::string cli_wav24k;
+    std::string cli_ref_wav;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--model" && i + 1 < argc) {
+            cli_model = argv[++i];
+        } else if (arg == "--golden" && i + 1 < argc) {
+            cli_golden = argv[++i];
+        } else if (arg == "--wav24k" && i + 1 < argc) {
+            cli_wav24k = argv[++i];
+        } else if (arg == "--ref-wav" && i + 1 < argc) {
+            cli_ref_wav = argv[++i];
+        }
+    }
+
+    const std::string model_safetensors = resolve_mimi_weights_path(cli_model);
+    const std::string golden_path = aila::test::resolve_fixture_path(
+        cli_golden, "AILA_MIMI_GOLDEN_PATH", "tests/audio/data/ref_codes_golden.json");
+    const std::string wav24k_path = aila::test::resolve_fixture_path(
+        cli_wav24k, "AILA_MIMI_WAV24K_PATH", "tmp/icl_oracle/ref_test_wav24k.bin");
+    const std::string ref_wav_path = aila::test::resolve_fixture_path(
+        cli_ref_wav, "AILA_TTS_REF_WAV", "ref_test.wav");
+
+    const bool ran_model_error_handling = test_error_handling(model_safetensors);
+    if (g_ctx.failed > 0) {
+        std::cout << "AilaMimiEncoderTests: " << g_ctx.passed << " passed, " << g_ctx.failed << " failed" << std::endl;
+        return 1;
+    }
+    const bool ran_golden = ran_model_error_handling &&
+                            test_golden_alignment(model_safetensors, golden_path, wav24k_path, ref_wav_path);
 
     std::cout << "AilaMimiEncoderTests: " << g_ctx.passed << " passed, " << g_ctx.failed << " failed" << std::endl;
-    return g_ctx.failed == 0 ? 0 : 1;
+    if (g_ctx.failed > 0) {
+        return 1;
+    }
+    if (!ran_model_error_handling || !ran_golden) {
+        return aila::test::kSkipReturnCode;
+    }
+    return 0;
 }

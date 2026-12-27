@@ -10,6 +10,9 @@
 #include <vector>
 #include <string>
 #include <functional>
+#include <chrono>
+#include <list>
+#include <unordered_map>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
@@ -102,7 +105,43 @@ public:
     bool decode_mimi_flush(Context& ctx, MimiStreamState& state,
                            std::vector<float>& out_samples);
 
+    struct DecodeLoopMetrics {
+        size_t alloc_count_before = 0;
+        size_t alloc_count_after = 0;
+        size_t alloc_bytes_before = 0;
+        size_t alloc_bytes_after = 0;
+        int frames_generated = 0;
+    };
+
+    const DecodeLoopMetrics& last_decode_metrics() const { return last_decode_metrics_; }
+
 private:
+    using VoiceCacheClock = std::chrono::steady_clock;
+    struct VoiceDeviceEntry {
+        std::string key;
+        Tensor codec_embed_full; // [1 + frames, H_talker], BF16 on device
+        int frames = 0;
+        int hidden = 0;
+        size_t bytes = 0;
+        uint32_t pins = 0;
+        VoiceCacheClock::time_point lastUsed{};
+    };
+    struct VoiceCacheLease {
+        Qwen3TTSBackend* owner = nullptr;
+        std::string key;
+        VoiceCacheLease() = default;
+        VoiceCacheLease(const VoiceCacheLease&) = delete;
+        VoiceCacheLease& operator=(const VoiceCacheLease&) = delete;
+        ~VoiceCacheLease();
+    };
+
+    Tensor* AcquireVoiceCache(const std::string& key, int frames, int hidden,
+                              VoiceCacheLease& lease);
+    Tensor* InsertVoiceCache(const std::string& key, Tensor&& codes, int frames,
+                             int hidden, VoiceCacheLease& lease);
+    void ReleaseVoiceCachePin(const std::string& key);
+    void TrimVoiceCache();
+
     // Conv stages of Mimi decoder (shared by full and incremental paths).
     // Takes pre-transformer output [n_frames, 1024], produces float PCM audio.
     bool mimi_conv_stages(Context& ctx, Tensor& pre_tfm_out, int n_frames,
@@ -195,6 +234,17 @@ private:
         Tensor scores;
         Tensor incr_scores;
         Tensor decode_attn_partials;
+
+        // Persistent decode-loop scratch tensors (allocated once in load())
+        Tensor past_hidden_talker;   // [1, H_talker]
+        Tensor pred_input;           // [2, H_talker]
+        Tensor first_code_dev;       // [1] s32
+        Tensor last_id_hidden;       // [1, H_talker]
+        Tensor sum_emb;              // [1, H_talker]
+        Tensor single_emb;           // [1, H_talker]
+        Tensor frame_tokens_dev;     // [1] s32
+        Tensor step_normed_talker;   // [1, H_talker]
+        Tensor final_normed_talker;  // [1, H_talker]
     } t_buf_;
 
     struct PredictorBuffers {
@@ -213,7 +263,17 @@ private:
         Tensor decode_scores;// [num_heads, 17] for decode
         Tensor decode_attn_partials;
         Tensor pred_input_proj; // [2, 1024] 投影后的输入
+
+        // Persistent decode-loop scratch tensors (allocated once in load())
+        Tensor final_hidden_pred;    // [1, H_pred]
+        Tensor final_normed_pred;    // [1, H_pred]
+        Tensor tok_dev;              // [1] s32
+        Tensor emb_h;                // [1, H_talker]
+        Tensor emb_pred;             // [1, H_pred]
+        Tensor step_normed_pred;     // [1, H_pred]
     } p_buf_;
+
+    DecodeLoopMetrics last_decode_metrics_{};
 
     int talker_runtime_seq_capacity_ = 0;
     int talker_prefill_scores_capacity_ = 0;
@@ -237,4 +297,18 @@ private:
     Tensor precomputed_tts_pad_; // [1, H_talker]
     Tensor precomputed_codec_pad_; // [1, H_talker]
     Tensor precomputed_codec_bos_; // [1, H_talker]
+
+    // Bounded, content-addressed cache of prepared reference codec embeddings.
+    // Only immutable voice-prompt tensors live here; talker/predictor KV caches
+    // remain per-request scratch and are reset by synthesize_codes().
+    bool voice_cache_enabled_ = true;
+    size_t voice_cache_limit_bytes_ = size_t{16} * 1024 * 1024;
+    size_t voice_cache_limit_entries_ = 4;
+    std::chrono::milliseconds voice_cache_ttl_{300000};
+    size_t voice_cache_bytes_ = 0;
+    uint64_t voice_cache_hits_ = 0;
+    uint64_t voice_cache_misses_ = 0;
+    uint64_t voice_cache_evictions_ = 0;
+    std::list<VoiceDeviceEntry> voice_cache_;
+    std::unordered_map<std::string, std::list<VoiceDeviceEntry>::iterator> voice_cache_index_;
 };

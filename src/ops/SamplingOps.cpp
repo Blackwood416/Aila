@@ -7,9 +7,12 @@
 #include <algorithm>
 #include <random>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <unordered_map>
 #include <functional>
 #include <thread>
+#include <type_traits>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
@@ -22,18 +25,6 @@ std::mt19937& sampling_rng() {
     return rng;
 }
 
-struct TopCandidate {
-    float logit;
-    int id;
-};
-
-struct MinHeapByLogit {
-    bool operator()(const TopCandidate& a, const TopCandidate& b) const {
-        // std::make_heap with this comparator forms a min-heap (front = smallest logit)
-        return a.logit > b.logit;
-    }
-};
-
 constexpr int kDeviceSampleFastMaxTopK = 64;
 
 struct HostSamplingWorkspace {
@@ -41,8 +32,7 @@ struct HostSamplingWorkspace {
     Context& owner;
     bf16* bf16_logits = nullptr;
     size_t bf16_capacity = 0;
-    std::vector<TopCandidate> heap, sorted;
-    std::vector<float> probabilities, penalized_logits;
+    detail::HostSamplingBuffers buffers;
 
     ~HostSamplingWorkspace() {
         owner.free_host(bf16_logits);
@@ -61,182 +51,39 @@ struct HostSamplingWorkspace {
     }
 };
 
-template <typename LogitGetter>
-int sample_topk_topp(HostSamplingWorkspace& workspace, int vocab_size, int top_k, float top_p, LogitGetter get_logit,
-                    std::mt19937& rng = sampling_rng()) {
-    if (vocab_size <= 0) return 0;
+constexpr int kInlineBannedMaskCapacity = 32;
 
-    int k = top_k;
-    if (k <= 0 || k > vocab_size) k = vocab_size;
+struct InlineBannedTokenIds {
+    int ids[kInlineBannedMaskCapacity];
+};
+static_assert(std::is_trivially_copyable_v<InlineBannedTokenIds>,
+              "InlineBannedTokenIds must be trivially copyable for SYCL kernel capture");
 
-    if (k <= 64) {
-        constexpr float neg_inf = -1.0e30f;
-        float sorted_logits[64];
-        int sorted_ids[64];
-        float probs[64];
+struct BannedMaskWorkspace {
+    explicit BannedMaskWorkspace(Context& owner) : owner(owner) {}
+    Context& owner;
+    int* d_ids = nullptr;
+    size_t capacity = 0;
+    std::vector<int> cached_ids;
+    std::vector<int> scratch_ids;
 
-        for (int i = 0; i < 64; ++i) {
-            sorted_logits[i] = neg_inf;
-            sorted_ids[i] = -1;
-            probs[i] = 0.0f;
-        }
-
-        auto insert_sorted = [&](float logit, int id) {
-            if (logit <= sorted_logits[k - 1]) return;
-            int pos = k - 1;
-            while (pos > 0 && logit > sorted_logits[pos - 1]) {
-                sorted_logits[pos] = sorted_logits[pos - 1];
-                sorted_ids[pos] = sorted_ids[pos - 1];
-                --pos;
-            }
-            sorted_logits[pos] = logit;
-            sorted_ids[pos] = id;
-        };
-
-        for (int i = 0; i < vocab_size; ++i) {
-            insert_sorted(get_logit(i), i);
-        }
-
-        float max_val = sorted_logits[0];
-        float sum = 0.0f;
-        for (int i = 0; i < k; ++i) {
-            float p = std::exp(sorted_logits[i] - max_val);
-            probs[i] = p;
-            sum += p;
-        }
-        if (sum <= 0.0f || !std::isfinite(sum)) {
-            return sorted_ids[0];
-        }
-        for (int i = 0; i < k; ++i) {
-            probs[i] /= sum;
-        }
-
-        float p_cut = std::clamp(top_p, 1e-6f, 1.0f);
-        int keep = k;
-        if (p_cut < 0.999999f) {
-            float cdf = 0.0f;
-            keep = 0;
-            for (int i = 0; i < k; ++i) {
-                cdf += probs[i];
-                keep = i + 1;
-                if (cdf >= p_cut) {
-                    break;
-                }
-            }
-            if (keep == 0) keep = 1;
-
-            float kept_sum = 0.0f;
-            for (int i = 0; i < keep; ++i) {
-                kept_sum += probs[i];
-            }
-            if (kept_sum > 0.0f) {
-                for (int i = 0; i < keep; ++i) {
-                    probs[i] /= kept_sum;
-                }
-            }
-        }
-
-        std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-        float r = dist(rng);
-
-        float cumsum = 0.0f;
-        for (int i = 0; i < keep; ++i) {
-            cumsum += probs[i];
-            if (r <= cumsum) {
-                return sorted_ids[i];
-            }
-        }
-        return sorted_ids[keep - 1];
+    ~BannedMaskWorkspace() {
+        owner.free_device(d_ids);
     }
 
-    auto& heap = workspace.heap;
-    auto& sorted = workspace.sorted;
-    auto& probs = workspace.probabilities;
-    heap.clear();
-    heap.reserve(static_cast<size_t>(k));
-
-    MinHeapByLogit cmp;
-    bool heap_ready = false;
-
-    for (int i = 0; i < vocab_size; ++i) {
-        float v = get_logit(i);
-        if (static_cast<int>(heap.size()) < k) {
-            heap.push_back({v, i});
-            if (static_cast<int>(heap.size()) == k) {
-                std::make_heap(heap.begin(), heap.end(), cmp);
-                heap_ready = true;
-            }
-        } else if (v > heap.front().logit) {
-            std::pop_heap(heap.begin(), heap.end(), cmp);
-            heap.back() = {v, i};
-            std::push_heap(heap.begin(), heap.end(), cmp);
+    int* ensure_device_ids(Context& ctx, size_t count) {
+        if (count <= capacity) {
+            return d_ids;
         }
+        ctx.synchronize();
+        auto* replacement = static_cast<int*>(ctx.alloc_device(count * sizeof(int)));
+        owner.free_device(d_ids);
+        d_ids = replacement;
+        capacity = count;
+        cached_ids.clear();
+        return d_ids;
     }
-
-    if (!heap_ready && !heap.empty()) {
-        std::make_heap(heap.begin(), heap.end(), cmp);
-        heap_ready = true;
-    }
-    if (heap.empty()) return 0;
-
-    sorted = heap;
-    std::sort(sorted.begin(), sorted.end(),
-              [](const TopCandidate& a, const TopCandidate& b) {
-                  return a.logit > b.logit;
-              });
-
-    float max_val = sorted[0].logit;
-    probs.resize(sorted.size());
-    float sum = 0.0f;
-    for (size_t i = 0; i < sorted.size(); ++i) {
-        float p = std::exp(sorted[i].logit - max_val);
-        probs[i] = p;
-        sum += p;
-    }
-    if (sum <= 0.0f || !std::isfinite(sum)) {
-        return sorted[0].id;
-    }
-    for (float& p : probs) {
-        p /= sum;
-    }
-
-    float p_cut = std::clamp(top_p, 1e-6f, 1.0f);
-    size_t keep = probs.size();
-    if (p_cut < 0.999999f) {
-        float cdf = 0.0f;
-        keep = 0;
-        for (size_t i = 0; i < probs.size(); ++i) {
-            cdf += probs[i];
-            keep = i + 1;
-            if (cdf >= p_cut) {
-                break;
-            }
-        }
-        if (keep == 0) keep = 1;
-
-        float kept_sum = 0.0f;
-        for (size_t i = 0; i < keep; ++i) {
-            kept_sum += probs[i];
-        }
-        if (kept_sum > 0.0f) {
-            for (size_t i = 0; i < keep; ++i) {
-                probs[i] /= kept_sum;
-            }
-        }
-    }
-
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    float r = dist(rng);
-
-    float cumsum = 0.0f;
-    for (size_t i = 0; i < keep; ++i) {
-        cumsum += probs[i];
-        if (r <= cumsum) {
-            return sorted[i].id;
-        }
-    }
-    return sorted[keep - 1].id;
-}
+};
 
 } // namespace
 
@@ -309,9 +156,14 @@ int topk_sample(Context& ctx, Tensor& logits, int vocab_size,
     auto& host_ws = ctx.workspace<HostSamplingWorkspace>();
     bf16* host_logits_bf16 = host_ws.ensure_bf16(ctx, static_cast<size_t>(vocab_size));
     ctx.memcpy_d2h(host_logits_bf16, logits.data(), vocab_size * sizeof(bf16));
-    float inv_temperature = 1.0f / std::max(temperature, 1e-6f);
-    return sample_topk_topp(host_ws, vocab_size, top_k, 1.0f,
-                            [&](int i) { return static_cast<float>(host_logits_bf16[i]) * inv_temperature; });
+    const float inv_temperature = 1.0f / std::max(temperature, 1e-6f);
+    host_ws.buffers.overrides.clear();
+    static_assert(sizeof(bf16) == sizeof(uint16_t), "bf16 must be 16 bits");
+    return detail::sample_bf16_bits_topk_topp(
+        host_ws.buffers,
+        reinterpret_cast<const uint16_t*>(host_logits_bf16),
+        vocab_size, top_k, 1.0f, inv_temperature,
+        host_ws.buffers.overrides, sampling_rng());
 }
 
 // ============================================================
@@ -319,43 +171,61 @@ int topk_sample(Context& ctx, Tensor& logits, int vocab_size,
 // ============================================================
 
 void apply_penalties(float* logits_f, int vocab_size,
+                     const TokenFrequencyTracker& tracker,
+                     float repetition_penalty,
+                     float presence_penalty,
+                     float frequency_penalty) {
+    detail::apply_penalties_host(logits_f, vocab_size, tracker,
+                                 repetition_penalty, presence_penalty,
+                                 frequency_penalty);
+}
+
+void apply_penalties(float* logits_f, int vocab_size,
                      const std::vector<int>& generated_ids,
                      float repetition_penalty,
                      float presence_penalty,
                      float frequency_penalty) {
-
     if (generated_ids.empty()) return;
     if (repetition_penalty == 1.0f && presence_penalty == 0.0f && frequency_penalty == 0.0f) return;
 
-    // Count token frequencies
-    std::unordered_map<int, int> freq_map;
-    for (int id : generated_ids) {
-        if (id >= 0 && id < vocab_size) {
-            freq_map[id]++;
-        }
-    }
-
-    for (auto& [token_id, count] : freq_map) {
-        // Repetition penalty (multiplicative)
-        if (repetition_penalty != 1.0f) {
-            if (logits_f[token_id] > 0.0f) {
-                logits_f[token_id] /= repetition_penalty;
-            } else {
-                logits_f[token_id] *= repetition_penalty;
-            }
-        }
-
-        // Presence penalty (additive, flat)
-        logits_f[token_id] -= presence_penalty;
-
-        // Frequency penalty (additive, proportional to count)
-        logits_f[token_id] -= frequency_penalty * static_cast<float>(count);
-    }
+    TokenFrequencyTracker tracker;
+    tracker.reserve(std::min<size_t>(generated_ids.size(), static_cast<size_t>(std::max(vocab_size, 0))));
+    tracker.rebuild(generated_ids);
+    detail::apply_penalties_host(logits_f, vocab_size, tracker,
+                                 repetition_penalty, presence_penalty,
+                                 frequency_penalty);
 }
 
 // ============================================================
 // Unified Sampling with Penalties
 // ============================================================
+
+int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
+                       const GenerationConfig& gen_config,
+                       const TokenFrequencyTracker& tracker) {
+    return sample_with_config(ctx, logits, vocab_size, gen_config, tracker,
+                              sampling_rng());
+}
+
+int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
+                       const GenerationConfig& gen_config,
+                       const TokenFrequencyTracker& tracker, std::mt19937& rng,
+                       const std::vector<int>* banned_ids) {
+    const bool has_banned = banned_ids != nullptr && !banned_ids->empty();
+    if (!gen_config.do_sample && !has_banned) {
+        return argmax(ctx, logits, vocab_size);
+    }
+
+    auto& host_ws = ctx.workspace<HostSamplingWorkspace>();
+    bf16* host_logits_bf16 = host_ws.ensure_bf16(ctx, static_cast<size_t>(vocab_size));
+    ctx.memcpy_d2h(host_logits_bf16, logits.data(), vocab_size * sizeof(bf16));
+
+    static_assert(sizeof(bf16) == sizeof(uint16_t), "bf16 must be 16 bits");
+    return detail::sample_bf16_bits_host(
+        host_ws.buffers,
+        reinterpret_cast<const uint16_t*>(host_logits_bf16),
+        vocab_size, gen_config, tracker, rng, banned_ids);
+}
 
 int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
                        const GenerationConfig& gen_config,
@@ -373,62 +243,14 @@ int sample_with_config(Context& ctx, Tensor& logits, int vocab_size,
         return argmax(ctx, logits, vocab_size);
     }
 
-    float inv_temperature = 1.0f / std::max(gen_config.temperature, 1e-6f);
-    int top_k = std::min(gen_config.top_k, vocab_size);
-
     auto& host_ws = ctx.workspace<HostSamplingWorkspace>();
-    bf16* host_logits_bf16 = host_ws.ensure_bf16(ctx, static_cast<size_t>(vocab_size));
-    ctx.memcpy_d2h(host_logits_bf16, logits.data(), vocab_size * sizeof(bf16));
-
-    if (has_banned) {
-        const bf16 mask_val(-1.0e30f);
-        for (int id : *banned_ids) {
-            if (id >= 0 && id < vocab_size) {
-                host_logits_bf16[id] = mask_val;
-            }
-        }
+    auto& scratch_tracker = host_ws.buffers.scratch_tracker;
+    scratch_tracker.clear();
+    if (gen_config.do_sample && gen_config.has_penalties() && !generated_ids.empty()) {
+        scratch_tracker.rebuild(generated_ids);
     }
-
-    if (!gen_config.do_sample) {
-        int best_id = 0;
-        float best_val = -1.0e35f;
-        for (int i = 0; i < vocab_size; ++i) {
-            const float v = static_cast<float>(host_logits_bf16[i]);
-            if (v > best_val) {
-                best_val = v;
-                best_id = i;
-            }
-        }
-        return best_id;
-    }
-
-    if (!gen_config.has_penalties()) {
-        return sample_topk_topp(host_ws, vocab_size, top_k, gen_config.top_p,
-            [&](int i) { return static_cast<float>(host_logits_bf16[i]) * inv_temperature; }, rng);
-    }
-
-    // Generic path: penalties on CPU float logits
-    auto& logits_f = host_ws.penalized_logits;
-    logits_f.resize(static_cast<size_t>(vocab_size));
-    for (int i = 0; i < vocab_size; i++) {
-        logits_f[i] = static_cast<float>(host_logits_bf16[i]);
-    }
-    apply_penalties(logits_f.data(), vocab_size, generated_ids,
-                    gen_config.repetition_penalty,
-                    gen_config.presence_penalty,
-                    gen_config.frequency_penalty);
-    if (has_banned) {
-        for (int id : *banned_ids) {
-            if (id >= 0 && id < vocab_size) {
-                logits_f[id] = -1.0e30f;
-            }
-        }
-    }
-    for (int i = 0; i < vocab_size; ++i) {
-        logits_f[i] *= inv_temperature;
-    }
-    return sample_topk_topp(host_ws, vocab_size, top_k, gen_config.top_p,
-        [&](int i) { return logits_f[i]; }, rng);
+    return sample_with_config(ctx, logits, vocab_size, gen_config,
+                              scratch_tracker, rng, banned_ids);
 }
 
 void mask_banned_logits_bf16(Context& ctx, Tensor& logits, int rows,
@@ -438,16 +260,88 @@ void mask_banned_logits_bf16(Context& ctx, Tensor& logits, int rows,
     }
     ctx.clear_precomputed_argmax();
     ctx.clear_cached_device_token();
+
+    InlineBannedTokenIds inline_ids{};
+    int inline_count = 0;
+    BannedMaskWorkspace* overflow_ws = nullptr;
+
+    for (int id : banned_ids) {
+        if (id < 0 || id >= vocab_size) {
+            continue;
+        }
+        if (overflow_ws == nullptr) {
+            bool duplicate = false;
+            for (int i = 0; i < inline_count; ++i) {
+                if (inline_ids.ids[i] == id) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                continue;
+            }
+            if (inline_count < kInlineBannedMaskCapacity) {
+                inline_ids.ids[inline_count++] = id;
+                continue;
+            }
+            overflow_ws = &ctx.workspace<BannedMaskWorkspace>();
+            overflow_ws->scratch_ids.clear();
+            overflow_ws->scratch_ids.reserve(banned_ids.size());
+            overflow_ws->scratch_ids.insert(
+                overflow_ws->scratch_ids.end(),
+                inline_ids.ids,
+                inline_ids.ids + inline_count);
+        }
+        overflow_ws->scratch_ids.push_back(id);
+    }
+
+    if (inline_count == 0 && overflow_ws == nullptr) {
+        return;
+    }
+
     bf16* base = logits.data_as<bf16>();
     const bf16 mask_val(-1.0e30f);
-    for (int r = 0; r < rows; ++r) {
-        bf16* row_ptr = base + static_cast<size_t>(r) * static_cast<size_t>(vocab_size);
-        for (int id : banned_ids) {
-            if (id >= 0 && id < vocab_size) {
-                ctx.queue().fill<bf16>(row_ptr + id, mask_val, 1);
-            }
-        }
+    const size_t vocab_stride = static_cast<size_t>(vocab_size);
+
+    if (overflow_ws == nullptr) {
+        const size_t count = static_cast<size_t>(inline_count);
+        const size_t total = static_cast<size_t>(rows) * count;
+        ctx.queue().parallel_for(
+            sycl::range<1>(total),
+            [base, vocab_stride, count, inline_ids, mask_val](sycl::id<1> idx) {
+                const size_t linear = idx[0];
+                const size_t row = linear / count;
+                const size_t col = linear % count;
+                const int token_id = inline_ids.ids[col];
+                base[row * vocab_stride + static_cast<size_t>(token_id)] = mask_val;
+            });
+        return;
     }
+
+    auto& valid_ids = overflow_ws->scratch_ids;
+    std::sort(valid_ids.begin(), valid_ids.end());
+    valid_ids.erase(std::unique(valid_ids.begin(), valid_ids.end()),
+                    valid_ids.end());
+
+    const size_t count = valid_ids.size();
+    int* d_ids = overflow_ws->ensure_device_ids(ctx, count);
+    if (overflow_ws->cached_ids != valid_ids) {
+        overflow_ws->cached_ids.clear();
+        ctx.memcpy_h2d(d_ids, valid_ids.data(), count * sizeof(int));
+        overflow_ws->cached_ids = valid_ids;
+    }
+
+    const size_t total = static_cast<size_t>(rows) * count;
+    const int* banned_ptr = d_ids;
+    ctx.queue().parallel_for(
+        sycl::range<1>(total),
+        [base, vocab_stride, count, banned_ptr, mask_val](sycl::id<1> idx) {
+            const size_t linear = idx[0];
+            const size_t row = linear / count;
+            const size_t col = linear % count;
+            const int token_id = banned_ptr[col];
+            base[row * vocab_stride + static_cast<size_t>(token_id)] = mask_val;
+        });
 }
 
 bool can_use_device_sampling(int vocab_size, const GenerationConfig& gen_config) {

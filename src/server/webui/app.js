@@ -61,6 +61,9 @@
       defaultReasoningEffort: '',
       dflash2Enabled: false,
       dflash2BlockSize: 0,
+      modelState: '',
+      queuedRequests: 0,
+      decodeTokPerS: 0,
     },
     apiKey: '',
     authPromptDismissed: false,
@@ -76,6 +79,7 @@
     sendKeyMode: 'enter', // 'enter' | 'ctrl-enter'
     paneSessionIds: [],
     healthTimer: null,
+    healthInFlight: false,
     lastHealth: null,
     lastTelemetry: null,
     healthReachable: false,
@@ -142,7 +146,7 @@
     const fetchInit = (init && typeof init === 'object') ? { ...init } : {};
     const skipAuthPrompt = Boolean(fetchInit.skipAuthPrompt);
     delete fetchInit.skipAuthPrompt;
-    const isProtectedUrl = typeof url === 'string' && (url.startsWith('/v1/') || url.startsWith('/api/'));
+    const isProtectedUrl = typeof url === 'string' && (url.startsWith('/v1/') || url.startsWith('/api/') || url === '/health');
     if (isProtectedUrl && state.apiKey) {
       const headers = new Headers(fetchInit.headers || {});
       if (!headers.has('Authorization')) {
@@ -516,18 +520,97 @@
     };
   }
 
+  function createThinkState() {
+    return { phase: 'none', openIdx: -1, closeIdx: -1 };
+  }
+
+  function advanceThinkState(msg, prevLen) {
+    let ts = msg._thinkState;
+    if (!ts) {
+      ts = createThinkState();
+      msg._thinkState = ts;
+    }
+    const content = msg.content || '';
+    const wasNone = ts.phase === 'none';
+    if (ts.phase === 'none') {
+      const openIdx = content.indexOf('<think>', Math.max(0, prevLen - 6));
+      if (openIdx !== -1) {
+        ts.openIdx = openIdx;
+        ts.phase = 'open';
+      }
+    }
+    if (ts.phase === 'open') {
+      const closeIdx = content.indexOf('</think>', Math.max(ts.openIdx + 7, prevLen - 7));
+      if (closeIdx !== -1) {
+        ts.closeIdx = closeIdx;
+        ts.phase = 'closed';
+      }
+    }
+    return { phase: ts.phase, openedAndClosedInChunk: wasNone && ts.phase === 'closed' };
+  }
+
   function getMessageParts(msg, isLive) {
     let reasoning = msg.reasoning || '';
     let content = msg.content || '';
     let inlineOpen = false;
-    if (!reasoning && content.includes('<think>')) {
-      const split = splitInlineThink(content);
-      reasoning = split.reasoning;
-      content = split.answer;
-      inlineOpen = split.thinkingOpen;
+    if (!reasoning) {
+      if (isLive && msg._thinkState) {
+        const ts = msg._thinkState;
+        if (ts.phase === 'open') {
+          reasoning = content.slice(ts.openIdx + 7);
+          content = content.slice(0, ts.openIdx);
+          inlineOpen = true;
+        } else if (ts.phase === 'closed') {
+          reasoning = content.slice(ts.openIdx + 7, ts.closeIdx);
+          const before = ts.openIdx > 0 ? content.slice(0, ts.openIdx) : '';
+          const after = content.slice(ts.closeIdx + 8);
+          content = (before + after).replace(/^\n+/, '');
+        }
+      } else if (content.includes('<think>')) {
+        const split = splitInlineThink(content);
+        reasoning = split.reasoning;
+        content = split.answer;
+        inlineOpen = split.thinkingOpen;
+      }
     }
     const thinkingActive = Boolean(isLive && (msg.thinkingActive || inlineOpen));
     return { reasoning, content, thinkingActive };
+  }
+
+  function normalizeLiveContent(contentEl, content, canReuse) {
+    if (!canReuse) {
+      const hasCr = content.includes('\r');
+      contentEl._liveNorm = hasCr ? content.replace(/\r\n?/g, '\n') : content;
+      contentEl._liveRawLen = content.length;
+      contentEl._liveRawHead = content.slice(0, Math.min(64, content.length));
+      contentEl._liveRawTail = content.slice(Math.max(0, content.length - 16));
+      contentEl._liveEndsWithCr = hasCr && content.endsWith('\r');
+      contentEl._liveHasCr = hasCr;
+      return contentEl._liveNorm;
+    }
+    const prevRawLen = contentEl._liveRawLen || 0;
+    if (content.length > prevRawLen) {
+      let rawDelta = content.slice(prevRawLen);
+      const deltaEndsWithCr = rawDelta.endsWith('\r');
+      if (contentEl._liveEndsWithCr && rawDelta.charCodeAt(0) === 10) {
+        rawDelta = rawDelta.slice(1);
+      }
+      const deltaHasCr = rawDelta.includes('\r');
+      if (deltaHasCr) contentEl._liveHasCr = true;
+      if (contentEl._liveHasCr) {
+        const normDelta = deltaHasCr ? rawDelta.replace(/\r\n?/g, '\n') : rawDelta;
+        contentEl._liveNorm += normDelta;
+      } else {
+        contentEl._liveNorm = content;
+      }
+      contentEl._liveRawLen = content.length;
+      if (prevRawLen < 64) {
+        contentEl._liveRawHead = content.slice(0, Math.min(64, content.length));
+      }
+      contentEl._liveRawTail = content.slice(Math.max(0, content.length - 16));
+      contentEl._liveEndsWithCr = deltaEndsWithCr;
+    }
+    return contentEl._liveNorm;
   }
 
   function translateStatus(raw) {
@@ -704,16 +787,16 @@
     const lang = (window.AilaI18n && window.AilaI18n.getLang) ? window.AilaI18n.getLang() : 'en';
     const mdApi = window.AilaMarkdown;
     if (isLive && content && mdApi && typeof mdApi.splitStableBoundary === 'function' && typeof mdApi.renderBlocksHtml === 'function') {
-      const norm = content.includes('\r') ? content.replace(/\r\n?/g, '\n') : content;
-      const splitPos = mdApi.splitStableBoundary(norm);
-      const prevLen = contentEl._liveCommittedLen || 0;
-      const headSample = norm.slice(0, Math.min(64, prevLen));
-      const canReuse = (
+      const prevRawLen = contentEl._liveRawLen || 0;
+      const rawHeadSample = content.slice(0, Math.min(64, prevRawLen));
+      const rawTailSample = content.slice(Math.max(0, prevRawLen - 16), prevRawLen);
+      const canReuse = Boolean(
         contentEl._liveMdBody &&
         contentEl._liveLang === lang &&
         contentEl._liveMsgId === msg.id &&
-        norm.length >= prevLen &&
-        headSample === (contentEl._liveCommittedHead || '')
+        content.length >= prevRawLen &&
+        rawHeadSample === (contentEl._liveRawHead || '') &&
+        rawTailSample === (contentEl._liveRawTail || '')
       );
       if (!canReuse) {
         contentEl.className = 'msg-content';
@@ -723,9 +806,15 @@
         contentEl._liveCommittedLen = 0;
         contentEl._liveCommittedHead = '';
         contentEl._liveTailKey = '';
+        contentEl._liveBoundaryState = { scanPos: 0, fence: null, mathFence: null, hasContent: false, lastSafe: 0 };
         contentEl._liveLang = lang;
         contentEl._liveMsgId = msg.id;
+      } else if (!contentEl._liveBoundaryState) {
+        const seeded = contentEl._liveCommittedLen || 0;
+        contentEl._liveBoundaryState = { scanPos: seeded, fence: null, mathFence: null, hasContent: false, lastSafe: seeded };
       }
+      const norm = normalizeLiveContent(contentEl, content, canReuse);
+      const splitPos = mdApi.splitStableBoundary(norm, contentEl._liveBoundaryState);
       const tailEl = contentEl._liveTailEl;
       const committedSoFar = contentEl._liveCommittedLen || 0;
       if (splitPos > committedSoFar) {
@@ -745,7 +834,15 @@
       contentEl._liveMdBody = null;
       contentEl._liveTailEl = null;
       contentEl._liveCommittedLen = 0;
+      contentEl._liveCommittedHead = '';
       contentEl._liveTailKey = '';
+      contentEl._liveBoundaryState = null;
+      contentEl._liveNorm = '';
+      contentEl._liveRawLen = 0;
+      contentEl._liveRawHead = '';
+      contentEl._liveRawTail = '';
+      contentEl._liveEndsWithCr = false;
+      contentEl._liveHasCr = false;
       const contentKey = content ? ('md:' + lang + ':' + content) : (isLive && !reasoning && !showWaitPhase ? ('gen:' + lang) : 'empty');
       if (contentEl._contentKey !== contentKey) {
         contentEl._contentKey = contentKey;
@@ -894,7 +991,8 @@
         '<span class="session-actions">' +
         '<button class="btn btn-ghost btn-xs fork-session-btn" type="button" title="' + esc(t('forkTitle')) + '">' + esc(t('fork')) + '</button>' +
         '<button class="btn btn-ghost btn-xs rename-session-btn" type="button" title="' + esc(t('rename')) + '">' + esc(t('rename')) + '</button>' +
-        (!live ? '<button class="btn btn-ghost btn-xs delete-session-btn" type="button" title="' + esc(t('deleteTitle')) + '">&times;</button>' : '') +
+        '<button class="btn btn-ghost btn-xs delete-session-btn" type="button" title="' + esc(t('deleteTitle')) + '" aria-label="' + esc(t('deleteTitle')) + '">' +
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg></button>' +
         '</span>';
       list.appendChild(item);
     }
@@ -1350,12 +1448,12 @@
     if (next === 'chat') {
       if (state.viewMode === 'grid') renderConcurrentGrid();
       else renderSingleMessages(true);
-    } else {
-      $('backdrop').classList.add('hidden');
     }
+    updateBackdrop();
     if (window.AilaMonitor && typeof window.AilaMonitor.setActive === 'function') {
       window.AilaMonitor.setActive(next === 'monitor');
     }
+    updateHealthPillDisplay();
   }
 
   function renderAll() {
@@ -1587,6 +1685,7 @@
       usage: null,
       error: null,
       stopped: false,
+      _thinkState: createThinkState(),
     };
     session.messages.push(assistantMsg);
     session.updatedAt = Date.now();
@@ -1611,7 +1710,9 @@
     if (window.AilaMonitor && typeof window.AilaMonitor.onStreamingChange === 'function') {
       window.AilaMonitor.onStreamingChange();
     }
-    setTimeout(() => refreshHealth(), 150);
+    setTimeout(() => {
+      if (!document.hidden) refreshHealth();
+    }, 150);
 
     streamCtx.liveTimer = setInterval(() => {
       updateThinkingLabels(session.id, assistantMsg);
@@ -1707,15 +1808,19 @@
             batchDirty = true;
           }
           if (delta.content) {
-            if (!assistantMsg.reasoning && (assistantMsg.content + delta.content).includes('<think>')) {
-              assistantMsg.streamPhase = 'thinking';
-              ensureThinkTimer();
-            } else {
-              assistantMsg.streamPhase = 'answering';
-              finishThinking();
-            }
+            const prevLen = assistantMsg.content.length;
             assistantMsg.content += delta.content;
-            if (!assistantMsg.reasoning && assistantMsg.content.includes('</think>')) {
+            if (!assistantMsg.reasoning) {
+              const { phase, openedAndClosedInChunk } = advanceThinkState(assistantMsg, prevLen);
+              if (phase === 'open') {
+                assistantMsg.streamPhase = 'thinking';
+                ensureThinkTimer();
+              } else {
+                if (openedAndClosedInChunk) ensureThinkTimer();
+                assistantMsg.streamPhase = 'answering';
+                finishThinking();
+              }
+            } else {
               assistantMsg.streamPhase = 'answering';
               finishThinking();
             }
@@ -1757,6 +1862,7 @@
       delete assistantMsg.firstTokenAtPerf;
       delete assistantMsg.streamStartAt;
       delete assistantMsg.streamPhase;
+      delete assistantMsg._thinkState;
       state.activeStreams.delete(session.id);
       session.updatedAt = Date.now();
       saveState();
@@ -1768,8 +1874,11 @@
       renderSessions();
       renderComposerState();
       updateModelUi();
-      scheduleHealthPoll();
-      refreshHealth();
+      if (!document.hidden) {
+        refreshHealth();
+      } else {
+        scheduleHealthPoll();
+      }
       if (window.AilaMonitor && typeof window.AilaMonitor.onStreamingChange === 'function') {
         window.AilaMonitor.onStreamingChange();
       }
@@ -1891,7 +2000,7 @@
       kvRow(t('lblDefaultTemp'), h.default_temperature ?? state.server.defaultTemperature) +
       kvRow(t('lblMaxSessions'), h.max_sessions ?? state.server.maxSessions) +
       kvRow(t('lblDecodeBatch'), h.max_decode_batch_size) +
-      kvRow(t('lblActiveRequests'), h.active_requests) +
+      kvRow(t('lblActiveRequests'), h.active_requests_total ?? h.active_requests) +
       kvRow(t('lblRestartPending'), h.restart_pending ? t('yes') : t('no')) + '</div>';
 
     html += '<div class="health-card"><h3>' + esc(t('cardPrefix')) + '</h3>' +
@@ -1913,6 +2022,24 @@
       html += kvRow(t('lblRuntimeState'), rm.state || 'n/a');
     }
     html += '</div>';
+
+    if (h.media) {
+      const media = h.media || {};
+      const modalities = media.modalities || {};
+      html += '<div class="health-card"><h3>' + esc(t('cardMedia')) + '</h3>' +
+        kvRow(t('lblActiveRequests'), media.active_requests ?? 0) +
+        kvRow(t('lblAdmitted'), (media.counters || {}).admitted ?? 0) +
+        kvRow(t('lblCompleted'), (media.counters || {}).completed ?? 0) +
+        kvRow(t('lblFailed'), (media.counters || {}).failed ?? 0);
+      for (const kind of ['tts', 'asr', 'align', 'vision']) {
+        const m = modalities[kind] || {};
+        const c = m.counters || {};
+        html += kvRow(kind.toUpperCase(), t('lblActiveRequests') + ': ' + (m.active_requests ?? 0) +
+          ' · ' + t('lblCompleted') + ': ' + (c.completed ?? 0) +
+          ' · ' + t('lblFailed') + ': ' + (c.failed ?? 0));
+      }
+      html += '</div>';
+    }
 
     html += '<div class="health-card"><h3>' + esc(t('cardCounters')) + '</h3>' +
       kvRow(t('lblAdmitted'), cnt.admitted ?? 0) +
@@ -2143,10 +2270,7 @@
     if (viewBtn) viewBtn.classList.toggle('hidden', mediaOnly);
     if (paramsToggle) paramsToggle.classList.toggle('hidden', mediaOnly);
     if (mediaOnly) {
-      const drawer = $('params-drawer');
-      if (drawer && !drawer.classList.contains('collapsed')) {
-        drawer.classList.add('collapsed');
-      }
+      setDrawerOpen('params', false, { restoreFocus: true });
       if (state.viewMode === 'grid') {
         state.viewMode = 'single';
         renderViewToggle();
@@ -2158,57 +2282,119 @@
   function updateHealthPillDisplay() {
     const pill = $('health-pill');
     const textEl = $('health-pill-text');
+    const shortEl = $('health-pill-short');
     const h = state.lastHealth;
     const tel = state.lastTelemetry;
     pill.classList.remove('ok', 'err', 'is-generating', 'is-reading', 'is-queued');
 
-    if (!state.healthReachable || !h) {
+    let healthState = 'initializing';
+    let fullText = '';
+    let shortText = '';
+
+    if (state.server.status === 'auth_required') {
       pill.classList.add('err');
-      textEl.textContent = state.lastHealth === null && state.server.status === 'connecting'
-        ? t('healthConnecting')
-        : t('healthOffline');
+      healthState = 'err';
+      fullText = t('healthAuthRequired');
+      shortText = t('monPillShortAuth');
+    } else if (!state.healthReachable || !h) {
+      if (state.lastHealth === null && state.server.status === 'connecting') {
+        healthState = 'initializing';
+        fullText = t('healthConnecting');
+        shortText = t('monPillShortInit');
+      } else {
+        pill.classList.add('err');
+        healthState = 'err';
+        fullText = t('healthOffline');
+        shortText = t('monPillShortOffline');
+      }
     } else if (h.status === 'initializing' || h.initializing === true) {
-      textEl.textContent = translateStatus('initializing');
+      healthState = 'initializing';
+      fullText = translateStatus('initializing');
+      shortText = t('monPillShortInit');
     } else if (h.status !== 'ok') {
       pill.classList.add('err');
-      textEl.textContent = translateStatus(h.status);
-    } else if (tel && tel.state) {
-      const ms = String(tel.state.model_state || 'idle').toLowerCase();
-      const spd = tel.speed || {};
-      if (ms === 'generating') {
-        pill.classList.add('ok', 'is-generating');
-        const tps = Number(spd.decode_tok_per_s || 0);
-        textEl.textContent = tps > 0
-          ? t('monPillGeneratingFmt', { tps: tps.toFixed(1) })
-          : t('monStateGenerating');
-      } else if (ms === 'reading') {
-        pill.classList.add('is-reading');
-        textEl.textContent = t('monPillReading');
-      } else if (ms === 'queued') {
-        pill.classList.add('is-queued');
-        textEl.textContent = t('monPillQueuedFmt', { n: Number(tel.state.queued_requests) || 1 });
-      } else if (ms === 'error') {
-        pill.classList.add('err');
-        textEl.textContent = t('monPillError');
-      } else {
-        pill.classList.add('ok');
-        textEl.textContent = t('monPillReadyIdle');
-      }
+      healthState = 'err';
+      fullText = translateStatus(h.status);
+      shortText = t('monPillShortError');
     } else {
-      const ok = h.status === 'ok';
-      pill.classList.toggle('ok', ok);
-      pill.classList.toggle('err', !ok);
-      textEl.textContent = (h.active_requests > 0)
-        ? t('healthActiveFmt', {
+      const monitorActive = state.workspace === 'monitor';
+      let pillModelState = null;
+      let pillQueued = 0;
+      let pillDecodeTps = 0;
+      if (monitorActive && tel && tel.state) {
+        pillModelState = String(tel.state.model_state || 'idle').toLowerCase();
+        pillQueued = Number(tel.state.queued_requests) || 0;
+        pillDecodeTps = Number((tel.speed || {}).decode_tok_per_s || 0);
+      } else if (typeof h.model_state === 'string' && h.model_state) {
+        pillModelState = h.model_state.toLowerCase();
+        pillQueued = Number(h.queued_requests) || 0;
+        pillDecodeTps = Number(h.decode_tok_per_s || 0);
+      }
+      if (pillModelState !== null) {
+        if (pillModelState === 'generating') {
+          pill.classList.add('ok', 'is-generating');
+          healthState = 'generating';
+          fullText = pillDecodeTps > 0
+            ? t('monPillGeneratingFmt', { tps: pillDecodeTps.toFixed(1) })
+            : t('monStateGenerating');
+          shortText = t('monPillShortGenerating');
+        } else if (pillModelState === 'reading') {
+          pill.classList.add('is-reading');
+          healthState = 'reading';
+          fullText = t('monPillReading');
+          shortText = t('monPillShortReading');
+        } else if (pillModelState === 'queued') {
+          pill.classList.add('is-queued');
+          healthState = 'queued';
+          const queuedCount = pillQueued || 1;
+          fullText = t('monPillQueuedFmt', { n: queuedCount });
+          shortText = t('monPillShortQueuedFmt', { n: queuedCount });
+        } else if (pillModelState === 'error') {
+          pill.classList.add('err');
+          healthState = 'err';
+          fullText = t('monPillError');
+          shortText = t('monPillShortError');
+        } else {
+          pill.classList.add('ok');
+          healthState = 'ok';
+          fullText = t('monPillReadyIdle');
+          shortText = t('monPillShortReady');
+        }
+      } else {
+        const ok = h.status === 'ok';
+        pill.classList.toggle('ok', ok);
+        pill.classList.toggle('err', !ok);
+        healthState = ok ? 'ok' : 'err';
+        if (h.active_requests > 0) {
+          fullText = t('healthActiveFmt', {
             status: translateStatus(h.status),
             active: h.active_requests ?? 0,
             max: state.server.maxSessions,
-          })
-        : t('monPillReadyIdle');
+          });
+          shortText = t('monPillShortActiveFmt', { active: h.active_requests ?? 0 });
+        } else {
+          fullText = t('monPillReadyIdle');
+          shortText = t('monPillShortReady');
+        }
+      }
     }
+
+    textEl.textContent = fullText;
+    if (shortEl) {
+      shortEl.textContent = shortText;
+    }
+    pill.dataset.healthState = healthState;
+
     const pending = Boolean(state.server.restartPending);
     $('health-restart-tag').classList.toggle('hidden', !pending);
     $('config-restart-dot').classList.toggle('hidden', !pending);
+
+    const statusSummary = pending
+      ? fullText + ' · ' + t('restartPendingBadge')
+      : fullText;
+    const combinedLabel = statusSummary + ' — ' + t('navMonitorTitle');
+    pill.setAttribute('title', combinedLabel);
+    pill.setAttribute('aria-label', combinedLabel);
   }
 
   function updateModelUi() {
@@ -2313,7 +2499,7 @@
 
   async function pollInitLogs() {
     const box = $('init-logs-box');
-    if (!box || !state.initUi.active || state.initUi.restarting) return;
+    if (!box || !state.initUi.active || state.initUi.restarting || document.hidden) return;
     try {
       const resp = await apiFetch('/api/logs?limit=25', { skipAuthPrompt: true });
       if (!resp.ok) return;
@@ -2380,7 +2566,7 @@
           yolo: Boolean(data.modalities.yolo),
         };
       }
-      state.server.activeRequests = Number(data.active_requests) || 0;
+      state.server.activeRequests = Number(data.active_requests_total ?? data.active_requests) || 0;
       state.server.restartPending = Boolean(data.restart_pending);
       state.server.authRequired = Boolean(data.auth_required);
       if (data.reasoning_effort_supported !== undefined) {
@@ -2395,6 +2581,15 @@
       if (data.dflash2 && data.dflash2.enabled !== undefined) {
         state.server.dflash2Enabled = Boolean(data.dflash2.enabled);
         state.server.dflash2BlockSize = Number(data.dflash2.block_size) || 0;
+      }
+      if (typeof data.model_state === 'string') {
+        state.server.modelState = data.model_state;
+      }
+      if (data.queued_requests !== undefined) {
+        state.server.queuedRequests = Number(data.queued_requests) || 0;
+      }
+      if (data.decode_tok_per_s !== undefined) {
+        state.server.decodeTokPerS = Number(data.decode_tok_per_s) || 0;
       }
       syncReasoningEffortControl();
       syncDflash2TemperatureHint();
@@ -2436,9 +2631,64 @@
     }
   }
 
+  function clearHealthPollTimer() {
+    if (state.healthTimer) {
+      clearTimeout(state.healthTimer);
+      state.healthTimer = null;
+    }
+  }
+
+  function shouldPollHealth() {
+    if (state.initUi.restarting) return false;
+    if (document.hidden) return false;
+    return true;
+  }
+
+  function getHealthPollIntervalMs() {
+    const modalEl = $('health-modal');
+    const modalOpen = Boolean(modalEl && !modalEl.classList.contains('hidden'));
+    const streaming = anyStreaming();
+    const initializing = state.initUi.active;
+    return initializing ? 500 : (modalOpen || streaming) ? 1000 : 4000;
+  }
+
   async function refreshHealth() {
+    if (state.healthInFlight) return;
+    state.healthInFlight = true;
+    clearHealthPollTimer();
     try {
-      const resp = await fetch('/health');
+      const resp = await apiFetch('/health', { skipAuthPrompt: true });
+      if (resp.status === 401) {
+        state.healthReachable = true;
+        state.server.authRequired = true;
+        let isInit = false;
+        try {
+          const zResp = await fetch('/healthz', { cache: 'no-store' });
+          const zData = await zResp.json().catch(() => null);
+          if (zData && (zData.initializing === true || zData.status === 'initializing')) {
+            isInit = true;
+            state.server.status = 'initializing';
+            state.lastHealth = zData;
+            if (!state.initUi.restarting && !state.initUi.active) showInitOverlay(true);
+            else if (state.initUi.active) renderInitOverlay(zData);
+          }
+        } catch { /* ignore /healthz probe errors */ }
+        if (!isInit) {
+          if (state.initUi.active && !state.initUi.restarting) showInitOverlay(false);
+          state.server.status = 'auth_required';
+          updateAuthUi();
+          if (
+            !state.authPromptDismissed &&
+            !state.initUi.restarting &&
+            $('auth-modal') &&
+            $('auth-modal').classList.contains('hidden')
+          ) {
+            openAuthModal(true, { reason: state.apiKey ? 'unauthorized' : 'required' });
+          }
+        }
+        updateModelUi();
+        return;
+      }
       const data = await resp.json();
       applyHealthSnapshot(data, resp.ok && data.status === 'ok');
       updateModelUi();
@@ -2451,21 +2701,21 @@
       state.server.status = 'offline';
       updateModelUi();
       if (!$('health-modal').classList.contains('hidden')) renderHealthModal(null);
+    } finally {
+      state.healthInFlight = false;
+      scheduleHealthPoll();
     }
   }
 
   function scheduleHealthPoll() {
-    if (state.healthTimer) {
-      clearInterval(state.healthTimer);
+    clearHealthPollTimer();
+    if (!shouldPollHealth() || state.healthInFlight) return;
+    const intervalMs = getHealthPollIntervalMs();
+    state.healthTimer = setTimeout(() => {
       state.healthTimer = null;
-    }
-    if (state.initUi.restarting) return;
-    const modalOpen = !$('health-modal').classList.contains('hidden');
-    const streaming = anyStreaming();
-    const initializing = state.initUi.active;
-    if (document.hidden && !modalOpen && !streaming && !initializing) return;
-    const intervalMs = initializing ? 500 : (modalOpen || streaming) ? 1000 : 4000;
-    state.healthTimer = setInterval(refreshHealth, intervalMs);
+      if (!shouldPollHealth()) return;
+      refreshHealth();
+    }, intervalMs);
   }
 
   async function loadModelInfo(skipAuthPrompt = false) {
@@ -2647,7 +2897,7 @@
       cfgInputField('restart_required', 'media_device_selector', 'text', 'cfgMediaDeviceSelector', t('cfgMediaDeviceSelectorHint'), actRr.media_device_selector || '', savRr.media_device_selector || '') +
       cfgInputField('restart_required', 'host', 'text', 'cfgHost', t('cfgHostHint'), actRr.host, savRr.host) +
       cfgInputField('restart_required', 'port', 'int', 'cfgPort', t('cfgPortHint'), actRr.port, savRr.port, { min: 1, max: 65535, step: 1 }) +
-      cfgInputField('restart_required', 'cors_origin', 'text', 'cfgCorsOrigin', t('cfgCorsOriginHint'), actRr.cors_origin ?? '*', savRr.cors_origin ?? '*') +
+      cfgInputField('restart_required', 'cors_origin', 'text', 'cfgCorsOrigin', t('cfgCorsOriginHint'), actRr.cors_origin ?? 'none', savRr.cors_origin ?? 'none') +
       (() => {
         const actConf = Boolean(actRr.api_key_configured);
         const savConf = Boolean(savRr.api_key_configured);
@@ -2854,10 +3104,7 @@
 
       openConfigModal(false);
       showInitOverlay(true, { restarting: true, targetUrl });
-      if (state.healthTimer) {
-        clearInterval(state.healthTimer);
-        state.healthTimer = null;
-      }
+      clearHealthPollTimer();
 
       // Allow old server process time to close sockets and unbind port before polling.
       await new Promise((resolve) => setTimeout(resolve, 900));
@@ -2865,14 +3112,14 @@
       while (Date.now() < deadline) {
         try {
           if (sameOrigin) {
-            const hResp = await fetch('/health', { cache: 'no-store' });
+            const hResp = await fetch('/healthz', { cache: 'no-store' });
             const hData = await hResp.json().catch(() => null);
             if (hData && (hResp.ok || hData.initializing === true || hData.status === 'initializing' || hData.status === 'ok')) {
               window.location.reload();
               return;
             }
           } else {
-            await fetch(targetUrl + '/health', { mode: 'no-cors', cache: 'no-store' });
+            await fetch(targetUrl + '/healthz', { mode: 'no-cors', cache: 'no-store' });
             window.location.href = targetUrl + '/';
             return;
           }
@@ -2939,7 +3186,7 @@
 
     const curlCode =
       '# 1. Health & telemetry check\n' +
-      'curl -s "' + baseUrl + '/health"\n\n' +
+      'curl -s "' + baseUrl + '/health"' + (authReq ? ' \\\n' + curlAuth.trimEnd() : '') + '\n\n' +
       '# 2. Non-streaming chat completion\n' +
       'curl -s "' + baseUrl + '/v1/chat/completions" \\\n' +
       curlAuth +
@@ -3082,8 +3329,10 @@
       '<h3>' + esc(t('apiEndpointsTitle')) + '</h3>' +
       '<div class="api-endpoints">' +
       '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/health</span><span class="muted">' + esc(t('apiEpHealthDesc')) + '</span></div>' +
+      '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/healthz</span><span class="muted">' + esc(t('apiEpHealthzDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">GET</span><span class="api-ep-path">/v1/models</span><span class="muted">' + esc(t('apiEpModelsDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/chat/completions</span><span class="muted">' + esc(t('apiEpChatDesc')) + '</span></div>' +
+      '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/completions</span><span class="muted">' + esc(t('apiEpCompletionsDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/audio/transcriptions</span><span class="muted">' + esc(t('apiEpAsrDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/audio/alignments</span><span class="muted">' + esc(t('apiEpAlignDesc')) + '</span></div>' +
       '<div class="api-ep-row"><span class="api-ep-method">POST</span><span class="api-ep-path">/v1/audio/speech</span><span class="muted">' + esc(t('apiEpTtsDesc')) + '</span></div>' +
@@ -3328,29 +3577,161 @@
     }
   }
 
-  function bindEvents() {
-    const updateBackdrop = () => {
-      const mobile = window.innerWidth <= 960;
-      const open = mobile && (!$('sidebar').classList.contains('collapsed') || !$('params-drawer').classList.contains('collapsed'));
-      $('backdrop').classList.toggle('hidden', !open);
-    };
+  const narrowDrawerQuery = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 960px)')
+    : null;
+  let wasNarrowViewport = false;
 
-    $('sidebar-toggle').addEventListener('click', () => {
-      $('sidebar').classList.toggle('collapsed');
+  function isNarrowViewport() {
+    return narrowDrawerQuery ? narrowDrawerQuery.matches : window.innerWidth <= 960;
+  }
+
+  function isMonitorMode() {
+    const appEl = $('app');
+    return state.workspace === 'monitor' || Boolean(appEl && appEl.classList.contains('is-monitor-mode'));
+  }
+
+  function isFocusableVisible(el) {
+    if (!el || el.disabled || el.classList.contains('hidden')) return false;
+    if (el.closest && el.closest('.hidden, [inert]')) return false;
+    if (typeof window.getComputedStyle === 'function') {
+      const style = window.getComputedStyle(el);
+      if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    }
+    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+      return false;
+    }
+    return true;
+  }
+
+  function getDrawerElements(which) {
+    if (which === 'params') {
+      return { drawer: $('params-drawer'), toggle: $('params-toggle'), other: 'sidebar' };
+    }
+    return { drawer: $('sidebar'), toggle: $('sidebar-toggle'), other: 'params' };
+  }
+
+  function syncDrawerA11y() {
+    const pairs = [
+      [$('sidebar'), $('sidebar-toggle')],
+      [$('params-drawer'), $('params-toggle')],
+    ];
+    for (const [drawer, toggle] of pairs) {
+      if (!drawer) continue;
+      const isOpen = !drawer.classList.contains('collapsed');
+      drawer.inert = !isOpen;
+      if (toggle) {
+        toggle.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      }
+    }
+  }
+
+  function updateBackdrop() {
+    const backdrop = $('backdrop');
+    if (!backdrop) return;
+    const sidebar = $('sidebar');
+    const paramsDrawer = $('params-drawer');
+    const hasOpenDrawer = Boolean(
+      (sidebar && !sidebar.classList.contains('collapsed')) ||
+      (paramsDrawer && !paramsDrawer.classList.contains('collapsed'))
+    );
+    const showBackdrop = !isMonitorMode() && isNarrowViewport() && hasOpenDrawer;
+    backdrop.classList.toggle('hidden', !showBackdrop);
+  }
+
+  function restoreDrawerFocus(preferredDrawer) {
+    const candidates = preferredDrawer === 'params'
+      ? [$('params-toggle'), $('sidebar-toggle'), $('nav-chat-btn')]
+      : [$('sidebar-toggle'), $('params-toggle'), $('nav-chat-btn')];
+    for (const el of candidates) {
+      if (isFocusableVisible(el) && typeof el.focus === 'function') {
+        el.focus();
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function setDrawerOpen(which, open, { restoreFocus = false } = {}) {
+    const { drawer, other } = getDrawerElements(which);
+    if (!drawer) return;
+    if (open) {
+      if (isNarrowViewport()) {
+        const otherDrawer = getDrawerElements(other).drawer;
+        if (otherDrawer && !otherDrawer.classList.contains('collapsed')) {
+          otherDrawer.classList.add('collapsed');
+        }
+      }
+      drawer.classList.remove('collapsed');
+    } else {
+      if (restoreFocus && document.activeElement && drawer.contains(document.activeElement)) {
+        restoreDrawerFocus(which);
+      }
+      drawer.classList.add('collapsed');
+    }
+    syncDrawerA11y();
+    updateBackdrop();
+  }
+
+  function collapseAllDrawers({ restoreFocus = true, fallbackToOpenDrawer = false } = {}) {
+    const sidebar = $('sidebar');
+    const paramsDrawer = $('params-drawer');
+    const sidebarOpen = Boolean(sidebar && !sidebar.classList.contains('collapsed'));
+    const paramsOpen = Boolean(paramsDrawer && !paramsDrawer.classList.contains('collapsed'));
+
+    if (restoreFocus) {
+      const activeEl = document.activeElement;
+      if (sidebar && activeEl && sidebar.contains(activeEl)) {
+        restoreDrawerFocus('sidebar');
+      } else if (paramsDrawer && activeEl && paramsDrawer.contains(activeEl)) {
+        restoreDrawerFocus('params');
+      } else if (fallbackToOpenDrawer && (sidebarOpen || paramsOpen)) {
+        restoreDrawerFocus(sidebarOpen ? 'sidebar' : 'params');
+      }
+    }
+
+    if (sidebar) sidebar.classList.add('collapsed');
+    if (paramsDrawer) paramsDrawer.classList.add('collapsed');
+    syncDrawerA11y();
+    updateBackdrop();
+  }
+
+  function handleDrawerBreakpointChange() {
+    const isNarrow = isNarrowViewport();
+    if (isNarrow && !wasNarrowViewport) {
+      collapseAllDrawers({ restoreFocus: true });
+    } else {
       updateBackdrop();
+    }
+    wasNarrowViewport = isNarrow;
+  }
+
+  function bindEvents() {
+    $('sidebar-toggle').addEventListener('click', () => {
+      const nextOpen = $('sidebar').classList.contains('collapsed');
+      setDrawerOpen('sidebar', nextOpen, { restoreFocus: false });
     });
     $('params-toggle').addEventListener('click', () => {
-      $('params-drawer').classList.toggle('collapsed');
-      updateBackdrop();
+      const nextOpen = $('params-drawer').classList.contains('collapsed');
+      setDrawerOpen('params', nextOpen, { restoreFocus: false });
     });
     $('backdrop').addEventListener('click', () => {
-      $('sidebar').classList.add('collapsed');
-      $('params-drawer').classList.add('collapsed');
-      updateBackdrop();
+      collapseAllDrawers({ restoreFocus: true, fallbackToOpenDrawer: true });
     });
-    if (window.innerWidth <= 960) {
-      $('sidebar').classList.add('collapsed');
-      $('params-drawer').classList.add('collapsed');
+
+    wasNarrowViewport = isNarrowViewport();
+    if (wasNarrowViewport) {
+      collapseAllDrawers({ restoreFocus: false });
+    } else {
+      syncDrawerA11y();
+      updateBackdrop();
+    }
+    if (narrowDrawerQuery) {
+      if (typeof narrowDrawerQuery.addEventListener === 'function') {
+        narrowDrawerQuery.addEventListener('change', handleDrawerBreakpointChange);
+      } else if (typeof narrowDrawerQuery.addListener === 'function') {
+        narrowDrawerQuery.addListener(handleDrawerBreakpointChange);
+      }
     }
 
     const closeTopbarMoreMenu = () => {
@@ -3383,7 +3764,7 @@
     });
     window.addEventListener('resize', () => {
       closeTopbarMoreMenu();
-      updateBackdrop();
+      handleDrawerBreakpointChange();
     });
 
     $('theme-btn').addEventListener('click', () => {
@@ -3527,6 +3908,95 @@
       });
     }
 
+    function restoreFocusAfterDelete(source, deletedIndex) {
+      const focusNewChat = () => {
+        const newChatBtn = $('new-chat-btn');
+        if (newChatBtn && !newChatBtn.disabled) newChatBtn.focus();
+      };
+      if (source === 'sidebar') {
+        const list = $('session-list');
+        const items = list ? Array.from(list.querySelectorAll('.session-item')) : [];
+        if (items.length > 0) {
+          const idx = deletedIndex >= 0 ? Math.min(deletedIndex, items.length - 1) : 0;
+          const targetBtn = items[idx] && items[idx].querySelector('.delete-session-btn');
+          if (targetBtn && !targetBtn.disabled) {
+            targetBtn.focus();
+            return;
+          }
+        }
+        focusNewChat();
+        return;
+      }
+      if (source === 'topbar') {
+        const promptInput = $('prompt-input');
+        if (promptInput && !promptInput.disabled && promptInput.getClientRects().length > 0) {
+          promptInput.focus();
+          return;
+        }
+        focusNewChat();
+      }
+    }
+
+    function deleteSessionById(id, options = {}) {
+      const targetSession = getSessionById(id);
+      if (!targetSession) return;
+      const source = options && options.source ? options.source : null;
+      let deletedIndex = -1;
+      if (source === 'sidebar') {
+        const list = $('session-list');
+        if (list) {
+          deletedIndex = Array.from(list.querySelectorAll('.session-item'))
+            .findIndex((el) => el.dataset.id === id);
+        }
+      }
+      const title = isDefaultTitle(targetSession.title) ? t('newChatSessionTitle') : targetSession.title;
+      const live = isSessionStreaming(id);
+      if (live) {
+        if (!window.confirm(t('confirmDeleteStreamingSession', { title }))) return;
+        const streamCtx = state.activeStreams.get(id);
+        if (streamCtx && streamCtx.abortController) {
+          try { streamCtx.abortController.abort(); } catch { /* ignore */ }
+        }
+        state.activeStreams.delete(id);
+      } else if (Array.isArray(targetSession.messages) && targetSession.messages.length > 0) {
+        if (!window.confirm(t('confirmDeleteSession', { title }))) return;
+      }
+      revokeTtsForSession(targetSession);
+      state.sessions = state.sessions.filter((s) => s.id !== id);
+      state.paneSessionIds = state.paneSessionIds.filter((pid) => pid !== id);
+      if (state.activeId === id) state.activeId = state.sessions[0] ? state.sessions[0].id : null;
+      if (!state.sessions.length) {
+        state.paneEditIndex.clear();
+        createSession(true);
+      } else if (state.viewMode === 'grid') {
+        ensurePaneSessions();
+        saveState();
+        renderSessions();
+        for (const pane of $('concurrent-grid').querySelectorAll('.concurrent-pane')) {
+          const pIdx = Number(pane.dataset.paneIdx);
+          if (pane.dataset.sessionId !== state.paneSessionIds[pIdx]) {
+            state.paneEditIndex.delete(pIdx);
+            syncConcurrentPane(pIdx, { clearInput: true });
+          }
+        }
+        refreshPaneSelectOptions();
+        updateModelUi();
+      } else {
+        saveState();
+        renderAll();
+      }
+      restoreFocusAfterDelete(source, deletedIndex);
+      showToast(t('toastDeletedSession', { title }), 'info');
+    }
+
+    const topbarDelBtn = $('delete-current-session-btn');
+    if (topbarDelBtn) {
+      topbarDelBtn.addEventListener('click', () => {
+        const cur = getActiveSession();
+        if (cur) deleteSessionById(cur.id, { source: 'topbar' });
+      });
+    }
+
     $('clear-sessions-btn').addEventListener('click', () => {
       if (anyStreaming()) return;
       if (!window.confirm(t('confirmClearAllSessions'))) return;
@@ -3559,36 +4029,7 @@
         return;
       }
       if (e.target.closest('.delete-session-btn')) {
-        if (isSessionStreaming(id)) return;
-        const targetSession = getSessionById(id);
-        if (targetSession && Array.isArray(targetSession.messages) && targetSession.messages.length > 0) {
-          const title = isDefaultTitle(targetSession.title) ? t('newChatSessionTitle') : targetSession.title;
-          if (!window.confirm(t('confirmDeleteSession', { title }))) return;
-        }
-        if (targetSession) revokeTtsForSession(targetSession);
-        state.sessions = state.sessions.filter((s) => s.id !== id);
-        state.paneSessionIds = state.paneSessionIds.filter((pid) => pid !== id);
-        if (state.activeId === id) state.activeId = state.sessions[0] ? state.sessions[0].id : null;
-        if (!state.sessions.length) {
-          state.paneEditIndex.clear();
-          createSession(true);
-        } else if (state.viewMode === 'grid') {
-          ensurePaneSessions();
-          saveState();
-          renderSessions();
-          for (const pane of $('concurrent-grid').querySelectorAll('.concurrent-pane')) {
-            const pIdx = Number(pane.dataset.paneIdx);
-            if (pane.dataset.sessionId !== state.paneSessionIds[pIdx]) {
-              state.paneEditIndex.delete(pIdx);
-              syncConcurrentPane(pIdx, { clearInput: true });
-            }
-          }
-          refreshPaneSelectOptions();
-          updateModelUi();
-        } else {
-          saveState();
-          renderAll();
-        }
+        deleteSessionById(id, { source: 'sidebar' });
         return;
       }
       if (e.target.closest('.rename-session-btn')) {
@@ -3911,9 +4352,7 @@
       const backdrop = $('backdrop');
       if (backdrop && !backdrop.classList.contains('hidden')) {
         e.preventDefault();
-        $('sidebar').classList.add('collapsed');
-        $('params-drawer').classList.add('collapsed');
-        updateBackdrop();
+        collapseAllDrawers({ restoreFocus: true });
         return;
       }
       if (state.editIndex !== null && document.activeElement === $('prompt-input')) {
@@ -3923,11 +4362,14 @@
     });
 
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) refreshHealth();
-      scheduleHealthPoll();
+      if (document.hidden) {
+        clearHealthPollTimer();
+      } else {
+        refreshHealth();
+      }
     });
     window.addEventListener('focus', () => {
-      refreshHealth();
+      if (!document.hidden) refreshHealth();
     });
   }
 
@@ -3964,6 +4406,7 @@
     }
     syncSettingsInputs();
     updateAuthUi();
+    updateHealthPillDisplay();
     renderAll();
     await refreshHealth();
     await loadServerConfig(false, true);

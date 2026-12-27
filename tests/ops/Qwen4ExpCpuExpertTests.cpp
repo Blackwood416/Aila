@@ -1,5 +1,8 @@
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
+#include "models/Qwen4ExpHostArena.hpp"
+#include "models/Qwen4ExpHotsetPolicy.hpp"
+#include "models/Qwen4ExpHotExperts.hpp"
 #include "ops/MoeExpertOps.hpp"
 #include "ops/Qwen4ExpCpuExpertOps.hpp"
 #include "ops/CpuTilePool.hpp"
@@ -8,6 +11,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -1345,6 +1350,128 @@ void run_microbenchmark() {
     std::cout << "=================================================================\n\n";
 }
 
+void test_qwen38_hotset_overflow_and_merge() {
+    std::cout << "\n=== [Test Qwen38] Overflow Hotset, PP Merge, Arena Prefetch Bounds ===\n";
+
+    // 1. HostArena async prefetch start boundary helper.
+    expect(aila::Qwen4ExpArenaInitialPrefetchTarget(0) == 1,
+           "stage 0 prefetch target starts at layer 1");
+    expect(aila::Qwen4ExpArenaInitialPrefetchTarget(24) == 25,
+           "stage 1 prefetch target starts at stage begin + 1");
+    expect(aila::Qwen4ExpArenaInitialPrefetchTarget(8) == 9,
+           "generic stage prefetch target starts at begin + 1");
+
+    // 2. Calibrated overflow hot key table validity and stage fill coverage.
+    constexpr int kLayers = 48;
+    constexpr int kExperts = 512;
+    constexpr int kTotal = kLayers * kExperts;
+    expect(aila::kDefaultHotExpertsPerLayer == 72, "default per-layer count == 72");
+    expect(aila::kDefaultHotExperts512OverflowCount == 8832,
+           "overflow count == 8832 (total 12,288 = 50% of 48x512)");
+    std::vector<uint8_t> in_default(kTotal, 0), in_overflow(kTotal, 0);
+    for (int l = 0; l < kLayers; ++l) {
+        for (int r = 0; r < aila::kDefaultHotExpertsPerLayer; ++r) {
+            const int e = aila::kQwen4ExpDefaultHotExperts[l][r];
+            expect(e >= 0 && e < kExperts, "default hot expert in range");
+            const int key = l * kExperts + e;
+            expect(!in_default[key], "default hot table has no duplicates");
+            in_default[key] = 1;
+        }
+    }
+    int stage_overflow[2] = {0, 0};
+    for (int idx = 0; idx < aila::kDefaultHotExperts512OverflowCount; ++idx) {
+        const int key = aila::kQwen4Exp512OverflowHotKeys[idx];
+        expect(key >= 0 && key < kTotal, "overflow hot key in 48x512 range");
+        expect(!in_overflow[key], "overflow hot table has no internal duplicates");
+        expect(!in_default[key], "overflow hot table is disjoint from default table");
+        in_overflow[key] = 1;
+        ++stage_overflow[(key / kExperts) < 24 ? 0 : 1];
+    }
+    expect(stage_overflow[0] > 0 && stage_overflow[1] > 0,
+           "both PP stages have overflow hot keys");
+    // Simulate the exact default->overflow admission order for typical PP stage
+    // capacities. Each stage must fill every slot from the two curated tables
+    // before the blind ascending expert loop is needed.
+    const int capacities[2] = {3834, 3735};
+    for (int stage = 0; stage < 2; ++stage) {
+        const int cap = capacities[stage];
+        const int default_per_stage = 24 * aila::kDefaultHotExpertsPerLayer;
+        expect(stage_overflow[stage] >= cap - default_per_stage,
+               "stage overflow list covers slots beyond default table");
+        std::vector<uint8_t> chosen(kTotal, 0);
+        int slot = 0;
+        for (int r = 0; r < aila::kDefaultHotExpertsPerLayer && slot < cap; ++r) {
+            for (int l = 0; l < kLayers && slot < cap; ++l) {
+                if (((l < 24) ? 0 : 1) != stage) continue;
+                const int key = l * kExperts + aila::kQwen4ExpDefaultHotExperts[l][r];
+                if (!chosen[key]) { chosen[key] = 1; ++slot; }
+            }
+        }
+        expect(slot == default_per_stage, "default table fills 72 experts per stage layer");
+        for (int idx = 0; idx < aila::kDefaultHotExperts512OverflowCount && slot < cap; ++idx) {
+            const int key = aila::kQwen4Exp512OverflowHotKeys[idx];
+            if (((key / kExperts) < 24 ? 0 : 1) != stage) continue;
+            if (!chosen[key]) { chosen[key] = 1; ++slot; }
+        }
+        expect(slot == cap, "overflow table fills PP stage slots before blind fallback");
+    }
+
+    // 3. MergeFrom combines two PP stage counters and Save ranks the merged counts.
+    Qwen4ExpHotsetPolicy head, peer;
+    head.Init(kLayers, kExperts);
+    peer.Init(kLayers, kExperts);
+    int ids[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    head.Observe(0, ids, 1, 10, false);   // decode += 1 for layer 0 keys
+    head.Observe(0, ids, 1, 10, true);    // prefill += 1 per key for layer 0
+    head.Observe(0, ids, 1, 10, true);    // prefill += 1 again -> total 2
+    peer.Observe(24, ids, 1, 10, false);  // decode += 1 for layer 24 keys
+    peer.Observe(24, ids, 1, 10, true);   // prefill += 1 per key for layer 24
+    peer.Observe(24, ids, 1, 10, true);   // prefill += 1 again -> total 2
+    expect(head.MergeFrom(peer), "MergeFrom accepts matching 48x512 policies");
+    expect(head.decode[0 * kExperts + 1] == 1 && head.prefill[0 * kExperts + 1] == 2 &&
+           head.unique[0 * kExperts + 1] == 3, "layer 0 counts preserved after merge");
+    expect(head.decode[24 * kExperts + 1] == 1 && head.prefill[24 * kExperts + 1] == 2 &&
+           head.unique[24 * kExperts + 1] == 3, "layer 24 counts merged into head");
+    Qwen4ExpHotsetPolicy wrong;
+    wrong.Init(kLayers, 256);
+    expect(!head.MergeFrom(wrong), "MergeFrom rejects mismatched dimensions");
+
+    const auto tmp_path = std::filesystem::temp_directory_path() / "aila_q4e_hotset_merge_test.txt";
+    head.Save(tmp_path.string(), "test-identity");
+    std::ifstream in(tmp_path);
+    expect(static_cast<bool>(in), "merged hotset export file opens");
+    std::string magic, identity;
+    int version = 0, layers = 0, experts = 0, count = 0;
+    in >> magic >> version >> identity >> layers >> experts >> count;
+    expect(magic == "AILA_Q4E_HOTSET" && version == 1 &&
+           identity == "test-identity" && layers == kLayers &&
+           experts == kExperts && count == kTotal, "merged export header matches");
+    std::vector<int64_t> saved_decode(kTotal, -1), saved_prefill(kTotal, -1);
+    uint64_t prev_d = ~0ULL, prev_p = ~0ULL;
+    int prev_k = -1;
+    for (int i = 0; i < count; ++i) {
+        int k = -1;
+        uint64_t d = 0, p = 0, u = 0;
+        in >> k >> d >> p >> u;
+        expect(k >= 0 && k < kTotal && saved_decode[k] < 0, "export keys valid and unique");
+        if (i > 0) {
+            const bool ordered = (d < prev_d) ||
+                (d == prev_d && (p < prev_p || (p == prev_p && k > prev_k)));
+            expect(ordered, "merged export sorted by decode/prefill/key");
+        }
+        saved_decode[k] = static_cast<int64_t>(d);
+        saved_prefill[k] = static_cast<int64_t>(p);
+        prev_d = d; prev_p = p; prev_k = k;
+    }
+    expect(saved_decode[0 * kExperts + 1] == 1 && saved_prefill[0 * kExperts + 1] == 2 &&
+           saved_decode[24 * kExperts + 1] == 1 && saved_prefill[24 * kExperts + 1] == 2,
+           "merged export contains both PP stage counts");
+    in.close();
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    std::cout << "  => PASSED: Qwen3.8 overflow hotset, PP merge, prefetch bounds.\n";
+}
+
 void test_cpu_tile_pool_topology_and_pinning() {
     std::cout << "\n=== [Test Topology] Physical Core Ordering & Thread Pinning ===\n";
 
@@ -1632,6 +1759,7 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--topology") {
             test_cpu_tile_pool_topology_and_pinning();
+            test_qwen38_hotset_overflow_and_merge();
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--nf4-q8") {
@@ -1670,6 +1798,7 @@ int main(int argc, char** argv) {
         test_nf4_q8_activation64();
         test_nf4_q8_per_expert_dag();
         test_cpu_tile_pool_topology_and_pinning();
+        test_qwen38_hotset_overflow_and_merge();
         test_edge_cases_and_robustness();
         test_nested_rounding_contract();
         test_cpu_self_consistency();

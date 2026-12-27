@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "../TestEnvUtils.hpp"
 #include "core/Context.hpp"
 #include "models/DFlash2Runtime.hpp"
@@ -138,8 +139,8 @@ int main(int argc, char** argv) {
     int reserve_mb_override = -1;
     bool freeze_experts = false;
     bool skip_edge_cases = false;
-    std::string target_dir_arg;
-    std::string draft_dir_arg;
+    std::string cli_target_dir;
+    std::string cli_draft_dir;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--gpu-codebooks") codebooks_on_host = false;
@@ -150,24 +151,20 @@ int main(int argc, char** argv) {
         else if (a == "--reserve-mb" && i + 1 < argc) reserve_mb_override = std::atoi(argv[++i]);
         else if (a == "--freeze-experts") freeze_experts = true;
         else if (a == "--skip-edge-cases") skip_edge_cases = true;
-        else if (a == "--target" && i + 1 < argc) target_dir_arg = argv[++i];
-        else if (a == "--draft" && i + 1 < argc) draft_dir_arg = argv[++i];
+        else if ((a == "--target-model" || a == "--target" || a == "--model") && i + 1 < argc) cli_target_dir = argv[++i];
+        else if ((a == "--draft-model" || a == "--draft") && i + 1 < argc) cli_draft_dir = argv[++i];
     }
 
-    const char* home = std::getenv("HOME");
-    const std::string default_win_target = "D:/QwenModels/Qwen4-35B-A3B-BNB-NF4";
-    const std::string default_win_draft = "D:/QwenModels/Qwen4-35B-A3B-Dflash2";
-    const std::string target_dir = !target_dir_arg.empty()
-        ? target_dir_arg
-        : (fs::exists(default_win_target) ? default_win_target : "/mnt/win-models/QwenModels/Qwen4-35B-A3B-BNB-NF4");
-    const std::string draft_dir = !draft_dir_arg.empty()
-        ? draft_dir_arg
-        : (fs::exists(default_win_draft) ? default_win_draft
-           : (std::string(home ? home : "/home/axis") + "/models/Qwen4-35B-A3B-Dflash2"));
+    const std::string target_dir = aila::test::resolve_fixture_path(
+        cli_target_dir, {"AILA_DFLASH2_Q4_TARGET_DIR", "AILA_QWEN4EXP_MODEL_DIR"});
+    const std::string draft_dir = aila::test::resolve_fixture_path(
+        cli_draft_dir, {"AILA_DFLASH2_Q4_MODEL_DIR", "AILA_DFLASH2_Q4_DRAFT_DIR"});
 
-    if (!fs::exists(target_dir) || !fs::exists(draft_dir)) {
-        std::cout << "[SKIP] Qwen4-35B-A3B target or DFlash2 draft not found (" << target_dir << " / " << draft_dir << ").\n";
-        return 77;
+    if (target_dir.empty() || draft_dir.empty() || !fs::exists(target_dir) || !fs::exists(draft_dir)) {
+        std::cout << "[SKIP] Qwen4-35B-A3B target or DFlash2 draft not found "
+                     "(set AILA_QWEN4EXP_MODEL_DIR and AILA_DFLASH2_Q4_MODEL_DIR, "
+                     "or pass --target-model <dir> --draft-model <dir>).\n";
+        return aila::test::kSkipReturnCode;
     }
 
     // Reserve extra VRAM headroom so Qwen4Exp adaptive expert cache leaves room for DFlash2.

@@ -500,6 +500,186 @@ bool InferChannel(const FrameHeader& header, Channel& channel, ValidationError& 
     } else return Fail(error, ErrorCode::ProtocolError, "Unknown frame kind");
     return Envelope(header, channel, error);
 }
+// {"protocol":,"abi":,"requestId":,"kind":,"method":,"payload":}
+constexpr size_t kHeaderEnvelopeFixedBytes = 62;
+
+simdjson::dom::parser& ThreadLocalParser() {
+    thread_local simdjson::dom::parser parser(kMaxHeaderBytes);
+    return parser;
+}
+
+size_t DecimalDigits(uint64_t value) noexcept {
+    size_t digits = 1;
+    while (value >= 10) {
+        value /= 10;
+        ++digits;
+    }
+    return digits;
+}
+
+bool AddBounded(size_t& total, size_t delta, size_t maximum) noexcept {
+    if (delta > maximum - total) return false;
+    total += delta;
+    return true;
+}
+
+bool EscapedJsonStringSizeV2(std::string_view value, size_t maximum, size_t& outSize) noexcept {
+    if (!Utf8(value)) return false;
+    size_t size = 0;
+    if (!AddBounded(size, 2, maximum)) return false;
+    for (const unsigned char byte : value) {
+        size_t delta = 1;
+        if (byte == '"' || byte == '\\') delta = 2;
+        else if (byte < 0x20) delta = 6;
+        if (!AddBounded(size, delta, maximum)) return false;
+    }
+    outSize = size;
+    return true;
+}
+
+bool EscapedJsonStringSizeMinified(std::string_view value, size_t maximum, size_t& outSize) noexcept {
+    size_t size = 0;
+    if (!AddBounded(size, 2, maximum)) return false;
+    for (const unsigned char byte : value) {
+        size_t delta = 1;
+        switch (byte) {
+            case '\"':
+            case '\\':
+            case '\b':
+            case '\f':
+            case '\n':
+            case '\r':
+            case '\t':
+                delta = 2;
+                break;
+            default:
+                if (byte < 0x20) delta = 6;
+                break;
+        }
+        if (!AddBounded(size, delta, maximum)) return false;
+    }
+    outSize = size;
+    return true;
+}
+
+bool MinifiedElementSize(Element element, size_t maximum, size_t& outSize) {
+    switch (element.type()) {
+        case simdjson::dom::element_type::NULL_VALUE:
+            outSize = 4;
+            return outSize <= maximum;
+        case simdjson::dom::element_type::BOOL: {
+            bool value = false;
+            if (element.get_bool().get(value) != simdjson::SUCCESS) return false;
+            outSize = value ? 4 : 5;
+            return outSize <= maximum;
+        }
+        case simdjson::dom::element_type::UINT64: {
+            uint64_t value = 0;
+            if (element.get_uint64().get(value) != simdjson::SUCCESS) return false;
+            outSize = DecimalDigits(value);
+            return outSize <= maximum;
+        }
+        case simdjson::dom::element_type::INT64: {
+            int64_t value = 0;
+            if (element.get_int64().get(value) != simdjson::SUCCESS) return false;
+            if (value < 0) {
+                const uint64_t magnitude = uint64_t{0} - static_cast<uint64_t>(value);
+                outSize = 1 + DecimalDigits(magnitude);
+            } else {
+                outSize = DecimalDigits(static_cast<uint64_t>(value));
+            }
+            return outSize <= maximum;
+        }
+        case simdjson::dom::element_type::DOUBLE:
+        default: {
+            const std::string formatted = simdjson::minify(element);
+            outSize = formatted.size();
+            return outSize <= maximum;
+        }
+        case simdjson::dom::element_type::STRING: {
+            std::string_view value;
+            if (element.get_string().get(value) != simdjson::SUCCESS) return false;
+            return EscapedJsonStringSizeMinified(value, maximum, outSize);
+        }
+        case simdjson::dom::element_type::ARRAY: {
+            simdjson::dom::array array;
+            if (element.get_array().get(array) != simdjson::SUCCESS) return false;
+            size_t total = 0;
+            if (!AddBounded(total, 2, maximum)) return false;
+            bool first = true;
+            for (const auto item : array) {
+                if (!first && !AddBounded(total, 1, maximum)) return false;
+                first = false;
+                size_t childSize = 0;
+                if (!MinifiedElementSize(item, maximum - total, childSize)) return false;
+                total += childSize;
+            }
+            outSize = total;
+            return true;
+        }
+        case simdjson::dom::element_type::OBJECT: {
+            Object object;
+            if (element.get_object().get(object) != simdjson::SUCCESS) return false;
+            size_t total = 0;
+            if (!AddBounded(total, 2, maximum)) return false;
+            bool first = true;
+            for (const auto field : object) {
+                if (!first && !AddBounded(total, 1, maximum)) return false;
+                first = false;
+                size_t keySize = 0;
+                if (!EscapedJsonStringSizeMinified(field.key, maximum - total, keySize)) return false;
+                total += keySize;
+                if (!AddBounded(total, 1, maximum)) return false;
+                size_t valueSize = 0;
+                if (!MinifiedElementSize(field.value, maximum - total, valueSize)) return false;
+                total += valueSize;
+            }
+            outSize = total;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool EncodedHeaderSizeV2(const FrameHeader& header, size_t payloadBytes, size_t maximum,
+                         size_t& headerBytes, ValidationError& error) {
+    size_t total = 0;
+    size_t kindBytes = 0;
+    size_t methodBytes = 0;
+    if (!AddBounded(total, kHeaderEnvelopeFixedBytes, maximum) ||
+        !AddBounded(total, DecimalDigits(header.protocol), maximum) ||
+        !AddBounded(total, DecimalDigits(header.abi), maximum) ||
+        !AddBounded(total, DecimalDigits(header.request_id), maximum) ||
+        !EscapedJsonStringSizeV2(header.kind, maximum - total, kindBytes)) {
+        return Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+    }
+    total += kindBytes;
+    if (!EscapedJsonStringSizeV2(header.method, maximum - total, methodBytes)) {
+        return Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+    }
+    total += methodBytes;
+    if (!AddBounded(total, payloadBytes, maximum)) {
+        return Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+    }
+    headerBytes = total;
+    return true;
+}
+
+bool CheckBuiltFrameBounds(const Frame& frame, Channel channel, const FrameBounds& bounds,
+                           size_t& headerBytes, ValidationError& error) {
+    if (!Envelope(frame.header, channel, error)) return false;
+    if (frame.header.payload_json.size() > bounds.maxHeaderBytes || frame.attachment.size() > bounds.maxAttachmentBytes) {
+        return Fail(error, ErrorCode::ProtocolError, "Frame exceeds its channel bounds");
+    }
+    if (!EncodedHeaderSizeV2(frame.header, frame.header.payload_json.size(), bounds.maxHeaderBytes, headerBytes, error)) {
+        return false;
+    }
+    if (static_cast<uint64_t>(headerBytes) + frame.attachment.size() + kFramePrefixBytes > bounds.maxFrameBytes) {
+        return Fail(error, ErrorCode::ProtocolError, "Encoded frame exceeds its channel byte bound");
+    }
+    return true;
+}
+
 bool SerializeHeader(const FrameHeader& header, std::string_view payload, std::string& output,
                      ValidationError& error, size_t maximum) {
     Json json(maximum);
@@ -512,7 +692,7 @@ bool SerializeHeader(const FrameHeader& header, std::string_view payload, std::s
     return json.Finish(output, error);
 }
 bool Payload(const Frame& frame, Channel channel, const FrameBounds& bounds,
-             simdjson::dom::parser& parser, Object& object, ValidationError& error) {
+             simdjson::dom::parser& parser, Object& object, size_t& headerBytes, ValidationError& error) {
     if (!Envelope(frame.header, channel, error)) return false;
     if (frame.header.payload_json.size() > bounds.maxHeaderBytes || frame.attachment.size() > bounds.maxAttachmentBytes) {
         return Fail(error, ErrorCode::ProtocolError, "Frame exceeds its channel bounds");
@@ -522,12 +702,23 @@ bool Payload(const Frame& frame, Channel channel, const FrameBounds& bounds,
     if (parser.parse(frame.header.payload_json).get(root) != simdjson::SUCCESS || !GetObject(root, object, error, code)) {
         return Fail(error, code, "Frame payload must be a valid JSON object");
     }
-    std::string header;
-    if (!SerializeHeader(frame.header, simdjson::minify(root), header, error, bounds.maxHeaderBytes)) return false;
-    if (static_cast<uint64_t>(header.size()) + frame.attachment.size() + kFramePrefixBytes > bounds.maxFrameBytes) {
+    size_t payloadBytes = 0;
+    if (!MinifiedElementSize(root, bounds.maxHeaderBytes, payloadBytes) ||
+        !EncodedHeaderSizeV2(frame.header, payloadBytes, bounds.maxHeaderBytes, headerBytes, error)) {
+        if (error.message.empty()) {
+            Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+        }
+        return false;
+    }
+    if (static_cast<uint64_t>(headerBytes) + frame.attachment.size() + kFramePrefixBytes > bounds.maxFrameBytes) {
         return Fail(error, ErrorCode::ProtocolError, "Encoded frame exceeds its channel byte bound");
     }
     return true;
+}
+bool Payload(const Frame& frame, Channel channel, const FrameBounds& bounds,
+             simdjson::dom::parser& parser, Object& object, ValidationError& error) {
+    size_t ignoredHeaderBytes = 0;
+    return Payload(frame, channel, bounds, parser, object, ignoredHeaderBytes, error);
 }
 Frame BaseFrame(std::string_view kind, std::string_view method, uint64_t rpcId) {
     Frame frame;
@@ -773,13 +964,21 @@ bool encode_frame(const Frame& frame, std::vector<std::byte>& bytes,
     return Guard(error, [&] {
         Channel channel;
         if (!InferChannel(frame.header, channel, error)) return false;
-        simdjson::dom::parser parser;
-        Object object;
-        if (!Payload(frame, channel, bounds, parser, object, error)) return false;
+        if (frame.header.payload_json.size() > bounds.maxHeaderBytes || frame.attachment.size() > bounds.maxAttachmentBytes) {
+            return Fail(error, ErrorCode::ProtocolError, "Frame exceeds its channel bounds");
+        }
+        simdjson::dom::parser& parser = ThreadLocalParser();
         Element root;
-        if (parser.parse(frame.header.payload_json).get(root) != simdjson::SUCCESS) return Fail(error, ErrorCode::ProtocolError, "Invalid payload");
+        Object object;
+        const ErrorCode code = channel == Channel::Command ? ErrorCode::InvalidArgument : ErrorCode::ProtocolError;
+        if (parser.parse(frame.header.payload_json).get(root) != simdjson::SUCCESS || !GetObject(root, object, error, code)) {
+            return Fail(error, code, "Frame payload must be a valid JSON object");
+        }
         std::string header;
         if (!SerializeHeader(frame.header, simdjson::minify(root), header, error, bounds.maxHeaderBytes)) return false;
+        if (static_cast<uint64_t>(header.size()) + frame.attachment.size() + kFramePrefixBytes > bounds.maxFrameBytes) {
+            return Fail(error, ErrorCode::ProtocolError, "Encoded frame exceeds its channel byte bound");
+        }
         std::vector<std::byte> encoded(kFramePrefixBytes + header.size() + frame.attachment.size());
         write_u32_le(encoded.data(), static_cast<uint32_t>(header.size()));
         write_u32_le(encoded.data() + 4, static_cast<uint32_t>(frame.attachment.size()));
@@ -795,7 +994,7 @@ bool decode_frame(const std::vector<std::byte>& bytes, Frame& frame,
         FrameSizes sizes;
         if (!inspect_prefix(bytes.data(), bytes.size(), sizes, error, bounds)) return false;
         if (sizes.totalBytes != bytes.size()) return Fail(error, ErrorCode::ProtocolError, "Frame is truncated or contains trailing bytes");
-        simdjson::dom::parser parser;
+        simdjson::dom::parser& parser = ThreadLocalParser();
         Element root;
         if (parser.parse(reinterpret_cast<const char*>(bytes.data() + kFramePrefixBytes), sizes.headerBytes).get(root) != simdjson::SUCCESS) {
             return Fail(error, ErrorCode::ProtocolError, "Header is not valid UTF-8 JSON");
@@ -1030,16 +1229,49 @@ bool ReadDecodeBatchSize(Object object, uint32_t& size, const Limits& limits,
 
 } // namespace
 
+bool ValidGeneration(const GenerationOptions& generation, ValidationError& error, const Limits& limits,
+                     bool prefillOnly) {
+    constexpr auto code = ErrorCode::InvalidArgument;
+    if (!FloatRepresentable(generation.temperature) || !FloatRepresentable(generation.topP) ||
+        !FloatRepresentable(generation.repetitionPenalty) || !FloatRepresentable(generation.presencePenalty) ||
+        !FloatRepresentable(generation.frequencyPenalty)) {
+        return Fail(error, code, "Generation sampling parameter must be a finite float-representable number");
+    }
+    if ((prefillOnly ? generation.maxNewTokens != 0 : generation.maxNewTokens == 0) || generation.temperature < 0 ||
+        (generation.doSample && static_cast<float>(generation.temperature) <= 0) ||
+        generation.topK > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
+        generation.topP <= 0 || generation.topP > 1 || static_cast<float>(generation.topP) <= 0 ||
+        generation.repetitionPenalty <= 0 || static_cast<float>(generation.repetitionPenalty) <= 0) {
+        return Fail(error, code, "Invalid generation sampling parameters");
+    }
+    if (generation.maxNewTokens > limits.maxGeneratedTokens) return Fail(error, ErrorCode::ResourceLimit, "Generation token limit exceeded");
+    return true;
+}
+
 bool make_command(const Command& command, Frame& frame, ValidationError& error, const Limits& limits) {
     return Guard(error, [&] {
+        constexpr auto code = ErrorCode::InvalidArgument;
         if (!validate_limits(limits, error, absolute_limits())) return false;
-        Frame candidate = BaseFrame("request", to_string(command.method), command.rpcId);
+        const std::string_view methodName = to_string(command.method);
+        if (methodName.empty()) return Fail(error, code, "Unknown command method");
+        if (!PositiveId(command.rpcId)) {
+            return Fail(error, ErrorCode::ProtocolError, "Command frames require request kind and a positive RPC ID");
+        }
+        if (!SafeText(command.epoch, 32) || !valid_epoch(command.epoch)) {
+            return Fail(error, code, "epoch must contain exactly 32 lowercase hexadecimal digits");
+        }
+        Frame candidate = BaseFrame("request", methodName, command.rpcId);
         Json json(limits.maxHeaderBytes);
         json.String("epoch", command.epoch);
         switch (command.method) {
         case Method::WorkerConfigure: {
-            if (!Capabilities(command.requiredCapabilities, error, ErrorCode::InvalidArgument) ||
+            if (!Capabilities(command.requiredCapabilities, error, code) ||
+                !validate_limits(command.limits, error, configure_limits_ceiling(limits, command.requiredCapabilities)) ||
                 !validate_decode_batch_size(command.maxDecodeBatchSize, command.limits, error)) return false;
+            if (command.maxDecodeBatchSize > 1 &&
+                std::find(command.requiredCapabilities.begin(), command.requiredCapabilities.end(), "continuous_batching_v1") == command.requiredCapabilities.end()) {
+                return Fail(error, ErrorCode::UnsupportedCapability, "Decode batching requires continuous_batching_v1");
+            }
             std::string configuration;
             if (!LimitsJson(command.limits, configuration, error)) return false;
             json.Strings("requiredCapabilities", command.requiredCapabilities);
@@ -1051,9 +1283,23 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
         case Method::WorkerMemoryQuery:
             break;
         case Method::WorkerSetLogLevel:
+            if (command.logLevel > 3) return Fail(error, code, "Log level must be in 0..3");
             json.U64("level", command.logLevel);
             break;
         case Method::ModelLoad:
+            if (!SafeText(command.backend, 64)) return Fail(error, code, "backend must be a bounded UTF-8 string");
+            if (!SafeText(command.modelDirectory, MaxModelPathBytes)) return Fail(error, code, "modelDirectory must be a bounded UTF-8 string");
+            if (!SafeText(command.kvType, 16)) return Fail(error, code, "kvType must be a bounded UTF-8 string");
+            if (model_capability(command.backend).empty()) {
+                return Fail(error, ErrorCode::UnsupportedModel,
+                            "The v2 token API supports qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16 and qwen4exp_nf4");
+            }
+            if (model_capability(command.backend, command.kvType).empty() || command.modelDirectory.empty() || command.maxSequenceLength == 0 ||
+                command.maxSequenceLength > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
+                command.maxSessions == 0 || command.maxSessions > limits.maxSessions ||
+                (limits.maxSessionCacheBytes != 0 && (command.maxSessionCacheBytes == 0 || command.maxSessionCacheBytes > limits.maxSessionCacheBytes))) {
+                return Fail(error, code, "Invalid model options or options exceed negotiated limits");
+            }
             json.String("backend", command.backend);
             json.String("modelDirectory", command.modelDirectory);
             json.String("kvType", command.kvType);
@@ -1067,61 +1313,86 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
             }
             break;
         case Method::SessionCreate:
+            if (!PositiveId(command.modelId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
             json.U64("modelId", command.modelId);
             break;
         case Method::SessionQuery:
         case Method::SessionReset:
+            if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
             json.U64("sessionId", command.sessionId);
             break;
         case Method::SessionTruncate:
+            if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
+            if (command.contextLength > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)())) {
+                return Fail(error, code, "Truncate length exceeds int32 range");
+            }
             json.U64("sessionId", command.sessionId);
             json.U64("contextLength", command.contextLength);
             break;
         case Method::SessionVisionEncode:
+            if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
             if (command.imagePaths.empty() || command.imagePaths.size() > kMaxVisionImages) {
-                return Fail(error, ErrorCode::InvalidArgument,
+                return Fail(error, code,
                             "imagePaths must contain between 1 and " + std::to_string(kMaxVisionImages) + " paths");
             }
             for (const auto& path : command.imagePaths) {
                 if (path.empty() || !SafeText(path, MaxModelPathBytes)) {
-                    return Fail(error, ErrorCode::InvalidArgument, "Each image path must be a non-empty bounded UTF-8 string");
+                    return Fail(error, code, "Each image path must be a non-empty bounded UTF-8 string");
                 }
             }
             json.U64("sessionId", command.sessionId);
             json.Strings("imagePaths", command.imagePaths);
             break;
         case Method::SessionVisionApply:
+            if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
+            if (command.promptIds.empty()) return Fail(error, code, "Invalid token encoding or empty vision prompt");
             if (!encode_token_ids(command.promptIds, candidate.attachment, error, limits)) return false;
             json.U64("sessionId", command.sessionId);
             json.U64("promptTokenCount", command.promptIds.size());
             json.String("promptEncoding", "i32le");
             break;
         case Method::SessionExportState:
-            if (!SharedMemorySegment::IsValidKey(command.transferKey)) {
-                return Fail(error, ErrorCode::InvalidArgument, "Invalid state transfer key");
+            if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
+            if (!SafeText(command.transferKey, 128) || !SharedMemorySegment::IsValidKey(command.transferKey)) {
+                return Fail(error, code, "Invalid state transfer key");
             }
             json.U64("sessionId", command.sessionId);
             json.String("transferKey", command.transferKey);
             break;
         case Method::SessionImportState:
-            if (!SharedMemorySegment::IsValidKey(command.transferKey) || command.transferBytes == 0) {
-                return Fail(error, ErrorCode::InvalidArgument, "Invalid state transfer key or byte size");
+            if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
+            if (!SafeText(command.transferKey, 128) || !SharedMemorySegment::IsValidKey(command.transferKey) || command.transferBytes == 0) {
+                return Fail(error, code, "Invalid state transfer key or byte size");
             }
             json.U64("sessionId", command.sessionId);
             json.String("transferKey", command.transferKey);
             json.U64("transferBytes", command.transferBytes);
             break;
         case Method::SessionReleaseTransfer:
-            if (!SharedMemorySegment::IsValidKey(command.transferKey)) {
-                return Fail(error, ErrorCode::InvalidArgument, "Invalid state transfer key");
+            if (!SafeText(command.transferKey, 128) || !SharedMemorySegment::IsValidKey(command.transferKey)) {
+                return Fail(error, code, "Invalid state transfer key");
             }
             json.String("transferKey", command.transferKey);
             break;
         case Method::RequestSubmit: {
-            if (command.stopTokenIds.size() > limits.maxStopTokenIds ||
-                !encode_token_ids(command.promptIds, candidate.attachment, error, limits)) {
-                if (error.message.empty()) Fail(error, ErrorCode::ResourceLimit, "Too many stop token IDs");
-                return false;
+            if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
+            if (command.stopTokenIds.size() > limits.maxStopTokenIds) {
+                return Fail(error, ErrorCode::ResourceLimit, "Too many stop token IDs");
+            }
+            for (const int32_t stopId : command.stopTokenIds) {
+                if (stopId < 0) return Fail(error, code, "stopTokenIds must contain nonnegative int32 token IDs");
+            }
+            if (!ValidGeneration(command.generation, error, limits, command.prefillOnly)) return false;
+            if (command.prefillOnly && (!command.stopTokenIds.empty() || command.thinkingBudget || command.toolCallGuard)) {
+                return Fail(error, code, "Prefill-only requests cannot have stop tokens, thinking budget, or tool call guard");
+            }
+            if (command.promptIds.empty() || command.prefillChunkSize == 0 || command.prefillChunkSize > limits.maxPrefillChunkSize) {
+                return Fail(error, code, "Invalid token encoding, empty prompt, or prefill chunk size");
+            }
+            if (!encode_token_ids(command.promptIds, candidate.attachment, error, limits)) return false;
+            if (command.promptIds.size() > limits.maxOutstandingTokens ||
+                command.generation.maxNewTokens > limits.maxOutstandingTokens - command.promptIds.size()) {
+                return Fail(error, ErrorCode::ResourceLimit, "Request exceeds the total token reservation limit");
             }
             std::string generation;
             if (!GenerationJson(command.generation, generation, error)) return false;
@@ -1148,25 +1419,37 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
         }
         case Method::RequestCancel:
         case Method::RequestQuery:
+            if (!PositiveId(command.inferenceId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
             json.U64("inferenceId", command.inferenceId);
             break;
         case Method::RequestAck:
+            if (!PositiveId(command.inferenceId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
+            if (command.consumedSequence > static_cast<uint64_t>(limits.maxGeneratedTokens) + 1) {
+                return Fail(error, code, "ACK sequence exceeds the stream event limit");
+            }
             json.U64("inferenceId", command.inferenceId);
             json.U64("consumedSequence", command.consumedSequence);
             break;
         case Method::HandleRelease:
+            if (to_string(command.objectType).empty()) return Fail(error, code, "type has an unknown enum value");
+            if (!PositiveId(command.objectId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
             json.String("type", to_string(command.objectType));
             json.U64("id", command.objectId);
             break;
         case Method::WorkerShutdown:
+            if (command.graceMs == 0 || command.graceMs > limits.maxShutdownGraceMs) {
+                return Fail(error, code, "Shutdown grace must be positive and within the negotiated limit");
+            }
             json.U64("graceMs", command.graceMs);
             break;
         default:
-            return Fail(error, ErrorCode::InvalidArgument, "Unknown command method");
+            return Fail(error, code, "Unknown command method");
         }
         if (!json.Finish(candidate.header.payload_json, error)) return false;
-        Command checked;
-        if (!parse_command(candidate, checked, error, limits)) return false;
+        size_t headerBytes = 0;
+        if (!CheckBuiltFrameBounds(candidate, Channel::Command, frame_bounds(Channel::Command, limits), headerBytes, error)) {
+            return false;
+        }
         frame = std::move(candidate);
         return true;
     });
@@ -1175,7 +1458,7 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
 bool parse_command(const Frame& frame, Command& command, ValidationError& error, const Limits& limits) {
     return Guard(error, [&] {
         constexpr auto code = ErrorCode::InvalidArgument;
-        simdjson::dom::parser parser;
+        simdjson::dom::parser& parser = ThreadLocalParser();
         Object object;
         if (!Payload(frame, Channel::Command, frame_bounds(Channel::Command, limits), parser, object, error)) return false;
         Command parsed;
@@ -1430,10 +1713,8 @@ bool ReadSummary(Object object, Summary& summary, ValidationError& error, const 
     }
     return validate_summary(summary, error, limits);
 }
-bool SpecificFrameSize(const Frame& frame, uint64_t maximum, ValidationError& error) {
-    size_t headerBytes = 0;
-    if (!aila::ipc::encoded_header_size(frame.header, headerBytes) ||
-        kFramePrefixBytes + static_cast<uint64_t>(headerBytes) + frame.attachment.size() > maximum) {
+bool SpecificFrameSize(size_t headerBytes, size_t attachmentBytes, uint64_t maximum, ValidationError& error) {
+    if (kFramePrefixBytes + static_cast<uint64_t>(headerBytes) + attachmentBytes > maximum) {
         return Fail(error, ErrorCode::ProtocolError, "Frame exceeds its event/result byte limit after JSON escaping");
     }
     return true;
@@ -1482,36 +1763,85 @@ bool validate_summary(const Summary& summary, ValidationError& error, const Limi
 
 bool make_event(const Event& event, Frame& frame, ValidationError& error, const Limits& limits) {
     return Guard(error, [&] {
+        constexpr auto code = ErrorCode::ProtocolError;
         const bool requestEvent = event.kind == EventKind::Token || event.kind == EventKind::Terminal;
+        if (!requestEvent && event.kind != EventKind::DomainFault && event.kind != EventKind::Log) {
+            return Fail(error, ErrorCode::InvalidArgument, "Unknown event kind");
+        }
+        if (event.kind == EventKind::Token && event.tokenId < 0) {
+            return Fail(error, ErrorCode::InvalidArgument, "Token ID cannot be negative");
+        }
+        if (event.kind == EventKind::Log && event.logLevel < 0) {
+            return Fail(error, ErrorCode::InvalidArgument, "Log level cannot be negative");
+        }
+        if (!SafeText(event.epoch, 32) || !valid_epoch(event.epoch)) {
+            return Fail(error, code, "epoch must contain exactly 32 lowercase hexadecimal digits");
+        }
+        if (!PositiveId(event.eventOrdinal)) {
+            return Fail(error, code, "Event ordinal must be positive");
+        }
+
         const std::string_view method = requestEvent ? "request.event" : event.kind == EventKind::DomainFault ? "domain.fault" : "log";
         Frame candidate = BaseFrame("event", method, requestEvent ? event.identity.inferenceId : 0);
-        Json json(limits.maxHeaderBytes);
+        const FrameBounds bounds = frame_bounds(Channel::Event, limits);
+        Json json(bounds.maxHeaderBytes);
         json.String("epoch", event.epoch);
         json.U64("eventOrdinal", event.eventOrdinal);
         if (requestEvent) {
+            if (!PositiveId(event.identity.inferenceId) || !PositiveId(event.identity.modelId) || !PositiveId(event.identity.sessionId)) {
+                return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
+            }
             WriteIdentity(json, event.identity);
             json.U64("sequence", event.sequence);
             if (event.kind == EventKind::Token) {
-                if (event.tokenId < 0) return Fail(error, ErrorCode::InvalidArgument, "Token ID cannot be negative");
+                if (to_string(event.summary.status).empty()) {
+                    return Fail(error, code, "executionStatus has an unknown enum value");
+                }
+                if (event.sequence == 0 || event.sequence > limits.maxGeneratedTokens ||
+                    event.summary.generatedTokens != event.sequence ||
+                    event.summary.promptTokensProcessed == 0 || event.summary.promptTokensProcessed > limits.maxPromptTokens ||
+                    (event.summary.status != RequestStatus::Decode && event.summary.status != RequestStatus::Finalizing)) {
+                    return Fail(error, code, "Invalid token event sequence, progress, or status");
+                }
                 json.String("event", "token");
                 json.U64("tokenId", static_cast<uint32_t>(event.tokenId));
                 json.String("executionStatus", to_string(event.summary.status));
                 json.U64("promptTokensProcessed", event.summary.promptTokensProcessed);
                 json.U64("generatedTokens", event.summary.generatedTokens);
             } else {
+                if (!validate_summary(event.summary, error, limits) ||
+                    !is_terminal(event.summary.status) || event.sequence != event.summary.eventCount) {
+                    if (error.message.empty()) Fail(error, code, "Terminal event requires a terminal summary and matching sequence/count");
+                    return false;
+                }
                 json.String("event", "terminal");
                 WriteSummary(json, event.summary);
             }
         } else if (event.kind == EventKind::DomainFault) {
+            if (event.errorCode != ErrorCode::RuntimeFault) {
+                return Fail(error, code, "Domain fault requires request ID zero and RuntimeFault");
+            }
+            if (!SafeText(event.message, kMaxErrorBytes, true)) {
+                return Fail(error, code, "message must be a bounded UTF-8 string");
+            }
             WriteError(json, event.errorCode, event.message);
-        } else if (event.kind == EventKind::Log) {
-            if (event.logLevel < 0) return Fail(error, ErrorCode::InvalidArgument, "Log level cannot be negative");
+        } else {
+            if (event.logLevel > 3) {
+                return Fail(error, code, "Invalid log event identity or level");
+            }
+            if (!SafeText(event.message, kMaxErrorBytes, true)) {
+                return Fail(error, code, "message must be a bounded UTF-8 string");
+            }
             json.U64("level", static_cast<uint32_t>(event.logLevel));
             json.String("message", event.message);
-        } else return Fail(error, ErrorCode::InvalidArgument, "Unknown event kind");
+        }
         if (!json.Finish(candidate.header.payload_json, error)) return false;
-        Event checked;
-        if (!parse_event(candidate, checked, error, limits)) return false;
+        size_t headerBytes = 0;
+        if (!CheckBuiltFrameBounds(candidate, Channel::Event, bounds, headerBytes, error)) return false;
+        if (event.kind == EventKind::Token &&
+            !SpecificFrameSize(headerBytes, candidate.attachment.size(), limits.maxTokenFrameBytes, error)) {
+            return false;
+        }
         frame = std::move(candidate);
         return true;
     });
@@ -1520,9 +1850,10 @@ bool make_event(const Event& event, Frame& frame, ValidationError& error, const 
 bool parse_event(const Frame& frame, Event& event, ValidationError& error, const Limits& limits) {
     return Guard(error, [&] {
         constexpr auto code = ErrorCode::ProtocolError;
-        simdjson::dom::parser parser;
+        simdjson::dom::parser& parser = ThreadLocalParser();
         Object object;
-        if (!Payload(frame, Channel::Event, frame_bounds(Channel::Event, limits), parser, object, error) ||
+        size_t headerBytes = 0;
+        if (!Payload(frame, Channel::Event, frame_bounds(Channel::Event, limits), parser, object, headerBytes, error) ||
             !NoAttachment(frame, error, code)) return false;
         Event parsed;
         if (!Epoch(object, parsed.epoch, error, code) ||
@@ -1574,7 +1905,7 @@ bool parse_event(const Frame& frame, Event& event, ValidationError& error, const
                     return Fail(error, code, "Invalid token event sequence, progress, or status");
                 }
                 parsed.tokenId = static_cast<int32_t>(tokenId);
-                if (!SpecificFrameSize(frame, limits.maxTokenFrameBytes, error)) return false;
+                if (!SpecificFrameSize(headerBytes, frame.attachment.size(), limits.maxTokenFrameBytes, error)) return false;
             } else if (kind == "terminal") {
                 parsed.kind = EventKind::Terminal;
                 if (!Fields(object, {"epoch", "eventOrdinal", "inferenceId", "modelId", "sessionId", "sequence", "event", "executionStatus", "endReason",
@@ -1606,6 +1937,22 @@ void WriteWorker(Json& json, const WorkerInfo& worker) {
     AILA_V2_WORKER_COUNTS(AILA_WRITE_WORKER_COUNT)
 #undef AILA_WRITE_WORKER_COUNT
 }
+bool ValidWorkerInfo(const WorkerInfo& worker, const Limits& limits, ValidationError& error) {
+    constexpr auto code = ErrorCode::ProtocolError;
+    if (to_string(worker.domainStatus).empty()) {
+        return Fail(error, code, "domainStatus has an unknown enum value");
+    }
+    if (worker.outstandingRequests > limits.maxOutstandingRequests || worker.activeRequests > limits.maxActiveRequests ||
+        worker.queuedRequests > worker.outstandingRequests || worker.activeRequests > worker.outstandingRequests - worker.queuedRequests ||
+        worker.reservedTokens > limits.maxOutstandingTokens || worker.ipcOutstandingRequests > limits.maxOutstandingRequests ||
+        worker.retainedRequestHandles > limits.maxRetainedRequestHandles || worker.pendingCommands > limits.maxPendingCommands ||
+        worker.ingressBytes > limits.maxIngressBytes || worker.transportBytes > limits.maxTransportBytes ||
+        (limits.maxSessionCacheBytes != 0 && worker.reservedSessionCacheBytes > limits.maxSessionCacheBytes) ||
+        (worker.accepting && (worker.stopping || worker.faulted || worker.domainStatus != DomainStatus::Ready))) {
+        return Fail(error, code, "Worker snapshot exceeds negotiated bounds or has inconsistent state");
+    }
+    return true;
+}
 bool ReadWorker(Object object, WorkerInfo& worker, ValidationError& error, const Limits& limits) {
     constexpr auto code = ErrorCode::ProtocolError;
 #define AILA_WORKER_COUNT_NAME(field) #field,
@@ -1618,16 +1965,7 @@ bool ReadWorker(Object object, WorkerInfo& worker, ValidationError& error, const
 #define AILA_READ_WORKER_COUNT(field) if (!Unsigned(object, #field, worker.field, error, code)) return false;
     AILA_V2_WORKER_COUNTS(AILA_READ_WORKER_COUNT)
 #undef AILA_READ_WORKER_COUNT
-    if (worker.outstandingRequests > limits.maxOutstandingRequests || worker.activeRequests > limits.maxActiveRequests ||
-        worker.queuedRequests > worker.outstandingRequests || worker.activeRequests > worker.outstandingRequests - worker.queuedRequests ||
-        worker.reservedTokens > limits.maxOutstandingTokens || worker.ipcOutstandingRequests > limits.maxOutstandingRequests ||
-        worker.retainedRequestHandles > limits.maxRetainedRequestHandles || worker.pendingCommands > limits.maxPendingCommands ||
-        worker.ingressBytes > limits.maxIngressBytes || worker.transportBytes > limits.maxTransportBytes ||
-        (limits.maxSessionCacheBytes != 0 && worker.reservedSessionCacheBytes > limits.maxSessionCacheBytes) ||
-        (worker.accepting && (worker.stopping || worker.faulted || worker.domainStatus != DomainStatus::Ready))) {
-        return Fail(error, code, "Worker snapshot exceeds negotiated bounds or has inconsistent state");
-    }
-    return true;
+    return ValidWorkerInfo(worker, limits, error);
 }
 bool ReadContextLength(Object object, SessionInfo& session, ValidationError& error) {
     Element element;
@@ -1660,23 +1998,62 @@ bool ValidModelInfo(const ModelInfo& model, ValidationError& error) {
 
 bool make_response(const Response& response, Frame& frame, ValidationError& error, const Limits& limits) {
     return Guard(error, [&] {
+        constexpr auto code = ErrorCode::ProtocolError;
         if (response.kind != ResponseKind::Result && response.kind != ResponseKind::Error && response.kind != ResponseKind::Accepted) {
             return Fail(error, ErrorCode::InvalidArgument, "Unknown response kind");
         }
+        const std::string_view methodName = to_string(response.method);
+        if (methodName.empty()) {
+            return Fail(error, ErrorCode::InvalidArgument, "Unknown response method");
+        }
         const std::string_view kind = response.kind == ResponseKind::Accepted ? "accepted" : response.kind == ResponseKind::Error ? "error" : "result";
-        Frame candidate = BaseFrame(kind, to_string(response.method), response.rpcId);
+        Frame candidate = BaseFrame(kind, methodName, response.rpcId);
         Json json(limits.maxHeaderBytes);
         json.String("epoch", response.epoch);
+        bool checkFinalFrameSize = false;
         if (response.method == Method::RequestSubmit) {
             if (response.phase == SubmissionPhase::Accepted && response.kind == ResponseKind::Accepted) {
+                if (!PositiveId(response.rpcId)) return Fail(error, code, "Response identity is invalid");
+                if (!SafeText(response.epoch, 32) || !valid_epoch(response.epoch)) {
+                    return Fail(error, code, "epoch must contain exactly 32 lowercase hexadecimal digits");
+                }
+                if (!PositiveId(response.identity.inferenceId) || !PositiveId(response.identity.modelId) || !PositiveId(response.identity.sessionId)) {
+                    return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
+                }
+                if (response.tokenWindow == 0 || response.tokenWindow > limits.tokenWindow || response.identity.inferenceId != response.rpcId) {
+                    return Fail(error, code, "Accepted identity or token window is invalid");
+                }
                 json.String("phase", "accepted");
                 WriteIdentity(json, response.identity);
                 json.U64("tokenWindow", response.tokenWindow);
             } else if (response.phase == SubmissionPhase::Rejected && response.kind == ResponseKind::Error) {
+                if (!PositiveId(response.rpcId)) return Fail(error, code, "Response identity is invalid");
+                if (!SafeText(response.epoch, 32) || !valid_epoch(response.epoch)) {
+                    return Fail(error, code, "epoch must contain exactly 32 lowercase hexadecimal digits");
+                }
+                if (!response.errorCode || to_string(*response.errorCode).empty()) {
+                    return Fail(error, code, "Rejected submit requires an error and zero eventCount");
+                }
+                if (!SafeText(response.message, kMaxErrorBytes, true)) {
+                    return Fail(error, code, "message must be a bounded UTF-8 string");
+                }
                 json.String("phase", "rejected");
                 json.U64("eventCount", 0);
                 WriteError(json, response.errorCode, response.message);
             } else if (response.phase == SubmissionPhase::Completed && response.kind != ResponseKind::Accepted) {
+                if (!PositiveId(response.rpcId)) return Fail(error, code, "Response identity is invalid");
+                if (!SafeText(response.epoch, 32) || !valid_epoch(response.epoch)) {
+                    return Fail(error, code, "epoch must contain exactly 32 lowercase hexadecimal digits");
+                }
+                if (!PositiveId(response.identity.inferenceId) || !PositiveId(response.identity.modelId) || !PositiveId(response.identity.sessionId)) {
+                    return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
+                }
+                if (!validate_summary(response.summary, error, limits)) return false;
+                if (!is_terminal(response.summary.status) || response.identity.inferenceId != response.rpcId ||
+                    (response.summary.status == RequestStatus::Failed) != (response.kind == ResponseKind::Error)) {
+                    return Fail(error, code, "Completed submit kind, identity or status is inconsistent");
+                }
+                checkFinalFrameSize = true;
                 json.String("phase", "completed");
                 WriteIdentity(json, response.identity);
                 WriteSummary(json, response.summary);
@@ -1684,14 +2061,36 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
         } else if (response.phase != SubmissionPhase::None || response.kind == ResponseKind::Accepted) {
             return Fail(error, ErrorCode::InvalidArgument, "Only submit has accepted/completed phases");
         } else if (response.kind == ResponseKind::Error) {
+            if (!PositiveId(response.rpcId)) return Fail(error, code, "Response identity is invalid");
+            if (!SafeText(response.epoch, 32) || !valid_epoch(response.epoch)) {
+                return Fail(error, code, "epoch must contain exactly 32 lowercase hexadecimal digits");
+            }
+            if (!response.errorCode || to_string(*response.errorCode).empty()) {
+                return Fail(error, code, "Error response requires a nonnull errorCode");
+            }
+            if (!SafeText(response.message, kMaxErrorBytes, true)) {
+                return Fail(error, code, "message must be a bounded UTF-8 string");
+            }
             WriteError(json, response.errorCode, response.message);
         } else {
+            if (!PositiveId(response.rpcId)) return Fail(error, code, "Response identity is invalid");
+            if (!SafeText(response.epoch, 32) || !valid_epoch(response.epoch)) {
+                return Fail(error, code, "epoch must contain exactly 32 lowercase hexadecimal digits");
+            }
             switch (response.method) {
             case Method::WorkerConfigure: {
                 std::string configuration;
                 if (!Capabilities(response.capabilities, error, ErrorCode::InvalidArgument) ||
                     !validate_decode_batch_size(response.maxDecodeBatchSize, response.limits, error) ||
+                    !validate_limits(response.limits, error, limits) ||
                     !LimitsJson(response.limits, configuration, error)) return false;
+                if (response.maxDecodeBatchSize > 1 &&
+                    std::find(response.capabilities.begin(), response.capabilities.end(), "continuous_batching_v1") == response.capabilities.end()) {
+                    return Fail(error, code, "Decode batching requires continuous_batching_v1");
+                }
+                if (response.worker.domainStatus != DomainStatus::Ready) {
+                    return Fail(error, code, "Configured Worker must be ready");
+                }
                 json.String("domainStatus", to_string(response.worker.domainStatus));
                 json.Strings("capabilities", response.capabilities);
                 json.ObjectValue("limits", configuration);
@@ -1699,16 +2098,23 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
                 break;
             }
             case Method::WorkerQuery:
+                if (!ValidWorkerInfo(response.worker, limits, error)) return false;
                 WriteWorker(json, response.worker);
                 break;
             case Method::WorkerMemoryQuery:
                 if (!WriteRuntimeMemory(json, response.runtimeMemory, error)) return false;
                 break;
             case Method::WorkerSetLogLevel:
+                if (response.logLevel > 3) return Fail(error, code, "Invalid applied log level");
                 json.U64("level", response.logLevel);
                 break;
             case Method::ModelLoad:
                 if (!Capabilities(response.model.capabilities, error, ErrorCode::InvalidArgument)) return false;
+                if (response.model.memory && response.model.memory->limits.maxDeviceBytes &&
+                    response.model.memory->residentDeviceBytes > response.model.memory->limits.maxDeviceBytes) {
+                    return Fail(error, code, "Model residency exceeds its device allocation limit");
+                }
+                if (!ValidModelInfo(response.model, error)) return false;
                 json.U64("modelId", response.model.modelId);
                 json.U64("vocabSize", response.model.vocabSize);
                 json.U64("maxSequenceLength", response.model.maxSequenceLength);
@@ -1725,7 +2131,32 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
             case Method::SessionReset:
             case Method::SessionTruncate:
             case Method::SessionVisionApply:
-            case Method::SessionImportState:
+            case Method::SessionImportState: {
+                if (!PositiveId(response.session.sessionId) || !PositiveId(response.session.modelId)) {
+                    return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
+                }
+                if (response.session.capacity == 0 ||
+                    response.session.capacity > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
+                    response.session.cacheBytes == 0) {
+                    return Fail(error, code, "Invalid session metadata");
+                }
+                if (response.session.contextLength && *response.session.contextLength > response.session.capacity) {
+                    return Fail(error, code, "Session contextLength exceeds its capacity");
+                }
+                const bool effectiveBusy = response.method == Method::SessionCreate ? false : response.session.busy;
+                if (effectiveBusy == response.session.contextLength.has_value()) {
+                    return Fail(error, code, "Only a busy session may have an unknown contextLength");
+                }
+                if ((response.method == Method::SessionCreate || response.method == Method::SessionReset ||
+                     response.method == Method::SessionVisionApply) &&
+                    response.session.contextLength != std::optional<uint32_t>{0}) {
+                    return Fail(error, code, "New, reset, or vision-applied sessions must have zero context length");
+                }
+                if ((response.method == Method::SessionReset || response.method == Method::SessionTruncate ||
+                     response.method == Method::SessionVisionApply || response.method == Method::SessionImportState) &&
+                    (response.session.busy || !response.session.contextLength)) {
+                    return Fail(error, code, "A completed context operation requires an idle Session and actual context length");
+                }
                 json.U64("sessionId", response.session.sessionId);
                 json.U64("modelId", response.session.modelId);
                 json.U64("capacity", response.session.capacity);
@@ -1734,12 +2165,21 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
                 if (response.session.contextLength) json.U64("contextLength", *response.session.contextLength);
                 else json.Null("contextLength");
                 break;
+            }
             case Method::SessionExportState: {
                 if (!PositiveId(response.stateTransfer.session.sessionId) ||
                     !PositiveId(response.stateTransfer.session.modelId) ||
+                    !SafeText(response.stateTransfer.transferKey, 128) ||
                     !SharedMemorySegment::IsValidKey(response.stateTransfer.transferKey) ||
                     response.stateTransfer.transferBytes == 0) {
                     return Fail(error, ErrorCode::InvalidArgument, "Invalid state transfer export response");
+                }
+                if (response.stateTransfer.session.capacity == 0 ||
+                    response.stateTransfer.session.capacity > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
+                    response.stateTransfer.session.cacheBytes == 0 ||
+                    response.stateTransfer.session.busy || !response.stateTransfer.session.contextLength ||
+                    *response.stateTransfer.session.contextLength > response.stateTransfer.session.capacity) {
+                    return Fail(error, code, "Invalid state transfer export response");
                 }
                 json.U64("sessionId", response.stateTransfer.session.sessionId);
                 json.U64("modelId", response.stateTransfer.session.modelId);
@@ -1784,23 +2224,44 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
                 break;
             }
             case Method::RequestCancel:
+                if (to_string(response.summary.status).empty()) {
+                    return Fail(error, code, "executionStatus has an unknown enum value");
+                }
                 json.Bool("cancelRequested", response.cancelRequested);
                 json.String("executionStatus", to_string(response.summary.status));
                 break;
-            case Method::RequestQuery:
-                WriteSummary(json, response.request.summary, true);
-                json.U64("bufferedTokens", response.request.bufferedTokens);
-                json.U64("lastSentSequence", response.request.lastSentSequence);
-                json.U64("lastAcknowledgedSequence", response.request.lastAcknowledgedSequence);
-                json.Bool("completionReady", response.request.completionReady);
+            case Method::RequestQuery: {
+                const auto& query = response.request;
+                if (!validate_summary(query.summary, error, limits)) return false;
+                const uint64_t maximumSequence = is_terminal(query.summary.status) ? query.summary.eventCount : query.summary.generatedTokens;
+                if (query.completionReady != is_terminal(query.summary.status) || query.bufferedTokens > limits.maxBufferedTokensPerRequest ||
+                    query.lastAcknowledgedSequence > query.lastSentSequence || query.lastSentSequence > maximumSequence) {
+                    return Fail(error, code, "Inconsistent request progress/transport counters");
+                }
+                WriteSummary(json, query.summary, true);
+                json.U64("bufferedTokens", query.bufferedTokens);
+                json.U64("lastSentSequence", query.lastSentSequence);
+                json.U64("lastAcknowledgedSequence", query.lastAcknowledgedSequence);
+                json.Bool("completionReady", query.completionReady);
                 break;
+            }
             case Method::RequestAck:
+                if (response.acknowledgedSequence > static_cast<uint64_t>(limits.maxGeneratedTokens) + 1) {
+                    return Fail(error, code, "Acknowledged sequence exceeds stream bounds");
+                }
                 json.U64("acknowledgedSequence", response.acknowledgedSequence);
                 break;
             case Method::HandleRelease:
+                if (!response.releaseAccepted) {
+                    return Fail(error, code, "Release result must acknowledge release");
+                }
                 json.Bool("releaseAccepted", response.releaseAccepted);
                 break;
             case Method::WorkerShutdown:
+                if (response.worker.domainStatus != DomainStatus::Closed ||
+                    response.lastEventOrdinal == (std::numeric_limits<uint64_t>::max)()) {
+                    return Fail(error, code, "Shutdown result must represent a closed domain and a valid event fence");
+                }
                 json.String("domainStatus", to_string(response.worker.domainStatus));
                 json.U64("lastEventOrdinal", response.lastEventOrdinal);
                 break;
@@ -1809,8 +2270,14 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
             }
         }
         if (!json.Finish(candidate.header.payload_json, error)) return false;
-        Response checked;
-        if (!parse_response(candidate, checked, error, limits)) return false;
+        size_t headerBytes = 0;
+        if (!CheckBuiltFrameBounds(candidate, Channel::Response, frame_bounds(Channel::Response, limits), headerBytes, error)) {
+            return false;
+        }
+        if (checkFinalFrameSize &&
+            !SpecificFrameSize(headerBytes, candidate.attachment.size(), limits.maxFinalFrameBytes, error)) {
+            return false;
+        }
         frame = std::move(candidate);
         return true;
     });
@@ -1819,9 +2286,10 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
 bool parse_response(const Frame& frame, Response& response, ValidationError& error, const Limits& limits) {
     return Guard(error, [&] {
         constexpr auto code = ErrorCode::ProtocolError;
-        simdjson::dom::parser parser;
+        simdjson::dom::parser& parser = ThreadLocalParser();
         Object object;
-        if (!Payload(frame, Channel::Response, frame_bounds(Channel::Response, limits), parser, object, error) ||
+        size_t headerBytes = 0;
+        if (!Payload(frame, Channel::Response, frame_bounds(Channel::Response, limits), parser, object, headerBytes, error) ||
             !NoAttachment(frame, error, code)) return false;
         Response parsed;
         parsed.rpcId = frame.header.request_id;
@@ -1865,7 +2333,7 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
                     (parsed.summary.status == RequestStatus::Failed) != (parsed.kind == ResponseKind::Error)) {
                     return Fail(error, code, "Completed submit kind, identity or status is inconsistent");
                 }
-                if (!SpecificFrameSize(frame, limits.maxFinalFrameBytes, error)) return false;
+                if (!SpecificFrameSize(headerBytes, frame.attachment.size(), limits.maxFinalFrameBytes, error)) return false;
             } else return Fail(error, code, "Invalid submit response phase/kind combination");
         } else if (parsed.kind == ResponseKind::Accepted) {
             return Fail(error, code, "Only submit can be accepted asynchronously");
@@ -2080,10 +2548,27 @@ bool match_terminal_final(const Event& terminal, const Response& final, Validati
 
 bool make_hello(const Hello& hello, Frame& frame, ValidationError& error) {
     return Guard(error, [&] {
+        constexpr auto code = ErrorCode::ProtocolError;
         if (!Capabilities(hello.capabilities, error, ErrorCode::InvalidArgument) ||
             !validate_limits(hello.hardLimits, error)) return false;
+        if (!SafeText(hello.epoch, 32) || !valid_epoch(hello.epoch)) {
+            return Fail(error, code, "epoch must contain exactly 32 lowercase hexadecimal digits");
+        }
+        if (!SafeText(hello.buildId, 256) || !SafeText(hello.executable, MaxIdentityPathBytes) ||
+            !SafeText(hello.runtimeDirectory, MaxIdentityPathBytes) || !SafeText(hello.currentDirectory, MaxIdentityPathBytes) ||
+            !SafeText(hello.path, MaxIdentityPathBytes)) {
+            return Fail(error, code, "Handshake identity field must be a bounded UTF-8 string");
+        }
+        if (hello.buildId.empty() || hello.executable.empty() || hello.runtimeDirectory.empty() ||
+            hello.currentDirectory.empty() || hello.path.empty()) {
+            return Fail(error, code, "Handshake identity fields must not be empty");
+        }
+        if (hello.supportedProtocols.size() != 1 || hello.supportedProtocols[0] != kProtocolVersion) {
+            return Fail(error, ErrorCode::UnsupportedProtocol, "The v2 launch mode must offer exactly protocol 2");
+        }
+        const FrameBounds bounds = bootstrap_bounds();
         Frame candidate = BaseFrame("handshake", "worker.hello", 0);
-        Json json(bootstrap_bounds().maxHeaderBytes);
+        Json json(bounds.maxHeaderBytes);
         json.String("epoch", hello.epoch);
         json.String("buildId", hello.buildId);
         json.String("executable", hello.executable);
@@ -2096,8 +2581,8 @@ bool make_hello(const Hello& hello, Frame& frame, ValidationError& error) {
         if (!LimitsJson(hello.hardLimits, limits, error)) return false;
         json.ObjectValue("hardLimits", limits);
         if (!json.Finish(candidate.header.payload_json, error)) return false;
-        Hello checked;
-        if (!parse_hello(candidate, checked, error)) return false;
+        size_t headerBytes = 0;
+        if (!CheckBuiltFrameBounds(candidate, Channel::Response, bounds, headerBytes, error)) return false;
         frame = std::move(candidate);
         return true;
     });
@@ -2110,7 +2595,7 @@ bool parse_hello(const Frame& frame, Hello& hello, ValidationError& error) {
         if (frame.header.kind != "handshake" || frame.header.method != "worker.hello" || frame.header.request_id != 0) {
             return Fail(error, code, "Expected the unique worker.hello handshake");
         }
-        simdjson::dom::parser parser;
+        simdjson::dom::parser& parser = ThreadLocalParser();
         Object object;
         if (!Payload(frame, Channel::Response, bootstrap_bounds(), parser, object, error) || !NoAttachment(frame, error, code) ||
             !Fields(object, {"epoch", "buildId", "executable", "runtimeDirectory", "currentDirectory", "path", "supportedProtocols", "capabilities", "hardLimits"}, {}, error, code)) return false;

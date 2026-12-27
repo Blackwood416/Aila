@@ -132,6 +132,20 @@ struct Qwen4ExpHotsetPolicy {
         return result;
     }
     void Decay() {for(float& v:usage)v*=0.7f;}
+    // Merge another stage's routing counts into this policy. Pipeline stages
+    // observe disjoint layer ranges but export one full-model profile, so the
+    // head must combine every follower before writing the file.
+    bool MergeFrom(const Qwen4ExpHotsetPolicy& other) {
+        if(layers!=other.layers || experts!=other.experts ||
+           decode.size()!=other.decode.size() || prefill.size()!=other.prefill.size() ||
+           unique.size()!=other.unique.size()) return false;
+        for(size_t i=0;i<decode.size();++i) {
+            decode[i]+=other.decode[i];
+            prefill[i]+=other.prefill[i];
+            unique[i]+=other.unique[i];
+        }
+        return true;
+    }
     void Save(const std::string& path,const std::string& identity) const {
         std::ofstream out(path);if(!out)throw std::runtime_error("Cannot write hotset profile");
         std::vector<int> order=ranking;

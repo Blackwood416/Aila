@@ -73,10 +73,10 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
         const bf16* x = nullptr;
         bf16* h = nullptr;
         float* out = nullptr;
-        sycl::event activation;
+        std::optional<sycl::event> activation;
         sycl::event route_event;
-        sycl::event output_reader;
-        sycl::event transfer_reader;
+        std::optional<sycl::event> output_reader;
+        std::optional<sycl::event> transfer_reader;
         const int* route_ids = nullptr;
         const int* route_selected = nullptr;
         const ops::MoeExpertSlotHost* route_sources = nullptr;
@@ -96,10 +96,10 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
             reference_tasks = nullptr;
             count = 0; hidden = 0; intermediate = 0; tokens = 0;
             x = nullptr; h = nullptr; out = nullptr;
-            activation = sycl::event{};
+            activation.reset();
             route_event = sycl::event{};
-            output_reader = sycl::event{};
-            transfer_reader = sycl::event{};
+            output_reader.reset();
+            transfer_reader.reset();
             route_ids = nullptr; route_selected = nullptr; route_sources = nullptr;
             route_sources_resident = false;
             route_top_k = 0; route_experts = 0;
@@ -607,13 +607,13 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
                     std::copy_n(current.tasks.begin(), current.count, original_tasks.begin());
                 prepare_cached_scales(current, completed);
                 const auto begin = steady_ns();
-                if (current.activation != sycl::event{}) current.activation.wait_and_throw();
+                if (current.activation.has_value()) current.activation->wait_and_throw();
                 completed.activation_ns = steady_ns() - begin;
                 // Host direct-read merge may still own this output arena. Wait
                 // on the worker, after route/input publication, never on the
                 // enqueue thread that is submitting the next layer's GPU work.
-                if (current.output_reader != sycl::event{}) current.output_reader.wait_and_throw();
-                if (current.transfer_reader != sycl::event{}) current.transfer_reader.wait_and_throw();
+                if (current.output_reader.has_value()) current.output_reader->wait_and_throw();
+                if (current.transfer_reader.has_value()) current.transfer_reader->wait_and_throw();
                 const auto before = diagnostic ? sample_cpu_process() : CpuProcessSample{};
                 completed.begin_ns = steady_ns();
                 execute_compute(current, completed);
@@ -691,7 +691,7 @@ void Qwen4ExpExpertExecutor::cleanup() {
     initialized_ = false;
     cpu_result_packet_active_=false;
     cpu_host_result_active_=false;cpu_host_rows_={};cpu_result_host_read_=false;
-    cpu_output_reader_event_={};
+    cpu_output_reader_event_.reset();
 }
 
 void Qwen4ExpExpertExecutor::init(
@@ -732,7 +732,7 @@ void Qwen4ExpExpertExecutor::init(
         cpu_result_packet_dev_=ctx_->alloc_device(bytes);
     }
 
-    prev_cpu_h2d_ev_ = sycl::event{};
+    prev_cpu_h2d_ev_.reset();
 
     stats_.reset();
     straggler_penalty_active_ = false;
@@ -765,7 +765,7 @@ void Qwen4ExpExpertExecutor::StageResidentInput(const bf16* x_dev, int rows,
                                                 const sycl::event* producer) {
     if(rows<1 || rows>max_cpu_tokens_ || cold_count_ || arena_verify_pending_ || cpu_host_result_active_)throw std::logic_error("CPU cold slot has an unfinished batch or invalid rows");
     static const bool deferArenaWait = aila::env::read_flag("AILA_Q4E_CPU_DEFER_ARENA_WAIT", false);
-    if(!deferArenaWait && resident_input_event_!=sycl::event{})resident_input_event_.wait_and_throw();
+    if(!deferArenaWait && resident_input_event_.has_value())resident_input_event_->wait_and_throw();
     resident_input_event_=q4e::submit_host_copy(*ctx_,copy_queue(),x_host_,x_dev,
         size_t(rows)*hidden_size_*sizeof(bf16),producer);
 }
@@ -787,12 +787,12 @@ int Qwen4ExpExpertExecutor::StartArenaCold(const Qwen4ExpHostArena& arena, int l
     try {
         const bool defer_transfer_wait =
             q4e::moe_copy_via_copyq() && copy_queue() != nullptr;
-        sycl::event transfer_reader{};
+        std::optional<sycl::event> transfer_reader;
         if (defer_transfer_wait) {
             transfer_reader = prev_cpu_h2d_ev_;
-        } else if (prev_cpu_h2d_ev_!=sycl::event{}) {
-            prev_cpu_h2d_ev_.wait_and_throw();
-            prev_cpu_h2d_ev_={};
+        } else if (prev_cpu_h2d_ev_.has_value()) {
+            prev_cpu_h2d_ev_->wait_and_throw();
+            prev_cpu_h2d_ev_.reset();
         }
         cold_layer_=layer;
         cold_count_=std::min(count,max_cpu_credits_);
@@ -803,9 +803,14 @@ int Qwen4ExpExpertExecutor::StartArenaCold(const Qwen4ExpHostArena& arena, int l
         job.x=x_host_; job.h=scratch_h_; job.out=cpu_out_host_; job.resident_prepared=true;
         job.output_reader=cpu_output_reader_event_;
         job.transfer_reader=transfer_reader;
-        job.activation=resident_input_event_!=sycl::event{} ? resident_input_event_ :
-            (x_dev ? q4e::submit_host_copy(*ctx_,copy_queue(),x_host_,x_dev,
-                size_t(hidden_size_)*size_t(tokens)*sizeof(bf16)) : sycl::event{});
+        if (resident_input_event_.has_value()) {
+            job.activation = resident_input_event_;
+        } else if (x_dev) {
+            job.activation = q4e::submit_host_copy(*ctx_,copy_queue(),x_host_,x_dev,
+                size_t(hidden_size_)*size_t(tokens)*sizeof(bf16));
+        } else {
+            job.activation.reset();
+        }
         for (int c=0;c<cold_count_;++c) {
             const auto source=arena.GetExpertSlotHost(layer,ids[c]);
             if (!source.gate_up_packed || !source.down_packed || ranks[c]<0 || ranks[c]>=top_k_)
@@ -815,7 +820,7 @@ int Qwen4ExpExpertExecutor::StartArenaCold(const Qwen4ExpHostArena& arena, int l
             job.mapped_tasks[c]=false;
         }
         cold_submit_ns_=steady_ns(); cpu_worker_->submit_staged();
-        if (defer_transfer_wait) prev_cpu_h2d_ev_={};
+        if (defer_transfer_wait) prev_cpu_h2d_ev_.reset();
         stats_.cpu_tasks_dispatched+=cold_count_;
         stats_.cpu_cached_tasks_dispatched+=cold_count_;
         return cold_count_;
@@ -940,7 +945,7 @@ sycl::event Qwen4ExpExpertExecutor::JoinResidentCold(float* output, const sycl::
     stats_.cpu_cached_tasks_completed+=cold_cached_count_;
     stats_.cpu_max_batch_tasks=std::max(stats_.cpu_max_batch_tasks,uint64_t(cold_count_));
     cold_source_slots_={};cold_count_=0;cold_mapped_count_=0;cold_cached_count_=0;
-    return prev_cpu_h2d_ev_;
+    return prev_cpu_h2d_ev_.value_or(sycl::event{});
 }
 
 bool Qwen4ExpExpertExecutor::CanExecuteArenaColdRows(int rows) const {
@@ -961,8 +966,8 @@ int Qwen4ExpExpertExecutor::StartArenaColdRows(const Qwen4ExpHostArena& arena, i
         layer < 0 || layer >= arena.NumLayers())
         throw std::logic_error("Invalid multi-row native arena CPU batch");
     try {
-        if (prev_cpu_h2d_ev_ != sycl::event{}) prev_cpu_h2d_ev_.wait_and_throw();
-        prev_cpu_h2d_ev_ = {};
+        if (prev_cpu_h2d_ev_.has_value()) prev_cpu_h2d_ev_->wait_and_throw();
+        prev_cpu_h2d_ev_.reset();
         cold_layer_ = layer;
         cold_count_ = task_count;
         cold_cached_count_ = task_count; cold_mapped_count_ = 0;
@@ -971,9 +976,14 @@ int Qwen4ExpExpertExecutor::StartArenaColdRows(const Qwen4ExpHostArena& arena, i
         job.tokens = rows;
         job.x = x_host_; job.h = scratch_h_; job.out = cpu_out_host_; job.resident_prepared = true;
         job.output_reader = cpu_output_reader_event_;
-        job.activation = resident_input_event_ != sycl::event{} ? resident_input_event_ :
-            (x_dev ? q4e::submit_host_copy(*ctx_, copy_queue(), x_host_, x_dev,
-                size_t(hidden_size_) * size_t(rows) * sizeof(bf16)) : sycl::event{});
+        if (resident_input_event_.has_value()) {
+            job.activation = resident_input_event_;
+        } else if (x_dev) {
+            job.activation = q4e::submit_host_copy(*ctx_, copy_queue(), x_host_, x_dev,
+                size_t(hidden_size_) * size_t(rows) * sizeof(bf16));
+        } else {
+            job.activation.reset();
+        }
         int offset = 0;
         for (int r = 0; r < rows; ++r) {
             const int begin = row_task_begin[r], count = row_task_count[r];
@@ -1124,7 +1134,7 @@ sycl::event Qwen4ExpExpertExecutor::JoinArenaColdRowsRow(float* rank_output, int
             ++stats_.cpu_result_copies; stats_.cpu_result_bytes += bytes;
             c = end;
         }
-        if (upload != sycl::event{}) prev_cpu_h2d_ev_ = upload;
+        prev_cpu_h2d_ev_ = upload;
     }
     ++arena_cold_rows_next_row_;
     if (row == arena_cold_rows_ - 1) {
@@ -1140,8 +1150,7 @@ sycl::event Qwen4ExpExpertExecutor::JoinArenaColdRowsRow(float* rank_output, int
 
 void Qwen4ExpExpertExecutor::JoinDeferredArenaColdRows(const sycl::event& merge) {
     if (!arena_cold_rows_pending_) return;
-    if (merge == sycl::event{})
-        throw std::logic_error("CPU host result requires an actual merge reader event");
+    // Callers pass the real merge kernel event.
     const auto join = steady_ns();
     const auto result = cpu_worker_->finish();
     stats_.cpu_join_wait_ns += steady_ns() - join;
@@ -1184,9 +1193,9 @@ const ops::MoeCpuHostDownRows* Qwen4ExpExpertExecutor::ExecuteDraftCold(
         arena_cold_rows_pending_ || cpu_host_result_active_) {
         throw std::logic_error("Invalid MTP draft CPU cold batch");
     }
-    if (prev_cpu_h2d_ev_ != sycl::event{}) {
-        prev_cpu_h2d_ev_.wait_and_throw();
-        prev_cpu_h2d_ev_ = {};
+    if (prev_cpu_h2d_ev_.has_value()) {
+        prev_cpu_h2d_ev_->wait_and_throw();
+        prev_cpu_h2d_ev_.reset();
     }
     CpuWorker::Job& job = cpu_worker_->stage();
     job.count = count;
@@ -1221,7 +1230,7 @@ const ops::MoeCpuHostDownRows* Qwen4ExpExpertExecutor::ExecuteDraftCold(
 
 void Qwen4ExpExpertExecutor::FinishResidentCpuRead(const sycl::event& merge) {
     if(!cpu_host_result_active_) return;
-    if(merge==sycl::event{})throw std::logic_error("CPU host result requires an actual merge reader event");
+    // Caller passes the real merge kernel event.
     cpu_output_reader_event_=merge;
     cpu_host_result_active_=false;
 }
@@ -1231,7 +1240,7 @@ void Qwen4ExpExpertExecutor::AbortResidentCold() noexcept {
     try {if(ctx_)ctx_->synchronize();}catch(...){}
     cold_source_slots_={};cold_count_=0;cold_mapped_count_=0;cold_cached_count_=0;
     cpu_result_packet_active_=false;
-    cpu_host_result_active_=false;cpu_host_rows_={};cpu_output_reader_event_={};
+    cpu_host_result_active_=false;cpu_host_rows_={};cpu_output_reader_event_.reset();
     arena_verify_pending_=false;
     arena_cold_rows_pending_=false;arena_cold_rows_joined_=false;
     arena_cold_rows_=0;arena_cold_rows_next_row_=0;
@@ -1251,14 +1260,14 @@ bool Qwen4ExpExpertExecutor::CanExecuteArenaVerifyRows(const Qwen4ExpHostArena& 
 int Qwen4ExpExpertExecutor::StartArenaVerifyRows(const Qwen4ExpHostArena& arena, int layer, int rows,
     const int* ids, const sycl::event& route_event) {
     if (!CanExecuteArenaVerifyRows(arena, rows, top_k_) || !ids || layer < 0 || layer >= arena.NumLayers() ||
-        resident_input_event_ == sycl::event{})
+        !resident_input_event_.has_value())
         throw std::logic_error("Invalid arena multi-row verification route");
     const int experts = arena.NumExpertsPerLayer();
     try {
         static const bool deferArenaWait = aila::env::read_flag("AILA_Q4E_CPU_DEFER_ARENA_WAIT", false);
-        const sycl::event transferReader = deferArenaWait ? prev_cpu_h2d_ev_ : sycl::event{};
-        if (!deferArenaWait && prev_cpu_h2d_ev_ != sycl::event{}) prev_cpu_h2d_ev_.wait_and_throw();
-        prev_cpu_h2d_ev_ = {};
+        const std::optional<sycl::event> transferReader = deferArenaWait ? prev_cpu_h2d_ev_ : std::nullopt;
+        if (!deferArenaWait && prev_cpu_h2d_ev_.has_value()) prev_cpu_h2d_ev_->wait_and_throw();
+        prev_cpu_h2d_ev_.reset();
         cold_layer_ = layer; cold_source_slots_ = {}; cold_mapped_count_ = 0; cold_cached_count_ = 0;
         arena_verify_sources_.resize(size_t(experts));
         int predicted = 0;
@@ -1297,9 +1306,9 @@ int Qwen4ExpExpertExecutor::StartArenaVerifyRows(const Qwen4ExpHostArena& arena,
     } catch (...) { AbortResidentCold(); throw; }
 }
 
-sycl::event Qwen4ExpExpertExecutor::JoinArenaVerifyRows(float* rank_output) {
+std::optional<sycl::event> Qwen4ExpExpertExecutor::JoinArenaVerifyRows(float* rank_output) {
     if (!rank_output) throw std::invalid_argument("Arena verification needs a rank output buffer");
-    if (!arena_verify_pending_) return {};
+    if (!arena_verify_pending_) return std::nullopt;
     const auto join = steady_ns();
     const auto result = cpu_worker_->finish();
     cold_count_ = result.route_count;
@@ -1312,7 +1321,7 @@ sycl::event Qwen4ExpExpertExecutor::JoinArenaVerifyRows(float* rank_output) {
     arena_verify_pending_ = false;
     stats_.cpu_route_wait_ns += result.route_end_ns - result.route_begin_ns;
     stats_.cpu_join_wait_ns += steady_ns() - join;
-    if (!cold_count_) { cold_source_slots_ = {}; return {}; }
+    if (!cold_count_) { cold_source_slots_ = {}; return std::nullopt; }
     ++stats_.cpu_route_async_layers;
     stats_.cpu_activation_wait_ns += result.activation_ns;
     stats_.cpu_mmap_prefetch_ns += result.prefetch_ns;

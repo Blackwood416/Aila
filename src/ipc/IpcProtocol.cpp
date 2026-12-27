@@ -11,6 +11,178 @@ namespace aila::ipc {
 namespace {
 
 constexpr size_t kFramePrefixBytes = 8;
+// {"protocol":,"abi":,"requestId":,"kind":,"method":,"payload":}
+constexpr size_t kHeaderEnvelopeFixedBytes = 62;
+
+simdjson::dom::parser& thread_local_parser() {
+    thread_local simdjson::dom::parser parser(kMaxHeaderBytes);
+    return parser;
+}
+
+bool valid_utf8(std::string_view value) noexcept {
+    return value.empty() || simdjson::validate_utf8(value.data(), value.size());
+}
+
+size_t decimal_digits(uint64_t value) noexcept {
+    size_t digits = 1;
+    while (value >= 10) {
+        value /= 10;
+        ++digits;
+    }
+    return digits;
+}
+
+bool add_bounded(size_t& total, size_t delta, size_t max_bytes) noexcept {
+    if (delta > max_bytes - total) {
+        return false;
+    }
+    total += delta;
+    return true;
+}
+
+bool escaped_json_string_size(std::string_view value, size_t max_bytes, size_t& out_size) noexcept {
+    if (!valid_utf8(value)) {
+        return false;
+    }
+    size_t size = 0;
+    if (!add_bounded(size, 2, max_bytes)) {
+        return false;
+    }
+    for (const unsigned char character : value) {
+        size_t delta = 1;
+        switch (character) {
+            case '\"':
+            case '\\':
+            case '\b':
+            case '\f':
+            case '\n':
+            case '\r':
+            case '\t':
+                delta = 2;
+                break;
+            default:
+                if (character < 0x20) {
+                    delta = 6;
+                }
+                break;
+        }
+        if (!add_bounded(size, delta, max_bytes)) {
+            return false;
+        }
+    }
+    out_size = size;
+    return true;
+}
+
+bool escaped_json_string_size_unchecked_utf8(std::string_view value, size_t max_bytes, size_t& out_size) noexcept {
+    size_t size = 0;
+    if (!add_bounded(size, 2, max_bytes)) {
+        return false;
+    }
+    for (const unsigned char character : value) {
+        size_t delta = 1;
+        switch (character) {
+            case '\"':
+            case '\\':
+            case '\b':
+            case '\f':
+            case '\n':
+            case '\r':
+            case '\t':
+                delta = 2;
+                break;
+            default:
+                if (character < 0x20) {
+                    delta = 6;
+                }
+                break;
+        }
+        if (!add_bounded(size, delta, max_bytes)) {
+            return false;
+        }
+    }
+    out_size = size;
+    return true;
+}
+
+bool minified_element_size(simdjson::dom::element element, size_t max_bytes, size_t& out_size) {
+    switch (element.type()) {
+        case simdjson::dom::element_type::NULL_VALUE:
+            out_size = 4;
+            return out_size <= max_bytes;
+        case simdjson::dom::element_type::BOOL: {
+            bool value = false;
+            if (element.get_bool().get(value) != simdjson::SUCCESS) return false;
+            out_size = value ? 4 : 5;
+            return out_size <= max_bytes;
+        }
+        case simdjson::dom::element_type::UINT64: {
+            uint64_t value = 0;
+            if (element.get_uint64().get(value) != simdjson::SUCCESS) return false;
+            out_size = decimal_digits(value);
+            return out_size <= max_bytes;
+        }
+        case simdjson::dom::element_type::INT64: {
+            int64_t value = 0;
+            if (element.get_int64().get(value) != simdjson::SUCCESS) return false;
+            if (value < 0) {
+                const uint64_t magnitude = uint64_t{0} - static_cast<uint64_t>(value);
+                out_size = 1 + decimal_digits(magnitude);
+            } else {
+                out_size = decimal_digits(static_cast<uint64_t>(value));
+            }
+            return out_size <= max_bytes;
+        }
+        case simdjson::dom::element_type::DOUBLE:
+        default: {
+            const std::string formatted = simdjson::minify(element);
+            out_size = formatted.size();
+            return out_size <= max_bytes;
+        }
+        case simdjson::dom::element_type::STRING: {
+            std::string_view value;
+            if (element.get_string().get(value) != simdjson::SUCCESS) return false;
+            return escaped_json_string_size_unchecked_utf8(value, max_bytes, out_size);
+        }
+        case simdjson::dom::element_type::ARRAY: {
+            simdjson::dom::array array;
+            if (element.get_array().get(array) != simdjson::SUCCESS) return false;
+            size_t total = 0;
+            if (!add_bounded(total, 2, max_bytes)) return false;
+            bool first = true;
+            for (const auto item : array) {
+                if (!first && !add_bounded(total, 1, max_bytes)) return false;
+                first = false;
+                size_t child_size = 0;
+                if (!minified_element_size(item, max_bytes - total, child_size)) return false;
+                total += child_size;
+            }
+            out_size = total;
+            return true;
+        }
+        case simdjson::dom::element_type::OBJECT: {
+            simdjson::dom::object object;
+            if (element.get_object().get(object) != simdjson::SUCCESS) return false;
+            size_t total = 0;
+            if (!add_bounded(total, 2, max_bytes)) return false;
+            bool first = true;
+            for (const auto field : object) {
+                if (!first && !add_bounded(total, 1, max_bytes)) return false;
+                first = false;
+                size_t key_size = 0;
+                if (!escaped_json_string_size_unchecked_utf8(field.key, max_bytes - total, key_size)) return false;
+                total += key_size;
+                if (!add_bounded(total, 1, max_bytes)) return false;
+                size_t value_size = 0;
+                if (!minified_element_size(field.value, max_bytes - total, value_size)) return false;
+                total += value_size;
+            }
+            out_size = total;
+            return true;
+        }
+    }
+    return false;
+}
 
 bool append_bounded(std::string& output, std::string_view value) {
     if (value.size() > kMaxHeaderBytes - output.size()) {
@@ -101,15 +273,29 @@ bool serialize_header_json(const FrameHeader& header, std::string& header_json) 
         header.method.size() > kMaxHeaderBytes) {
         return false;
     }
+    if (!valid_utf8(header.kind) || !valid_utf8(header.method)) {
+        return false;
+    }
 
-    simdjson::dom::parser payload_parser;
+    simdjson::dom::parser& payload_parser = thread_local_parser();
     simdjson::dom::element payload;
     if (payload_parser.parse(header.payload_json).get(payload) != simdjson::SUCCESS) {
         return false;
     }
     const std::string normalized_payload = simdjson::minify(payload);
 
-    if (!(append_bounded(header_json, "{\"protocol\":") &&
+    size_t estimated_size = kHeaderEnvelopeFixedBytes +
+        decimal_digits(header.protocol) +
+        decimal_digits(header.abi) +
+        decimal_digits(header.request_id) +
+        header.kind.size() + 2 +
+        header.method.size() + 2 +
+        normalized_payload.size();
+    if (estimated_size <= kMaxHeaderBytes) {
+        header_json.reserve(estimated_size);
+    }
+
+    return append_bounded(header_json, "{\"protocol\":") &&
         append_bounded(header_json, std::to_string(header.protocol)) &&
         append_bounded(header_json, ",\"abi\":") &&
         append_bounded(header_json, std::to_string(header.abi)) &&
@@ -121,12 +307,7 @@ bool serialize_header_json(const FrameHeader& header, std::string& header_json) 
         append_json_string(header_json, header.method) &&
         append_bounded(header_json, ",\"payload\":") &&
         append_bounded(header_json, normalized_payload) &&
-        append_bounded(header_json, "}"))) {
-        return false;
-    }
-    simdjson::dom::parser header_parser;
-    simdjson::dom::element validated_header;
-    return header_parser.parse(header_json).get(validated_header) == simdjson::SUCCESS;
+        append_bounded(header_json, "}");
 }
 
 } // namespace
@@ -148,9 +329,44 @@ uint32_t read_u32_le(const std::byte* source) {
 bool encoded_header_size(const FrameHeader& header, size_t& size) {
     size = 0;
     try {
-        std::string header_json;
-        if (!serialize_header_json(header, header_json)) return false;
-        size = header_json.size();
+        if (header.payload_json.size() > kMaxHeaderBytes ||
+            header.kind.size() > kMaxHeaderBytes ||
+            header.method.size() > kMaxHeaderBytes) {
+            return false;
+        }
+
+        size_t total = 0;
+        if (!add_bounded(total, kHeaderEnvelopeFixedBytes, kMaxHeaderBytes) ||
+            !add_bounded(total, decimal_digits(header.protocol), kMaxHeaderBytes) ||
+            !add_bounded(total, decimal_digits(header.abi), kMaxHeaderBytes) ||
+            !add_bounded(total, decimal_digits(header.request_id), kMaxHeaderBytes)) {
+            return false;
+        }
+
+        size_t kind_size = 0;
+        if (!escaped_json_string_size(header.kind, kMaxHeaderBytes - total, kind_size)) {
+            return false;
+        }
+        total += kind_size;
+
+        size_t method_size = 0;
+        if (!escaped_json_string_size(header.method, kMaxHeaderBytes - total, method_size)) {
+            return false;
+        }
+        total += method_size;
+
+        simdjson::dom::parser& parser = thread_local_parser();
+        simdjson::dom::element payload;
+        if (parser.parse(header.payload_json).get(payload) != simdjson::SUCCESS) {
+            return false;
+        }
+
+        size_t payload_size = 0;
+        if (!minified_element_size(payload, kMaxHeaderBytes - total, payload_size)) {
+            return false;
+        }
+        total += payload_size;
+        size = total;
         return true;
     } catch (...) {
         size = 0;
@@ -235,10 +451,9 @@ bool decode_frame(const std::vector<std::byte>& bytes, Frame& frame, std::string
         }
 
         const char* header_data = reinterpret_cast<const char*>(bytes.data() + kFramePrefixBytes);
-        const std::string header_json(header_data, header_bytes);
-        simdjson::dom::parser parser;
+        simdjson::dom::parser& parser = thread_local_parser();
         simdjson::dom::element root;
-        const simdjson::error_code parse_error = parser.parse(header_json).get(root);
+        const simdjson::error_code parse_error = parser.parse(header_data, header_bytes).get(root);
         if (parse_error != simdjson::SUCCESS) {
             error = std::string("invalid header JSON: ") + simdjson::error_message(parse_error);
             return false;

@@ -255,7 +255,7 @@ Options:
   --asr-past               Enable past-text conditioning history for ASR segments
   --no-asr-past            Disable past-text conditioning for ASR segments (default)
   --transcribe <path>      Offline audio transcription (ASR) file path
-  --synthesize <prompt>    TTS voice synthesis from text prompt (Qwen3-TTS only)
+  --synthesize <prompt>    TTS voice synthesis from text prompt (Qwen3-TTS / VoxCPM2)
   --output-wav <path>      Output path for synthesized WAV file (default: output.wav)
   --ref <path>             Reference audio for TTS voice cloning (Base model)
   --ref-text <text>        Reference transcript for ICL voice clone (Base model)
@@ -264,9 +264,9 @@ Options:
   --speaker <name>         CustomVoice speaker name (vivian, ryan, serena, ...)
   --language <lang>        Language code: chinese, english, japanese, korean (default: auto)
   --ref-cache-dir <dir>    Reference embedding cache directory (default: alongside audio)
-  --align-text <text>      ForceAligner: transcript text to align
-  --align-audio <path>     ForceAligner: audio file path for alignment
-  --align-lang <lang>      ForceAligner: language (default: Chinese)
+  --align-text <text>      ForcedAligner: transcript text to align
+  --align-audio <path>     ForcedAligner: audio file path for alignment
+  --align-lang <lang>      ForcedAligner: language (default: Chinese)
   --q35-prefill-step <N>   Qwen3.5 prefill checkpoint step (default: 64)
   --prefill-chunk <N>      Prefill chunk size (default: 8192 for Qwen4Exp, 512 for Qwen3.5)
   --kv-type <type>         KV cache type: auto (default), bf16, or int8
@@ -923,7 +923,7 @@ CommandRegistry build_default_commands(GenerationConfig& gen_config, bool& strea
             return true;
         }
         if (engine->model_spec().family != ModelFamily::Qwen3ForceAligner) {
-            std::cout << "[Align] Current model is not a ForceAligner model!" << std::endl;
+            std::cout << "[Align] Current model is not a ForcedAligner model!" << std::endl;
             return true;
         }
 
@@ -982,8 +982,9 @@ CommandRegistry build_default_commands(GenerationConfig& gen_config, bool& strea
             std::cout << "[TTS] Engine is not initialized" << std::endl;
             return true;
         }
-        if (engine->model_spec().family != ModelFamily::Qwen3TTS) {
-            std::cout << "[TTS] Current loaded model does not support TTS! Please specify a Qwen3-TTS model." << std::endl;
+        const auto tts_family = engine->model_spec().family;
+        if (tts_family != ModelFamily::Qwen3TTS && tts_family != ModelFamily::VoxCPM2) {
+            std::cout << "[TTS] Current loaded model does not support TTS! Please specify a Qwen3-TTS or VoxCPM2 model." << std::endl;
             return true;
         }
 
@@ -1024,7 +1025,7 @@ CommandRegistry build_default_commands(GenerationConfig& gen_config, bool& strea
 
         std::vector<float> samples;
         std::vector<float> speaker_embedding;
-        if (!ref_path.empty()) {
+        if (!ref_path.empty() && tts_family == ModelFamily::Qwen3TTS) {
             speaker_embedding = load_or_extract_speaker_embedding(engine, ref_path);
         }
 
@@ -1035,11 +1036,12 @@ CommandRegistry build_default_commands(GenerationConfig& gen_config, bool& strea
             return true;
         }
 
+        const int sample_rate = engine->tts_sample_rate();
         std::string output_path = "tts_output.wav";
-        if (save_wav(output_path, samples, 24000)) {
+        if (save_wav(output_path, samples, sample_rate)) {
             std::cout << "[TTS] Synthesis completed successfully! Audio saved to: " << output_path 
                       << " (Samples: " << samples.size() << ", Duration: " 
-                      << std::fixed << std::setprecision(2) << (static_cast<double>(samples.size()) / 24000.0) << "s)" << std::endl;
+                      << std::fixed << std::setprecision(2) << (static_cast<double>(samples.size()) / static_cast<double>(sample_rate)) << "s)" << std::endl;
         } else {
             std::cout << "[TTS] Synthesis succeeded, but failed to write WAV file to " << output_path << std::endl;
         }

@@ -272,6 +272,7 @@ set(CORE_CPU_SOURCES
     src/utils/ForceAlignerPostProcess.cpp
     src/utils/Base64.cpp
     src/utils/JsonParser.cpp
+    src/utils/Sha256.cpp
     src/vision/DetectionRenderer.cpp
     src/audio/AudioPreprocessor.cpp
     src/profile/Profiling.cpp
@@ -359,6 +360,13 @@ set(MODEL_AUDIO_SOURCES
     src/audio/SpeakerEncoder.cpp
     src/audio/GpuSpeakerEncoder.cpp
     src/audio/MimiEncoder.cpp
+    src/ops/VoxCPM2Ops.cpp
+    src/models/VoxCPM2Layers.cpp
+    src/models/VoxCPM2DiT.cpp
+    src/models/VoxCPM2LocEnc.cpp
+    src/models/VoxCPM2FSQ.cpp
+    src/audio/VoxCPM2AudioVAE.cpp
+    src/models/VoxCPM2Engine.cpp
 )
 
 set(MODEL_DIFFUSION_SOURCES
@@ -417,6 +425,7 @@ set(CHAT_TEST_SOURCES
     tests/chat/ChatStreamJsonTests.cpp
     tests/chat/ChatTemplateEngineTests.cpp
     tests/chat/ChatFormatterTests.cpp
+    tests/chat/ChatCacheAndAnchorTests.cpp
     tests/chat/ThinkingBudgetControllerTests.cpp
     tests/chat/StructuredStreamParserTests.cpp
     tests/chat/ToolPolicyTests.cpp
@@ -787,7 +796,7 @@ target_include_directories(AilaChatTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/chat
 )
-target_link_libraries(AilaChatTests PRIVATE simdjson)
+target_link_libraries(AilaChatTests PRIVATE simdjson Threads::Threads)
 enable_testing()
 add_test(NAME AilaChatTests COMMAND AilaChatTests)
 set_tests_properties(AilaChatTests PROPERTIES LABELS "cpu;chat" TIMEOUT 60)
@@ -821,6 +830,18 @@ endif()
 target_link_libraries(AilaRequestStateTests PRIVATE Threads::Threads)
 add_test(NAME AilaRequestStateTests COMMAND AilaRequestStateTests)
 set_tests_properties(AilaRequestStateTests PROPERTIES LABELS "cpu;inference" TIMEOUT 30)
+
+add_executable(AilaHostSamplingTests
+    tests/ops/HostSamplingTests.cpp
+)
+target_include_directories(AilaHostSamplingTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(AilaHostSamplingTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(AilaHostSamplingTests PRIVATE -fno-sycl)
+target_link_options(AilaHostSamplingTests PRIVATE -fno-sycl)
+add_test(NAME AilaHostSamplingTests COMMAND AilaHostSamplingTests)
+set_tests_properties(AilaHostSamplingTests PROPERTIES LABELS "cpu;ops" TIMEOUT 30)
 
 add_executable(AilaSchedulerTests
     tests/inference/SchedulerTests.cpp
@@ -994,7 +1015,7 @@ target_compile_definitions(AilaQwen4ExpPpTests PRIVATE NOMINMAX WIN32_LEAN_AND_M
 target_link_libraries(AilaQwen4ExpPpTests PRIVATE AilaLib)
 add_test(NAME AilaQwen4ExpPpTests COMMAND AilaQwen4ExpPpTests)
 set_tests_properties(AilaQwen4ExpPpTests PROPERTIES
-    LABELS "gpu;inference;qwen4exp" RESOURCE_LOCK aila_gpu
+    LABELS "gpu;inference;qwen4_exp" RESOURCE_LOCK aila_gpu
     SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 add_executable(AilaQwen35GroupedBf16Tests tests/inference/Qwen35GroupedBf16Tests.cpp)
@@ -1119,6 +1140,9 @@ target_link_libraries(AilaInterGpuTransportTests PRIVATE
 if(TARGET AilaLevelZero)
     target_link_libraries(AilaInterGpuTransportTests PRIVATE AilaLevelZero)
 endif()
+add_test(NAME AilaInterGpuTransportTests COMMAND AilaInterGpuTransportTests)
+set_tests_properties(AilaInterGpuTransportTests PROPERTIES
+    LABELS "gpu;core" RESOURCE_LOCK aila_gpu TIMEOUT 180)
 add_executable(AilaKernelSubmitProbe
     tests/ops/KernelSubmitProbe.cpp
     src/core/ContextAurex.cpp
@@ -1303,7 +1327,7 @@ target_include_directories(AilaDFlash2DraftTests PRIVATE
 target_link_libraries(AilaDFlash2DraftTests PRIVATE AilaCoreOps)
 add_test(NAME AilaDFlash2DraftTests COMMAND AilaDFlash2DraftTests)
 set_tests_properties(AilaDFlash2DraftTests PROPERTIES
-    LABELS "gpu;models;dflash2" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+    LABELS "gpu;models;dflash2" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 add_executable(AilaDFlash2Qwen35E2ETests
     tests/models/DFlash2Qwen35E2ETests.cpp
@@ -1599,7 +1623,7 @@ target_include_directories(AilaDiffusionGemmaVisionTests PRIVATE
 target_link_libraries(AilaDiffusionGemmaVisionTests PRIVATE AilaModelDiffusion)
 add_test(NAME AilaDiffusionGemmaVisionTests COMMAND AilaDiffusionGemmaVisionTests)
 set_tests_properties(AilaDiffusionGemmaVisionTests PROPERTIES
-    LABELS "gpu;vision" RESOURCE_LOCK aila_gpu TIMEOUT 180)
+    LABELS "gpu;vision" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 180)
 
 add_executable(AilaYolo26ModelSpecTests
     tests/vision/Yolo26ModelSpecTests.cpp
@@ -1623,6 +1647,17 @@ target_include_directories(AilaProjectionTests PRIVATE
 target_link_libraries(AilaProjectionTests PRIVATE AilaCoreOps)
 add_test(NAME AilaProjectionTests COMMAND AilaProjectionTests)
 set_tests_properties(AilaProjectionTests PROPERTIES
+    LABELS "gpu;ops" RESOURCE_LOCK aila_gpu TIMEOUT 120)
+
+add_executable(AilaMaskBannedLogitsTests tests/ops/MaskBannedLogitsTests.cpp)
+target_compile_definitions(AilaMaskBannedLogitsTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaMaskBannedLogitsTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaMaskBannedLogitsTests PRIVATE AilaCoreOps)
+add_test(NAME AilaMaskBannedLogitsTests COMMAND AilaMaskBannedLogitsTests)
+set_tests_properties(AilaMaskBannedLogitsTests PROPERTIES
     LABELS "gpu;ops" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
 add_executable(AilaEnvUtilsTests tests/utils/EnvUtilsTests.cpp)
@@ -1672,6 +1707,18 @@ target_link_libraries(AilaTokenizerRegressionTests PRIVATE AilaCore)
 add_test(NAME AilaTokenizerRegressionTests COMMAND AilaTokenizerRegressionTests)
 set_tests_properties(AilaTokenizerRegressionTests PROPERTIES LABELS "cpu;tokenizer" TIMEOUT 30)
 
+add_executable(AilaAudioPreprocessorTests tests/audio/AudioPreprocessorTests.cpp)
+target_compile_definitions(AilaAudioPreprocessorTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_compile_options(AilaAudioPreprocessorTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_link_options(AilaAudioPreprocessorTests PRIVATE -fno-sycl)
+target_include_directories(AilaAudioPreprocessorTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaAudioPreprocessorTests PRIVATE AilaCore)
+add_test(NAME AilaAudioPreprocessorTests COMMAND AilaAudioPreprocessorTests)
+set_tests_properties(AilaAudioPreprocessorTests PROPERTIES LABELS "cpu;audio" TIMEOUT 60)
+
 add_executable(AilaMimiEncoderTests tests/audio/MimiEncoderTests.cpp)
 target_compile_definitions(AilaMimiEncoderTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaMimiEncoderTests PRIVATE
@@ -1681,7 +1728,7 @@ target_include_directories(AilaMimiEncoderTests PRIVATE
 target_link_libraries(AilaMimiEncoderTests PRIVATE AilaModelAudio simdjson)
 add_test(NAME AilaMimiEncoderTests COMMAND AilaMimiEncoderTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(AilaMimiEncoderTests PROPERTIES
-    LABELS "gpu;audio" RESOURCE_LOCK aila_gpu TIMEOUT 180)
+    LABELS "gpu;audio" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 180)
 
 add_executable(AilaTTSVoiceCloneAlignmentTests tests/audio/TTSVoiceCloneAlignmentTests.cpp)
 target_compile_definitions(AilaTTSVoiceCloneAlignmentTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -1692,7 +1739,38 @@ target_include_directories(AilaTTSVoiceCloneAlignmentTests PRIVATE
 target_link_libraries(AilaTTSVoiceCloneAlignmentTests PRIVATE AilaLib simdjson)
 add_test(NAME AilaTTSVoiceCloneAlignmentTests COMMAND AilaTTSVoiceCloneAlignmentTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(AilaTTSVoiceCloneAlignmentTests PROPERTIES
-    LABELS "gpu;audio" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+    LABELS "gpu;audio" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+add_executable(AilaTtsSamplingRngTests tests/audio/TtsSamplingRngTests.cpp)
+target_include_directories(AilaTtsSamplingRngTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+add_test(NAME AilaTtsSamplingRngTests COMMAND AilaTtsSamplingRngTests)
+set_tests_properties(AilaTtsSamplingRngTests PROPERTIES LABELS "cpu;audio" TIMEOUT 30)
+
+add_executable(AilaVoxCPM2LayerTests tests/models/VoxCPM2LayerTests.cpp)
+target_compile_definitions(AilaVoxCPM2LayerTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaVoxCPM2LayerTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaVoxCPM2LayerTests PRIVATE AilaModelAudio)
+
+add_executable(AilaVoxCPM2EngineTests tests/models/VoxCPM2EngineTests.cpp)
+target_compile_definitions(AilaVoxCPM2EngineTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaVoxCPM2EngineTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaVoxCPM2EngineTests PRIVATE AilaModelAudio)
+
+add_executable(AilaVoxCPM2Tts EXCLUDE_FROM_ALL tools/voxcpm2/voxcpm2_tts.cpp)
+target_compile_definitions(AilaVoxCPM2Tts PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaVoxCPM2Tts PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaVoxCPM2Tts PRIVATE AilaModelAudio)
+if(WIN32)
+    target_link_libraries(AilaVoxCPM2Tts PRIVATE shell32)
+endif()
 
 add_executable(AilaLoraLoaderTests tests/lora/LoraLoaderTests.cpp)
 target_compile_definitions(AilaLoraLoaderTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)

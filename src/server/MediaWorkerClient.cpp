@@ -1,4 +1,5 @@
 #include "server/MediaWorkerClient.hpp"
+#include "utils/ModelSpec.hpp"
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -465,6 +467,18 @@ std::vector<AlignedItem> ParseAlignmentResultPayload(std::string_view payloadJso
     return out;
 }
 
+namespace {
+bool IsVoxCpm2ModelDirectory(const std::filesystem::path& directory) {
+    if (directory.empty()) return false;
+    ModelSpec spec;
+    std::string err;
+    if (!aila::modelspec::load_from_dir(directory.u8string(), spec, &err)) {
+        return false;
+    }
+    return spec.family == ModelFamily::VoxCPM2;
+}
+}  // namespace
+
 MediaWorkerClient::MediaWorkerClient(std::string modality,
                                      std::filesystem::path workerExecutable,
                                      std::filesystem::path modelDirectory,
@@ -477,7 +491,9 @@ MediaWorkerClient::MediaWorkerClient(std::string modality,
       modelDirectory_(std::move(modelDirectory)),
       expectedBuildId_(std::move(expectedBuildId)),
       maxSeqLen_(std::max(1, maxSeqLen)),
-      logger_(logger) {}
+      logger_(logger) {
+    voxcpm2Model_ = IsVoxCpm2ModelDirectory(modelDirectory_);
+}
 
 MediaWorkerClient::~MediaWorkerClient() noexcept {
     Shutdown();
@@ -781,10 +797,14 @@ TtsResult MediaWorkerClient::Synthesize(const TtsRequestParams& params) {
     ApplyPendingLogLevelLocked();
 
     const bool rawPcm = (params.format == "pcm");
+    // VoxCPM2 emits 48 kHz and needs the WAV result path (the in-memory result
+    // has no sample-rate field). Keep the original fast path for Qwen TTS.
     const bool useSimpleInMemory =
-        params.voice.empty() && params.instruct.empty() && params.language.empty() &&
-        params.referenceAudioBytes.empty() && params.referenceText.empty() &&
-        params.voiceCloneMode == 0;
+        !voxcpm2Model_ && params.voice.empty() && params.instruct.empty() &&
+        params.language.empty() && params.referenceAudioBytes.empty() &&
+        params.referenceText.empty() && params.voiceCloneMode == 0 &&
+        !params.useFixedSeed && !params.inferenceTimesteps &&
+        !params.cfgValue && !params.maxPatches;
 
     const std::string configJson = BuildLegacyConfigJson(
         params.temperature, params.topP, params.topK, params.repetitionPenalty, params.maxTokens);
@@ -849,7 +869,12 @@ TtsResult MediaWorkerClient::Synthesize(const TtsRequestParams& params) {
         ",\"config\":" + configJson +
         ",\"outputWavPath\":" + JsonString(outWav.Utf8Path()) +
         ",\"referenceText\":" + NullableJsonString(params.referenceText) +
-        ",\"voiceCloneMode\":" + std::to_string(params.voiceCloneMode) + "}";
+        ",\"voiceCloneMode\":" + std::to_string(params.voiceCloneMode) +
+        (params.useFixedSeed ? ",\"seed\":" + std::to_string(params.samplingSeed) : std::string()) +
+        (params.inferenceTimesteps ? ",\"inferenceTimesteps\":" + std::to_string(*params.inferenceTimesteps) : std::string()) +
+        (params.cfgValue ? ",\"cfgValue\":" + JsonFloat(*params.cfgValue) : std::string()) +
+        (params.maxPatches ? ",\"maxPatches\":" + std::to_string(*params.maxPatches) : std::string()) +
+        "}";
 
     const ipc::Frame resp = RequestLocked("tts.synthesize", payload, {}, std::chrono::minutes(10));
     if (resp.header.kind == "error") {

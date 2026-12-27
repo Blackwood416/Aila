@@ -35,6 +35,12 @@ std::string CanonicalLogLevelName(aila::LogLevel level) noexcept;
 std::string UpperLogLevelName(aila::LogLevel level) noexcept;
 aila::LogLevel ClampWorkerLogLevel(int rawLevel) noexcept;
 
+std::filesystem::path DefaultServerLogDirectory();
+bool ResolveAllowedLogFilePath(const std::filesystem::path& rawPath,
+                               const std::filesystem::path& allowedLogDir,
+                               std::filesystem::path* resolvedOut = nullptr,
+                               std::string* errorOut = nullptr);
+
 class ServerLog final {
 public:
     static constexpr size_t kDefaultMaxEntries = 500;
@@ -49,6 +55,8 @@ public:
     aila::LogLevel Level() const noexcept;
 
     void SetStderrEnabled(bool enabled) noexcept;
+    void SetAllowedLogDirectory(std::filesystem::path dir);
+    std::filesystem::path AllowedLogDirectory() const;
     bool OpenFile(const std::filesystem::path& path, std::string* errorOut = nullptr);
     void CloseFile() noexcept;
     std::filesystem::path FilePath() const;
@@ -81,6 +89,7 @@ private:
     mutable std::mutex mutex_;
     aila::LogLevel minLevel_ = aila::LogLevel::Info;
     bool stderrEnabled_ = true;
+    std::filesystem::path allowedLogDir_;
     std::filesystem::path filePath_;
     std::ofstream file_;
     std::deque<ServerLogEntry> entries_;

@@ -37,13 +37,44 @@ aila_encode_asset("markdown.js" "kMarkdownJsBytes" markdown_js_decl)
 aila_encode_asset("extras.js" "kExtrasJsBytes" extras_js_decl)
 aila_encode_asset("monitor.js" "kMonitorJsBytes" monitor_js_decl)
 aila_encode_asset("app.js" "kAppJsBytes" app_js_decl)
+aila_encode_asset("vendor/katex/katex.min.css" "kKatexCssBytes" katex_css_decl)
+aila_encode_asset("vendor/katex/katex.min.js" "kKatexJsBytes" katex_js_decl)
 aila_encode_asset_path("${LOGO_PATH}" "kLogoSvgBytes" logo_svg_decl)
 aila_encode_asset_path("${BANNER_PATH}" "kBannerSvgBytes" banner_svg_decl)
+
+file(GLOB katex_font_files LIST_DIRECTORIES false "${INPUT_DIR}/vendor/katex/fonts/*.woff2")
+list(SORT katex_font_files)
+if(NOT katex_font_files)
+    message(FATAL_ERROR "Missing KaTeX woff2 fonts in ${INPUT_DIR}/vendor/katex/fonts")
+endif()
+
+set(katex_font_decls "")
+set(katex_font_assets "")
+set(katex_font_lookup "")
+set(katex_font_routes "")
+set(font_idx 0)
+foreach(font_file IN LISTS katex_font_files)
+    get_filename_component(font_name "${font_file}" NAME)
+    set(var_bytes "kKatexFont${font_idx}Bytes")
+    set(var_asset "kKatexFont${font_idx}")
+    aila_encode_asset_path("${font_file}" "${var_bytes}" one_decl)
+    string(APPEND katex_font_decls "${one_decl}")
+    string(APPEND katex_font_assets
+        "    static const WebUiAsset ${var_asset}{\n"
+        "        \"font/woff2\",\n"
+        "        std::string_view(reinterpret_cast<const char*>(${var_bytes}), sizeof(${var_bytes}))};\n")
+    string(APPEND katex_font_lookup
+        "    if (path == \"/vendor/katex/fonts/${font_name}\") return &${var_asset};\n")
+    string(APPEND katex_font_routes
+        "        \"/vendor/katex/fonts/${font_name}\",\n")
+    math(EXPR font_idx "${font_idx} + 1")
+endforeach()
 
 file(WRITE "${OUTPUT_DIR}/WebUiAssets.hpp"
 "#pragma once
 
 #include <string_view>
+#include <vector>
 
 namespace aila::server {
 
@@ -53,6 +84,7 @@ struct WebUiAsset {
 };
 
 const WebUiAsset* FindWebUiAsset(std::string_view path) noexcept;
+const std::vector<std::string_view>& AllWebUiAssetPaths() noexcept;
 
 } // namespace aila::server
 ")
@@ -70,8 +102,11 @@ ${markdown_js_decl}
 ${extras_js_decl}
 ${monitor_js_decl}
 ${app_js_decl}
+${katex_css_decl}
+${katex_js_decl}
 ${logo_svg_decl}
 ${banner_svg_decl}
+${katex_font_decls}
 } // namespace
 
 const WebUiAsset* FindWebUiAsset(std::string_view path) noexcept {
@@ -96,14 +131,19 @@ const WebUiAsset* FindWebUiAsset(std::string_view path) noexcept {
     static const WebUiAsset kAppJs{
         \"application/javascript; charset=utf-8\",
         std::string_view(reinterpret_cast<const char*>(kAppJsBytes), sizeof(kAppJsBytes))};
+    static const WebUiAsset kKatexCss{
+        \"text/css; charset=utf-8\",
+        std::string_view(reinterpret_cast<const char*>(kKatexCssBytes), sizeof(kKatexCssBytes))};
+    static const WebUiAsset kKatexJs{
+        \"application/javascript; charset=utf-8\",
+        std::string_view(reinterpret_cast<const char*>(kKatexJsBytes), sizeof(kKatexJsBytes))};
     static const WebUiAsset kLogoSvg{
         \"image/svg+xml; charset=utf-8\",
         std::string_view(reinterpret_cast<const char*>(kLogoSvgBytes), sizeof(kLogoSvgBytes))};
-
     static const WebUiAsset kBannerSvg{
         \"image/svg+xml; charset=utf-8\",
         std::string_view(reinterpret_cast<const char*>(kBannerSvgBytes), sizeof(kBannerSvgBytes))};
-
+${katex_font_assets}
     if (path == \"/\" || path == \"/index.html\") return &kIndexHtml;
     if (path == \"/app.css\") return &kAppCss;
     if (path == \"/i18n.js\") return &kI18nJs;
@@ -111,9 +151,30 @@ const WebUiAsset* FindWebUiAsset(std::string_view path) noexcept {
     if (path == \"/extras.js\") return &kExtrasJs;
     if (path == \"/monitor.js\") return &kMonitorJs;
     if (path == \"/app.js\") return &kAppJs;
+    if (path == \"/vendor/katex/katex.min.css\") return &kKatexCss;
+    if (path == \"/vendor/katex/katex.min.js\") return &kKatexJs;
     if (path == \"/logo.svg\" || path == \"/favicon.svg\") return &kLogoSvg;
     if (path == \"/banner.svg\") return &kBannerSvg;
-    return nullptr;
+${katex_font_lookup}    return nullptr;
+}
+
+const std::vector<std::string_view>& AllWebUiAssetPaths() noexcept {
+    static const std::vector<std::string_view> kPaths = {
+        \"/\",
+        \"/index.html\",
+        \"/app.css\",
+        \"/i18n.js\",
+        \"/markdown.js\",
+        \"/extras.js\",
+        \"/monitor.js\",
+        \"/app.js\",
+        \"/vendor/katex/katex.min.css\",
+        \"/vendor/katex/katex.min.js\",
+        \"/logo.svg\",
+        \"/banner.svg\",
+        \"/favicon.svg\",
+${katex_font_routes}    };
+    return kPaths;
 }
 
 } // namespace aila::server

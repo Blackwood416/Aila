@@ -1245,7 +1245,20 @@ int ProxyEngine::synthesize_file(
             ",\"config\":" + legacy_config_json(config) +
             ",\"outputWavPath\":" + json_string(output_wav_path) +
             ",\"referenceText\":" + nullable_c_string_json(options ? options->reference_text : nullptr) +
-            ",\"voiceCloneMode\":" + std::to_string(options ? static_cast<int>(options->voice_clone_mode) : 0) + "}";
+            ",\"voiceCloneMode\":" + std::to_string(options ? static_cast<int>(options->voice_clone_mode) : 0) +
+            (options && options->use_fixed_seed != 0
+                ? ",\"seed\":" + std::to_string(options->sampling_seed)
+                : std::string()) +
+            (options && options->inference_timesteps != 0
+                ? ",\"inferenceTimesteps\":" + std::to_string(options->inference_timesteps)
+                : std::string()) +
+            (options && options->cfg_value != 0.0f
+                ? ",\"cfgValue\":" + std::to_string(options->cfg_value)
+                : std::string()) +
+            (options && options->max_patches != 0
+                ? ",\"maxPatches\":" + std::to_string(options->max_patches)
+                : std::string()) +
+            "}";
         const ipc::Frame response = request_locked("tts.synthesize", payload);
         if (!accept_lifecycle_response_locked(response, "tts.synthesize")) return error_code_;
         clear_error_locked(); return AILA_OK;
@@ -1559,7 +1572,20 @@ int ProxyEngine::synthesize_stream(
             ",\"language\":" + nullable_c_string_json(language) +
             ",\"config\":" + legacy_config_json(config) +
             ",\"referenceText\":" + nullable_c_string_json(options ? options->reference_text : nullptr) +
-            ",\"voiceCloneMode\":" + std::to_string(options ? static_cast<int>(options->voice_clone_mode) : 0) + "}";
+            ",\"voiceCloneMode\":" + std::to_string(options ? static_cast<int>(options->voice_clone_mode) : 0) +
+            (options && options->use_fixed_seed != 0
+                ? ",\"seed\":" + std::to_string(options->sampling_seed)
+                : std::string()) +
+            (options && options->inference_timesteps != 0
+                ? ",\"inferenceTimesteps\":" + std::to_string(options->inference_timesteps)
+                : std::string()) +
+            (options && options->cfg_value != 0.0f
+                ? ",\"cfgValue\":" + std::to_string(options->cfg_value)
+                : std::string()) +
+            (options && options->max_patches != 0
+                ? ",\"maxPatches\":" + std::to_string(options->max_patches)
+                : std::string()) +
+            "}";
         bool terminal_seen = false;
         const ipc::Frame response = worker_.request_stream(
             request,

@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "engine/Types.hpp"
 #include "utils/ModelSpec.hpp"
 
@@ -206,23 +207,15 @@ void test_synthetic_qwen4exp_modelspec() {
     std::cout << "[Qwen4ExpModelSpecTests] Synthetic fixture passed.\n";
 }
 
-static std::string resolve_qwen4exp_model_dir() {
-    const char* env_dir = std::getenv("AILA_QWEN4EXP_MODEL_DIR");
-    if (env_dir && fs::exists(env_dir)) return env_dir;
-    const std::string candidate_d = "D:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2";
-    if (std::filesystem::exists(candidate_d)) return candidate_d;
-    const std::string candidate_c = "C:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2";
-    if (fs::exists(candidate_c)) return candidate_c;
-    const std::string candidate_f = "F:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2";
-    if (fs::exists(candidate_f)) return candidate_f;
-    return candidate_c;
+static std::string resolve_qwen4exp_model_dir(const std::string& cli_model_dir = {}) {
+    return aila::test::resolve_fixture_path(cli_model_dir, "AILA_QWEN4EXP_MODEL_DIR");
 }
 
-void test_real_qwen4exp_modelspec_if_present() {
-    const std::string model_dir = resolve_qwen4exp_model_dir();
-    if (!fs::exists(model_dir) || !fs::exists(model_dir + "/config.json")) {
+bool test_real_qwen4exp_modelspec_if_present(const std::string& cli_model_dir) {
+    const std::string model_dir = resolve_qwen4exp_model_dir(cli_model_dir);
+    if (model_dir.empty() || !fs::exists(model_dir) || !fs::exists(model_dir + "/config.json")) {
         std::cout << "[Qwen4ExpModelSpecTests] Real model directory not found, skipping real model spec test.\n";
-        return;
+        return false;
     }
 
     ModelSpec spec;
@@ -247,14 +240,32 @@ void test_real_qwen4exp_modelspec_if_present() {
     expect(is_exact_qwen4exp_text_spec(cfg), "real is_exact_qwen4exp_text_spec should be true");
 
     std::cout << "[Qwen4ExpModelSpecTests] Real Qwen4Exp config.json parsed successfully.\n";
+    return true;
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string cli_model_dir;
+    bool real_only = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--model" && i + 1 < argc) {
+            cli_model_dir = argv[++i];
+        } else if (arg == "--real-only") {
+            real_only = true;
+        }
+    }
+
     try {
-        test_synthetic_qwen4exp_modelspec();
-        test_real_qwen4exp_modelspec_if_present();
+        if (real_only) {
+            if (!test_real_qwen4exp_modelspec_if_present(cli_model_dir)) {
+                return aila::test::kSkipReturnCode;
+            }
+        } else {
+            test_synthetic_qwen4exp_modelspec();
+            (void)test_real_qwen4exp_modelspec_if_present(cli_model_dir);
+        }
         std::cout << "AilaQwen4ExpModelSpecTests: ALL PASSED\n";
         return 0;
     } catch (const std::exception& e) {

@@ -214,19 +214,19 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Level Zero device hierarchy mode (COMPOSITE or FLAT).", ""},
         {"AILA_WORKER_ENV_PASSTHROUGH", "Device & Runtime Passthrough", "string", "",
          "Semicolon-separated scrubbed runtime var names to forward to Worker.",
-         "Scrubbed keys in config env are auto-appended here at startup."},
+         "CLI/OS-only; cannot be persisted via restart_required.env."},
         {"AILA_KEEP_SYCL_CACHE_PERSISTENT", "Device & Runtime Passthrough", "bool", "0",
          "Keep inherited SYCL_CACHE_PERSISTENT instead of forcing 0.",
          "DANGEROUS: SYCL_CACHE_PERSISTENT=1 crashes the bundled DPC++ runtime (issue #4)."},
         {"UR_L0_BATCH_SIZE", "Device & Runtime Passthrough", "int", "64",
          "Unified Runtime Level Zero batch size.",
-         "Scrubbed runtime variable; auto-forwarded via AILA_WORKER_ENV_PASSTHROUGH."},
+         "Scrubbed runtime variable; pass via CLI --env or OS environment."},
         {"UR_L0_USE_COPY_ENGINE", "Device & Runtime Passthrough", "bool", "1",
          "Enable Level Zero dedicated copy engine.",
-         "Scrubbed runtime variable; auto-forwarded via AILA_WORKER_ENV_PASSTHROUGH."},
+         "Scrubbed runtime variable; pass via CLI --env or OS environment."},
         {"UR_L0_USE_IMMEDIATE_COMMANDLISTS", "Device & Runtime Passthrough", "bool", "0",
          "Enable Level Zero immediate command lists.",
-         "Scrubbed runtime variable; auto-forwarded via AILA_WORKER_ENV_PASSTHROUGH."},
+         "Scrubbed runtime variable; pass via CLI --env or OS environment."},
         {"SYCL_CACHE_PERSISTENT", "Device & Runtime Passthrough", "bool", "0",
          "DPC++ persistent kernel cache.",
          "DANGEROUS: Setting 1 crashes bundled oneAPI runtime unless runtime bug is fixed (issue #4)."},
@@ -248,6 +248,17 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Profile Qwen3 / Qwen3-ASR decode operations.", ""},
         {"AILA_TTS_PROFILE", "Profiling & Debug", "bool", "0",
          "Enable detailed TTS stage profiling (talker, mimi, text proj).", ""},
+        {"AILA_TTS_VOICE_CACHE", "TTS Voice Cache", "bool", "1",
+         "Cache prepared reference codec embeddings on the device for ICL voice cloning.", ""},
+        {"AILA_TTS_VOICE_CACHE_BYTES", "TTS Voice Cache", "int", "16777216",
+         "Hard device-byte budget for the TTS voice prompt cache (clamped to 0..1 GiB).", ""},
+        {"AILA_TTS_VOICE_CACHE_ENTRIES", "TTS Voice Cache", "int", "4",
+         "Maximum number of TTS voice prompt cache entries (clamped to 0..256).", ""},
+        {"AILA_TTS_VOICE_CACHE_TTL_MS", "TTS Voice Cache", "int", "300000",
+         "Idle TTL for TTS voice prompt cache entries; 0 disables expiration.", ""},
+        {"AILA_VOXCPM2_DISABLE_WARMUP", "Profiling & Debug", "bool", "0",
+         "Skip VoxCPM2 load-time SYCL kernel warmup (diagnostic only; first synthesis pays JIT latency).",
+         "Diagnostic only; first request will be slower."},
         {"AILA_EXECUTION_TRACE_DIR", "Profiling & Debug", "path", "",
          "Directory for per-domain JSONL execution traces.",
          "Diagnostic only; alters host timing."},
@@ -340,22 +351,71 @@ Json::Value EnvCatalogToJson() {
     return arr;
 }
 
-Json::Value BuildActiveEnvEffectiveJson(const std::map<std::string, std::string>& activeEnv,
-                                        const std::map<std::string, std::string>& savedEnv) {
-    std::set<std::string> keys;
-    for (const auto& spec : GetEnvCatalog()) {
-        keys.emplace(spec.key);
-    }
-    for (const auto& [k, _] : activeEnv) keys.insert(k);
-    for (const auto& [k, _] : savedEnv) keys.insert(k);
-
+Json::Value BuildActiveEnvEffectiveJson(const std::map<std::string, std::string>& /*activeEnv*/,
+                                        const std::map<std::string, std::string>& /*savedEnv*/) {
+    // Only expose live host process values for cataloged environment variables.
+    // Uncataloged keys in activeEnv/savedEnv must not be looked up in the host
+    // environment, as they could otherwise be used to read arbitrary process secrets.
     Json::Value obj(Json::objectValue);
-    for (const auto& k : keys) {
-        if (const auto val = ReadProcessEnvUtf8(k)) {
-            obj[k] = *val;
+    for (const auto& spec : GetEnvCatalog()) {
+        if (const auto val = ReadProcessEnvUtf8(spec.key)) {
+            obj[std::string(spec.key)] = *val;
         }
     }
     return obj;
+}
+
+bool IsDeniedConfigEnvKey(std::string_view key) noexcept {
+    if (key.empty()) return true;
+    auto eqInsensitive = [](std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const unsigned char ca = static_cast<unsigned char>(a[i]);
+            const unsigned char cb = static_cast<unsigned char>(b[i]);
+            const unsigned char ua = (ca >= 'a' && ca <= 'z') ? static_cast<unsigned char>(ca - ('a' - 'A')) : ca;
+            const unsigned char ub = (cb >= 'a' && cb <= 'z') ? static_cast<unsigned char>(cb - ('a' - 'A')) : cb;
+            if (ua != ub) return false;
+        }
+        return true;
+    };
+    auto startsWithInsensitive = [&](std::string_view s, std::string_view prefix) noexcept {
+        if (s.size() < prefix.size()) return false;
+        return eqInsensitive(s.substr(0, prefix.size()), prefix);
+    };
+
+    static constexpr std::string_view kDeniedPrefixes[] = {
+        "LD_",
+        "DYLD_",
+        "XPTI_",
+        "UR_",
+        "ZES_",
+        "ZET_",
+        "ZE_ENABLE_",
+        "OCL_ICD_",
+        "SYCL_CACHE_",
+        "__KMP_REGISTERED_LIB_",
+    };
+    for (const std::string_view prefix : kDeniedPrefixes) {
+        if (startsWithInsensitive(key, prefix)) {
+            return true;
+        }
+    }
+    if (eqInsensitive(key, "PATH") || eqInsensitive(key, "AILA_WORKER_ENV_PASSTHROUGH")) {
+        return true;
+    }
+    return false;
+}
+
+bool IsAllowedConfigEnvKey(std::string_view key) noexcept {
+    if (IsDeniedConfigEnvKey(key)) {
+        return false;
+    }
+    for (const auto& spec : GetEnvCatalog()) {
+        if (spec.key == key) {
+            return true;
+        }
+    }
+    return false;
 }
 
 size_t ApplyStartupEnvOverrides(const std::map<std::string, std::string>& configEnv,
@@ -364,6 +424,9 @@ size_t ApplyStartupEnvOverrides(const std::map<std::string, std::string>& config
     std::vector<std::string> scrubbedKeys;
 
     for (const auto& [key, val] : configEnv) {
+        if (!IsAllowedConfigEnvKey(key)) {
+            continue;
+        }
         if (cliEnv.find(key) != cliEnv.end()) {
             continue; // --env overrides config
         }
@@ -372,9 +435,6 @@ size_t ApplyStartupEnvOverrides(const std::map<std::string, std::string>& config
             if (SetProcessEnvUtf8(key, val)) {
                 ++applied;
             }
-        }
-        if (IsScrubbedRuntimeEnvKey(key)) {
-            scrubbedKeys.push_back(key);
         }
     }
 

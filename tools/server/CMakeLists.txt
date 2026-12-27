@@ -213,6 +213,7 @@ target_link_libraries(AilaServerChat PUBLIC AilaServerClient JsonCpp::JsonCpp)
 
 set(AILA_WEBUI_INPUT_DIR "${AILA_REPO_ROOT}/src/server/webui")
 set(AILA_WEBUI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(GLOB AILA_WEBUI_KATEX_FONTS CONFIGURE_DEPENDS "${AILA_WEBUI_INPUT_DIR}/vendor/katex/fonts/*.woff2")
 set(AILA_WEBUI_ASSETS
     "${AILA_WEBUI_INPUT_DIR}/index.html"
     "${AILA_WEBUI_INPUT_DIR}/app.css"
@@ -221,6 +222,9 @@ set(AILA_WEBUI_ASSETS
     "${AILA_WEBUI_INPUT_DIR}/extras.js"
     "${AILA_WEBUI_INPUT_DIR}/monitor.js"
     "${AILA_WEBUI_INPUT_DIR}/app.js"
+    "${AILA_WEBUI_INPUT_DIR}/vendor/katex/katex.min.css"
+    "${AILA_WEBUI_INPUT_DIR}/vendor/katex/katex.min.js"
+    ${AILA_WEBUI_KATEX_FONTS}
     "${AILA_REPO_ROOT}/assets/logo.svg"
     "${AILA_REPO_ROOT}/assets/banner.svg")
 set(AILA_WEBUI_GENERATED_HPP "${AILA_WEBUI_OUTPUT_DIR}/WebUiAssets.hpp")
@@ -243,13 +247,14 @@ add_library(AilaServerCore STATIC
     "${AILA_REPO_ROOT}/src/server/ServerLog.cpp"
     "${AILA_REPO_ROOT}/src/server/SystemTelemetry.cpp"
     "${AILA_REPO_ROOT}/src/server/MediaWorkerClient.cpp"
+    "${AILA_REPO_ROOT}/src/server/MediaJobTracker.cpp"
+    "${AILA_REPO_ROOT}/src/server/HttpMediaParsers.cpp"
     "${AILA_REPO_ROOT}/src/server/EnvCatalog.cpp"
     "${AILA_REPO_ROOT}/src/utils/ModelSpec.cpp")
 target_link_libraries(AilaServerCore PUBLIC AilaServerChat Drogon::Drogon)
 
 add_executable(AilaServer
     "${AILA_REPO_ROOT}/src/server/ServerMain.cpp"
-    "${AILA_REPO_ROOT}/src/server/HttpMediaParsers.cpp"
     "${AILA_REPO_ROOT}/src/server/HttpServer.cpp"
     "${AILA_WEBUI_GENERATED_HPP}"
     "${AILA_WEBUI_GENERATED_CPP}")
@@ -276,20 +281,30 @@ target_link_libraries(AilaServerClientTests PRIVATE AilaServerClient)
 add_test(NAME AilaServerClientTests COMMAND AilaServerClientTests)
 set_tests_properties(AilaServerClientTests PROPERTIES LABELS "cpu;server;ipc" TIMEOUT 90)
 
-if(WIN32)
 add_executable(AilaServerPipeTests "${AILA_REPO_ROOT}/tests/runtime/InferencePipeTests.cpp")
 target_compile_definitions(AilaServerPipeTests PRIVATE
-    AILA_BUILD_ID="${AILA_WORKER_BUILD_ID}"
-    AILA_FAKE_INFERENCE_WORKER_PATH="${AILA_FAKE_WORKER_PATH}")
+    AILA_BUILD_ID="${AILA_WORKER_BUILD_ID}")
+if(WIN32)
+    target_compile_definitions(AilaServerPipeTests PRIVATE
+        AILA_FAKE_INFERENCE_WORKER_PATH="${AILA_FAKE_WORKER_PATH}")
+else()
+    target_compile_definitions(AilaServerPipeTests PRIVATE
+        AILA_FAKE_INFERENCE_WORKER_PATH="$<TARGET_FILE:AilaFakeInferenceWorker>")
+endif()
 target_link_libraries(AilaServerPipeTests PRIVATE AilaServerClient)
 add_test(NAME AilaServerPipeTests COMMAND AilaServerPipeTests)
 set_tests_properties(AilaServerPipeTests PROPERTIES LABELS "cpu;server;ipc" TIMEOUT 90)
-endif()
 
 add_executable(AilaServerV4Tests "${AILA_REPO_ROOT}/tests/server/ServerV4Tests.cpp")
 target_link_libraries(AilaServerV4Tests PRIVATE AilaServerCore)
 add_test(NAME AilaServerV4Tests COMMAND AilaServerV4Tests)
 set_tests_properties(AilaServerV4Tests PROPERTIES LABELS "cpu;server;v4" TIMEOUT 30)
+
+add_executable(AilaMediaJobTrackerTests "${AILA_REPO_ROOT}/tests/server/MediaJobTrackerTests.cpp")
+target_include_directories(AilaMediaJobTrackerTests PRIVATE "${AILA_REPO_ROOT}/src")
+target_link_libraries(AilaMediaJobTrackerTests PRIVATE AilaServerCore)
+add_test(NAME AilaMediaJobTrackerTests COMMAND AilaMediaJobTrackerTests)
+set_tests_properties(AilaMediaJobTrackerTests PROPERTIES LABELS "cpu;server" TIMEOUT 30)
 
 add_library(AilaServerTui STATIC
     "${AILA_REPO_ROOT}/src/server/TuiDashboard.cpp"
@@ -321,6 +336,7 @@ if(NOT WIN32)
         "${AILA_REPO_ROOT}/src/inference/Scheduler.cpp")
     target_compile_definitions(AilaFakeInferenceWorker PRIVATE AILA_BUILD_ID="${AILA_WORKER_BUILD_ID}")
     target_link_libraries(AilaFakeInferenceWorker PRIVATE AilaServerChat)
+    add_dependencies(AilaServerPipeTests AilaFakeInferenceWorker)
 endif()
 
 message(STATUS "AilaServer external Worker identity: ${AILA_WORKER_BUILD_ID}")

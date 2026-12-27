@@ -12,7 +12,9 @@ Set `AILA_LEVEL_ZERO_ROOT` to the prefix containing `include/level_zero/ze_api.h
 
 ```bash
 cmake -S . -B build-dg2 -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release -DAILA_SYCL_AOT_DG2=ON \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_COMPILER=icpx -DCMAKE_C_COMPILER=icx \
+    -DAILA_SYCL_AOT_DG2=ON -DAILA_SYCL_NO_RDC=ON \
     -DAILA_SYCL_DEVICE_CODE_SPLIT=per_source
 cmake --build build-dg2 --target Aila AilaWorker --parallel 2
 sycl-ls

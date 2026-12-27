@@ -232,6 +232,15 @@
 
     const vramPctStr = (vramRatio * 100).toFixed(1);
     const ramPctStr = (ramRatio * 100).toFixed(1);
+    const hexLabel = t('monHexCanvasLabelFmt', {
+      vram: fmtInt(vramCount),
+      vramPct: vramPctStr,
+      ram: fmtInt(ramCount),
+      ramPct: ramPctStr,
+      total: fmtInt(total),
+    });
+    canvas.setAttribute('aria-label', hexLabel);
+    canvas.textContent = hexLabel;
     if ($('mon-hex-vram-pct')) $('mon-hex-vram-pct').textContent = vramPctStr + '%';
     if ($('mon-hex-ram-pct')) $('mon-hex-ram-pct').textContent = ramPctStr + '%';
     if ($('mon-hex-caption')) {
@@ -1127,8 +1136,9 @@
   }
 
   async function pollTelemetry() {
-    if (document.hidden || mon.inFlight) return;
+    if (!mon.active || document.hidden || mon.inFlight) return;
     mon.inFlight = true;
+    clearTimer();
     try {
       const resp = await apiFetch('/api/telemetry', { skipAuthPrompt: true, cache: 'no-store' });
       if (resp.ok) {
@@ -1157,23 +1167,25 @@
       }
     } finally {
       mon.inFlight = false;
+      schedulePoll();
     }
   }
 
   function clearTimer() {
     if (mon.timer) {
-      clearInterval(mon.timer);
+      clearTimeout(mon.timer);
       mon.timer = null;
     }
   }
 
   function schedulePoll() {
     clearTimer();
-    if (document.hidden) return;
-    const streaming = Boolean(mon.host && typeof mon.host.isStreaming === 'function' && mon.host.isStreaming());
-    // 1 Hz while Monitor view is open or actively streaming; 3 Hz-equivalent (3000ms) idle background update for live status pill
-    const intervalMs = (mon.active || streaming) ? 1000 : 3000;
-    mon.timer = setInterval(pollTelemetry, intervalMs);
+    if (!mon.active || document.hidden || mon.inFlight) return;
+    mon.timer = setTimeout(() => {
+      mon.timer = null;
+      if (!mon.active || document.hidden) return;
+      pollTelemetry();
+    }, 1000);
   }
 
   function bindMonitorEvents() {
@@ -1236,11 +1248,10 @@
     }
 
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) {
+      if (document.hidden || !mon.active) {
         clearTimer();
       } else {
         pollTelemetry();
-        schedulePoll();
       }
     });
 
@@ -1260,9 +1271,8 @@
     init(host) {
       mon.host = host || {};
       bindMonitorEvents();
-      if (!document.hidden) {
+      if (mon.active && !document.hidden) {
         pollTelemetry();
-        schedulePoll();
       }
     },
     setActive(isActive) {
@@ -1273,9 +1283,12 @@
         if (mon.lastData) {
           renderTelemetry(mon.lastData, { forceHex: true });
         }
-        pollTelemetry();
+        if (!document.hidden) {
+          pollTelemetry();
+        }
+      } else {
+        clearTimer();
       }
-      schedulePoll();
     },
     onThemeChange() {
       if (mon.active && mon.lastData) {
@@ -1288,11 +1301,14 @@
       }
     },
     onStreamingChange() {
-      schedulePoll();
-      if (!document.hidden) pollTelemetry();
+      if (mon.active && !document.hidden) {
+        pollTelemetry();
+      } else {
+        clearTimer();
+      }
     },
     onAuthUpdated() {
-      if (!document.hidden) pollTelemetry();
+      if (mon.active && !document.hidden) pollTelemetry();
     },
     getLastTelemetry() {
       return mon.lastData;
