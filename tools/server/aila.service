@@ -9,6 +9,7 @@ StartLimitBurst=3
 Type=exec
 # Set ONEAPI_DEVICE_SELECTOR when the host has more than one GPU (check sycl-ls).
 #Environment=ONEAPI_DEVICE_SELECTOR=level_zero:1
+Environment=AILA_SERVER_EXIT_ON_WORKER_FAULT=1
 ExecStart=%h/Projects/Aila/build-server/AilaServer \
     --model %h/models/Qwen4-35B-A3B-BNB-NF4 \
     --worker %h/Projects/Aila/build-dg2/AilaWorker \
