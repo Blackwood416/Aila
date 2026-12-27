@@ -6,7 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'perf\PerfCommon.ps1')
+. (Join-Path $PSScriptRoot '..\PerfCommon.ps1')
 
 function Get-RequiredOneApiMetadataValue {
     param(
@@ -246,7 +246,7 @@ function Invoke-AilaOneApiBuildVerification {
     )
 
     $repoRoot = if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
-        [System.IO.Path]::GetFullPath($PSScriptRoot)
+        Get-AilaRepoRoot
     }
     else {
         [System.IO.Path]::GetFullPath($RepoRoot)

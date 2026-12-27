@@ -24,7 +24,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-. (Join-Path $PSScriptRoot 'perf\PerfCommon.ps1')
+. (Join-Path $PSScriptRoot '..\PerfCommon.ps1')
 
 $mutexName = 'Global\AilaBenchSingleton'
 $mutex = [System.Threading.Mutex]::new($false, $mutexName)

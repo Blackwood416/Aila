@@ -9,7 +9,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-. (Join-Path $PSScriptRoot 'perf\PerfCommon.ps1')
+. (Join-Path $PSScriptRoot '..\PerfCommon.ps1')
 $script:AilaRegressionModelIdentityCache = @{}
 
 function Get-AilaRegressionTokenTrace {
