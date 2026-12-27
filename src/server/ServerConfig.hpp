@@ -170,12 +170,14 @@ bool IsAllowedOriginHeader(std::string_view originHeader,
                            std::string_view boundHost,
                            uint16_t boundPort,
                            std::string_view corsOrigin,
-                           bool isAdminEndpoint) noexcept;
+                           bool isAdminEndpoint,
+                           std::string_view hostHeader = {}) noexcept;
 bool ShouldAttachCorsHeaders(std::string_view path,
                              std::string_view corsOrigin,
                              std::string_view requestOrigin,
                              std::string_view boundHost,
-                             uint16_t boundPort) noexcept;
+                             uint16_t boundPort,
+                             std::string_view hostHeader = {}) noexcept;
 
 Json::Value ParseStrictConfigJson(std::string_view body);
 void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool allowEmptyModel);

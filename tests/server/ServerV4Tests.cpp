@@ -512,6 +512,34 @@ void TestCorsAndApiKeyAuth() {
     Expect(ShouldAttachCorsHeaders("/v1/models", "*", "https://client.example", "127.0.0.1", 8080),
            "Wildcard CORS attaches to /v1/models when explicitly enabled");
 
+    // Wildcard bind (0.0.0.0 and ::) must compare Origin against the request Host header.
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "0.0.0.0", 8080, "none", true, "127.0.0.1:8080"),
+           "Wildcard IPv4 bind must reject mismatched Origin vs Host");
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "::", 8080, "none", true, "127.0.0.1:8080"),
+           "Wildcard IPv6 bind must reject mismatched Origin vs Host");
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "0.0.0.0", 8080, "none", true, ""),
+           "Wildcard IPv4 bind must reject empty Host header");
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "::", 8080, "none", true, "bad host"),
+           "Wildcard IPv6 bind must reject malformed Host header");
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "0.0.0.0", 8080, "none", true, "0.0.0.0:8080"),
+           "Wildcard bind must not treat Host 0.0.0.0 as wildcard for foreign Origin");
+    Expect(!IsAllowedOriginHeader("http://192.168.1.50:8080", "0.0.0.0", 8080, "none", true, "192.168.1.50:9090"),
+           "Wildcard bind must reject mismatched Host port");
+    Expect(IsAllowedOriginHeader("http://192.168.1.50:8080", "0.0.0.0", 8080, "none", true, "192.168.1.50:8080"),
+           "Wildcard IPv4 bind allows matching LAN Origin and Host");
+    Expect(IsAllowedOriginHeader("http://192.168.1.50:8080", "::", 8080, "none", true, "192.168.1.50:8080"),
+           "Wildcard IPv6 bind allows matching LAN Origin and Host");
+    Expect(IsAllowedOriginHeader("http://localhost:8080", "0.0.0.0", 8080, "none", true, "127.0.0.1:8080"),
+           "Wildcard bind allows loopback equivalence between Origin and Host");
+    Expect(IsAllowedOriginHeader("http://[::1]:8080", "::", 8080, "none", true, "[::1]:8080"),
+           "Wildcard IPv6 bind allows matching IPv6 loopback Origin and Host");
+    Expect(!ShouldAttachCorsHeaders("/api/config", "http://localhost:5173", "http://untrusted.invalid:8080",
+                                    "0.0.0.0", 8080, "127.0.0.1:8080"),
+           "Wildcard bind omits CORS headers for mismatched Origin vs Host");
+    Expect(ShouldAttachCorsHeaders("/api/config", "http://localhost:5173", "http://localhost:5173",
+                                   "0.0.0.0", 8080, "127.0.0.1:8080"),
+           "Wildcard bind attaches CORS headers for explicitly allowlisted Origin");
+
     // Wildcard cors_origin '*' must be rejected when enable_webui is true, allowed when false.
     {
         PersistentServerConfig wildcardCfg;

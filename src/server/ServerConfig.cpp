@@ -856,17 +856,26 @@ bool IsAllowedOriginHeader(std::string_view originHeader,
                            std::string_view boundHost,
                            uint16_t boundPort,
                            std::string_view corsOrigin,
-                           bool isAdminEndpoint) noexcept {
+                           bool isAdminEndpoint,
+                           std::string_view hostHeader) noexcept {
     std::string_view reqScheme;
     ParsedAuthority reqAuth;
     if (!ParseOriginUrl(originHeader, reqScheme, reqAuth)) {
         return false;
     }
     // Same-origin match against the plaintext HTTP/1.1 bound listener.
-    if (AsciiEqualsIgnoreCase(reqScheme, "http") &&
-        reqAuth.port == boundPort &&
-        HostMatchesBoundHost(reqAuth.host, boundHost)) {
-        return true;
+    if (AsciiEqualsIgnoreCase(reqScheme, "http") && reqAuth.port == boundPort) {
+        if (IsWildcardBindHost(boundHost)) {
+            ParsedAuthority hostAuth;
+            if (ParseHostAndPort(hostHeader, 80, hostAuth) &&
+                hostAuth.port == boundPort &&
+                (AsciiEqualsIgnoreCase(reqAuth.host, hostAuth.host) ||
+                 (IsLoopbackHost(hostAuth.host) && IsLoopbackHost(reqAuth.host)))) {
+                return true;
+            }
+        } else if (HostMatchesBoundHost(reqAuth.host, boundHost)) {
+            return true;
+        }
     }
     // Configured explicit CORS allowlist match.
     if (IsCorsEnabled(corsOrigin)) {
@@ -890,7 +899,8 @@ bool ShouldAttachCorsHeaders(std::string_view path,
                              std::string_view corsOrigin,
                              std::string_view requestOrigin,
                              std::string_view boundHost,
-                             uint16_t boundPort) noexcept {
+                             uint16_t boundPort,
+                             std::string_view hostHeader) noexcept {
     if (!IsCorsEnabled(corsOrigin)) {
         return false;
     }
@@ -901,7 +911,7 @@ bool ShouldAttachCorsHeaders(std::string_view path,
     }
     const std::string_view trimmedOrigin = TrimOws(requestOrigin);
     if (!trimmedOrigin.empty()) {
-        return IsAllowedOriginHeader(trimmedOrigin, boundHost, boundPort, corsOrigin, isAdminPath);
+        return IsAllowedOriginHeader(trimmedOrigin, boundHost, boundPort, corsOrigin, isAdminPath, hostHeader);
     }
     return true;
 }
