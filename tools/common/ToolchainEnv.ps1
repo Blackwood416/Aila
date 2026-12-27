@@ -295,7 +295,7 @@ function Import-AilaMsvcEnvironment {
     $env:VSLANG = '1033'
     if ($ClearCompilerFlags) {
         foreach ($variable in @('CL', '_CL_', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS')) {
-            [System.Environment]::SetEnvironmentVariable($variable, $null, 'Process')
+            [System.Environment]::SetEnvironmentVariable($variable, [NullString]::Value, 'Process')
         }
     }
 
