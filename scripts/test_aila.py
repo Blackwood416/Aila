@@ -28,7 +28,7 @@ GPU_ABI_TEST = "AilaInferenceCApiGpuTests"
 
 
 def parse_cmake_test_labels(cmake_text: str) -> dict[str, tuple[str, ...]]:
-    """Extract test name -> CTest LABELS tuple from set_tests_properties calls."""
+    """Extract test name -> CTest LABELS tuple from set_tests_properties and Aila test helpers."""
     test_labels: dict[str, tuple[str, ...]] = {}
     pattern = re.compile(r"set_tests_properties\s*\((.*?)\)", re.DOTALL)
     labels_pattern = re.compile(r'LABELS\s+(?:"([^"]+)"|([^\s)]+))')
@@ -45,6 +45,19 @@ def parse_cmake_test_labels(cmake_text: str) -> dict[str, tuple[str, ...]]:
         labels = tuple(label for label in raw_labels.split(";") if label)
         for name in names_part.split():
             test_labels[name] = labels
+
+    helper_pattern = re.compile(r"aila_add_(?:host|gpu)_test\s*\(\s*([^\s)]+)(.*?)\)", re.DOTALL)
+    for match in helper_pattern.finditer(cmake_text):
+        name, body = match.group(1), match.group(2)
+        if "NO_REGISTER" in body:
+            continue
+        label_match = labels_pattern.search(body)
+        if not label_match:
+            continue
+        raw_labels = label_match.group(1) or label_match.group(2)
+        labels = tuple(label for label in raw_labels.split(";") if label)
+        test_labels[name] = labels
+
     return test_labels
 
 
@@ -171,7 +184,11 @@ class CMakePresetsAndLabelRoutingTests(unittest.TestCase):
                 self.assertEqual(filt.get("exclude", {}).get("label"), "gpu")
 
     def test_cmake_label_routing_includes_cpu_abi_and_excludes_gpu(self) -> None:
-        cmake_text = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        cmake_parts = [(REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")]
+        tests_cmake = REPO_ROOT / "tests" / "CMakeLists.txt"
+        if tests_cmake.is_file():
+            cmake_parts.append(tests_cmake.read_text(encoding="utf-8"))
+        cmake_text = "\n".join(cmake_parts)
         test_labels = parse_cmake_test_labels(cmake_text)
 
         for test_name in CPU_ABI_TESTS:

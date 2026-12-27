@@ -164,53 +164,42 @@ if(DEFINED AILA_SERVER_MSVC_DEPS_PREFIX_SHA256)
         AILA_SERVER_MSVC_DEPS_PREFIX_SHA256="${AILA_SERVER_MSVC_DEPS_PREFIX_SHA256}")
 endif()
 
-add_library(AilaServerSimdjson STATIC "${AILA_REPO_ROOT}/third_party/simdjson/simdjson.cpp")
-target_include_directories(AilaServerSimdjson SYSTEM PUBLIC "${AILA_REPO_ROOT}/third_party/simdjson")
-target_link_libraries(AilaServerSimdjson PUBLIC AilaServerBuildOptions)
+include("${AILA_REPO_ROOT}/cmake/AilaHostTargets.cmake")
 
-add_library(AilaServerProtocol STATIC
-    "${AILA_REPO_ROOT}/src/ipc/IpcProtocol.cpp"
-    "${AILA_REPO_ROOT}/src/ipc/InferenceProtocol.cpp"
-    "${AILA_REPO_ROOT}/src/ipc/SharedMemorySegment.cpp")
-target_include_directories(AilaServerProtocol PUBLIC
-    "${AILA_REPO_ROOT}/include"
-    "${AILA_REPO_ROOT}/src")
-target_link_libraries(AilaServerProtocol PUBLIC AilaServerSimdjson)
-if(UNIX AND NOT APPLE)
-    target_link_libraries(AilaServerProtocol PUBLIC rt)
-endif()
+aila_define_simdjson_target(
+    REPO_ROOT "${AILA_REPO_ROOT}"
+    TARGET_NAME AilaServerSimdjson
+    OPTIONS_TARGET AilaServerBuildOptions
+    OPTIONS_VISIBILITY PUBLIC
+)
 
-add_library(AilaServerClient STATIC
-    "${AILA_REPO_ROOT}/src/runtime/InferenceClient.cpp"
-    "${AILA_REPO_ROOT}/src/runtime/InferencePipeTransport.cpp"
-    "${AILA_REPO_ROOT}/src/runtime/RuntimeDirectory.cpp"
-    "${AILA_REPO_ROOT}/src/runtime/ChildEnvironment.cpp"
-    "${AILA_REPO_ROOT}/src/runtime/WorkerProcess.cpp"
-    "${AILA_REPO_ROOT}/src/runtime/V1MediaRpc.cpp"
-    "${AILA_REPO_ROOT}/src/ipc/Win32Pipe.cpp")
-target_link_libraries(AilaServerClient PUBLIC AilaServerProtocol Threads::Threads)
+aila_define_ipc_protocol_target(
+    REPO_ROOT "${AILA_REPO_ROOT}"
+    TARGET_NAME AilaServerProtocol
+    SIMDJSON_TARGET AilaServerSimdjson
+    OPTIONS_TARGET AilaServerBuildOptions
+    OPTIONS_VISIBILITY PUBLIC
+)
 
-add_library(AilaServerChat STATIC
-    "${AILA_REPO_ROOT}/src/server/ChatCodec.cpp"
-    "${AILA_REPO_ROOT}/src/utils/Tokenizer.cpp"
-    "${AILA_REPO_ROOT}/src/base/Profiling.cpp"
-    "${AILA_REPO_ROOT}/src/chat/AssistantOutputParser.cpp"
-    "${AILA_REPO_ROOT}/src/chat/BuiltinTemplates.cpp"
-    "${AILA_REPO_ROOT}/src/chat/ChatFormatter.cpp"
-    "${AILA_REPO_ROOT}/src/chat/ChatJson.cpp"
-    "${AILA_REPO_ROOT}/src/chat/ChatStreamJson.cpp"
-    "${AILA_REPO_ROOT}/src/chat/ChatSessionState.cpp"
-    "${AILA_REPO_ROOT}/src/chat/ChatTemplateEngine.cpp"
-    "${AILA_REPO_ROOT}/src/chat/StructuredStreamParser.cpp"
-    "${AILA_REPO_ROOT}/src/chat/ToolPolicy.cpp"
-    "${AILA_REPO_ROOT}/src/templates/jinja/lexer.cpp"
-    "${AILA_REPO_ROOT}/src/templates/jinja/parser.cpp"
-    "${AILA_REPO_ROOT}/src/templates/jinja/runtime.cpp"
-    "${AILA_REPO_ROOT}/src/templates/jinja/jinja_string.cpp"
-    "${AILA_REPO_ROOT}/src/templates/jinja/jinja_unicode.cpp"
-    "${AILA_REPO_ROOT}/src/templates/jinja/value.cpp")
-target_include_directories(AilaServerChat PRIVATE "${AILA_REPO_ROOT}/src/templates/jinja")
-target_link_libraries(AilaServerChat PUBLIC AilaServerClient JsonCpp::JsonCpp)
+aila_define_inference_client_target(
+    REPO_ROOT "${AILA_REPO_ROOT}"
+    TARGET_NAME AilaServerClient
+    PROTOCOL_TARGET AilaServerProtocol
+    OPTIONS_TARGET AilaServerBuildOptions
+    OPTIONS_VISIBILITY PUBLIC
+)
+
+aila_define_chat_target(
+    REPO_ROOT "${AILA_REPO_ROOT}"
+    TARGET_NAME AilaServerChat
+    EXTRA_SOURCES
+        src/server/ChatCodec.cpp
+        src/utils/Tokenizer.cpp
+        src/base/Profiling.cpp
+    LINK_LIBRARIES AilaServerClient JsonCpp::JsonCpp
+    OPTIONS_TARGET AilaServerBuildOptions
+    OPTIONS_VISIBILITY PUBLIC
+)
 
 set(AILA_WEBUI_INPUT_DIR "${AILA_REPO_ROOT}/src/server/webui")
 set(AILA_WEBUI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -327,16 +316,21 @@ set_tests_properties(AilaTuiDashboardTests PROPERTIES LABELS "cpu;server;tui" TI
 if(NOT WIN32)
     # Host-only fake inference Worker: exercises the POSIX pipe transport and
     # the whole HTTP stack without a GPU. Its identity matches the real Worker.
-    add_executable(AilaFakeInferenceWorker
-        "${AILA_REPO_ROOT}/tests/runtime/FakeInferenceWorkerMain.cpp"
-        "${AILA_REPO_ROOT}/src/worker/InferenceWorkerMain.cpp"
-        "${AILA_REPO_ROOT}/src/worker/InferenceWorker.cpp"
-        "${AILA_REPO_ROOT}/src/core/ExecutionTrace.cpp"
-        "${AILA_REPO_ROOT}/src/inference/Session.cpp"
-        "${AILA_REPO_ROOT}/src/inference/Request.cpp"
-        "${AILA_REPO_ROOT}/src/inference/Scheduler.cpp")
-    target_compile_definitions(AilaFakeInferenceWorker PRIVATE AILA_BUILD_ID="${AILA_WORKER_BUILD_ID}")
-    target_link_libraries(AilaFakeInferenceWorker PRIVATE AilaServerChat)
+    aila_define_inference_worker_core_target(
+        REPO_ROOT "${AILA_REPO_ROOT}"
+        TARGET_NAME AilaServerWorkerCore
+        PROTOCOL_TARGET AilaServerProtocol
+        OPTIONS_TARGET AilaServerBuildOptions
+        OPTIONS_VISIBILITY PUBLIC
+    )
+    aila_define_fake_inference_worker_target(
+        REPO_ROOT "${AILA_REPO_ROOT}"
+        TARGET_NAME AilaFakeInferenceWorker
+        WORKER_CORE_TARGET AilaServerWorkerCore
+        EXTRA_LINK_LIBRARIES AilaServerChat
+        BUILD_ID "${AILA_WORKER_BUILD_ID}"
+        OPTIONS_TARGET AilaServerBuildOptions
+    )
     add_dependencies(AilaServerPipeTests AilaFakeInferenceWorker)
 endif()
 

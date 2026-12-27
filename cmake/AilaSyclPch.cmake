@@ -73,6 +73,20 @@ function(aila_configure_sycl_pch)
     set(AILA_PCH_CFG_FLAGS "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${AILA_BUILD_TYPE_UPPER}}")
     separate_arguments(AILA_PCH_CFG_FLAGS_LIST WINDOWS_COMMAND "${AILA_PCH_CFG_FLAGS}")
 
+    set(AILA_PCH_KERNEL_FLAGS /Qstd=c++17 /EHsc)
+    if(DEFINED AILA_SYCL_KERNEL_CXX_FLAGS)
+        list(APPEND AILA_PCH_KERNEL_FLAGS ${AILA_SYCL_KERNEL_CXX_FLAGS})
+    elseif(TARGET AilaSyclKernelOptions)
+        get_target_property(AILA_PCH_KERNEL_RAW_OPTS AilaSyclKernelOptions INTERFACE_COMPILE_OPTIONS)
+        if(AILA_PCH_KERNEL_RAW_OPTS)
+            foreach(AILA_PCH_RAW_OPT IN LISTS AILA_PCH_KERNEL_RAW_OPTS)
+                string(REGEX REPLACE "^\\$<\\$<COMPILE_LANGUAGE:CXX>:(.*)>$" "\\1" AILA_PCH_CLEAN_OPT "${AILA_PCH_RAW_OPT}")
+                string(REGEX REPLACE "^\\$<\\$<AND:\\$<BOOL:[^:>]+>,\\$<COMPILE_LANGUAGE:CXX>>:(.*)>$" "\\1" AILA_PCH_CLEAN_OPT "${AILA_PCH_CLEAN_OPT}")
+                list(APPEND AILA_PCH_KERNEL_FLAGS "${AILA_PCH_CLEAN_OPT}")
+            endforeach()
+        endif()
+    endif()
+
     set(AILA_PCH_CRT_FLAG "-MD")
     if(AILA_BUILD_TYPE_UPPER STREQUAL "DEBUG")
         set(AILA_PCH_CRT_FLAG "-MDd")
@@ -96,6 +110,7 @@ function(aila_configure_sycl_pch)
             ${AILA_PCH_EXTERNAL_INCLUDES}
             -external:W0
             ${AILA_PCH_CFG_FLAGS_LIST}
+            ${AILA_PCH_KERNEL_FLAGS}
             ${AILA_PCH_CRT_FLAG}
             -fsycl
             ${AILA_PCH_AOT_FLAGS}
