@@ -23,7 +23,7 @@
 #include "core/Context.hpp"
 #include "ops/GatedDeltaNetOps.hpp"
 #include "GdnPrefillVariant.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 
 #include <algorithm>
 #include <chrono>

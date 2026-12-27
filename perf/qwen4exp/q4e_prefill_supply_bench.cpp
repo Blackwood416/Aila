@@ -1,7 +1,7 @@
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 #include "ops/MoeExpertOps.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>

@@ -29,7 +29,7 @@
 #include "HcDecodeVariant.hpp"
 #include "ops/HyperConnectionOps.hpp"
 #include "ops/Ops.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 
 #include <aurex/aurex.hpp>
 
