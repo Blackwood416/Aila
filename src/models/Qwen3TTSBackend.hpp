@@ -16,7 +16,8 @@
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
-class Qwen3TTSBackend : public IModelBackend {
+class Qwen3TTSBackend : public IModelBackend,
+                        public IAuxiliaryModelCapability {
 public:
     Qwen3TTSBackend() = default;
     ~Qwen3TTSBackend() override = default;
@@ -32,6 +33,18 @@ public:
     int vocab_size() const override { return talker_cfg_.vocab_size; }
     ModelFamily family() const override { return ModelFamily::Qwen3TTS; }
     int get_current_context_len() const override { return current_talker_len_; }
+
+    IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
+    const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
+    bool LoadAuxiliaryComponents(Context& ctx, const std::string& modelDir,
+                                 std::string* errorMessage) override {
+        return load_mimi_vocoder(ctx, modelDir, errorMessage);
+    }
+    bool RequiresMimiEncoder() const noexcept override { return true; }
+    bool DefaultInitWarmupEnabled(const ModelSpec& spec) const noexcept override {
+        (void)spec;
+        return false;
+    }
 
     // TTS 专有 C++ API：接收文本 tokens 和 预设/克隆的 speaker_embedding (可选)，直接自回归生成 discrete codes
     bool synthesize_codes(Context& ctx,

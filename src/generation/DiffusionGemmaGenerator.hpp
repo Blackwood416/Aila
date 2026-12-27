@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../models/DiffusionGemmaBnb4Backend.hpp"
+#include "../models/IModelBackend.hpp"
 #include "../core/Context.hpp"
 #include "../core/Tensor.hpp"
 #include <cstdint>
@@ -29,7 +29,7 @@ public:
 
     // Runs the full block-diffusion loop. `output_ids` receives only the
     // generated tokens (committed canvases, truncated to max_new_tokens).
-    bool generate(Context& ctx, DiffusionGemmaBnb4Backend& backend,
+    bool generate(Context& ctx, IModelBackend& backend,
                   const std::vector<int>& prompt_ids,
                   const DiffusionGemmaGeneratorConfig& config,
                   int max_new_tokens, std::vector<int>& output_ids,

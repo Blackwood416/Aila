@@ -56,7 +56,9 @@ struct DiffusionGemmaLayerWeights {
     Linear router_linear;
 };
 
-class DiffusionGemmaBnb4Backend : public IModelBackend {
+class DiffusionGemmaBnb4Backend : public IModelBackend,
+                                  public IVisionCapability,
+                                  public IAuxiliaryModelCapability {
 public:
     struct SoftEmbedTiming {
         // Host-side submission windows.  The GPU work remains asynchronous;
@@ -111,7 +113,46 @@ public:
 
     const DiffusionGemmaConfig& config() const { return cfg_; }
 
+    // Capability accessors
+    IVisionCapability* AsVisionCapability() noexcept override { return this; }
+    const IVisionCapability* AsVisionCapability() const noexcept override { return this; }
+    IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
+    const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
+
+    // IVisionCapability
+    bool LoadVisionEncoder(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
+                           const std::string& modelDir, const char* logPrefix,
+                           bool requireImageTokenId) override;
+    void ReleaseVisionEncoder() noexcept override {
+        vision_encoder_.reset();
+        vision_image_token_id_ = -1;
+    }
+    bool VisionEnabled() const noexcept override { return vision_encoder_ != nullptr; }
+    int VisionImageTokenId() const noexcept override { return vision_image_token_id_; }
+    aila::vision::IVisionEncoder* VisionEncoder() noexcept override { return vision_encoder_.get(); }
+    const aila::vision::IVisionEncoder* VisionEncoder() const noexcept override { return vision_encoder_.get(); }
+    bool UsesFlatMropePositions() const noexcept override { return true; }
+
+    // IAuxiliaryModelCapability
+    bool DefaultInitWarmupEnabled(const ModelSpec& spec) const noexcept override {
+        (void)spec;
+        return false;
+    }
+    const char* FamilyLogTag(bool denseWeights) const noexcept override {
+        (void)denseWeights;
+        return "diffusion_gemma";
+    }
+    bool SupportsBlockDiffusion() const noexcept override { return true; }
+    int DiffusionHiddenSize() const noexcept override { return cfg_.text.hidden_size; }
+    void DiffusionLastSoftEmbedTiming(double& softmaxSubmitMs, double& gemmSubmitMs) const noexcept override {
+        softmaxSubmitMs = last_soft_embed_timing_.softmax_submit_ms;
+        gemmSubmitMs = last_soft_embed_timing_.gemm_submit_ms;
+    }
+    void RunBlockDiffusionWarmup(Context& ctx, const ModelSpec& spec) override;
+
 private:
+    std::unique_ptr<aila::vision::IVisionEncoder> vision_encoder_;
+    int vision_image_token_id_ = -1;
     std::vector<int> embed_override_positions_;
     std::vector<sycl::ext::oneapi::bfloat16> embed_override_values_;
     int embed_override_hidden_size_ = 0;

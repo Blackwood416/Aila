@@ -18,22 +18,24 @@
 #include <string>
 #include <vector>
 
-class MistralLarge5Backend : public IModelBackend {
+class MistralLarge5Backend : public IModelBackend,
+                             public ISessionCapability,
+                             public IAuxiliaryModelCapability {
     using bf16 = sycl::ext::oneapi::bfloat16;
     struct SessionOwner {};
 
 public:
-    class Session {
+    class Session : public IBackendSession {
     public:
-        ~Session();
+        ~Session() override;
         Session(const Session&) = delete;
         Session& operator=(const Session&) = delete;
         Session(Session&&) = delete;
         Session& operator=(Session&&) = delete;
 
-        int CurrentLength() const noexcept { return current_len_; }
-        int Capacity() const noexcept { return max_seq_len_; }
-        std::size_t CacheBytes() const noexcept { return cache_bytes_; }
+        int CurrentLength() const noexcept override { return current_len_; }
+        int Capacity() const noexcept override { return max_seq_len_; }
+        std::size_t CacheBytes() const noexcept override { return cache_bytes_; }
 
     private:
         friend class MistralLarge5Backend;
@@ -89,9 +91,63 @@ public:
     void Reset(Session& session);
     int Truncate(Session& session, int new_length);
 
-    void SetExecutionPolicy(const aila::ExecutionPolicy& policy) { policy_ = policy; }
+    void SetExecutionPolicy(const aila::ExecutionPolicy& policy) override { policy_ = policy; }
     void SetAdaptiveEnabled(bool enabled) noexcept { expert_cache_.SetAdaptiveEnabled(enabled); }
     bool ConsumeLastL0Argmax(int* out_token);
+
+    // Capability accessors
+    ISessionCapability* AsSessionCapability() noexcept override { return this; }
+    const ISessionCapability* AsSessionCapability() const noexcept override { return this; }
+    IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
+    const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
+
+    // ISessionCapability
+    bool ValidateAndEstimateSessionMemory(
+        const ModelSpec& spec, int& maxSeqLen, size_t maxRecurrentSnapshots,
+        bool useInt8Kv, int& outVocabSize,
+        aila::memory::SessionMemoryReservation& outReservation,
+        std::string* errorMessage) const override;
+    std::unique_ptr<IBackendSession> CreateBackendSession(
+        Context& ctx, size_t maxRecurrentSnapshots) override {
+        (void)maxRecurrentSnapshots;
+        return CreateSession(ctx);
+    }
+    Tensor& ForwardSession(Context& ctx, IBackendSession& session,
+                           const int* tokenIdsDevice, int count,
+                           const ForwardOptions& options) override {
+        return Forward(ctx, static_cast<Session&>(session), tokenIdsDevice, count, options);
+    }
+    void ResetSession(IBackendSession& session) override {
+        Reset(static_cast<Session&>(session));
+    }
+    int TruncateSession(IBackendSession& session, int newLength) override {
+        return Truncate(static_cast<Session&>(session), newLength);
+    }
+    bool ConsumeLastSingleL0Argmax(int* outToken) override {
+        return ConsumeLastL0Argmax(outToken);
+    }
+
+    // IAuxiliaryModelCapability
+    bool PrefersLazyWeights(const ModelSpec& spec, bool hasLora) const noexcept override {
+        (void)spec;
+        (void)hasLora;
+        return true;
+    }
+    void SetWarmupMode(bool entering) noexcept override {
+        SetAdaptiveEnabled(!entering);
+    }
+    int DefaultPrefillChunkSize(const ModelSpec& spec) const noexcept override {
+        (void)spec;
+        return 128;
+    }
+    bool PrefersHostTokenIds() const noexcept override { return true; }
+    bool ForceDecodeChunkSizeOne() const noexcept override { return true; }
+    const char* ThinkingCloseTag() const noexcept override { return "[/THINK]"; }
+    bool ThinkingCloseAppendsNewlines() const noexcept override { return false; }
+    const char* FamilyLogTag(bool denseWeights) const noexcept override {
+        (void)denseWeights;
+        return "mistral_large5";
+    }
     const MistralLarge5TextConfig& TextConfig() const noexcept { return cfg_; }
     const aila::MistralLarge5ExpertCache& ExpertCache() const noexcept { return expert_cache_; }
     size_t BackboneGpuBytes() const noexcept { return backbone_gpu_bytes_; }

@@ -17,7 +17,10 @@ const Qwen3Config& InferenceEngine::config() const { return impl_->config_; }
 const ModelSpec& InferenceEngine::model_spec() const { return impl_->model_spec_; }
 Tokenizer& InferenceEngine::tokenizer() { return impl_->tokenizer_; }
 const Tokenizer& InferenceEngine::tokenizer() const { return impl_->tokenizer_; }
-bool InferenceEngine::vision_enabled() const { return impl_->vision_backend_enabled_; }
+bool InferenceEngine::vision_enabled() const {
+    const auto* vis = impl_->backend_ ? impl_->backend_->AsVisionCapability() : nullptr;
+    return vis != nullptr && vis->VisionEnabled();
+}
 int InferenceEngine::tts_sample_rate() const {
     return impl_->model_spec_.family == ModelFamily::VoxCPM2 ? 48000 : 24000;
 }
@@ -54,13 +57,11 @@ void InferenceEngine::reset_context() {
         impl_->chat_session_.clear();
         impl_->cached_ids_.clear();
         impl_->benchmark_seed_ready_ = false;
-        if (impl_->backend_) impl_->backend_->reset();
-        if (impl_->mtp_state_) {
-            impl_->mtp_state_->length = 0;
-            impl_->mtp_state_->valid = true;
-        }
-        if (impl_->dflash2_state_) {
-            impl_->dflash2_state_->Reset();
+        if (impl_->backend_) {
+            impl_->backend_->reset();
+            if (auto* spec = impl_->backend_->AsSpeculativeCapability()) {
+                spec->LegacyResetState();
+            }
         }
         AILA_LOG_INFO("[Context] Conversation reset");
     }

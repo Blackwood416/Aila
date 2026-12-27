@@ -1,4 +1,5 @@
 #include "Qwen3Backend.hpp"
+#include "../memory/SessionMemory.hpp"
 #include "core/AurexBridge.hpp"
 #include "base/Profiling.hpp"
 #include "base/EnvUtils.hpp"
@@ -126,6 +127,7 @@ void Qwen3Backend::Session::InvalidateDecodeGraph() {
 }
 
 Qwen3Backend::~Qwen3Backend() {
+    ReleaseAttachedCapabilities();
     defaultSession_.reset();
     if (context_) {
         try { context_->synchronize(); } catch (...) {}
@@ -1666,4 +1668,39 @@ int Qwen3Backend::Truncate(Session& session, int newLength) {
     session.cache_.truncate(newLength);
     session.graphNeedsSyclSync_ = true;
     return session.CurrentLength();
+}
+
+bool Qwen3Backend::ValidateAndEstimateSessionMemory(
+    const ModelSpec& spec, int& maxSeqLen, size_t maxRecurrentSnapshots,
+    bool useInt8Kv, int& outVocabSize,
+    aila::memory::SessionMemoryReservation& outReservation,
+    std::string* errorMessage) const {
+    (void)maxRecurrentSnapshots;
+    (void)useInt8Kv;
+    const auto& config = spec.qwen3;
+    if (config.vocab_size <= 0 || config.hidden_size <= 0 ||
+        config.num_attention_heads <= 0 || config.num_key_value_heads <= 0 ||
+        config.num_attention_heads % config.num_key_value_heads != 0 ||
+        config.max_position_embeddings <= 0) {
+        if (errorMessage) *errorMessage = "Invalid Qwen3 model dimensions";
+        return false;
+    }
+    maxSeqLen = std::min(maxSeqLen, config.max_position_embeddings);
+    outReservation = aila::memory::qwen3_session_memory(config, maxSeqLen);
+    outVocabSize = config.vocab_size;
+    return true;
+}
+
+Tensor& Qwen3Backend::ForwardDecodeBatchSessions(
+    Context& ctx, const std::vector<IBackendSession*>& sessions,
+    const int* tokenIdsDevice, const int* hostTokenIds,
+    bool skipLogitsD2DIfL0Argmax) {
+    (void)hostTokenIds;
+    (void)skipLogitsD2DIfL0Argmax;
+    std::vector<Session*> typed;
+    typed.reserve(sessions.size());
+    for (auto* s : sessions) {
+        typed.push_back(static_cast<Session*>(s));
+    }
+    return ForwardDecodeBatch(ctx, typed, tokenIdsDevice);
 }

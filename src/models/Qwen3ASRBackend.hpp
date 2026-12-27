@@ -13,7 +13,8 @@
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
-class Qwen3ASRBackend : public IModelBackend {
+class Qwen3ASRBackend : public IModelBackend,
+                        public IAuxiliaryModelCapability {
 public:
     Qwen3ASRBackend() = default;
     ~Qwen3ASRBackend() override;
@@ -29,6 +30,14 @@ public:
     int vocab_size() const override { return cfg_.vocab_size; }
     ModelFamily family() const override { return ModelFamily::Qwen3ASR; }
     int get_current_context_len() const override { return current_len_; }
+
+    IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
+    const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
+    bool RequiresAudioEncoder() const noexcept override { return true; }
+    bool DefaultInitWarmupEnabled(const ModelSpec& spec) const noexcept override {
+        (void)spec;
+        return false;
+    }
 
     // Multimodal injection for audio features
     bool supports_vision_embedding_override() const override { return true; }

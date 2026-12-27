@@ -1,5 +1,7 @@
 #include "Qwen4ExpBnb4Backend.hpp"
 #include "Qwen4ExpL0Decode.hpp"
+#include "Qwen4ExpStateDigest.hpp"
+#include "../vision/Qwen35VisionEncoder.hpp"
 #include "../core/AurexBridge.hpp"
 #include "../ops/CpuTilePool.hpp"
 #include "../memory/SessionMemory.hpp"
@@ -42,8 +44,11 @@ bool Qwen4ExpBnb4Backend::KvQuantInt8() const noexcept {
     if (kv_quant_int8_override_.has_value()) {
         return *kv_quant_int8_override_;
     }
-    return aila::env::read_flag("AILA_KV_QUANT", false) &&
-           aila::env::kv_quant_format_is_int8();
+    if (has_explicit_policy_) {
+        return policy_.kv_quant && policy_.kv_quant_int8;
+    }
+    const auto resolved = aila::ExecutionPolicy::Resolve();
+    return resolved.kv_quant && resolved.kv_quant_int8;
 }
 
 Qwen4ExpBnb4Backend::Session::Session(
@@ -64,15 +69,16 @@ Qwen4ExpBnb4Backend::Session::Session(
       linear_value_heads_(linearValueHeads),
       linear_conv_channels_(linearConvChannels),
       snapshots_(maxSnapshots) {
-    // INT8 KV is opt-in and default-off; explicit backend config takes precedence over env.
+    // INT8 KV is opt-in and default-off; explicit backend policy takes precedence over env.
+    const aila::ExecutionPolicy fallbackPolicy =
+        kvQuantInt8.has_value() ? aila::ExecutionPolicy{} : aila::ExecutionPolicy::Resolve();
     const bool int8_kv = kvQuantInt8.has_value()
         ? *kvQuantInt8
-        : (aila::env::read_flag("AILA_KV_QUANT", false) &&
-           aila::env::kv_quant_format_is_int8());
+        : (fallbackPolicy.kv_quant && fallbackPolicy.kv_quant_int8);
     kv_host_int8_ = int8_kv;
     if (int8_kv) {
         AILA_LOG_INFO("[Q4E KV] INT8 KV cache enabled");
-    } else if (!kvQuantInt8.has_value() && aila::env::read_flag("AILA_KV_QUANT", false)) {
+    } else if (!kvQuantInt8.has_value() && fallbackPolicy.kv_quant) {
         AILA_LOG_INFO("[Q4E KV] AILA_KV_QUANT=1 format=fp8(ignored: Qwen4Exp keeps bf16 KV)");
     }
     graph_gdn_state_enabled_ = aila::env::read_flag(
@@ -194,7 +200,7 @@ void Qwen4ExpBnb4Backend::Session::EnsureKvHostCapacity(Context& ctx, int requir
     kv_host_allocated_tokens_ = max_covered;
 }
 
-bool Qwen4ExpBnb4Backend::Session::VisionTextReplayEnabled() noexcept {
+bool Qwen4ExpBnb4Backend::Session::VisionTextReplayEnabledStatic() noexcept {
 #if defined(AUREX_HAS_QSA_ROPE_DELTA) && AUREX_HAS_QSA_ROPE_DELTA
     static const bool enabled = aila::env::read_flag("AILA_Q4E_VISION_TEXT_REPLAY", false);
     return enabled;
@@ -2234,4 +2240,246 @@ void Qwen4ExpBnb4Backend::set_mrope_positions(
 void Qwen4ExpBnb4Backend::clear_mrope_positions() {
     if (!defaultSession_) return;
     ClearMropePositions(*defaultSession_);
+}
+
+bool Qwen4ExpBnb4Backend::ValidateAndEstimateSessionMemory(
+    const ModelSpec& spec, int& maxSeqLen, size_t maxRecurrentSnapshots,
+    bool useInt8Kv, int& outVocabSize,
+    aila::memory::SessionMemoryReservation& outReservation,
+    std::string* errorMessage) const {
+    const auto& config = spec.qwen4exp_text;
+    if (!is_exact_qwen4exp_text_spec(config)) {
+        if (errorMessage) *errorMessage = "Unsupported Qwen4Exp dimensions";
+        return false;
+    }
+    if (config.vocab_size <= 0 || config.max_position_embeddings <= 0) {
+        if (errorMessage) *errorMessage = "Invalid Qwen4Exp vocabulary or context capacity";
+        return false;
+    }
+    maxSeqLen = std::min(maxSeqLen, config.max_position_embeddings);
+    const size_t kvElementBytes = useInt8Kv ? size_t{1} : sizeof(bf16);
+    outReservation = aila::memory::qwen4exp_session_memory(
+        config, maxSeqLen, maxRecurrentSnapshots, kvElementBytes);
+    outVocabSize = config.vocab_size;
+    return true;
+}
+
+void Qwen4ExpBnb4Backend::UpdatePostLoadSessionMemory(
+    const ModelSpec& spec, int maxSeqLen, size_t maxRecurrentSnapshots,
+    bool useInt8Kv, aila::memory::SessionMemoryReservation& ioReservation) const {
+    const size_t kvElementBytes = useInt8Kv ? size_t{1} : sizeof(bf16);
+    ioReservation = aila::memory::qwen4exp_session_memory(
+        spec.qwen4exp_text, maxSeqLen, maxRecurrentSnapshots,
+        kvElementBytes, ResolvedKvResidentTokens());
+}
+
+void Qwen4ExpBnb4Backend::LogSessionBoundary(
+    Context& ctx, const IBackendSession& session,
+    const ISpeculativeSessionState* specState,
+    const char* phase, int count, int prefillRemaining,
+    int sampledToken) const {
+    (void)specState;
+    static const bool enabled = aila::env::read_flag("AILA_Q4E_MTP_BOUNDARY_DUMP", false);
+    if (!enabled) {
+        return;
+    }
+    const auto& q4eSession = static_cast<const Session&>(session);
+    const int position = q4eSession.CurrentLength();
+    const auto digest = aila::q4ediag::DigestSession(ctx, q4eSession);
+    uint64_t slots = 0, routeQueries = 0, hits = 0, misses = 0;
+    const auto& adaptive = adaptive_cache();
+    if (adaptive.IsAllocated()) {
+        slots = aila::q4ediag::DigestBytes(
+            1469598103934665603ull, adaptive.HostSlotTable(),
+            static_cast<size_t>(adaptive.NumLayers()) *
+                static_cast<size_t>(adaptive.NumExpertsPerLayer()) * sizeof(int32_t));
+        const auto& stats = adaptive.Stats();
+        routeQueries = stats.route_queries;
+        hits = stats.cache_hits;
+        misses = stats.cache_misses;
+    }
+    const std::string sessionText = aila::q4ediag::DescribeSession(digest);
+    AILA_LOG_INFO("[Q4E BND] phase=%s pos=%d n=%d rem=%d next=%d "
+                  "slots=%s rq=%llu hits=%llu miss=%llu %s",
+                  phase ? phase : "", position, count, prefillRemaining, sampledToken,
+                  aila::q4ediag::Hex(slots).c_str(),
+                  static_cast<unsigned long long>(routeQueries),
+                  static_cast<unsigned long long>(hits),
+                  static_cast<unsigned long long>(misses),
+                  sessionText.c_str());
+    AILA_LOG_INFO("[Q4E BNDL] phase=%s pos=%d layer=kv %s",
+                  phase ? phase : "", position,
+                  aila::q4ediag::DescribeLayerList(digest.kvLayers).c_str());
+    AILA_LOG_INFO("[Q4E BNDL] phase=%s pos=%d layer=gdn %s",
+                  phase ? phase : "", position,
+                  aila::q4ediag::DescribeLayerList(digest.gdnLayers).c_str());
+}
+
+Tensor& Qwen4ExpBnb4Backend::ForwardDecodeBatchSessions(
+    Context& ctx, const std::vector<IBackendSession*>& sessions,
+    const int* tokenIdsDevice, const int* hostTokenIds,
+    bool skipLogitsD2DIfL0Argmax) {
+    std::vector<Session*> typed;
+    typed.reserve(sessions.size());
+    for (auto* s : sessions) {
+        typed.push_back(static_cast<Session*>(s));
+    }
+    return ForwardDecodeBatch(ctx, typed, tokenIdsDevice, hostTokenIds, skipLogitsD2DIfL0Argmax);
+}
+
+void Qwen4ExpBnb4Backend::ConfigurePreLoadResidency(size_t maxSessions) {
+    const bool twoChatCache = aila::env::read_flag("AILA_Q4E_TWO_CHAT_CACHE", false);
+    SetRequestedResidentSessions(
+        aila::memory::qwen4exp_default_requested_resident_sessions(maxSessions, twoChatCache));
+}
+
+void Qwen4ExpBnb4Backend::ConfigurePostLoadResidency(int maxSeqLen) {
+    residency_max_resident_ = std::max<size_t>(1, ReservedResidentSessions());
+    residency_idle_offload_enabled_ =
+        aila::env::read_flag("AILA_Q4E_IDLE_SESSION_OFFLOAD", maxSeqLen >= 4096);
+}
+
+void Qwen4ExpBnb4Backend::RegisterSessionHook(IResidencySessionHook* hook) {
+    if (!hook) return;
+    residency_hooks_.push_back(hook);
+    ++residency_resident_count_;
+}
+
+void Qwen4ExpBnb4Backend::UnregisterSessionHook(IResidencySessionHook* hook, bool wasSuspended) {
+    auto it = std::find(residency_hooks_.begin(), residency_hooks_.end(), hook);
+    if (it != residency_hooks_.end()) {
+        residency_hooks_.erase(it);
+    }
+    if (!wasSuspended && residency_resident_count_ > 0) {
+        --residency_resident_count_;
+    }
+}
+
+void Qwen4ExpBnb4Backend::SuspendIdlePeersForNewSessionLocked() {
+    if (!residency_idle_offload_enabled_) return;
+    const size_t cap = std::max<size_t>(1, residency_max_resident_);
+    while (residency_resident_count_ >= cap) {
+        IResidencySessionHook* victim = nullptr;
+        for (auto* candidate : residency_hooks_) {
+            if (!candidate || candidate->IsGpuSuspended() || candidate->IsLeased()) continue;
+            if (!victim || candidate->ContextLength() > victim->ContextLength()) {
+                victim = candidate;
+            }
+        }
+        if (!victim || !victim->SuspendGpuStateLocked()) break;
+        if (residency_resident_count_ > 0) {
+            --residency_resident_count_;
+        }
+    }
+}
+
+void Qwen4ExpBnb4Backend::EnsureResidentAndEvictIdlePeersLocked(
+    Context& ctx, IResidencySessionHook* active, IBackendSession& session,
+    bool& ioGpuSuspended, ISpeculativeCapability* specCap,
+    ISpeculativeSessionState* specState) {
+    if (!residency_idle_offload_enabled_) return;
+    const size_t cap = std::max<size_t>(1, residency_max_resident_);
+    const size_t targetExisting = ioGpuSuspended ? (cap > 0 ? cap - 1 : 0) : cap;
+    while (residency_resident_count_ > targetExisting) {
+        IResidencySessionHook* victim = nullptr;
+        for (auto* candidate : residency_hooks_) {
+            if (!candidate || candidate == active ||
+                candidate->IsGpuSuspended() || candidate->IsLeased()) {
+                continue;
+            }
+            if (!victim || candidate->ContextLength() > victim->ContextLength()) {
+                victim = candidate;
+            }
+        }
+        if (!victim || !victim->SuspendGpuStateLocked()) break;
+        if (residency_resident_count_ > 0) {
+            --residency_resident_count_;
+        }
+    }
+    if (ioGpuSuspended) {
+        ResumeSession(ctx, static_cast<Session&>(session));
+        if (specCap && specState) {
+            specCap->ResumeState(ctx, *specState);
+        }
+        ioGpuSuspended = false;
+        ++residency_resident_count_;
+    }
+}
+
+bool Qwen4ExpBnb4Backend::LoadVisionEncoder(
+    Context& ctx, ModelWeights& weights, const ModelSpec& spec,
+    const std::string& modelDir, const char* logPrefix,
+    bool requireImageTokenId) {
+    ReleaseVisionEncoder();
+    const char* prefix = (logPrefix && logPrefix[0] != '\0') ? logPrefix : "[Vision]";
+    const bool skip = aila::env::read_flag("AILA_Q4E_SKIP_VISION", false);
+    if (skip) {
+        AILA_LOG_INFO("%s Qwen4Exp vision encoder skipped via AILA_Q4E_SKIP_VISION=1", prefix);
+        return false;
+    }
+    if (!spec.vision.enabled) {
+        return false;
+    }
+    auto encoder = std::make_unique<aila::vision::Qwen35VisionEncoder>();
+    std::string vision_error;
+    try {
+        const bool loaded = encoder->load(ctx, weights, spec, modelDir, &vision_error);
+        const bool ready = loaded &&
+            (!requireImageTokenId || (encoder->ready() && spec.vision.image_token_id >= 0));
+        if (ready) {
+            vision_encoder_ = std::move(encoder);
+            vision_image_token_id_ = spec.vision.image_token_id;
+            if (requireImageTokenId) {
+                AILA_LOG_INFO("%s Qwen4Exp vision encoder ready (out_hidden=%d image_token_id=%d)",
+                              prefix, vision_encoder_->out_hidden_size(), vision_image_token_id_);
+            } else {
+                AILA_LOG_INFO("%s Qwen4Exp vision encoder loaded (out_hidden=%d)",
+                              prefix, vision_encoder_->out_hidden_size());
+            }
+            return true;
+        }
+        AILA_LOG_WARN("%s Qwen4Exp vision encoder unavailable, falling back to text-only: %s",
+                      prefix, vision_error.empty() ? "invalid vision config" : vision_error.c_str());
+        encoder.reset();
+        ctx.synchronize();
+        weights.erase_with_prefix("model.visual.");
+        weights.erase_with_prefix("visual.");
+    } catch (const sycl::exception&) {
+        throw;
+    } catch (const aurex::AurexException&) {
+        throw;
+    } catch (const std::exception& ex) {
+        AILA_LOG_WARN("%s Qwen4Exp vision encoder load failed, falling back to text-only: %s",
+                      prefix, ex.what());
+        encoder.reset();
+        ctx.synchronize();
+        weights.erase_with_prefix("model.visual.");
+        weights.erase_with_prefix("visual.");
+    }
+    return false;
+}
+
+bool Qwen4ExpBnb4Backend::IncludeVisualInLazyWeights(const ModelSpec& spec) const noexcept {
+    return spec.vision.enabled && !aila::env::read_flag("AILA_Q4E_SKIP_VISION", false);
+}
+
+size_t Qwen4ExpBnb4Backend::ReleaseUnusedWeightShards(ModelWeights& weights, bool hasMtp) const {
+    std::vector<std::string> keep_prefixes;
+    const std::string& w_prefix = WeightPrefix();
+    if (!HasResidentPleShards()) {
+        keep_prefixes.emplace_back(
+            w_prefix + "layers.1.ple.ple_embedding.ngram_embedding.");
+    }
+    if (hasMtp) {
+        keep_prefixes.emplace_back("mtp.layers.0.mlp.experts.");
+    }
+    if (!HasResidentEmbedding()) {
+        keep_prefixes.emplace_back(w_prefix + "embed_tokens.");
+    }
+    const size_t released_shards = weights.release_unused_shards(keep_prefixes);
+    if (released_shards > 0) {
+        AILA_LOG_INFO("[Qwen4Exp] Released %zu unused safetensors shard mapping(s)",
+                      released_shards);
+    }
+    return released_shards;
 }

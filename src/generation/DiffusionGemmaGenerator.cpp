@@ -78,7 +78,7 @@ void gumbel_sample_host(const float* logits, std::mt19937& rng, int* tokens,
 } // namespace
 
 bool DiffusionGemmaGenerator::generate(
-    Context& ctx, DiffusionGemmaBnb4Backend& backend,
+    Context& ctx, IModelBackend& backend,
     const std::vector<int>& prompt_ids, const DiffusionGemmaGeneratorConfig& cfg,
     int max_new_tokens, std::vector<int>& output_ids,
     std::string* error_message, CanvasCallback callback) {
@@ -86,9 +86,10 @@ bool DiffusionGemmaGenerator::generate(
         output_ids.clear();
         return true;
     }
+    const auto* aux = backend.AsAuxiliaryModelCapability();
     const int canvas_len = cfg.canvas_length;
     const int vocab = backend.vocab_size();
-    const int hidden = backend.config().text.hidden_size;
+    const int hidden = aux ? aux->DiffusionHiddenSize() : 0;
     if (canvas_len <= 0 || vocab <= 0 || hidden <= 0) {
         if (error_message) *error_message = "invalid DiffusionGemma config";
         return false;
@@ -376,7 +377,15 @@ bool DiffusionGemmaGenerator::generate(
                                        sizeof(bf16));
                 ctx.synchronize();
                 const auto soft_submit_done = std::chrono::steady_clock::now();
-                const auto soft_timing = backend.last_soft_embed_timing();
+                struct SoftTiming {
+                    double softmax_submit_ms = 0.0;
+                    double gemm_submit_ms = 0.0;
+                } soft_timing{};
+                if (aux) {
+                    aux->DiffusionLastSoftEmbedTiming(
+                        soft_timing.softmax_submit_ms,
+                        soft_timing.gemm_submit_ms);
+                }
                 const auto soft_done = soft_submit_done;
 
                 if (step_timing) {
@@ -536,7 +545,15 @@ bool DiffusionGemmaGenerator::generate(
                 Tensor& soft = backend.diffusion_compute_soft_embeds(
                     ctx, logits, canvas_len);
                 const auto soft_submit_done = std::chrono::steady_clock::now();
-                const auto soft_timing = backend.last_soft_embed_timing();
+                struct SoftTiming {
+                    double softmax_submit_ms = 0.0;
+                    double gemm_submit_ms = 0.0;
+                } soft_timing{};
+                if (aux) {
+                    aux->DiffusionLastSoftEmbedTiming(
+                        soft_timing.softmax_submit_ms,
+                        soft_timing.gemm_submit_ms);
+                }
                 ctx.memcpy_d2h(sc_embeds.data(), soft.data(),
                                sc_embeds.size() * sizeof(bf16));
                 ctx.synchronize();

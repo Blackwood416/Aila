@@ -92,6 +92,21 @@ void test_shared_session_mode() {
                "shared Qwen4Exp allow_quantized_kv=true enables INT8");
     }
 
+    // Qwen4Exp with allow_quantized_kv=true still respects explicit AILA_KV_QUANT=0
+    {
+        KvQuantEnvSnapshot opt_out_env;
+        opt_out_env.kv_quant_set = true;
+        opt_out_env.kv_quant_flag = false;
+        KvQuantPolicyConfig cfg;
+        cfg.family = ModelFamily::Qwen4Exp;
+        cfg.max_sequence_length = 32768;
+        cfg.shared_session_mode = true;
+        cfg.allow_quantized_kv = true;
+        const auto d = ResolveKvQuantPolicy(cfg, opt_out_env);
+        expect(d.ok && !d.quantized_cache && !d.use_int8_kv && d.kv_element_bytes() == 2,
+               "explicit AILA_KV_QUANT=0 must override allow_quantized_kv=true");
+    }
+
     // Qwen4Exp with allow_quantized_kv=false rejects AILA_KV_QUANT=1
     {
         KvQuantEnvSnapshot quant_env;
@@ -185,12 +200,63 @@ void test_no_process_env_mutation() {
     expect(env_is_unset("AILA_KV_QUANT_FORMAT"), "AILA_KV_QUANT_FORMAT must still remain unset");
 }
 
+void set_env_var(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value && value[0] != '\0') {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+void test_build_execution_policy_overrides() {
+    clear_env("AILA_KV_QUANT");
+    clear_env("AILA_VLM_KV_QUANT");
+    clear_env("AILA_KV_QUANT_FORMAT");
+
+    expect(std::string(aila::lifecycle::KvQuantScopeEnvForFamily(ModelFamily::Qwen35Hybrid)) ==
+               "AILA_VLM_KV_QUANT",
+           "Qwen35Hybrid scope env must be AILA_VLM_KV_QUANT");
+    expect(aila::lifecycle::KvQuantScopeEnvForFamily(ModelFamily::Qwen4Exp) == nullptr,
+           "Qwen4Exp scope env must be nullptr");
+
+    KvQuantPolicyConfig cfg;
+    cfg.family = ModelFamily::Qwen4Exp;
+    cfg.max_sequence_length = 32768;
+    cfg.shared_session_mode = true;
+    cfg.allow_quantized_kv = true;
+
+    const auto ov = aila::lifecycle::BuildExecutionPolicyOverrides(cfg);
+    expect(ov.kv_quant.has_value() && *ov.kv_quant == true,
+           "BuildExecutionPolicyOverrides must request kv_quant for shared Qwen4Exp allow_quantized_kv=true");
+    expect(ov.kv_quant_int8.has_value() && *ov.kv_quant_int8 == true,
+           "BuildExecutionPolicyOverrides must request kv_quant_int8 for shared Qwen4Exp allow_quantized_kv=true");
+
+    const auto p_flag = aila::ExecutionPolicy::Resolve(
+        ov, aila::lifecycle::KvQuantScopeEnvForFamily(cfg.family));
+    expect(p_flag.kv_quant && p_flag.kv_quant_int8,
+           "ExecutionPolicy::Resolve must honor flag overrides when env is unset");
+    expect(env_is_unset("AILA_KV_QUANT"), "Resolve must not mutate AILA_KV_QUANT");
+
+    // Explicit env AILA_KV_QUANT=0 must override allow_quantized_kv=true
+    set_env_var("AILA_KV_QUANT", "0");
+    const auto p_env = aila::ExecutionPolicy::Resolve(
+        ov, aila::lifecycle::KvQuantScopeEnvForFamily(cfg.family));
+    expect(!p_env.kv_quant,
+           "Explicit AILA_KV_QUANT=0 must override BuildExecutionPolicyOverrides");
+    clear_env("AILA_KV_QUANT");
+}
+
 }  // namespace
 
 int main() {
     test_engine_mode_qwen4exp();
     test_shared_session_mode();
     test_no_process_env_mutation();
+    test_build_execution_policy_overrides();
     std::cout << "KvQuantPolicyTests PASS\n";
     return 0;
 }
