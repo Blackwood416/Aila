@@ -795,8 +795,10 @@ size_t Qwen4ExpMtpDraft::StateDeviceBytes(int capacity, std::optional<bool> int8
     }
     const bool int8_kv = int8KvOverride.has_value()
         ? *int8KvOverride
-        : (aila::env::read_flag("AILA_KV_QUANT", false) &&
-           aila::env::kv_quant_format_is_int8());
+        : [&]() {
+              const auto resolved = aila::ExecutionPolicy::Resolve();
+              return resolved.kv_quant && resolved.kv_quant_int8;
+          }();
     const size_t elem_bytes = int8_kv ? size_t{1} : sizeof(bf16);
     const size_t slot_tokens = static_cast<size_t>(kMtpStreamResidentTokens);
     const int n_slots = kMtpStreamResidentTokens / 4;

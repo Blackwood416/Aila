@@ -1,4 +1,5 @@
 #include "MistralLarge5Backend.hpp"
+#include "../memory/SessionMemory.hpp"
 #include "../core/AurexBridge.hpp"
 #include "../ops/MistralLarge5L0Ops.hpp"
 #include "../ops/MistralLarge5Ops.hpp"
@@ -226,6 +227,7 @@ MistralLarge5Backend::Session::~Session() {
 }
 
 MistralLarge5Backend::~MistralLarge5Backend() {
+    ReleaseAttachedCapabilities();
     if (profile_enabled_ && prof_decode_steps_ > 0) {
         LogProfileSummary("final");
     }
@@ -1863,4 +1865,22 @@ bool MistralLarge5Backend::truncate_kv_cache(int new_len) {
         return true;
     }
     return false;
+}
+
+bool MistralLarge5Backend::ValidateAndEstimateSessionMemory(
+    const ModelSpec& spec, int& maxSeqLen, size_t maxRecurrentSnapshots,
+    bool useInt8Kv, int& outVocabSize,
+    aila::memory::SessionMemoryReservation& outReservation,
+    std::string* errorMessage) const {
+    (void)maxRecurrentSnapshots;
+    (void)useInt8Kv;
+    const auto& config = spec.mistral_large5;
+    if (config.vocab_size <= 0 || config.max_position_embeddings <= 0 || config.num_hidden_layers <= 0) {
+        if (errorMessage) *errorMessage = "Invalid MistralLarge5 model dimensions";
+        return false;
+    }
+    maxSeqLen = std::min(maxSeqLen, config.max_position_embeddings);
+    outReservation = aila::memory::mistral_large5_session_memory(config, maxSeqLen);
+    outVocabSize = config.vocab_size;
+    return true;
 }

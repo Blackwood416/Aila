@@ -1,4 +1,6 @@
 #include "Qwen35HybridBackend.hpp"
+#include "../memory/SessionMemory.hpp"
+#include "../vision/Qwen35VisionEncoder.hpp"
 #include "HybridDecodeBatchExecutor.hpp"
 #include "HybridLayerExecutor.hpp"
 #include "core/AurexBridge.hpp"
@@ -489,6 +491,7 @@ Qwen35HybridBackend::Qwen35HybridBackend()
     : profile_(std::make_unique<ProfileState>()) {}
 
 Qwen35HybridBackend::~Qwen35HybridBackend() {
+    ReleaseAttachedCapabilities();
     // The runtime also drains its execution slot. Keep direct legacy users safe
     // before shared scratch, bindings and the default cache are released.
     if (context_) {
@@ -4494,4 +4497,126 @@ int Qwen35HybridBackend::Truncate(Session& session, int newLength) {
         "[Qwen35HybridBackend] Restored Mamba recurrent state from checkpoint %d (requested truncate to %d)",
         bestCheckpoint, newLength);
     return bestCheckpoint;
+}
+
+bool Qwen35HybridBackend::ValidateAndEstimateSessionMemory(
+    const ModelSpec& spec, int& maxSeqLen, size_t maxRecurrentSnapshots,
+    bool useInt8Kv, int& outVocabSize,
+    aila::memory::SessionMemoryReservation& outReservation,
+    std::string* errorMessage) const {
+    (void)useInt8Kv;
+    const auto& config = spec.qwen35_text;
+    if (!is_supported_qwen35_hybrid_text_spec(config)) {
+        if (errorMessage) *errorMessage = "Unsupported Qwen3.5 Hybrid dimensions";
+        return false;
+    }
+    if (config.vocab_size <= 0 || config.max_position_embeddings <= 0) {
+        if (errorMessage) *errorMessage = "Invalid Qwen3.5 vocabulary or context capacity";
+        return false;
+    }
+    maxSeqLen = std::min(maxSeqLen, config.max_position_embeddings);
+    outReservation = aila::memory::qwen35_session_memory(
+        config, maxSeqLen, maxRecurrentSnapshots);
+    outVocabSize = config.vocab_size;
+    return true;
+}
+
+void Qwen35HybridBackend::UpdatePostLoadSessionMemory(
+    const ModelSpec& spec, int maxSeqLen, size_t maxRecurrentSnapshots,
+    bool useInt8Kv, aila::memory::SessionMemoryReservation& ioReservation) const {
+    (void)useInt8Kv;
+    ioReservation = aila::memory::qwen35_session_memory(
+        spec.qwen35_text, maxSeqLen, maxRecurrentSnapshots, KvOffloadEnabled());
+}
+
+Tensor& Qwen35HybridBackend::ForwardDecodeBatchSessions(
+    Context& ctx, const std::vector<IBackendSession*>& sessions,
+    const int* tokenIdsDevice, const int* hostTokenIds,
+    bool skipLogitsD2DIfL0Argmax) {
+    (void)skipLogitsD2DIfL0Argmax;
+    std::vector<Session*> typed;
+    typed.reserve(sessions.size());
+    for (auto* s : sessions) {
+        typed.push_back(static_cast<Session*>(s));
+    }
+    return ForwardDecodeBatch(ctx, typed, tokenIdsDevice, hostTokenIds);
+}
+
+bool Qwen35HybridBackend::LoadVisionEncoder(
+    Context& ctx, ModelWeights& weights, const ModelSpec& spec,
+    const std::string& modelDir, const char* logPrefix,
+    bool requireImageTokenId) {
+    ReleaseVisionEncoder();
+    const char* prefix = (logPrefix && logPrefix[0] != '\0') ? logPrefix : "[Vision]";
+    const bool skip = aila::env::read_flag("AILA_Q35_SKIP_VISION", false);
+    if (skip) {
+        AILA_LOG_INFO("%s Qwen3.5 vision encoder skipped via AILA_Q35_SKIP_VISION=1", prefix);
+        return false;
+    }
+    if (!spec.vision.enabled) {
+        return false;
+    }
+    auto encoder = std::make_unique<aila::vision::Qwen35VisionEncoder>();
+    std::string vision_error;
+    try {
+        const bool loaded = encoder->load(ctx, weights, spec, modelDir, &vision_error);
+        const bool ready = loaded &&
+            (!requireImageTokenId || (encoder->ready() && spec.vision.image_token_id >= 0));
+        if (ready) {
+            vision_encoder_ = std::move(encoder);
+            vision_image_token_id_ = spec.vision.image_token_id;
+            if (requireImageTokenId) {
+                AILA_LOG_INFO("%s Qwen3.5 vision encoder ready (out_hidden=%d image_token_id=%d)",
+                              prefix, vision_encoder_->out_hidden_size(), vision_image_token_id_);
+            } else {
+                AILA_LOG_INFO("%s Qwen3.5 vision encoder loaded (out_hidden=%d)",
+                              prefix, vision_encoder_->out_hidden_size());
+            }
+            return true;
+        }
+        AILA_LOG_WARN("%s Qwen3.5 vision encoder unavailable, falling back to text-only: %s",
+                      prefix, vision_error.empty() ? "invalid vision config" : vision_error.c_str());
+        encoder.reset();
+        ctx.synchronize();
+        weights.erase_with_prefix("model.visual.");
+        weights.erase_with_prefix("visual.");
+    } catch (const sycl::exception&) {
+        throw;
+    } catch (const aurex::AurexException&) {
+        throw;
+    } catch (const std::exception& ex) {
+        AILA_LOG_WARN("%s Qwen3.5 vision encoder load failed, falling back to text-only: %s",
+                      prefix, ex.what());
+        encoder.reset();
+        ctx.synchronize();
+        weights.erase_with_prefix("model.visual.");
+        weights.erase_with_prefix("visual.");
+    }
+    return false;
+}
+
+bool Qwen35HybridBackend::PrefersLazyWeights(const ModelSpec& spec, bool hasLora) const noexcept {
+    return spec.is_bitsandbytes_4bit() || spec.is_mlx_affine() || !hasLora;
+}
+
+bool Qwen35HybridBackend::IncludeVisualInLazyWeights(const ModelSpec& spec) const noexcept {
+    return spec.vision.enabled && !aila::env::read_flag("AILA_Q35_SKIP_VISION", false);
+}
+
+size_t Qwen35HybridBackend::ReleaseUnusedWeightShards(ModelWeights& weights, bool hasMtp) const {
+    (void)hasMtp;
+    std::vector<std::string> keep_prefixes;
+    if (HasHostEmbedding()) {
+        keep_prefixes.emplace_back("model.language_model.embed_tokens.weight");
+    }
+    const size_t released_shards = weights.release_unused_shards(keep_prefixes);
+    if (released_shards > 0) {
+        AILA_LOG_INFO("[Qwen3.5] Released %zu unused safetensors shard mapping(s)",
+                      released_shards);
+    }
+    return released_shards;
+}
+
+bool Qwen35HybridBackend::DefaultInitWarmupEnabled(const ModelSpec& spec) const noexcept {
+    return is_supported_qwen35_hybrid_text_spec(spec.qwen35_text);
 }

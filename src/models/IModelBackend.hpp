@@ -1,10 +1,13 @@
 #pragma once
 
+#include "BackendCapabilities.hpp"
 #include "../core/Context.hpp"
+#include "../core/ExecutionPolicy.hpp"
 #include "../core/Tensor.hpp"
 #include "../utils/SafeTensors.hpp"
 #include "../lora/LoraLoader.hpp"
 #include "types/Types.hpp"
+#include <memory>
 #include <string>
 #include <vector>
 #include <sycl/sycl.hpp>
@@ -14,6 +17,54 @@
 class IModelBackend {
 public:
     virtual ~IModelBackend() = default;
+
+    // Immutable model-scoped execution policy resolved once before load().
+    virtual void SetExecutionPolicy(const aila::ExecutionPolicy& policy) {
+        (void)policy;
+    }
+
+    // Typed, non-owning opt-in capability accessors (return nullptr when unsupported).
+    virtual ISessionCapability* AsSessionCapability() noexcept { return nullptr; }
+    virtual const ISessionCapability* AsSessionCapability() const noexcept { return nullptr; }
+
+    virtual IBatchDecodeCapability* AsBatchDecodeCapability() noexcept { return nullptr; }
+    virtual const IBatchDecodeCapability* AsBatchDecodeCapability() const noexcept { return nullptr; }
+
+    virtual ISpeculativeCapability* AsSpeculativeCapability() noexcept {
+        return attached_speculative_.get();
+    }
+    virtual const ISpeculativeCapability* AsSpeculativeCapability() const noexcept {
+        return attached_speculative_.get();
+    }
+
+    virtual IResidencyCapability* AsResidencyCapability() noexcept { return nullptr; }
+    virtual const IResidencyCapability* AsResidencyCapability() const noexcept { return nullptr; }
+
+    virtual IVisionCapability* AsVisionCapability() noexcept { return nullptr; }
+    virtual const IVisionCapability* AsVisionCapability() const noexcept { return nullptr; }
+
+    virtual IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept { return nullptr; }
+    virtual const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept { return nullptr; }
+
+    // Attaches a factory-created speculative capability adapter (DFlash2 / MTP / PP ping-pong).
+    void AttachSpeculativeCapability(std::unique_ptr<ISpeculativeCapability> spec) noexcept {
+        if (attached_speculative_) {
+            attached_speculative_->Shutdown();
+        }
+        attached_speculative_ = std::move(spec);
+    }
+
+    // Releases attached auxiliary runtimes (speculative drafters, vision encoders)
+    // in strict reverse order before backend weights/buffers are destroyed.
+    virtual void ReleaseAttachedCapabilities() noexcept {
+        if (attached_speculative_) {
+            attached_speculative_->Shutdown();
+            attached_speculative_.reset();
+        }
+        if (auto* vision = AsVisionCapability()) {
+            vision->ReleaseVisionEncoder();
+        }
+    }
 
     virtual bool load(Context& ctx,
                       ModelWeights& weights,
@@ -112,5 +163,8 @@ public:
         throw std::runtime_error(
             "block diffusion is not supported by this backend");
     }
+
+protected:
+    std::unique_ptr<ISpeculativeCapability> attached_speculative_;
 };
 

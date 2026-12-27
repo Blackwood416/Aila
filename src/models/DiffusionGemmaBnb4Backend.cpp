@@ -1,4 +1,5 @@
 #include "DiffusionGemmaBnb4Backend.hpp"
+#include "../vision/Gemma4VisionEncoder.hpp"
 
 #include "../utils/SafeTensors.hpp"
 #include "base/EnvUtils.hpp"
@@ -1604,5 +1605,122 @@ void DiffusionGemmaBnb4Backend::run_layer_forward(
     }
 }
 
-DiffusionGemmaBnb4Backend::~DiffusionGemmaBnb4Backend() = default;
+DiffusionGemmaBnb4Backend::~DiffusionGemmaBnb4Backend() {
+    ReleaseAttachedCapabilities();
+}
+
+bool DiffusionGemmaBnb4Backend::LoadVisionEncoder(
+    Context& ctx,
+    ModelWeights& weights,
+    const ModelSpec& spec,
+    const std::string& modelDir,
+    const char* logPrefix,
+    bool requireImageTokenId) {
+    (void)requireImageTokenId;
+    ReleaseVisionEncoder();
+    const char* prefix = logPrefix ? logPrefix : "[Engine]";
+    auto gemma_enc = std::make_unique<aila::vision::Gemma4VisionEncoder>();
+    std::string vis_err;
+    if (gemma_enc->load(ctx, weights, spec, modelDir, &vis_err)) {
+        vision_encoder_ = std::move(gemma_enc);
+        vision_image_token_id_ = spec.diffusion_gemma.image_token_id;
+        AILA_LOG_INFO("%s Gemma4 vision encoder ready (image_token_id=%d, out_hidden=%d).",
+                      prefix, vision_image_token_id_, vision_encoder_->out_hidden_size());
+        return true;
+    }
+    AILA_LOG_WARN("%s Gemma4 vision encoder unavailable (%s) -- text-only mode.",
+                  prefix, vis_err.c_str());
+    return false;
+}
+
+void DiffusionGemmaBnb4Backend::PrepareWeightsBeforeLoad(
+    ModelWeights& weights, const ModelSpec& spec) const {
+    (void)spec;
+    // Retain DiffusionGemma vision weights unless explicitly released by env.
+    if (aila::env::read_flag("AILA_DG_RELEASE_VISION", false)) {
+        auto vision_stats = weights.erase_with_prefix("model.encoder.vision_tower");
+        auto embed_stats = weights.erase_with_prefix("model.encoder.embed_vision");
+        AILA_LOG_INFO("[DiffusionGemma] Released vision weights (%zu tensors, %.1f MB)",
+                      vision_stats.count + embed_stats.count,
+                      (vision_stats.bytes + embed_stats.bytes) / (1024.0 * 1024.0));
+    }
+}
+
+void DiffusionGemmaBnb4Backend::RunBlockDiffusionWarmup(Context& ctx, const ModelSpec& spec) {
+    const int canvas_len = spec.diffusion_gemma.canvas_length;
+    const int hidden = spec.diffusion_gemma.text.hidden_size;
+    const int warmup_passes = aila::env::read_int_raw("AILA_DG_WARMUP_PASSES", 1);
+    int warmup_canvas = aila::env::read_int_raw("AILA_DG_WARMUP_CANVAS", 0);
+    if (warmup_canvas <= 0) {
+        warmup_canvas = canvas_len;
+    }
+    warmup_canvas = std::min(warmup_canvas, canvas_len);
+    AILA_LOG_INFO("[Warmup] DiffusionGemma canvas=%d passes=%d",
+                  warmup_canvas, warmup_passes);
+
+    constexpr int kWarmupPromptTokens = 8;
+    std::vector<int> prompt_ids(kWarmupPromptTokens, 0);
+    std::vector<int> canvas_ids(static_cast<size_t>(warmup_canvas), 0);
+    const int vocab = spec.diffusion_gemma.text.vocab_size > 0
+        ? spec.diffusion_gemma.text.vocab_size
+        : vocab_size();
+    for (int i = 0; i < warmup_canvas; ++i) {
+        canvas_ids[static_cast<size_t>(i)] = vocab > 0 ? (i % vocab) : 0;
+    }
+
+    int* dev_prompt = static_cast<int*>(ctx.alloc_device(prompt_ids.size() * sizeof(int)));
+    int* dev_canvas = static_cast<int*>(ctx.alloc_device(canvas_ids.size() * sizeof(int)));
+    auto* dev_sc = static_cast<sycl::ext::oneapi::bfloat16*>(
+        ctx.alloc_device(static_cast<size_t>(warmup_canvas) * static_cast<size_t>(hidden) *
+                         sizeof(sycl::ext::oneapi::bfloat16)));
+    int* dummy_argmax_dev = nullptr;
+    float* dummy_entropy_dev = nullptr;
+    try {
+        ctx.memcpy_h2d_async(dev_prompt, prompt_ids.data(), prompt_ids.size() * sizeof(int));
+        std::string dg_err;
+        if (!diffusion_encode(ctx, dev_prompt, static_cast<int>(prompt_ids.size()), &dg_err)) {
+            AILA_LOG_WARN("[Engine] DiffusionGemma warmup encode failed: %s", dg_err.c_str());
+        } else {
+            ctx.synchronize();
+            ctx.memcpy_h2d_async(dev_canvas, canvas_ids.data(), canvas_ids.size() * sizeof(int));
+            ctx.queue().memset(dev_sc, 0,
+                               static_cast<size_t>(warmup_canvas) * static_cast<size_t>(hidden) *
+                               sizeof(sycl::ext::oneapi::bfloat16));
+            Tensor* warmup_logits = nullptr;
+            for (int pass = 0; pass < warmup_passes; ++pass) {
+                warmup_logits = &diffusion_decode_canvas(ctx, dev_canvas, dev_sc, warmup_canvas);
+            }
+            if (warmup_logits != nullptr) {
+                (void)diffusion_compute_soft_embeds(ctx, *warmup_logits, warmup_canvas);
+                dummy_argmax_dev = static_cast<int*>(
+                    ctx.alloc_device(static_cast<size_t>(warmup_canvas) * sizeof(int)));
+                dummy_entropy_dev = static_cast<float*>(
+                    ctx.alloc_device(static_cast<size_t>(warmup_canvas) * sizeof(float)));
+                ops::diffusion_argmax_device(
+                    ctx, static_cast<const float*>(warmup_logits->data()),
+                    dummy_argmax_dev, warmup_canvas, vocab);
+                ops::diffusion_softmax_entropy_device(
+                    ctx, static_cast<const float*>(warmup_logits->data()),
+                    dummy_entropy_dev, warmup_canvas, vocab);
+                ctx.synchronize();
+                ctx.free_device(dummy_argmax_dev);
+                dummy_argmax_dev = nullptr;
+                ctx.free_device(dummy_entropy_dev);
+                dummy_entropy_dev = nullptr;
+            }
+            ctx.synchronize();
+        }
+        reset();
+    } catch (...) {
+        if (dummy_entropy_dev) ctx.free_device(dummy_entropy_dev);
+        if (dummy_argmax_dev) ctx.free_device(dummy_argmax_dev);
+        ctx.free_device(dev_sc);
+        ctx.free_device(dev_canvas);
+        ctx.free_device(dev_prompt);
+        throw;
+    }
+    ctx.free_device(dev_sc);
+    ctx.free_device(dev_canvas);
+    ctx.free_device(dev_prompt);
+}
 

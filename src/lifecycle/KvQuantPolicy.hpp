@@ -1,6 +1,7 @@
 #pragma once
 
 #include "base/EnvUtils.hpp"
+#include "core/ExecutionPolicy.hpp"
 #include "types/Types.hpp"
 
 #include <cstddef>
@@ -68,8 +69,15 @@ inline KvQuantPolicyDecision ResolveKvQuantPolicy(
 
     if (cfg.shared_session_mode) {
         if (qwen4exp && cfg.allow_quantized_kv) {
+            // Strict precedence: Explicit Environment Variable > CLI / Server Flag > Code Default.
+            if (env.kv_quant_set && !env.kv_quant_flag) {
+                decision.quantized_cache = false;
+                decision.use_int8_kv = false;
+                return decision;
+            }
             decision.quantized_cache = true;
-            decision.use_int8_kv = true;
+            decision.use_int8_kv = env.kv_quant_format.empty() ||
+                                   IsInt8KvQuantFormat(env.kv_quant_format);
             return decision;
         }
         const bool quantized_cache = hybrid ? scoped_hybrid_kv_quant : base_kv_quant;
@@ -110,6 +118,28 @@ inline KvQuantPolicyDecision ResolveKvQuantPolicy(
     decision.quantized_cache = base_kv_quant;
     decision.use_int8_kv = base_kv_quant && IsInt8KvQuantFormat(env.kv_quant_format);
     return decision;
+}
+
+// Translates model-level KV quantization intent into ExecutionPolicyOverrides
+// so ExecutionPolicy::Resolve enforces Explicit Env > Flag > Default without
+// mutating process environment variables.
+inline aila::ExecutionPolicyOverrides BuildExecutionPolicyOverrides(
+    const KvQuantPolicyConfig& cfg) {
+    aila::ExecutionPolicyOverrides overrides{};
+    if (cfg.family == ModelFamily::Qwen4Exp) {
+        const bool request_int8 =
+            (cfg.shared_session_mode && cfg.allow_quantized_kv) ||
+            (!cfg.shared_session_mode && cfg.max_sequence_length > 65536);
+        if (request_int8) {
+            overrides.kv_quant = true;
+            overrides.kv_quant_int8 = true;
+        }
+    }
+    return overrides;
+}
+
+inline const char* KvQuantScopeEnvForFamily(ModelFamily family) noexcept {
+    return family == ModelFamily::Qwen35Hybrid ? "AILA_VLM_KV_QUANT" : nullptr;
 }
 
 }  // namespace aila::lifecycle

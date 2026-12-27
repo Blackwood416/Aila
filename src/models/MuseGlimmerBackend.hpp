@@ -30,21 +30,23 @@ namespace aila {
 class DFlash2Runtime;
 }
 
-class MuseGlimmerBackend : public IModelBackend {
+class MuseGlimmerBackend : public IModelBackend,
+                           public ISessionCapability,
+                           public IAuxiliaryModelCapability {
     struct SessionOwner {};
 
 public:
-    class Session {
+    class Session : public IBackendSession {
     public:
-        ~Session();
+        ~Session() override;
         Session(const Session&) = delete;
         Session& operator=(const Session&) = delete;
         Session(Session&&) = delete;
         Session& operator=(Session&&) = delete;
 
-        int CurrentLength() const noexcept { return current_len_; }
-        int Capacity() const noexcept { return max_seq_len_; }
-        std::size_t CacheBytes() const noexcept { return cache_bytes_; }
+        int CurrentLength() const noexcept override { return current_len_; }
+        int Capacity() const noexcept override { return max_seq_len_; }
+        std::size_t CacheBytes() const noexcept override { return cache_bytes_; }
 
     private:
         friend class MuseGlimmerBackend;
@@ -95,8 +97,62 @@ public:
     void Reset(Session& session);
     int Truncate(Session& session, int new_length);
 
-    void SetExecutionPolicy(const aila::ExecutionPolicy& policy) { policy_ = policy; }
+    void SetExecutionPolicy(const aila::ExecutionPolicy& policy) override { policy_ = policy; }
     const aila::ExecutionPolicy& GetExecutionPolicy() const { return policy_; }
+
+    // Capability accessors
+    ISessionCapability* AsSessionCapability() noexcept override { return this; }
+    const ISessionCapability* AsSessionCapability() const noexcept override { return this; }
+    IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
+    const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
+
+    // ISessionCapability
+    bool ValidateAndEstimateSessionMemory(
+        const ModelSpec& spec, int& maxSeqLen, size_t maxRecurrentSnapshots,
+        bool useInt8Kv, int& outVocabSize,
+        aila::memory::SessionMemoryReservation& outReservation,
+        std::string* errorMessage) const override;
+    std::unique_ptr<IBackendSession> CreateBackendSession(
+        Context& ctx, size_t maxRecurrentSnapshots) override {
+        (void)maxRecurrentSnapshots;
+        return CreateSession(ctx);
+    }
+    Tensor& ForwardSession(Context& ctx, IBackendSession& session,
+                           const int* tokenIdsDevice, int count,
+                           const ForwardOptions& options) override {
+        return Forward(ctx, static_cast<Session&>(session), tokenIdsDevice, count, options);
+    }
+    void ResetSession(IBackendSession& session) override {
+        Reset(static_cast<Session&>(session));
+    }
+    int TruncateSession(IBackendSession& session, int newLength) override {
+        return Truncate(static_cast<Session&>(session), newLength);
+    }
+
+    // IAuxiliaryModelCapability
+    bool PrefersLazyWeights(const ModelSpec& spec, bool hasLora) const noexcept override {
+        (void)spec;
+        (void)hasLora;
+        return true;
+    }
+    bool DefaultInitWarmupEnabled(const ModelSpec& spec) const noexcept override {
+        (void)spec;
+        return false;
+    }
+    bool ShouldSkipSharedWarmup() const noexcept override { return true; }
+    int DefaultPrefillChunkSize(const ModelSpec& spec) const noexcept override {
+        (void)spec;
+        return 512;
+    }
+    bool PrefersHostTokenIds() const noexcept override { return true; }
+    const char* ThinkingCloseTag() const noexcept override {
+        return "<|eom|><|start|>assistant to=user<|message|>";
+    }
+    bool ThinkingCloseAppendsNewlines() const noexcept override { return false; }
+    const char* FamilyLogTag(bool denseWeights) const noexcept override {
+        (void)denseWeights;
+        return "muse_glimmer";
+    }
     const MuseGlimmerTextConfig& TextConfig() const noexcept { return cfg_; }
     int NumGpuLayers() const noexcept { return num_full_gpu_layers_; }
     int NumSplitLayers() const noexcept { return num_split_layers_; }

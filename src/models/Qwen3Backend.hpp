@@ -35,7 +35,10 @@ struct Qwen3Layer {
     Projection down_proj;
 };
 
-class Qwen3Backend : public IModelBackend {
+class Qwen3Backend : public IModelBackend,
+                     public ISessionCapability,
+                     public IBatchDecodeCapability,
+                     public IAuxiliaryModelCapability {
     struct SessionOwner {};
 
 public:
@@ -43,17 +46,17 @@ public:
     // and logits remain one execution slot. Callers serialize all operations,
     // keep Context/model resources alive, and drain the queue before destroying
     // a Session. No weights or execution buffers are copied into a Session.
-    class Session {
+    class Session : public IBackendSession {
     public:
-        ~Session();
+        ~Session() override;
         Session(const Session&) = delete;
         Session& operator=(const Session&) = delete;
         Session(Session&&) = delete;
         Session& operator=(Session&&) = delete;
 
-        int CurrentLength() const { return cache_.current_length(); }
-        int Capacity() const { return cache_.max_length(); }
-        std::size_t CacheBytes() const { return cacheBytes_; }
+        int CurrentLength() const override { return cache_.current_length(); }
+        int Capacity() const override { return cache_.max_length(); }
+        std::size_t CacheBytes() const override { return cacheBytes_; }
         bool GraphNeedsSyclSync() const noexcept { return graphNeedsSyclSync_; }
 
     private:
@@ -120,15 +123,57 @@ public:
     // returned contiguous [B, vocab] BF16 view uses the execution slot.
     // Validate the whole group before submission. After an execution failure
     // the caller must invalidate every participating Session, as with Forward.
-    bool SupportsDecodeBatch() const noexcept;
+    bool SupportsDecodeBatch() const noexcept override;
     Tensor& ForwardDecodeBatch(Context& ctx, const std::vector<Session*>& sessions,
                                const int* deviceTokenIds);
     void Reset(Session& session);
     // Returns the restored length. Invalid lengths leave the Session intact.
     int Truncate(Session& session, int newLength);
 
-    void SetExecutionPolicy(const aila::ExecutionPolicy& policy);
+    void SetExecutionPolicy(const aila::ExecutionPolicy& policy) override;
     const aila::ExecutionPolicy& GetExecutionPolicy() const { return policy_; }
+
+    // Capability accessors
+    ISessionCapability* AsSessionCapability() noexcept override { return this; }
+    const ISessionCapability* AsSessionCapability() const noexcept override { return this; }
+    IBatchDecodeCapability* AsBatchDecodeCapability() noexcept override { return this; }
+    const IBatchDecodeCapability* AsBatchDecodeCapability() const noexcept override { return this; }
+    IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
+    const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
+
+    // ISessionCapability
+    bool ValidateAndEstimateSessionMemory(
+        const ModelSpec& spec, int& maxSeqLen, size_t maxRecurrentSnapshots,
+        bool useInt8Kv, int& outVocabSize,
+        aila::memory::SessionMemoryReservation& outReservation,
+        std::string* errorMessage) const override;
+    std::unique_ptr<IBackendSession> CreateBackendSession(
+        Context& ctx, size_t maxRecurrentSnapshots) override {
+        (void)maxRecurrentSnapshots;
+        return CreateSession(ctx);
+    }
+    Tensor& ForwardSession(Context& ctx, IBackendSession& session,
+                           const int* tokenIdsDevice, int count,
+                           const ForwardOptions& options) override {
+        return Forward(ctx, static_cast<Session&>(session), tokenIdsDevice, count, options);
+    }
+    void ResetSession(IBackendSession& session) override {
+        Reset(static_cast<Session&>(session));
+    }
+    int TruncateSession(IBackendSession& session, int newLength) override {
+        return Truncate(static_cast<Session&>(session), newLength);
+    }
+
+    // IBatchDecodeCapability
+    Tensor& ForwardDecodeBatchSessions(
+        Context& ctx, const std::vector<IBackendSession*>& sessions,
+        const int* tokenIdsDevice, const int* hostTokenIds,
+        bool skipLogitsD2DIfL0Argmax) override;
+
+    // IAuxiliaryModelCapability
+    const char* FamilyLogTag(bool denseWeights) const noexcept override {
+        return denseWeights ? "qwen3_dense" : "qwen3";
+    }
 
 private:
     enum class ExecutionPhase { Prefill, Decode };

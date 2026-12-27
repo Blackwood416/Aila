@@ -55,6 +55,7 @@ Qwen4ExpBnb4Backend::Qwen4ExpBnb4Backend()
     : sessionOwner_(std::make_shared<SessionOwner>()) {}
 
 Qwen4ExpBnb4Backend::~Qwen4ExpBnb4Backend() {
+    ReleaseAttachedCapabilities();
     if (context_) (void)context_->drain_noexcept();
     for (auto& p : l0_batch_decode_plans_) p.reset();
     defaultSession_.reset();
@@ -229,6 +230,9 @@ bool Qwen4ExpBnb4Backend::load(
     Context& ctx, ModelWeights& weights, const ModelSpec& spec,
     int max_seq_len, std::string* error_message) {
     context_ = &ctx;
+    if (!has_explicit_policy_) {
+        policy_ = aila::ExecutionPolicy::Resolve();
+    }
     // Opt-in load-phase timing (C7 deep dive): the ~116 s startup needs a
     // phase breakdown before any fill mechanism (batched reads, DirectStorage)
     // can be judged.
@@ -1585,6 +1589,9 @@ bool Qwen4ExpBnb4Backend::load(
             cursor += pp_layer_splits[s];
             peer.backend->SetPipelineStageConfig(pcfg);
             peer.backend->SetRequestedResidentSessions(requested_resident_sessions_);
+            if (has_explicit_policy_) {
+                peer.backend->SetExecutionPolicy(policy_);
+            }
             if (kv_quant_int8_override_.has_value()) {
                 peer.backend->SetKvQuantInt8(*kv_quant_int8_override_);
             }

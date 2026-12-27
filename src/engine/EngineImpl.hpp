@@ -3,23 +3,12 @@
 #include "engine/Engine.hpp"
 
 #include "core/Context.hpp"
+#include "models/BackendCapabilities.hpp"
+#include "models/BackendFactory.hpp"
 #include "models/IModelBackend.hpp"
-#include "models/Qwen3Backend.hpp"
-#include "models/Qwen35HybridBackend.hpp"
-#include "models/DiffusionGemmaBnb4Backend.hpp"
-#include "models/MuseGlimmerBackend.hpp"
-#include "models/MistralLarge5Backend.hpp"
-#include "models/Qwen4ExpBnb4Backend.hpp"
-#include "models/Qwen4ExpMtpRuntime.hpp"
-#include "models/DFlash2Runtime.hpp"
 #include "generation/DiffusionGemmaGenerator.hpp"
-#include "models/Qwen3ASRBackend.hpp"
-#include "models/Qwen3TTSBackend.hpp"
-#include "models/Qwen3ForceAlignerBackend.hpp"
 #include "models/VoxCPM2Engine.hpp"
 #include "vision/IVisionEncoder.hpp"
-#include "vision/Qwen35VisionEncoder.hpp"
-#include "vision/Gemma4VisionEncoder.hpp"
 #include "vision/Yolo26Detector.hpp"
 #include "audio/Qwen3ASRAudioEncoder.hpp"
 #include "audio/AudioPreprocessor.hpp"
@@ -41,6 +30,7 @@
 #include "chat/StructuredStreamParser.hpp"
 #include "chat/ThinkingBudgetController.hpp"
 #include "chat/ToolPolicy.hpp"
+#include "core/ExecutionPolicy.hpp"
 #include "base/Profiling.hpp"
 #include "base/EnvUtils.hpp"
 #include "utils/JsonParser.hpp"
@@ -58,6 +48,18 @@
 #include <vector>
 
 struct InferenceEngine::Impl {
+    ~Impl() {
+        if (ctx_) {
+            try { ctx_->synchronize(); } catch (...) {}
+        }
+        token_input_staging_ = Tensor{};
+        if (backend_) {
+            backend_->ReleaseAttachedCapabilities();
+        }
+        backend_.reset();
+        weights_.reset();
+    }
+
     // In-memory speaker embedding cache (keyed by audio file path).
     std::unordered_map<std::string, std::vector<float>> ref_cache_;
     // In-memory reference codes cache (keyed by audio file path).
@@ -74,19 +76,13 @@ struct InferenceEngine::Impl {
     std::unique_ptr<ModelWeights> weights_;
     std::unique_ptr<IModelBackend> backend_;
     std::unique_ptr<voxcpm2::Engine> voxcpm2_engine_;
-    std::unique_ptr<Qwen4ExpMtpRuntime> mtp_;
-    std::unique_ptr<Qwen4ExpMtpRuntime::State> mtp_state_;
-    std::unique_ptr<aila::DFlash2Runtime> dflash2_;
-    std::unique_ptr<aila::DFlash2DraftModel::State> dflash2_state_;
     bool dflash2_fallback_logged_ = false;
     Tensor token_input_staging_;
     std::unique_ptr<aila::vision::Yolo26Detector> detector_;
-    std::unique_ptr<aila::vision::IVisionEncoder> vision_encoder_;
     std::unique_ptr<aila::audio::Qwen3ASRAudioEncoder> audio_encoder_;
     std::unique_ptr<aila::audio::MimiEncoder> mimi_encoder_;
     aila::chat::ChatFormatter chat_formatter_;
     Tokenizer tokenizer_;
-    bool vision_backend_enabled_ = false;
 
     // Multi-turn conversation state
     ChatHistory history_;

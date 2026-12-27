@@ -316,9 +316,12 @@ set(MODEL_MISTRAL5_SOURCES
     src/models/MistralLarge5Backend.cpp
 )
 
+set(VISION_QWEN35_SOURCES
+    src/vision/Qwen35VisionEncoder.cpp
+)
+
 set(MODEL_QWEN35_SOURCES
     src/models/Qwen35HybridBackend.cpp
-    src/vision/Qwen35VisionEncoder.cpp
 )
 
 set(MODEL_QWEN4EXP_ARENA_SOURCES
@@ -367,6 +370,7 @@ set(MODEL_DIFFUSION_SOURCES
 # Engine orchestration sources (Session/Request/Scheduler live in AilaInferenceCore;
 # public C API wrapper src/api/aila_api.cpp lives in AilaApiObjects).
 set(ENGINE_SOURCES
+    src/models/BackendFactory.cpp
     src/lifecycle/ModelLifecycle.cpp
     src/engine/EngineLoad.cpp
     src/engine/EngineContext.cpp
@@ -652,9 +656,17 @@ target_include_directories(AilaModelDense PUBLIC
     ${PROJECT_SOURCE_DIR}/src
 )
 
+add_library(AilaVisionQwen35 STATIC ${VISION_QWEN35_SOURCES})
+target_compile_definitions(AilaVisionQwen35 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaVisionQwen35 PUBLIC AilaCoreOps)
+target_include_directories(AilaVisionQwen35 PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
 add_library(AilaModelQwen35 STATIC ${MODEL_QWEN35_SOURCES})
 target_compile_definitions(AilaModelQwen35 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
-target_link_libraries(AilaModelQwen35 PUBLIC AilaCoreOps)
+target_link_libraries(AilaModelQwen35 PUBLIC AilaCoreOps AilaVisionQwen35)
 target_include_directories(AilaModelQwen35 PUBLIC
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
@@ -670,7 +682,7 @@ target_include_directories(AilaModelQwen4ExpArena PUBLIC
 
 add_library(AilaModelQwen4Exp STATIC ${MODEL_QWEN4EXP_SOURCES})
 target_compile_definitions(AilaModelQwen4Exp PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
-target_link_libraries(AilaModelQwen4Exp PUBLIC AilaModelQwen4ExpArena)
+target_link_libraries(AilaModelQwen4Exp PUBLIC AilaModelQwen4ExpArena AilaVisionQwen35)
 target_include_directories(AilaModelQwen4Exp PUBLIC
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
@@ -770,6 +782,7 @@ aila_enable_sycl_pch(AilaCoreOps SOURCES ${AILA_CORE_OPS_SYCL_PCH_SOURCES})
 
 aila_enable_sycl_pch(AilaModelDense SOURCES ${MODEL_DENSE_SOURCES})
 aila_enable_sycl_pch(AilaModelMistral5 SOURCES ${MODEL_MISTRAL5_SOURCES})
+aila_enable_sycl_pch(AilaVisionQwen35 SOURCES ${VISION_QWEN35_SOURCES})
 aila_enable_sycl_pch(AilaModelQwen35 SOURCES ${MODEL_QWEN35_SOURCES})
 
 set(AILA_QWEN4EXP_ARENA_SYCL_PCH_SOURCES ${MODEL_QWEN4EXP_ARENA_SOURCES})
@@ -827,6 +840,7 @@ else()
         AilaCoreOps
         AilaInferenceCore
         AilaModelDense
+        AilaVisionQwen35
         AilaModelQwen35
         AilaModelQwen4ExpArena
         AilaModelQwen4Exp
@@ -1717,6 +1731,16 @@ target_include_directories(AilaExecutionPolicyTests PRIVATE
 )
 add_test(NAME AilaExecutionPolicyTests COMMAND AilaExecutionPolicyTests)
 set_tests_properties(AilaExecutionPolicyTests PROPERTIES LABELS "cpu;utils" TIMEOUT 60)
+
+add_executable(AilaBackendCapabilityTests tests/models/BackendCapabilityTests.cpp)
+target_compile_definitions(AilaBackendCapabilityTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaBackendCapabilityTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaBackendCapabilityTests PRIVATE AilaCore)
+add_test(NAME AilaBackendCapabilityTests COMMAND AilaBackendCapabilityTests)
+set_tests_properties(AilaBackendCapabilityTests PROPERTIES LABELS "cpu;models" TIMEOUT 60)
 
 add_executable(AilaSafeTensorsTests tests/utils/SafeTensorsTests.cpp)
 target_compile_definitions(AilaSafeTensorsTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)

@@ -24,7 +24,11 @@ class DFlash2Runtime;
 namespace aurex_bridge { struct DecodeGraphWorkspace; }
 }
 
-class Qwen35HybridBackend : public IModelBackend {
+class Qwen35HybridBackend : public IModelBackend,
+                            public ISessionCapability,
+                            public IBatchDecodeCapability,
+                            public IVisionCapability,
+                            public IAuxiliaryModelCapability {
     struct SessionOwner {};
 
     struct LayerCache {
@@ -56,23 +60,24 @@ public:
     // Weights, projection bindings, scratch and logits remain one execution
     // slot. Callers serialize operations and keep the Context/model alive.
     // Every Session owns independent full-attention KV, recurrent state and history.
-    class Session {
+    class Session : public IBackendSession {
     public:
-        ~Session();
+        ~Session() override;
         Session(const Session&) = delete;
         Session& operator=(const Session&) = delete;
         Session(Session&&) = delete;
         Session& operator=(Session&&) = delete;
 
-        int CurrentLength() const { return currentLength_; }
+        int CurrentLength() const override { return currentLength_; }
         uint64_t session_instance_id() const noexcept { return sessionInstanceId_; }
-        int Capacity() const { return capacity_; }
-        std::size_t CacheBytes() const { return cacheBytes_; }
+        uint64_t SessionInstanceId() const noexcept override { return sessionInstanceId_; }
+        int Capacity() const override { return capacity_; }
+        std::size_t CacheBytes() const override { return cacheBytes_; }
         // Float payload reservation: persistent host mirrors plus the maximum
         // retained snapshots. Excludes STL metadata, allocator and driver use.
         std::size_t HostReservationBytes() const { return hostReservationBytes_; }
-        std::size_t MaxSnapshots() const noexcept { return boundedSnapshots_ ? maxSnapshots_ : 0; }
-        bool HasSnapshotAt(int length) const noexcept { return snapshots_.find(length) != snapshots_.end(); }
+        std::size_t MaxSnapshots() const noexcept override { return boundedSnapshots_ ? maxSnapshots_ : 0; }
+        bool HasSnapshotAt(int length) const noexcept override { return snapshots_.find(length) != snapshots_.end(); }
 
     private:
         friend class Qwen35HybridBackend;
@@ -162,7 +167,7 @@ public:
                     const ForwardOptions& options);
     bool CanUseDecodeGraph(const Session& session) const;
     bool PrepareDecodeGraph(Context& ctx, Session& session);
-    bool SupportsDecodeBatch() const noexcept;
+    bool SupportsDecodeBatch() const noexcept override;
     Tensor& ForwardDecodeBatch(Context& ctx, const std::vector<Session*>& sessions,
                                const int* tokenIdsDevice,
                                const int* hostTokenIds = nullptr);
@@ -186,8 +191,112 @@ public:
     void ClearMropePositions(Session& session);
     void TrimVisionStateToLength(Session& session, int newLength, int newTextPosDelta);
 
-    void SetExecutionPolicy(const aila::ExecutionPolicy& policy);
+    void SetExecutionPolicy(const aila::ExecutionPolicy& policy) override;
     const aila::ExecutionPolicy& GetExecutionPolicy() const { return policy_; }
+
+    // Capability accessors
+    ISessionCapability* AsSessionCapability() noexcept override { return this; }
+    const ISessionCapability* AsSessionCapability() const noexcept override { return this; }
+    IBatchDecodeCapability* AsBatchDecodeCapability() noexcept override { return this; }
+    const IBatchDecodeCapability* AsBatchDecodeCapability() const noexcept override { return this; }
+    IVisionCapability* AsVisionCapability() noexcept override { return this; }
+    const IVisionCapability* AsVisionCapability() const noexcept override { return this; }
+    IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
+    const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
+
+    // ISessionCapability
+    bool ValidateAndEstimateSessionMemory(
+        const ModelSpec& spec, int& maxSeqLen, size_t maxRecurrentSnapshots,
+        bool useInt8Kv, int& outVocabSize,
+        aila::memory::SessionMemoryReservation& outReservation,
+        std::string* errorMessage) const override;
+    void UpdatePostLoadSessionMemory(
+        const ModelSpec& spec, int maxSeqLen, size_t maxRecurrentSnapshots,
+        bool useInt8Kv, aila::memory::SessionMemoryReservation& ioReservation) const override;
+    std::unique_ptr<IBackendSession> CreateBackendSession(
+        Context& ctx, size_t maxRecurrentSnapshots) override {
+        return CreateSession(ctx, maxRecurrentSnapshots);
+    }
+    Tensor& ForwardSession(Context& ctx, IBackendSession& session,
+                           const int* tokenIdsDevice, int count,
+                           const ForwardOptions& options) override {
+        return Forward(ctx, static_cast<Session&>(session), tokenIdsDevice, count, options);
+    }
+    bool SupportsLegacyPrefillLogits() const noexcept override { return true; }
+    Tensor& ForwardSessionLegacyLogits(Context& ctx, IBackendSession& session,
+                                       const int* tokenIdsDevice, int count) override {
+        return ForwardLegacyLogits(ctx, static_cast<Session&>(session), tokenIdsDevice, count);
+    }
+    void ResetSession(IBackendSession& session) override {
+        Reset(static_cast<Session&>(session));
+    }
+    int TruncateSession(IBackendSession& session, int newLength) override {
+        return Truncate(static_cast<Session&>(session), newLength);
+    }
+    bool PrepareSessionDecodeGraph(Context& ctx, IBackendSession& session) override {
+        return PrepareDecodeGraph(ctx, static_cast<Session&>(session));
+    }
+    bool SupportsRecurrentPrefillSplit() const noexcept override { return true; }
+
+    // IBatchDecodeCapability
+    bool NeedsDeviceTokenIdsH2D() const noexcept override { return !HasHostEmbedding(); }
+    Tensor& ForwardDecodeBatchSessions(
+        Context& ctx, const std::vector<IBackendSession*>& sessions,
+        const int* tokenIdsDevice, const int* hostTokenIds,
+        bool skipLogitsD2DIfL0Argmax) override;
+    bool ConsumeLastBatchArgmax(int expectedRows, int32_t* outTokens) override {
+        return ConsumeLastBatchGraphArgmax(expectedRows, outTokens);
+    }
+
+    // IVisionCapability
+    bool LoadVisionEncoder(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
+                           const std::string& modelDir, const char* logPrefix,
+                           bool requireImageTokenId) override;
+    void ReleaseVisionEncoder() noexcept override {
+        vision_encoder_.reset();
+        vision_image_token_id_ = -1;
+    }
+    bool VisionEnabled() const noexcept override { return vision_encoder_ != nullptr; }
+    int VisionImageTokenId() const noexcept override { return vision_image_token_id_; }
+    aila::vision::IVisionEncoder* VisionEncoder() noexcept override { return vision_encoder_.get(); }
+    const aila::vision::IVisionEncoder* VisionEncoder() const noexcept override { return vision_encoder_.get(); }
+    void SetSessionEmbeddingOverrides(
+        IBackendSession& session, const std::vector<int>& positions,
+        const std::vector<sycl::ext::oneapi::bfloat16>& embeddings, int hiddenSize) override {
+        SetEmbeddingOverrides(static_cast<Session&>(session), positions, embeddings, hiddenSize);
+    }
+    void ClearSessionEmbeddingOverrides(IBackendSession& session) override {
+        ClearEmbeddingOverrides(static_cast<Session&>(session));
+    }
+    void SetSessionMropePositions(
+        Context& ctx, IBackendSession& session,
+        const std::vector<int>& posT, const std::vector<int>& posH,
+        const std::vector<int>& posW, int textPosDelta) override {
+        SetMropePositions(ctx, static_cast<Session&>(session), posT, posH, posW, textPosDelta);
+    }
+    void ClearSessionMropePositions(IBackendSession& session) override {
+        ClearMropePositions(static_cast<Session&>(session));
+    }
+    void TrimSessionVisionStateToLength(
+        IBackendSession& session, int newLength, int newTextPosDelta) override {
+        TrimVisionStateToLength(static_cast<Session&>(session), newLength, newTextPosDelta);
+    }
+
+    // IAuxiliaryModelCapability
+    bool PrefersLazyWeights(const ModelSpec& spec, bool hasLora) const noexcept override;
+    bool IncludeVisualInLazyWeights(const ModelSpec& spec) const noexcept override;
+    size_t ReleaseUnusedWeightShards(ModelWeights& weights, bool hasMtp) const override;
+    bool DefaultInitWarmupEnabled(const ModelSpec& spec) const noexcept override;
+    int DefaultPrefillChunkSize(const ModelSpec& spec) const noexcept override {
+        return spec.qwen35_text.hidden_size >= 4096 ? 256 : 512;
+    }
+    bool SupportsTokenwisePrefillDebug() const noexcept override { return true; }
+    bool SupportsRecurrentPrefillAnchor() const noexcept override { return true; }
+    bool SupportsOpenThinkPrefixRestore() const noexcept override { return true; }
+    bool SupportsThinkingSamplingTuning() const noexcept override { return true; }
+    const char* FamilyLogTag(bool denseWeights) const noexcept override {
+        return denseWeights ? "qwen3_5_hybrid_dense" : "qwen3_5_hybrid";
+    }
     bool HasHostEmbedding() const noexcept { return embed_host_.valid(); }
     bool LmHeadQ8Enabled() const noexcept { return lm_head_q8_enabled_; }
     bool KvOffloadEnabled() const noexcept { return kv_offload_enabled_; }
@@ -422,6 +531,8 @@ private:
     bool legacyQuantizedKv_ = false;
     aila::ExecutionPolicy policy_{};
     bool has_explicit_policy_ = false;
+    std::unique_ptr<aila::vision::IVisionEncoder> vision_encoder_;
+    int vision_image_token_id_ = -1;
 
     int max_seq_len_ = 0;
     int runtime_seq_capacity_ = 0;

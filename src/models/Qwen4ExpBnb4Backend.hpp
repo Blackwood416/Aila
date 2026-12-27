@@ -269,7 +269,12 @@ struct Qwen4ExpBuffers {
     Tensor logits;
 };
 
-class Qwen4ExpBnb4Backend : public IModelBackend {
+class Qwen4ExpBnb4Backend : public IModelBackend,
+                            public ISessionCapability,
+                            public IBatchDecodeCapability,
+                            public IResidencyCapability,
+                            public IVisionCapability,
+                            public IAuxiliaryModelCapability {
     struct SessionOwner {};
 
     struct LayerStateSnapshot {
@@ -286,18 +291,19 @@ class Qwen4ExpBnb4Backend : public IModelBackend {
     };
 
 public:
-    class Session {
+    class Session : public IBackendSession {
     public:
-        ~Session();
+        ~Session() override;
         Session(const Session&) = delete;
         Session& operator=(const Session&) = delete;
         Session(Session&&) = delete;
         Session& operator=(Session&&) = delete;
 
-        int CurrentLength() const { return currentLength_; }
-        int PipelineTailLength() const noexcept { return (!peer_sessions_.empty() && peer_sessions_.back()) ? peer_sessions_.back()->CurrentLength() : currentLength_; }
-        int Capacity() const { return capacity_; }
+        int CurrentLength() const override { return currentLength_; }
+        int PipelineTailLength() const noexcept override { return (!peer_sessions_.empty() && peer_sessions_.back()) ? peer_sessions_.back()->CurrentLength() : currentLength_; }
+        int Capacity() const override { return capacity_; }
         uint64_t session_instance_id() const { return session_instance_id_; }
+        uint64_t SessionInstanceId() const noexcept override { return session_instance_id_; }
         uint64_t generation() const { return generation_; }
         uint64_t buffer_generation() const noexcept { return buffer_generation_; }
         uint64_t ple_ticket_epoch() const { return ple_ticket_epoch_; }
@@ -318,7 +324,8 @@ public:
         // Exact device payload of the tensors this Session owns (Full K/V,
         // QSA indexer keys, DeltaNet state/conv history, PLE conv state).
         // Excludes model weights, expert cache and shared execution scratch.
-        std::size_t CacheBytes() const { return cacheBytes_; }
+        std::size_t CacheBytes() const override { return cacheBytes_; }
+        std::size_t MaxSnapshots() const noexcept override { return snapshots_.size(); }
 
         const std::vector<StateSnapshot>& snapshot_slots_for_testing() const { return snapshots_; }
         const StateSnapshot* snapshot_for_testing(int length) const {
@@ -327,7 +334,7 @@ public:
             }
             return nullptr;
         }
-        bool HasSnapshotAt(int length) const noexcept {
+        bool HasSnapshotAt(int length) const noexcept override {
             for (const auto& snapshot : snapshots_) {
                 if (snapshot.length == length) return true;
             }
@@ -338,13 +345,14 @@ public:
         int& consecutive_no_miss_layers_for_testing() { return consecutive_no_miss_layers_; }
         Qwen4ExpPleState& ple_state_for_testing() { return ple_state_; }
         int consecutive_no_miss_layers() const { return consecutive_no_miss_layers_; }
-        bool HasVisionOrMrope() const noexcept {
+        bool HasVisionOrMrope() const noexcept override {
             return !embeddingOverridePositions_.empty() ||
                    mropePosT_.valid() || mropePosH_.valid() || mropePosW_.valid() ||
                    mropeTextPositionDelta_ != 0;
         }
-        static bool VisionTextReplayEnabled() noexcept;
-        bool CanReplayTextSuffix() const noexcept;
+        static bool VisionTextReplayEnabledStatic() noexcept;
+        bool VisionTextReplayEnabled() const noexcept override { return VisionTextReplayEnabledStatic(); }
+        bool CanReplayTextSuffix() const noexcept override;
         bool IsGpuSuspended() const noexcept { return gpu_suspended_; }
         void EnsureKvHostCapacity(Context& ctx, int requiredTokens);
 
@@ -497,11 +505,183 @@ public:
     size_t ReservedResidentSessions() const noexcept {
         return reserved_resident_sessions_;
     }
-    void TrimDecodeRuntimeBuffers(Context& ctx);
+    void SetExecutionPolicy(const aila::ExecutionPolicy& policy) override {
+        policy_ = policy;
+        has_explicit_policy_ = true;
+    }
+    const aila::ExecutionPolicy& GetExecutionPolicy() const noexcept { return policy_; }
+
+    // Capability accessors
+    ISessionCapability* AsSessionCapability() noexcept override { return this; }
+    const ISessionCapability* AsSessionCapability() const noexcept override { return this; }
+    IBatchDecodeCapability* AsBatchDecodeCapability() noexcept override { return this; }
+    const IBatchDecodeCapability* AsBatchDecodeCapability() const noexcept override { return this; }
+    IResidencyCapability* AsResidencyCapability() noexcept override { return this; }
+    const IResidencyCapability* AsResidencyCapability() const noexcept override { return this; }
+    IVisionCapability* AsVisionCapability() noexcept override { return this; }
+    const IVisionCapability* AsVisionCapability() const noexcept override { return this; }
+    IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
+    const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
+
+    // ISessionCapability
+    bool ValidateAndEstimateSessionMemory(
+        const ModelSpec& spec, int& maxSeqLen, size_t maxRecurrentSnapshots,
+        bool useInt8Kv, int& outVocabSize,
+        aila::memory::SessionMemoryReservation& outReservation,
+        std::string* errorMessage) const override;
+    void UpdatePostLoadSessionMemory(
+        const ModelSpec& spec, int maxSeqLen, size_t maxRecurrentSnapshots,
+        bool useInt8Kv, aila::memory::SessionMemoryReservation& ioReservation) const override;
+    std::unique_ptr<IBackendSession> CreateBackendSession(
+        Context& ctx, size_t maxRecurrentSnapshots) override {
+        return CreateSession(ctx, maxRecurrentSnapshots);
+    }
+    Tensor& ForwardSession(Context& ctx, IBackendSession& session,
+                           const int* tokenIdsDevice, int count,
+                           const ForwardOptions& options) override {
+        return Forward(ctx, static_cast<Session&>(session), tokenIdsDevice, count, options);
+    }
+    bool SupportsLegacyPrefillLogits() const noexcept override { return true; }
+    Tensor& ForwardSessionLegacyLogits(Context& ctx, IBackendSession& session,
+                                       const int* tokenIdsDevice, int count) override {
+        return ForwardLegacyLogits(ctx, static_cast<Session&>(session), tokenIdsDevice, count);
+    }
+    void ResetSession(IBackendSession& session) override {
+        Reset(static_cast<Session&>(session));
+    }
+    int TruncateSession(IBackendSession& session, int newLength) override {
+        return Truncate(static_cast<Session&>(session), newLength);
+    }
+    bool ConsumeLastSingleL0Argmax(int* outToken) override {
+        return ConsumeLastL0Argmax(outToken);
+    }
+    bool UsesStrictGreedyCheck() const noexcept override { return true; }
+    bool SupportsRecurrentPrefillSplit() const noexcept override { return true; }
+    bool NeedsPreallocatedWorkspace() const noexcept override { return true; }
+    bool SupportsWorkSummary() const noexcept override { return true; }
+    void TrimDecodeRuntimeBuffers(Context& ctx) override;
+    void OnSessionDestroy(uint64_t sessionId) noexcept override {
+        InvalidateBatchL0PlansForSession(sessionId);
+    }
+    void LogSessionBoundary(
+        Context& ctx, const IBackendSession& session,
+        const ISpeculativeSessionState* specState,
+        const char* phase, int count, int prefillRemaining,
+        int sampledToken) const override;
+
+    // IBatchDecodeCapability
+    bool SupportsDecodeBatch() const noexcept override { return true; }
+    bool NeedsDeviceTokenIdsH2D() const noexcept override { return false; }
+    Tensor& ForwardDecodeBatchSessions(
+        Context& ctx, const std::vector<IBackendSession*>& sessions,
+        const int* tokenIdsDevice, const int* hostTokenIds,
+        bool skipLogitsD2DIfL0Argmax) override;
+    bool ConsumeLastBatchArgmax(int expectedRows, int32_t* outTokens) override {
+        return ConsumeLastL0ArgmaxRows(expectedRows, outTokens);
+    }
+
+    // IResidencyCapability
+    void ConfigurePreLoadResidency(size_t maxSessions) override;
+    void ConfigurePostLoadResidency(int maxSeqLen) override;
+    void RegisterSessionHook(IResidencySessionHook* hook) override;
+    void UnregisterSessionHook(IResidencySessionHook* hook, bool wasSuspended) override;
+    void SuspendIdlePeersForNewSessionLocked() override;
+    void EnsureResidentAndEvictIdlePeersLocked(
+        Context& ctx, IResidencySessionHook* active, IBackendSession& session,
+        bool& ioGpuSuspended, ISpeculativeCapability* specCap,
+        ISpeculativeSessionState* specState) override;
+    bool SuspendSession(Context& ctx, IBackendSession& session) override {
+        return SuspendSession(ctx, static_cast<Session&>(session));
+    }
+    void ResumeSession(Context& ctx, IBackendSession& session) override {
+        ResumeSession(ctx, static_cast<Session&>(session));
+    }
+    bool SupportsStateTransfer() const noexcept override { return !is_pipeline_stage(); }
+    size_t EstimateStateTransferBytes(const IBackendSession& session) const override {
+        return EstimateStateTransferBytes(static_cast<const Session&>(session));
+    }
+    size_t ExportSessionState(Context& ctx, IBackendSession& session,
+                              void* dst, size_t capacity) override {
+        return ExportSessionState(ctx, static_cast<Session&>(session), dst, capacity);
+    }
+    void PatchExportedStateHeader(void* dst, size_t totalBytes,
+                                  uint32_t extraFlags, uint64_t draftBytes) const override {
+        PatchExportedStateHeaderStatic(dst, totalBytes, extraFlags, draftBytes);
+    }
+    void ImportSessionState(Context& ctx, IBackendSession& session,
+                            const void* src, size_t size,
+                            size_t* outBaseConsumed, uint32_t* outHeaderFlags,
+                            uint64_t* outDraftBytes) override {
+        ImportSessionState(ctx, static_cast<Session&>(session), src, size,
+                           outBaseConsumed, outHeaderFlags, outDraftBytes);
+    }
+
+    // IVisionCapability
+    bool LoadVisionBeforeBackendWeights() const noexcept override { return true; }
+    bool LoadVisionEncoder(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
+                           const std::string& modelDir, const char* logPrefix,
+                           bool requireImageTokenId) override;
+    void ReleaseVisionEncoder() noexcept override {
+        vision_encoder_.reset();
+        vision_image_token_id_ = -1;
+    }
+    bool VisionEnabled() const noexcept override { return vision_encoder_ != nullptr; }
+    int VisionImageTokenId() const noexcept override { return vision_image_token_id_; }
+    aila::vision::IVisionEncoder* VisionEncoder() noexcept override { return vision_encoder_.get(); }
+    const aila::vision::IVisionEncoder* VisionEncoder() const noexcept override { return vision_encoder_.get(); }
+    void SetSessionEmbeddingOverrides(
+        IBackendSession& session, const std::vector<int>& positions,
+        const std::vector<sycl::ext::oneapi::bfloat16>& embeddings, int hiddenSize) override {
+        SetEmbeddingOverrides(static_cast<Session&>(session), positions, embeddings, hiddenSize);
+    }
+    void ClearSessionEmbeddingOverrides(IBackendSession& session) override {
+        ClearEmbeddingOverrides(static_cast<Session&>(session));
+    }
+    void SetSessionMropePositions(
+        Context& ctx, IBackendSession& session,
+        const std::vector<int>& posT, const std::vector<int>& posH,
+        const std::vector<int>& posW, int textPosDelta) override {
+        SetMropePositions(ctx, static_cast<Session&>(session), posT, posH, posW, textPosDelta);
+    }
+    void ClearSessionMropePositions(IBackendSession& session) override {
+        ClearMropePositions(static_cast<Session&>(session));
+    }
+    void TrimSessionVisionStateToLength(
+        IBackendSession& session, int newLength, int newTextPosDelta) override {
+        TrimVisionStateToLength(static_cast<Session&>(session), newLength, newTextPosDelta);
+    }
+
+    // IAuxiliaryModelCapability
+    bool PrefersLazyWeights(const ModelSpec& spec, bool hasLora) const noexcept override {
+        (void)spec;
+        (void)hasLora;
+        return true;
+    }
+    bool IncludeVisualInLazyWeights(const ModelSpec& spec) const noexcept override;
+    size_t ReleaseUnusedWeightShards(ModelWeights& weights, bool hasMtp) const override;
+    void SetWarmupMode(bool entering) noexcept override {
+        SetColdEpochEnabled(!entering);
+    }
+    void WarmupPrefillKernels(Context& ctx) override;
+    int DefaultWarmupPrefillRows() const noexcept override { return 16; }
+    bool UsesExtendedSharedWarmup() const noexcept override { return true; }
+    int DefaultPrefillChunkSize(const ModelSpec& spec) const noexcept override {
+        (void)spec;
+        return 8192;
+    }
+    bool PrefersHostTokenIds() const noexcept override { return true; }
+    bool SupportsTokenwisePrefillDebug() const noexcept override { return true; }
+    bool ForceDecodeChunkSizeOne() const noexcept override { return true; }
+    bool SupportsRecurrentPrefillAnchor() const noexcept override { return true; }
+    bool SupportsOpenThinkPrefixRestore() const noexcept override { return true; }
+    const char* FamilyLogTag(bool denseWeights) const noexcept override {
+        (void)denseWeights;
+        return "qwen4_exp";
+    }
+
     void CommitStreamedIndexerTail(Context& ctx, Session& session, int prevLen, int committedLen);
 
     std::unique_ptr<Session> CreateSession(Context& ctx, std::size_t maxSnapshots = 4);
-    bool SupportsDecodeBatch() const noexcept { return true; }
     Tensor& ForwardDecodeBatch(Context& ctx, const std::vector<Session*>& sessions,
                                const int* tokenIdsDevice,
                                const int* hostTokenIds = nullptr,
@@ -519,7 +699,8 @@ public:
     static constexpr uint32_t kPdFlagHasMtpDraft     = 1u << 0;
     static constexpr uint32_t kPdFlagHasDFlash2Draft = 1u << 1;
 
-    static void PatchExportedStateHeader(void* dst, size_t totalBytes, uint32_t extraFlags, uint64_t draftBytes);
+    static void PatchExportedStateHeaderStatic(void* dst, size_t totalBytes, uint32_t extraFlags, uint64_t draftBytes);
+    Session& DefaultSessionForSpeculative(Context& ctx) { return DefaultSession(ctx); }
     size_t EstimateStateTransferBytes(const Session& session) const;
     size_t ExportSessionState(Context& ctx, Session& session, void* dst, size_t capacity);
     void ImportSessionState(Context& ctx, Session& session, const void* src, size_t size,
@@ -527,7 +708,6 @@ public:
                             uint32_t* outHeaderFlags = nullptr,
                             uint64_t* outDraftBytes = nullptr);
     void PrepareDecodeVerification(Context& ctx);
-    void WarmupPrefillKernels(Context& ctx);
     void EnsureStageHidden4Capacity(Context& ctx, int count);
     void* StageHidden4Data() noexcept { return buf_.hidden4.valid() ? buf_.hidden4.data() : nullptr; }
     size_t StageHidden4Bytes(int count) const noexcept {
@@ -906,6 +1086,14 @@ private:
     bool resident_prefill_ = false;
     bool cold_epoch_enabled_ = true; // disabled explicitly during synthetic engine warmup
     std::optional<bool> kv_quant_int8_override_;
+    aila::ExecutionPolicy policy_{};
+    bool has_explicit_policy_ = false;
+    std::unique_ptr<aila::vision::IVisionEncoder> vision_encoder_;
+    int vision_image_token_id_ = -1;
+    std::vector<IResidencySessionHook*> residency_hooks_;
+    size_t residency_resident_count_ = 0;
+    size_t residency_max_resident_ = 1;
+    bool residency_idle_offload_enabled_ = false;
     Tensor resident_down_, resident_weights_, resident_route_ids_, resident_selected_;
     // Opt-in adaptive multi-row verification scratch: device [4*top_k, hidden]
     // rank rows and [4*top_k] routed weights. Allocated only by

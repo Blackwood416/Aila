@@ -1,5 +1,6 @@
 #include "engine/EngineImpl.hpp"
 #include "chat/AssistantOutputParser.hpp"
+#include "ops/Ops.hpp"
 
 void InferenceEngine::align_backend_context_to_sequence(const std::vector<int>& prompt_ids,
                                            const std::vector<int>& generated_ids,
@@ -27,16 +28,16 @@ void InferenceEngine::align_backend_context_to_sequence(const std::vector<int>& 
             } else {
                 actual_len = impl_->backend_->get_current_context_len();
             }
-            if (impl_->mtp_ && impl_->mtp_state_) {
-                impl_->mtp_->RestoreSnapshot(*impl_->mtp_state_, actual_len);
+            if (auto* spec_cap = impl_->backend_->AsSpeculativeCapability()) {
+                spec_cap->LegacyRestoreSnapshot(actual_len);
             }
         }
 
         if (actual_len > accepted_len) {
             // Truncation left extra tokens behind; rebuild from scratch.
             impl_->backend_->reset();
-            if (impl_->mtp_ && impl_->mtp_state_) {
-                impl_->mtp_->RestoreSnapshot(*impl_->mtp_state_, 0);
+            if (auto* spec_cap = impl_->backend_->AsSpeculativeCapability()) {
+                spec_cap->LegacyRestoreSnapshot(0);
             }
             actual_len = 0;
         }
@@ -74,16 +75,12 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
             throw std::invalid_argument("Invalid prompt range or uninitialized token staging");
         }
 
+        auto* aux_cap = impl_->backend_->AsAuxiliaryModelCapability();
+        auto* spec_cap = impl_->backend_->AsSpeculativeCapability();
+
         int chunk_size = len;
-        if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid || impl_->model_spec_.family == ModelFamily::Qwen4Exp ||
-            impl_->model_spec_.family == ModelFamily::MuseGlimmer || impl_->model_spec_.family == ModelFamily::MistralLarge5) {
-            const int default_chunk = (impl_->model_spec_.family == ModelFamily::Qwen4Exp)
-                ? 8192
-                : ((impl_->model_spec_.family == ModelFamily::MuseGlimmer)
-                       ? 512
-                       : ((impl_->model_spec_.family == ModelFamily::MistralLarge5)
-                              ? 128
-                              : (impl_->model_spec_.qwen35_text.hidden_size >= 4096 ? 256 : 512)));
+        const int default_chunk = aux_cap ? aux_cap->DefaultPrefillChunkSize(impl_->model_spec_) : 0;
+        if (default_chunk > 0) {
             int configured = aila::env::read_int("AILA_Q35_PREFILL_CHUNK", default_chunk);
             if (configured > 0) {
                 chunk_size = std::max(1, std::min(configured, len));
@@ -95,6 +92,7 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
         Tensor* logits_ptr = nullptr;
         const int end = start + len;
         int pos = start;
+        const bool host_ids = aux_cap != nullptr && aux_cap->PrefersHostTokenIds();
         while (pos < end) {
             int next = std::min(end, pos + chunk_size);
             int checkpoint_after = 0;
@@ -114,25 +112,14 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
             slice_options.checkpoint_after = checkpoint_after;
             slice_options.need_logits = options.need_logits && next == end;
             slice_options.prefill_remaining =
-                (impl_->mtp_ && impl_->mtp_state_ && impl_->mtp_state_->valid && pos + slice_len <= impl_->mtp_->Capacity())
+                (spec_cap && spec_cap->LegacyMtpPrefillEligible(pos + slice_len))
                     ? -1
                     : (prompt_phase ? end - next : -1);
             slice_options.capture_snapshot = options.snapshot_policy == SnapshotPolicy::ReusablePrefix &&
                 (options.capture_snapshot || (snapshot_after_len > 0 && next == snapshot_after_len));
-            // Qwen4Exp gathers embedding rows from the host mmap, so a prompt
-            // slice never needs its ids in device memory: the ids stay in the
-            // caller's vector and the backend skips the device readback. A
-            // single-row slice still copies them because the opt-in
-            // whole-token graph path reads the device row directly.
-            const bool host_ids = (impl_->model_spec_.family == ModelFamily::Qwen4Exp ||
-                                   impl_->model_spec_.family == ModelFamily::MuseGlimmer ||
-                                   impl_->model_spec_.family == ModelFamily::MistralLarge5);
             if (host_ids) {
                 slice_options.host_token_ids = token_ids.data() + pos;
                 if (prompt_phase && next < end) {
-                    // PLE lookahead: the next chunk's n-gram staging depends
-                    // only on the known tokens, so it is prepared while this
-                    // slice runs instead of after it.
                     const int remaining = end - next;
                     slice_options.next_prefill_tokens = token_ids.data() + next;
                     slice_options.next_prefill_count = std::min(
@@ -149,32 +136,23 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
                                      token_ids.data() + pos,
                                      static_cast<size_t>(slice_len) * sizeof(int));
                 }
-                auto* q4e_pp_b = dynamic_cast<Qwen4ExpBnb4Backend*>(impl_->backend_.get());
-                struct PpMtpHookGuard {
-                    Qwen4ExpBnb4Backend* b = nullptr;
-                    ~PpMtpHookGuard() { if (b) b->SetPpTailHidden4Hook({}); }
-                } pp_mtp_guard{};
-                if (q4e_pp_b && q4e_pp_b->is_pipeline_head() && impl_->mtp_ && impl_->mtp_state_ &&
-                    impl_->mtp_state_->valid && impl_->mtp_state_->length == pos &&
-                    pos + slice_len <= impl_->mtp_->Capacity() && slice_len > 1) {
-                    const int* slice_toks = token_ids.data() + pos;
-                    q4e_pp_b->SetPpTailHidden4Hook([this, pos, slice_toks, slice_len](int chunk_off, int chunk_len, bool is_last) {
-                        impl_->mtp_->ConsumePipelinedPrefillChunk(*impl_->mtp_state_, pos, slice_toks, slice_len,
-                                                           chunk_off, chunk_len, is_last);
-                    });
-                    pp_mtp_guard.b = q4e_pp_b;
+                struct LegacySpecGuard {
+                    ISpeculativeCapability* cap = nullptr;
+                    ~LegacySpecGuard() { if (cap) cap->LegacyEndForward(); }
+                } spec_guard{};
+                if (spec_cap) {
+                    spec_cap->LegacyBeforeForward(*impl_->ctx_, token_ids.data() + pos, pos, slice_len);
+                    spec_guard.cap = spec_cap;
                 }
                 Tensor& output = impl_->backend_->forward(*impl_->ctx_, token_ids_device, slice_len, slice_options);
-                pp_mtp_guard.b = nullptr;
-                if (q4e_pp_b) q4e_pp_b->SetPpTailHidden4Hook({});
+                if (spec_guard.cap) {
+                    spec_guard.cap->LegacyEndForward();
+                    spec_guard.cap = nullptr;
+                }
                 logits_ptr = slice_options.need_logits ? &output : nullptr;
-                if (impl_->mtp_ && impl_->mtp_state_) {
+                if (spec_cap) {
                     std::vector<int> slice_vec(token_ids.begin() + pos, token_ids.begin() + next);
-                    impl_->mtp_->AfterForward(*impl_->mtp_state_, pos, slice_vec);
-                    if (q4e_pp_b && impl_->mtp_state_->valid && q4e_pp_b->DefaultSession(*impl_->ctx_).HasSnapshotAt(impl_->mtp_state_->length)) {
-                        impl_->mtp_->SaveSnapshot(*impl_->mtp_state_);
-                    }
-                    impl_->mtp_->SyncDraftQueue();
+                    spec_cap->LegacyAfterForward(*impl_->ctx_, pos, slice_vec);
                 }
                 impl_->ctx_->synchronize();
             } catch (...) {
@@ -306,30 +284,20 @@ std::string InferenceEngine::tool_policy_name(aila::chat::ToolPolicyMode policy)
 
 std::vector<int> InferenceEngine::thinking_close_token_ids() const {
         std::vector<int> ids;
-        if (impl_->model_spec_.family == ModelFamily::MistralLarge5) {
-            const int end_think = impl_->tokenizer_.special_token_id("[/THINK]");
-            if (end_think >= 0) {
-                ids.push_back(end_think);
-            } else {
-                auto fallback = impl_->tokenizer_.encode("[/THINK]");
-                ids.insert(ids.end(), fallback.begin(), fallback.end());
-            }
-            return ids;
-        }
-        if (impl_->model_spec_.family == ModelFamily::MuseGlimmer) {
-            auto close_seq = impl_->tokenizer_.encode("<|eom|><|start|>assistant to=user<|message|>");
-            ids.insert(ids.end(), close_seq.begin(), close_seq.end());
-            return ids;
-        }
-        int end_think = impl_->tokenizer_.special_token_id("</think>");
-        if (end_think >= 0) {
-            ids.push_back(end_think);
+        const auto* aux_cap = impl_->backend_ ? impl_->backend_->AsAuxiliaryModelCapability() : nullptr;
+        const char* close_tag = aux_cap ? aux_cap->ThinkingCloseTag() : "</think>";
+        const bool append_newlines = aux_cap ? aux_cap->ThinkingCloseAppendsNewlines() : true;
+        const int special_id = impl_->tokenizer_.special_token_id(close_tag);
+        if (special_id >= 0) {
+            ids.push_back(special_id);
         } else {
-            auto fallback = impl_->tokenizer_.encode("</think>");
-            ids.insert(ids.end(), fallback.begin(), fallback.end());
+            auto encoded = impl_->tokenizer_.encode(close_tag);
+            ids.insert(ids.end(), encoded.begin(), encoded.end());
         }
-        auto suffix = impl_->tokenizer_.encode("\n\n");
-        ids.insert(ids.end(), suffix.begin(), suffix.end());
+        if (append_newlines) {
+            auto suffix = impl_->tokenizer_.encode("\n\n");
+            ids.insert(ids.end(), suffix.begin(), suffix.end());
+        }
         return ids;
     }
 
@@ -400,8 +368,12 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             impl_->backend_->clear_mrope_positions();
         }
 
+        auto* aux_cap = impl_->backend_->AsAuxiliaryModelCapability();
+        auto* vis_cap = impl_->backend_->AsVisionCapability();
+        auto* spec_cap = impl_->backend_->AsSpeculativeCapability();
+
         GenerationConfig tuned_cfg = gen_config;
-        if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid && tuned_cfg.do_sample) {
+        if (aux_cap && aux_cap->SupportsThinkingSamplingTuning() && tuned_cfg.do_sample) {
             bool tuned = false;
             if (tuned_cfg.repetition_penalty <= 1.0f) {
                 tuned_cfg.repetition_penalty = 1.12f;
@@ -462,7 +434,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     return "";
                 }
                 if (p.type == ContentType::Image) {
-                    if (!impl_->vision_backend_enabled_ || !impl_->vision_encoder_ || !impl_->vision_encoder_->ready()) {
+                    auto* vision_enc = vis_cap ? vis_cap->VisionEncoder() : nullptr;
+                    if (!vis_cap || !vis_cap->VisionEnabled() || !vision_enc || !vision_enc->ready()) {
                         set_error(EngineErrorCode::VisionNotEnabled,
                                   "Vision content is not enabled for this backend");
                         return "";
@@ -470,7 +443,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
 
                     aila::vision::VisionEncodeResult encoded;
                     std::string vision_err;
-                    if (!impl_->vision_encoder_->encode_image(p, encoded, &vision_err)) {
+                    if (!vision_enc->encode_image(p, encoded, &vision_err)) {
                         set_error(EngineErrorCode::RuntimeError,
                                   "Vision encode failed: " + vision_err);
                         return "";
@@ -641,12 +614,12 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                    text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
         };
         bool restore_open_think_prefix =
-            (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid || impl_->model_spec_.family == ModelFamily::Qwen4Exp) &&
+            (aux_cap && aux_cap->SupportsOpenThinkPrefixRestore()) &&
             (rendered_ends_with(rendered.text, "<think>\n") ||
              rendered_ends_with(rendered.text, "<think>\r\n") ||
              rendered_ends_with(rendered.text, "<think>"));
         int recurrent_prefill_anchor = 0;
-        if ((impl_->model_spec_.family == ModelFamily::Qwen35Hybrid || impl_->model_spec_.family == ModelFamily::Qwen4Exp) &&
+        if ((aux_cap && aux_cap->SupportsRecurrentPrefillAnchor()) &&
             gen_config.snapshot_policy == SnapshotPolicy::ReusablePrefix &&
             total_vision_tokens == 0 && total_audio_tokens == 0) {
             std::string stable_err;
@@ -719,7 +692,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             std::vector<int> pos_h(full_ids.size(), 0);
             std::vector<int> pos_w(full_ids.size(), 0);
 
-            if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
+            if (vis_cap && vis_cap->UsesFlatMropePositions()) {
                 for (size_t k = 0; k < full_ids.size(); ++k) {
                     pos_t[k] = static_cast<int>(k);
                     pos_h[k] = static_cast<int>(k);
@@ -847,25 +820,15 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             ? std::min(gen_config.max_new_tokens, available_decode_tokens)
             : available_decode_tokens;
 
-        if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
+        if (aux_cap && aux_cap->SupportsBlockDiffusion()) {
             if (total_audio_tokens > 0) {
                 set_error(EngineErrorCode::ModelCapability,
                           "DiffusionGemma does not support audio prompts");
                 return "";
             }
-            auto* dg_backend =
-                dynamic_cast<DiffusionGemmaBnb4Backend*>(impl_->backend_.get());
-            if (!dg_backend) {
-                set_error(EngineErrorCode::RuntimeError,
-                          "DiffusionGemma backend is unavailable");
-                return "";
-            }
             const auto& dgc = impl_->model_spec_.diffusion_gemma;
             DiffusionGemmaGeneratorConfig dg_cfg;
             dg_cfg.canvas_length = dgc.canvas_length;
-            // The 26B checkpoint converges reliably at 25 steps in the
-            // trusted Transformers path. Keep that validated latency default
-            // while still honoring checkpoints that request fewer steps.
             dg_cfg.max_denoising_steps =
                 std::min(dgc.max_denoising_steps, 25);
             const int steps_override =
@@ -896,7 +859,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 };
             }
             try {
-                if (!generator.generate(*impl_->ctx_, *dg_backend, full_ids, dg_cfg,
+                if (!generator.generate(*impl_->ctx_, *impl_->backend_, full_ids, dg_cfg,
                                         max_new_tokens, generated_ids, &dg_error,
                                         canvas_callback)) {
                     set_error(EngineErrorCode::RuntimeError, dg_error);
@@ -942,15 +905,15 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 // recurrent state requires a full rebuild).  Reset and
                 // fall back to a full prefill of all prompt tokens.
                 impl_->backend_->reset();
-                if (impl_->mtp_ && impl_->mtp_state_) {
-                    impl_->mtp_->RestoreSnapshot(*impl_->mtp_state_, 0);
+                if (spec_cap) {
+                    spec_cap->LegacyRestoreSnapshot(0);
                 }
                 impl_->cached_ids_.clear();
                 reusable_prefix = 0;
             } else {
                 reusable_prefix = impl_->backend_->get_current_context_len();
-                if (impl_->mtp_ && impl_->mtp_state_) {
-                    impl_->mtp_->RestoreSnapshot(*impl_->mtp_state_, reusable_prefix);
+                if (spec_cap) {
+                    spec_cap->LegacyRestoreSnapshot(reusable_prefix);
                 }
                 if (requested_reusable_prefix > reusable_prefix) {
                     AILA_LOG_INFO("[GenerateMessages] Incremental prefill rollback: requested reuse=%d actual reuse=%d reprefill=%d",
@@ -967,8 +930,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         int new_tokens_to_prefill = total_prompt_len - prefill_start;
         if (new_tokens_to_prefill <= 0) {
             if (impl_->backend_) impl_->backend_->reset();
-            if (impl_->mtp_ && impl_->mtp_state_) {
-                impl_->mtp_->RestoreSnapshot(*impl_->mtp_state_, 0);
+            if (spec_cap) {
+                spec_cap->LegacyRestoreSnapshot(0);
             }
             impl_->cached_ids_.clear();
             prefill_start = 0;
@@ -982,20 +945,17 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             AILA_LOG_INFO("[GenerateMessages] Full prefill: %d tokens", total_prompt_len);
         }
 
-        if (impl_->mtp_state_ && (total_vision_tokens > 0 || total_audio_tokens > 0)) {
-            impl_->mtp_state_->valid = false;
+        if (spec_cap && (total_vision_tokens > 0 || total_audio_tokens > 0)) {
+            spec_cap->LegacyInvalidateMtp();
         }
 
-        if (impl_->dflash2_ && impl_->dflash2_state_) {
+        if (spec_cap && spec_cap->HasDFlash2()) {
             const bool df_sample_ok = !tuned_cfg.do_sample ||
                 ops::can_use_device_sampling(impl_->config_.vocab_size, tuned_cfg);
             const bool dflash2_eligible =
                 (total_vision_tokens == 0 && total_audio_tokens == 0) &&
                 df_sample_ok && !tuned_cfg.has_penalties() &&
-                (gen_config.thinking_budget_tokens <= 0) &&
-                (impl_->model_spec_.family == ModelFamily::Qwen4Exp ||
-                 impl_->model_spec_.family == ModelFamily::Qwen35Hybrid ||
-                 impl_->model_spec_.family == ModelFamily::MuseGlimmer);
+                (gen_config.thinking_budget_tokens <= 0);
             if (!dflash2_eligible) {
                 if (!impl_->dflash2_fallback_logged_) {
                     AILA_LOG_WARN("[DFlash2] Falling back to normal decode (requires text-only without penalties, thinking budget, or top-k > 64)");
@@ -1003,46 +963,22 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 }
             } else {
                 auto t_df_start = std::chrono::high_resolution_clock::now();
-                impl_->dflash2_->SyncPendingL0();
+                spec_cap->SyncPendingL0();
                 impl_->backend_->reset();
                 impl_->cached_ids_.clear();
-                impl_->dflash2_->ResetStats();
-                impl_->dflash2_state_->Reset();
+                spec_cap->ResetStats();
+                spec_cap->LegacyResetState();
 
                 std::mt19937 df_rng(
                     (gen_config.do_sample && gen_config.use_fixed_seed)
                         ? static_cast<uint32_t>(tuned_cfg.sampling_seed)
                         : std::random_device{}());
-                aila::DFlash2DraftSamplingParams df_sample{};
-                const aila::DFlash2DraftSamplingParams* df_sample_ptr = nullptr;
-                if (tuned_cfg.do_sample) {
-                    df_sample.do_sample = true;
-                    df_sample.inv_temperature = 1.0f / std::max(tuned_cfg.temperature, 1e-6f);
-                    df_sample.top_k = tuned_cfg.top_k;
-                    df_sample.top_p = std::clamp(tuned_cfg.top_p, 1e-6f, 1.0f);
-                    df_sample.rng = &df_rng;
-                    df_sample_ptr = &df_sample;
-                }
+                const GenerationConfig* df_cfg_ptr = tuned_cfg.do_sample ? &tuned_cfg : nullptr;
+                std::mt19937* df_rng_ptr = tuned_cfg.do_sample ? &df_rng : nullptr;
 
                 std::vector<int32_t> prompt_i32(full_ids.begin(), full_ids.end());
-                auto* q4e_df = (impl_->model_spec_.family == ModelFamily::Qwen4Exp)
-                    ? dynamic_cast<Qwen4ExpBnb4Backend*>(impl_->backend_.get()) : nullptr;
-                auto* q35_df = (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid)
-                    ? dynamic_cast<Qwen35HybridBackend*>(impl_->backend_.get()) : nullptr;
-                auto* mg_df = (impl_->model_spec_.family == ModelFamily::MuseGlimmer)
-                    ? dynamic_cast<MuseGlimmerBackend*>(impl_->backend_.get()) : nullptr;
-
-                int32_t anchor_tok = 0;
-                if (q4e_df) {
-                    anchor_tok = impl_->dflash2_->PrefillQwen4Exp(
-                        *impl_->ctx_, *q4e_df, q4e_df->DefaultSession(*impl_->ctx_), *impl_->dflash2_state_, prompt_i32, df_sample_ptr);
-                } else if (mg_df) {
-                    anchor_tok = impl_->dflash2_->PrefillMuseGlimmer(
-                        *impl_->ctx_, *mg_df, mg_df->DefaultSession(*impl_->ctx_), *impl_->dflash2_state_, prompt_i32, df_sample_ptr);
-                } else {
-                    anchor_tok = impl_->dflash2_->PrefillQwen35(
-                        *impl_->ctx_, *q35_df, q35_df->DefaultSession(*impl_->ctx_), *impl_->dflash2_state_, prompt_i32, df_sample_ptr);
-                }
+                int32_t anchor_tok = spec_cap->LegacyDFlash2Prefill(
+                    *impl_->ctx_, prompt_i32, df_cfg_ptr, df_rng_ptr);
                 auto t_df_prefill = std::chrono::high_resolution_clock::now();
 
                 std::vector<int> generated_token_ids;
@@ -1099,22 +1035,14 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
 
                 auto is_eos_fn = [&](int32_t tok) { return impl_->tokenizer_.is_eos(tok); };
                 if (max_new_tokens > 0 && emit_df_token(anchor_tok)) {
-                    const int B = impl_->dflash2_->Draft().Config().block_size;
+                    const int B = spec_cap->DFlash2BlockSize();
                     while (generated_count < max_new_tokens && !stop_decode) {
                         const int cur_len = impl_->backend_->get_current_context_len();
                         if (cur_len + B > impl_->backend_->max_seq_len()) break;
                         const int rem = max_new_tokens - generated_count;
-                        aila::DFlash2StepResult step = q4e_df
-                            ? impl_->dflash2_->StepQwen4Exp(
-                                  *impl_->ctx_, *q4e_df, q4e_df->DefaultSession(*impl_->ctx_),
-                                  *impl_->dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr)
-                            : (mg_df
-                                ? impl_->dflash2_->StepMuseGlimmer(
-                                      *impl_->ctx_, *mg_df, mg_df->DefaultSession(*impl_->ctx_),
-                                      *impl_->dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr)
-                                : impl_->dflash2_->StepQwen35(
-                                      *impl_->ctx_, *q35_df, q35_df->DefaultSession(*impl_->ctx_),
-                                      *impl_->dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr));
+                        auto step = spec_cap->LegacyDFlash2Step(
+                            *impl_->ctx_, anchor_tok, rem, is_eos_fn, df_cfg_ptr, df_rng_ptr,
+                            /*greedyFastPath=*/false);
                         for (int32_t t : step.emitted_tokens) {
                             if (!emit_df_token(t)) break;
                         }
@@ -1132,7 +1060,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 const double tps = decode_ms > 1e-3 ? (1000.0 * dec_n / decode_ms) : 0.0;
                 AILA_LOG_INFO("[DFlash2] Prompt=%d Generated=%zu prefill=%.1fms decode=%.1fms (%.1f tok/s) | %s",
                               total_prompt_len, generated_token_ids.size(), prefill_ms, decode_ms, tps,
-                              impl_->dflash2_->Stats().FormatSummary().c_str());
+                              spec_cap->LegacyDFlash2StatsSummary().c_str());
 
                 bool hit_length = !hit_eos && !hit_loop_guard && (generated_count >= max_new_tokens);
                 impl_->last_generation_generated_tokens_ = static_cast<int>(generated_token_ids.size());
@@ -1146,7 +1074,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     output_text.insert(0, "<think>\n");
                 }
                 impl_->backend_->reset();
-                impl_->dflash2_state_->Reset();
+                spec_cap->LegacyResetState();
                 impl_->cached_ids_.clear();
                 return output_text;
             }
@@ -1154,7 +1082,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
 
         auto t_start = std::chrono::high_resolution_clock::now();
         Tensor* logits_ptr = nullptr;
-        bool tokenwise_prefill = (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid || impl_->model_spec_.family == ModelFamily::Qwen4Exp) &&
+        bool tokenwise_prefill = (aux_cap && aux_cap->SupportsTokenwisePrefillDebug()) &&
                                  aila::env::read_flag("AILA_Q35_PREFILL_TOKENWISE", false);
         if (!tokenwise_prefill) {
             int snapshot_after_len =
@@ -1251,7 +1179,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             impl_->tokenizer_.special_token_id("</think>"));
         int effective_chunk_size = streaming ? std::max(1, tuned_cfg.stream_chunk_size)
                                              : std::max(1, tuned_cfg.decode_chunk_size);
-        if (impl_->model_spec_.family == ModelFamily::Qwen4Exp || impl_->model_spec_.family == ModelFamily::MistralLarge5) {
+        if (aux_cap && aux_cap->ForceDecodeChunkSizeOne()) {
             // Every MoE layer already syncs with the host (expert routing),
             // so decoding ahead saves nothing and an EOS inside the chunk costs a replay.
             effective_chunk_size = 1;
@@ -1265,12 +1193,10 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         int generated_count = 0;
         bool hit_eos = false;
         bool hit_loop_guard = false;
-        auto* q4e_mtp_backend =
-            (impl_->model_spec_.family == ModelFamily::Qwen4Exp && impl_->mtp_ && impl_->mtp_state_ &&
-             total_vision_tokens == 0 && total_audio_tokens == 0)
-            ? dynamic_cast<Qwen4ExpBnb4Backend*>(impl_->backend_.get())
-            : nullptr;
-        if (use_chunked_fast_decode && q4e_mtp_backend) {
+        const bool use_legacy_mtp =
+            use_chunked_fast_decode && spec_cap && spec_cap->HasMtp() &&
+            total_vision_tokens == 0 && total_audio_tokens == 0;
+        if (use_legacy_mtp) {
             bool stop_decode = false;
             int* generated_tokens_device = static_cast<int*>(
                 impl_->ctx_->alloc_device(sizeof(int)));
@@ -1286,7 +1212,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                                                generated_tokens_device);
                 impl_->ctx_->memcpy_d2h(&pending_token, generated_tokens_device, sizeof(int));
             } else {
-                pending_token = impl_->mtp_->Select(1)[0].index;
+                pending_token = spec_cap->LegacyMtpSelectFirstToken();
             }
             auto emit_mtp_token = [&](int current_token) -> bool {
                 if (impl_->tokenizer_.is_eos(current_token)) {
@@ -1327,22 +1253,14 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             if (max_new_tokens > 0) {
                 emit_mtp_token(pending_token);
             }
-            auto& q4e_session = q4e_mtp_backend->DefaultSession(*impl_->ctx_);
             while (generated_count < max_new_tokens && !stop_decode) {
-                const int avail_width = std::min<int>({
-                    impl_->mtp_->ConfiguredWidth(),
-                    max_new_tokens - generated_count,
-                    impl_->mtp_->Capacity() - q4e_session.CurrentLength()});
-                const bool window_ok = (avail_width >= 2) &&
-                    impl_->mtp_state_->valid &&
-                    (impl_->mtp_state_->length == q4e_session.CurrentLength()) &&
-                    (q4e_session.CurrentLength() >= 1);
-                if (window_ok) {
+                int avail_width = 0;
+                if (spec_cap->LegacyMtpWindowReady(*impl_->ctx_, avail_width, max_new_tokens - generated_count)) {
                     int check_last = last_token;
                     int check_run = same_token_run;
                     aila::inference::SamplingInput mtp_sampling{
                         tuned_cfg, generated_token_ids, mtp_rng, false, false};
-                    auto win = impl_->mtp_->ForwardWindow(q4e_session, *impl_->mtp_state_, pending_token, [&](int first) {
+                    auto win = spec_cap->LegacyMtpForwardWindow(*impl_->ctx_, pending_token, [&](int first) {
                         if (impl_->generation_abort_requested_ || impl_->tokenizer_.is_eos(first)) return false;
                         check_run = (first == check_last) ? (check_run + 1) : 1;
                         check_last = first;
@@ -1367,10 +1285,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     decode_opts.host_token_ids = &pending_token;
                     impl_->ctx_->memcpy_h2d_async(generated_tokens_device, &pending_token, sizeof(int));
                     Tensor& logits_next = impl_->backend_->forward(*impl_->ctx_, generated_tokens_device, 1, decode_opts);
-                    impl_->mtp_->AfterForward(*impl_->mtp_state_, q4e_session.CurrentLength() - 1, {pending_token});
-                    if (impl_->mtp_state_->valid && q4e_session.HasSnapshotAt(impl_->mtp_state_->length)) {
-                        impl_->mtp_->SaveSnapshot(*impl_->mtp_state_);
-                    }
+                    const int cur_len = impl_->backend_->get_current_context_len();
+                    spec_cap->LegacyAfterForward(*impl_->ctx_, cur_len - 1, {pending_token});
                     if (tuned_cfg.do_sample) {
                         ops::sample_with_config_device(*impl_->ctx_, logits_next, impl_->config_.vocab_size,
                                                        tuned_cfg, mtp_udist(mtp_rng),
@@ -1622,8 +1538,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             impl_->cached_ids_.insert(impl_->cached_ids_.end(), generated_token_ids.begin(), generated_token_ids.end());
         } else {
             impl_->backend_->reset();
-            if (impl_->mtp_ && impl_->mtp_state_) {
-                impl_->mtp_->RestoreSnapshot(*impl_->mtp_state_, 0);
+            if (spec_cap) {
+                spec_cap->LegacyRestoreSnapshot(0);
             }
             impl_->cached_ids_.clear();
         }

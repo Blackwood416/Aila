@@ -1,4 +1,5 @@
 #include "MuseGlimmerBackend.hpp"
+#include "../memory/SessionMemory.hpp"
 #include "../core/AurexBridge.hpp"
 #include "base/LargePages.hpp"
 #include "../ops/MuseGlimmerL0Ops.hpp"
@@ -160,6 +161,7 @@ MuseGlimmerBackend::Session::~Session() {
 }
 
 MuseGlimmerBackend::~MuseGlimmerBackend() {
+    ReleaseAttachedCapabilities();
     DestroyOffloadResources();
     if (offload_ctx_) {
         try { offload_ctx_->synchronize(); } catch (...) {}
@@ -1890,4 +1892,22 @@ Tensor& MuseGlimmerBackend::Forward(Context& ctx,
                       ms_since(t_lm0, t_end), ms_since(tf0, t_end));
     }
     return logits_;
+}
+
+bool MuseGlimmerBackend::ValidateAndEstimateSessionMemory(
+    const ModelSpec& spec, int& maxSeqLen, size_t maxRecurrentSnapshots,
+    bool useInt8Kv, int& outVocabSize,
+    aila::memory::SessionMemoryReservation& outReservation,
+    std::string* errorMessage) const {
+    (void)maxRecurrentSnapshots;
+    (void)useInt8Kv;
+    const auto& config = spec.muse_glimmer;
+    if (config.vocab_size <= 0 || config.max_position_embeddings <= 0 || config.num_hidden_layers <= 0) {
+        if (errorMessage) *errorMessage = "Invalid MuseGlimmer model dimensions";
+        return false;
+    }
+    maxSeqLen = std::min(maxSeqLen, config.max_position_embeddings);
+    outReservation = aila::memory::muse_glimmer_session_memory(config, maxSeqLen);
+    outVocabSize = config.vocab_size;
+    return true;
 }
