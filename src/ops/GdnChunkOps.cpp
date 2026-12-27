@@ -1,6 +1,6 @@
 #include "GdnChunkOps.hpp"
 #include "core/AurexBridge.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include <algorithm>
 #include <sycl/sycl.hpp>
 

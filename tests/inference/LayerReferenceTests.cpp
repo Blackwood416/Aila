@@ -1,7 +1,7 @@
 #include "inference/Model.hpp"
 #include "inference/Request.hpp"
-#include "profile/Profiling.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/Profiling.hpp"
+#include "base/EnvUtils.hpp"
 
 #include <algorithm>
 #include <array>

@@ -1,13 +1,13 @@
-#include "engine/Engine.hpp"
+#include "engine/EngineImpl.hpp"
 #include "chat/AssistantOutputParser.hpp"
 
 void InferenceEngine::align_backend_context_to_sequence(const std::vector<int>& prompt_ids,
                                            const std::vector<int>& generated_ids,
                                            int prompt_len,
                                            const char* log_tag) {
-        if (!backend_ || !ctx_) return;
+        if (!impl_->backend_ || !impl_->ctx_) return;
         int accepted_len = prompt_len + static_cast<int>(generated_ids.size());
-        int actual_len = backend_->get_current_context_len();
+        int actual_len = impl_->backend_->get_current_context_len();
         if (actual_len == accepted_len) return;
 
         auto replay_range = [&](const std::vector<int>& ids, int start, int len,bool prompt_phase) {
@@ -21,28 +21,28 @@ void InferenceEngine::align_backend_context_to_sequence(const std::vector<int>& 
         if (actual_len > accepted_len) {
             AILA_LOG_INFO("%s KV decode overrun: backend_len=%d accepted_len=%d; replaying accepted tail",
                           log_tag, actual_len, accepted_len);
-            if (!backend_->truncate_kv_cache(prompt_len)) {
-                backend_->reset();
+            if (!impl_->backend_->truncate_kv_cache(prompt_len)) {
+                impl_->backend_->reset();
                 actual_len = 0;
             } else {
-                actual_len = backend_->get_current_context_len();
+                actual_len = impl_->backend_->get_current_context_len();
             }
-            if (mtp_ && mtp_state_) {
-                mtp_->RestoreSnapshot(*mtp_state_, actual_len);
+            if (impl_->mtp_ && impl_->mtp_state_) {
+                impl_->mtp_->RestoreSnapshot(*impl_->mtp_state_, actual_len);
             }
         }
 
         if (actual_len > accepted_len) {
             // Truncation left extra tokens behind; rebuild from scratch.
-            backend_->reset();
-            if (mtp_ && mtp_state_) {
-                mtp_->RestoreSnapshot(*mtp_state_, 0);
+            impl_->backend_->reset();
+            if (impl_->mtp_ && impl_->mtp_state_) {
+                impl_->mtp_->RestoreSnapshot(*impl_->mtp_state_, 0);
             }
             actual_len = 0;
         }
         if (actual_len < prompt_len) {
             replay_range(prompt_ids, actual_len, prompt_len - actual_len,true);
-            actual_len = backend_->get_current_context_len();
+            actual_len = impl_->backend_->get_current_context_len();
         }
 
         // The backend now holds a prefix of prompt + generated (typically only the last
@@ -53,9 +53,9 @@ void InferenceEngine::align_backend_context_to_sequence(const std::vector<int>& 
                          generated_start,
                          static_cast<int>(generated_ids.size()) - generated_start,false);
         }
-        ctx_->synchronize();
+        impl_->ctx_->synchronize();
 
-        int final_len = backend_->get_current_context_len();
+        int final_len = impl_->backend_->get_current_context_len();
         if (final_len != accepted_len) {
             AILA_LOG_WARN("%s KV context alignment ended at %d, expected %d",
                           log_tag, final_len, accepted_len);
@@ -68,25 +68,25 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
                                   int snapshot_after_len,
                                   bool async_h2d,
                                   const ForwardOptions& options,bool prompt_phase) {
-        if (!backend_ || !ctx_ || len <= 0) return nullptr;
+        if (!impl_->backend_ || !impl_->ctx_ || len <= 0) return nullptr;
         if (start < 0 || start > static_cast<int>(token_ids.size()) ||
-            len > static_cast<int>(token_ids.size()) - start || !token_input_staging_.valid()) {
+            len > static_cast<int>(token_ids.size()) - start || !impl_->token_input_staging_.valid()) {
             throw std::invalid_argument("Invalid prompt range or uninitialized token staging");
         }
 
         int chunk_size = len;
-        if (model_spec_.family == ModelFamily::Qwen35Hybrid || model_spec_.family == ModelFamily::Qwen4Exp) {
-            const int default_chunk = (model_spec_.family == ModelFamily::Qwen4Exp)
+        if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid || impl_->model_spec_.family == ModelFamily::Qwen4Exp) {
+            const int default_chunk = (impl_->model_spec_.family == ModelFamily::Qwen4Exp)
                 ? 8192
-                : (model_spec_.qwen35_text.hidden_size >= 4096 ? 256 : 512);
+                : (impl_->model_spec_.qwen35_text.hidden_size >= 4096 ? 256 : 512);
             int configured = aila::env::read_int("AILA_Q35_PREFILL_CHUNK", default_chunk);
             if (configured > 0) {
                 chunk_size = std::max(1, std::min(configured, len));
             }
         }
 
-        chunk_size = std::min(chunk_size, static_cast<int>(token_input_staging_.numel()));
-        int* token_ids_device = token_input_staging_.data_as<int>();
+        chunk_size = std::min(chunk_size, static_cast<int>(impl_->token_input_staging_.numel()));
+        int* token_ids_device = impl_->token_input_staging_.data_as<int>();
         Tensor* logits_ptr = nullptr;
         const int end = start + len;
         int pos = start;
@@ -95,21 +95,21 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
             int checkpoint_after = 0;
             if (options.snapshot_policy == SnapshotPolicy::ReusablePrefix &&
                 snapshot_after_len > pos && snapshot_after_len < next) {
-                if (backend_->supports_interior_checkpoint(next - pos, snapshot_after_len - pos)) {
+                if (impl_->backend_->supports_interior_checkpoint(next - pos, snapshot_after_len - pos)) {
                     checkpoint_after = snapshot_after_len - pos;
                 } else {
                     next = snapshot_after_len;
                 }
             }
             const int slice_len = next - pos;
-            if (model_spec_.family == ModelFamily::Qwen4Exp) {
+            if (impl_->model_spec_.family == ModelFamily::Qwen4Exp) {
                 AILA_LOG_DEBUG("[Q4E PrefillSlice] start=%d count=%d checkpoint_after=%d", pos, slice_len, checkpoint_after);
             }
             ForwardOptions slice_options = options;
             slice_options.checkpoint_after = checkpoint_after;
             slice_options.need_logits = options.need_logits && next == end;
             slice_options.prefill_remaining =
-                (mtp_ && mtp_state_ && mtp_state_->valid && pos + slice_len <= mtp_->Capacity())
+                (impl_->mtp_ && impl_->mtp_state_ && impl_->mtp_state_->valid && pos + slice_len <= impl_->mtp_->Capacity())
                     ? -1
                     : (prompt_phase ? end - next : -1);
             slice_options.capture_snapshot = options.snapshot_policy == SnapshotPolicy::ReusablePrefix &&
@@ -119,7 +119,7 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
             // caller's vector and the backend skips the device readback. A
             // single-row slice still copies them because the opt-in
             // whole-token graph path reads the device row directly.
-            const bool host_ids = model_spec_.family == ModelFamily::Qwen4Exp;
+            const bool host_ids = impl_->model_spec_.family == ModelFamily::Qwen4Exp;
             if (host_ids) {
                 slice_options.host_token_ids = token_ids.data() + pos;
                 if (prompt_phase && next < end) {
@@ -134,44 +134,44 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
             }
             try {
                 if (async_h2d) {
-                    ctx_->memcpy_h2d_async(token_ids_device,
+                    impl_->ctx_->memcpy_h2d_async(token_ids_device,
                                            token_ids.data() + pos,
                                            static_cast<size_t>(slice_len) * sizeof(int));
                 } else {
-                    ctx_->memcpy_h2d(token_ids_device,
+                    impl_->ctx_->memcpy_h2d(token_ids_device,
                                      token_ids.data() + pos,
                                      static_cast<size_t>(slice_len) * sizeof(int));
                 }
-                auto* q4e_pp_b = dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get());
+                auto* q4e_pp_b = dynamic_cast<Qwen4ExpBnb4Backend*>(impl_->backend_.get());
                 struct PpMtpHookGuard {
                     Qwen4ExpBnb4Backend* b = nullptr;
                     ~PpMtpHookGuard() { if (b) b->SetPpTailHidden4Hook({}); }
                 } pp_mtp_guard{};
-                if (q4e_pp_b && q4e_pp_b->is_pipeline_head() && mtp_ && mtp_state_ &&
-                    mtp_state_->valid && mtp_state_->length == pos &&
-                    pos + slice_len <= mtp_->Capacity() && slice_len > 1) {
+                if (q4e_pp_b && q4e_pp_b->is_pipeline_head() && impl_->mtp_ && impl_->mtp_state_ &&
+                    impl_->mtp_state_->valid && impl_->mtp_state_->length == pos &&
+                    pos + slice_len <= impl_->mtp_->Capacity() && slice_len > 1) {
                     const int* slice_toks = token_ids.data() + pos;
                     q4e_pp_b->SetPpTailHidden4Hook([this, pos, slice_toks, slice_len](int chunk_off, int chunk_len, bool is_last) {
-                        mtp_->ConsumePipelinedPrefillChunk(*mtp_state_, pos, slice_toks, slice_len,
+                        impl_->mtp_->ConsumePipelinedPrefillChunk(*impl_->mtp_state_, pos, slice_toks, slice_len,
                                                            chunk_off, chunk_len, is_last);
                     });
                     pp_mtp_guard.b = q4e_pp_b;
                 }
-                Tensor& output = backend_->forward(*ctx_, token_ids_device, slice_len, slice_options);
+                Tensor& output = impl_->backend_->forward(*impl_->ctx_, token_ids_device, slice_len, slice_options);
                 pp_mtp_guard.b = nullptr;
                 if (q4e_pp_b) q4e_pp_b->SetPpTailHidden4Hook({});
                 logits_ptr = slice_options.need_logits ? &output : nullptr;
-                if (mtp_ && mtp_state_) {
+                if (impl_->mtp_ && impl_->mtp_state_) {
                     std::vector<int> slice_vec(token_ids.begin() + pos, token_ids.begin() + next);
-                    mtp_->AfterForward(*mtp_state_, pos, slice_vec);
-                    if (q4e_pp_b && mtp_state_->valid && q4e_pp_b->DefaultSession(*ctx_).HasSnapshotAt(mtp_state_->length)) {
-                        mtp_->SaveSnapshot(*mtp_state_);
+                    impl_->mtp_->AfterForward(*impl_->mtp_state_, pos, slice_vec);
+                    if (q4e_pp_b && impl_->mtp_state_->valid && q4e_pp_b->DefaultSession(*impl_->ctx_).HasSnapshotAt(impl_->mtp_state_->length)) {
+                        impl_->mtp_->SaveSnapshot(*impl_->mtp_state_);
                     }
-                    mtp_->SyncDraftQueue();
+                    impl_->mtp_->SyncDraftQueue();
                 }
-                ctx_->synchronize();
+                impl_->ctx_->synchronize();
             } catch (...) {
-                ctx_->synchronize();
+                impl_->ctx_->synchronize();
                 throw;
             }
 
@@ -183,11 +183,11 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
 std::string InferenceEngine::decode_with_special_tokens(const std::vector<int>& ids) const {
         std::string out;
         for (int id : ids) {
-            std::string raw = tokenizer_.raw_token(id);
-            if (!raw.empty() && tokenizer_.special_token_id(raw) == id) {
+            std::string raw = impl_->tokenizer_.raw_token(id);
+            if (!raw.empty() && impl_->tokenizer_.special_token_id(raw) == id) {
                 out += raw;
             } else {
-                out += tokenizer_.decode(id);
+                out += impl_->tokenizer_.decode(id);
             }
         }
         return out;
@@ -260,18 +260,18 @@ aila::chat::ChatRequest InferenceEngine::make_chat_request_from_legacy(
 aila::chat::ChatFormatInput InferenceEngine::make_chat_format_input(const aila::chat::ChatRequest& request) const {
         aila::chat::ChatFormatInput input;
         input.request = &request;
-        input.family = model_spec_.family;
+        input.family = impl_->model_spec_.family;
         input.is_qwen35_0p8b =
-            (model_spec_.family == ModelFamily::Qwen35Hybrid) &&
-            is_exact_qwen35_hybrid_0p8b_spec(model_spec_.qwen35_text);
-        input.tokenizer_chat_template = tokenizer_.chat_template();
-        input.bos_token = tokenizer_.bos_token();
-        input.eos_token = tokenizer_.eos_token();
+            (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid) &&
+            is_exact_qwen35_hybrid_0p8b_spec(impl_->model_spec_.qwen35_text);
+        input.tokenizer_chat_template = impl_->tokenizer_.chat_template();
+        input.bos_token = impl_->tokenizer_.bos_token();
+        input.eos_token = impl_->tokenizer_.eos_token();
         return input;
     }
 
 std::string InferenceEngine::current_model_family_name() const {
-        switch (model_spec_.family) {
+        switch (impl_->model_spec_.family) {
         case ModelFamily::Yolo26: return "yolo26";
         case ModelFamily::Qwen4Exp: return "qwen4_exp";
         case ModelFamily::Qwen35Hybrid: return "qwen3_5_hybrid";
@@ -297,14 +297,14 @@ std::string InferenceEngine::tool_policy_name(aila::chat::ToolPolicyMode policy)
 
 std::vector<int> InferenceEngine::thinking_close_token_ids() const {
         std::vector<int> ids;
-        int end_think = tokenizer_.special_token_id("</think>");
+        int end_think = impl_->tokenizer_.special_token_id("</think>");
         if (end_think >= 0) {
             ids.push_back(end_think);
         } else {
-            auto fallback = tokenizer_.encode("</think>");
+            auto fallback = impl_->tokenizer_.encode("</think>");
             ids.insert(ids.end(), fallback.begin(), fallback.end());
         }
-        auto suffix = tokenizer_.encode("\n\n");
+        auto suffix = impl_->tokenizer_.encode("\n\n");
         ids.insert(ids.end(), suffix.begin(), suffix.end());
         return ids;
     }
@@ -313,44 +313,44 @@ std::string InferenceEngine::generate(const std::string& user_message,
                          const GenerationConfig& gen_config,
                          std::function<void(const std::string&)> token_callback) {
         clear_error();
-        if (model_spec_.family == ModelFamily::Yolo26) {
+        if (impl_->model_spec_.family == ModelFamily::Yolo26) {
             set_error(EngineErrorCode::ModelCapability,
                       "Text generation is not supported by a YOLO26 detection model");
             return "";
         }
-        if (!backend_) {
+        if (!impl_->backend_) {
             set_error(EngineErrorCode::RuntimeError, "Backend is not initialized");
             return "";
         }
 
-        chat_session_.set_system_prompt(system_prompt_);
-        chat_session_.add_user_text(user_message);
+        impl_->chat_session_.set_system_prompt(impl_->system_prompt_);
+        impl_->chat_session_.add_user_text(user_message);
 
         auto make_session_request = [&]() {
-            aila::chat::ChatRequest request = chat_session_.to_request_without_reasoning();
+            aila::chat::ChatRequest request = impl_->chat_session_.to_request_without_reasoning();
             request.generation_config = gen_config;
             return request;
         };
 
         aila::chat::ChatRequest request = make_session_request();
         std::string out = generate_chat_request_text(request, token_callback);
-        while (last_error_code_ == EngineErrorCode::ContextOverflow) {
-            if (!chat_session_.drop_oldest_turn()) {
+        while (impl_->last_error_code_ == EngineErrorCode::ContextOverflow) {
+            if (!impl_->chat_session_.drop_oldest_turn()) {
                 break;
             }
             AILA_LOG_WARN("[Generate] Chat history truncated to fit context window (%zu messages remaining)",
-                          chat_session_.message_count_without_system());
+                          impl_->chat_session_.message_count_without_system());
             request = make_session_request();
             out = generate_chat_request_text(request, token_callback);
         }
 
-        if (last_error_code_ != EngineErrorCode::Ok) {
-            chat_session_.remove_last_user_message();
+        if (impl_->last_error_code_ != EngineErrorCode::Ok) {
+            impl_->chat_session_.remove_last_user_message();
             return "";
         }
 
         aila::chat::AssistantChatResult result = aila::chat::parse_assistant_output(out);
-        chat_session_.add_assistant_result(result, false);
+        impl_->chat_session_.add_assistant_result(result, false);
         return out;
 
     }
@@ -360,24 +360,24 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                                   std::function<void(const std::string&)> token_callback,
                                   const aila::chat::ChatRequest* structured_request) {
         clear_error();
-        last_generation_finish_reason_ = "stop";
-        last_generation_prompt_tokens_ = 0;
-        last_generation_generated_tokens_ = 0;
-        last_generation_forced_think_close_ = false;
-        last_generation_think_close_truncated_ = false;
-        last_generation_template_name_.clear();
+        impl_->last_generation_finish_reason_ = "stop";
+        impl_->last_generation_prompt_tokens_ = 0;
+        impl_->last_generation_generated_tokens_ = 0;
+        impl_->last_generation_forced_think_close_ = false;
+        impl_->last_generation_think_close_truncated_ = false;
+        impl_->last_generation_template_name_.clear();
         if (reject_yolo_capability("Text generation")) return "";
-        if (!backend_) {
+        if (!impl_->backend_) {
             set_error(EngineErrorCode::RuntimeError, "Backend is not initialized");
             return "";
         }
-        if (backend_->supports_vision_embedding_override()) {
-            backend_->clear_embedding_overrides();
-            backend_->clear_mrope_positions();
+        if (impl_->backend_->supports_vision_embedding_override()) {
+            impl_->backend_->clear_embedding_overrides();
+            impl_->backend_->clear_mrope_positions();
         }
 
         GenerationConfig tuned_cfg = gen_config;
-        if (model_spec_.family == ModelFamily::Qwen35Hybrid && tuned_cfg.do_sample) {
+        if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid && tuned_cfg.do_sample) {
             bool tuned = false;
             if (tuned_cfg.repetition_penalty <= 1.0f) {
                 tuned_cfg.repetition_penalty = 1.12f;
@@ -438,7 +438,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     return "";
                 }
                 if (p.type == ContentType::Image) {
-                    if (!vision_backend_enabled_ || !vision_encoder_ || !vision_encoder_->ready()) {
+                    if (!impl_->vision_backend_enabled_ || !impl_->vision_encoder_ || !impl_->vision_encoder_->ready()) {
                         set_error(EngineErrorCode::VisionNotEnabled,
                                   "Vision content is not enabled for this backend");
                         return "";
@@ -446,7 +446,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
 
                     aila::vision::VisionEncodeResult encoded;
                     std::string vision_err;
-                    if (!vision_encoder_->encode_image(p, encoded, &vision_err)) {
+                    if (!impl_->vision_encoder_->encode_image(p, encoded, &vision_err)) {
                         set_error(EngineErrorCode::RuntimeError,
                                   "Vision encode failed: " + vision_err);
                         return "";
@@ -457,7 +457,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         return "";
                     }
                     if (encoded.embeddings.size() !=
-                        static_cast<size_t>(encoded.token_count) * static_cast<size_t>(config_.hidden_size)) {
+                        static_cast<size_t>(encoded.token_count) * static_cast<size_t>(impl_->config_.hidden_size)) {
                         set_error(EngineErrorCode::RuntimeError,
                                   "Vision embedding size mismatch with language hidden size");
                         return "";
@@ -468,7 +468,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     ContentPart ph;
                     ph.type = ContentType::Text;
                     ph.text.reserve(static_cast<size_t>(encoded.token_count) * 12u + 32u);
-                    if (model_spec_.family == ModelFamily::DiffusionGemma) {
+                    if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
                         ph.text += "<|image>";
                         for (int i = 0; i < encoded.token_count; ++i) {
                             ph.text += "<|image|>";
@@ -497,7 +497,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     continue;
                 }
                 if (p.type == ContentType::Audio) {
-                    if (!audio_encoder_) {
+                    if (!impl_->audio_encoder_) {
                         set_error(EngineErrorCode::RuntimeError,
                                   "Audio encoder is not initialized");
                         return "";
@@ -548,28 +548,28 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         for (int m = 0; m < nM; ++m)
                             mel_bf16[m * mel_padded_frames + f] = bf16(mel.data[f * nM + m]);
 
-                    Tensor mel_device = Tensor::allocate(*ctx_, {1, nM, mel_padded_frames});
-                    ctx_->memcpy_h2d(mel_device.data(), mel_bf16.data(), mel_bf16.size() * sizeof(bf16));
+                    Tensor mel_device = Tensor::allocate(*impl_->ctx_, {1, nM, mel_padded_frames});
+                    impl_->ctx_->memcpy_h2d(mel_device.data(), mel_bf16.data(), mel_bf16.size() * sizeof(bf16));
 
                     int audio_len = 0;
-                    int od = model_spec_.audio.output_dim;
+                    int od = impl_->model_spec_.audio.output_dim;
                     int max_audio_len = ((mel_actual_frames + 99) / 100) * 13 + 32;
-                    Tensor af_tmp = Tensor::allocate(*ctx_, {max_audio_len, od});
+                    Tensor af_tmp = Tensor::allocate(*impl_->ctx_, {max_audio_len, od});
                     std::string enc_error;
-                    if (!audio_encoder_->encode(*ctx_, mel_device, mel_actual_frames,
+                    if (!impl_->audio_encoder_->encode(*impl_->ctx_, mel_device, mel_actual_frames,
                                                  af_tmp, audio_len, &enc_error)) {
                         set_error(EngineErrorCode::RuntimeError, "Audio encoding failed: " + enc_error);
                         return "";
                     }
 
-                    Tensor audio_features = Tensor::allocate(*ctx_, {audio_len, od});
+                    Tensor audio_features = Tensor::allocate(*impl_->ctx_, {audio_len, od});
                     bf16* af_dst = audio_features.data_as<bf16>();
                     bf16* af_src = af_tmp.data_as<bf16>();
-                    ctx_->queue().memcpy(af_dst, af_src, static_cast<size_t>(audio_len) * od * sizeof(bf16));
+                    impl_->ctx_->queue().memcpy(af_dst, af_src, static_cast<size_t>(audio_len) * od * sizeof(bf16));
 
                     std::vector<bf16> audio_bf16(static_cast<size_t>(audio_len) * od);
-                    ctx_->memcpy_d2h(audio_bf16.data(), audio_features.data(), audio_bf16.size() * sizeof(bf16));
-                    ctx_->synchronize();
+                    impl_->ctx_->memcpy_d2h(audio_bf16.data(), audio_features.data(), audio_bf16.size() * sizeof(bf16));
+                    impl_->ctx_->synchronize();
 
                     ContentPart ph;
                     ph.type = ContentType::Text;
@@ -598,38 +598,38 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             make_chat_request_from_legacy(render_messages, tuned_cfg, structured_request);
         aila::chat::ChatFormatTextResult rendered;
         std::string render_error;
-        if (!chat_formatter_.render_text(make_chat_format_input(chat_request), true, rendered, &render_error)) {
+        if (!impl_->chat_formatter_.render_text(make_chat_format_input(chat_request), true, rendered, &render_error)) {
             AILA_LOG_ERROR("[GenerateMessages] Template render failed: %s", render_error.c_str());
             set_error(EngineErrorCode::TemplateError, render_error);
             return "";
         }
-        last_generation_template_name_ = rendered.template_name;
+        impl_->last_generation_template_name_ = rendered.template_name;
         if (aila::env::read_flag("AILA_DEBUG_CHAT_TEMPLATE", false) ||
             aila::env::read_flag("AILA_DEBUG_PROMPT_TEXT", false)) {
             AILA_LOG_INFO("[ChatTemplate] source=%s", rendered.template_name.c_str());
         }
-        std::vector<int> full_ids = tokenizer_.encode(rendered.text);
+        std::vector<int> full_ids = impl_->tokenizer_.encode(rendered.text);
         auto rendered_ends_with = [](const std::string& text, const std::string& suffix) -> bool {
             return text.size() >= suffix.size() &&
                    text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
         };
         bool restore_open_think_prefix =
-            (model_spec_.family == ModelFamily::Qwen35Hybrid || model_spec_.family == ModelFamily::Qwen4Exp) &&
+            (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid || impl_->model_spec_.family == ModelFamily::Qwen4Exp) &&
             (rendered_ends_with(rendered.text, "<think>\n") ||
              rendered_ends_with(rendered.text, "<think>\r\n") ||
              rendered_ends_with(rendered.text, "<think>"));
         int recurrent_prefill_anchor = 0;
-        if ((model_spec_.family == ModelFamily::Qwen35Hybrid || model_spec_.family == ModelFamily::Qwen4Exp) &&
+        if ((impl_->model_spec_.family == ModelFamily::Qwen35Hybrid || impl_->model_spec_.family == ModelFamily::Qwen4Exp) &&
             gen_config.snapshot_policy == SnapshotPolicy::ReusablePrefix &&
             total_vision_tokens == 0 && total_audio_tokens == 0) {
             std::string stable_err;
             const auto anchor_result = aila::chat::resolve_recurrent_prefill_anchor(
-                chat_formatter_,
+                impl_->chat_formatter_,
                 make_chat_format_input(chat_request),
                 rendered,
                 full_ids,
-                tokenizer_.im_start_id(),
-                [&](const std::string& text) { return tokenizer_.encode(text); },
+                impl_->tokenizer_.im_start_id(),
+                [&](const std::string& text) { return impl_->tokenizer_.encode(text); },
                 &stable_err);
             recurrent_prefill_anchor = static_cast<int>(anchor_result.anchor);
             if (!stable_err.empty()) {
@@ -643,29 +643,29 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         }
 
         if ((total_vision_tokens > 0 || total_audio_tokens > 0) &&
-            backend_ && backend_->get_current_context_len() > 0) {
+            impl_->backend_ && impl_->backend_->get_current_context_len() > 0) {
             // Reset before injecting multimodal overrides/MRoPE so the subsequent
             // truncate_kv_cache(0) does not wipe the newly staged overrides on turn 2+.
-            backend_->reset();
-            cached_ids_.clear();
+            impl_->backend_->reset();
+            impl_->cached_ids_.clear();
         }
 
         if (total_vision_tokens > 0) {
-            if (!backend_->supports_vision_embedding_override()) {
+            if (!impl_->backend_->supports_vision_embedding_override()) {
                 set_error(EngineErrorCode::RuntimeError,
                           "Vision embedding override requires a backend with multimodal injection support");
                 return "";
             }
 
-            int image_pad_id = model_spec_.vision.image_token_id;
-            if (image_pad_id < 0 && model_spec_.family == ModelFamily::DiffusionGemma) {
-                image_pad_id = static_cast<int>(model_spec_.diffusion_gemma.image_token_id);
+            int image_pad_id = impl_->model_spec_.vision.image_token_id;
+            if (image_pad_id < 0 && impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
+                image_pad_id = static_cast<int>(impl_->model_spec_.diffusion_gemma.image_token_id);
             }
             if (image_pad_id < 0) {
-                image_pad_id = tokenizer_.special_token_id("<|image|>");
+                image_pad_id = impl_->tokenizer_.special_token_id("<|image|>");
             }
             if (image_pad_id < 0) {
-                image_pad_id = tokenizer_.special_token_id("<|image_pad|>");
+                image_pad_id = impl_->tokenizer_.special_token_id("<|image_pad|>");
             }
             if (image_pad_id < 0) {
                 set_error(EngineErrorCode::RuntimeError,
@@ -687,12 +687,12 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 return "";
             }
 
-            backend_->set_embedding_overrides(image_positions, vision_embeddings_flat, config_.hidden_size);
+            impl_->backend_->set_embedding_overrides(image_positions, vision_embeddings_flat, impl_->config_.hidden_size);
             std::vector<int> pos_t(full_ids.size(), 0);
             std::vector<int> pos_h(full_ids.size(), 0);
             std::vector<int> pos_w(full_ids.size(), 0);
 
-            if (model_spec_.family == ModelFamily::DiffusionGemma) {
+            if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
                 for (size_t k = 0; k < full_ids.size(); ++k) {
                     pos_t[k] = static_cast<int>(k);
                     pos_h[k] = static_cast<int>(k);
@@ -753,15 +753,15 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 max_pos = std::max(max_pos, std::max({pos_t[i], pos_h[i], pos_w[i]}));
             }
             const int text_pos_delta = max_pos + 1 - static_cast<int>(full_ids.size());
-            backend_->set_mrope_positions(*ctx_, pos_t, pos_h, pos_w, text_pos_delta);
+            impl_->backend_->set_mrope_positions(*impl_->ctx_, pos_t, pos_h, pos_w, text_pos_delta);
             AILA_LOG_INFO("[Vision] Injecting %zu image embeddings into prompt", total_vision_tokens);
             AILA_LOG_INFO("[Vision] Applied multimodal text RoPE positions (delta=%d)", text_pos_delta);
         }
 
         if (total_audio_tokens > 0) {
-            int audio_pad_id = model_spec_.audio_token_id;
+            int audio_pad_id = impl_->model_spec_.audio_token_id;
             if (audio_pad_id < 0) {
-                audio_pad_id = tokenizer_.special_token_id("<|audio_pad|>");
+                audio_pad_id = impl_->tokenizer_.special_token_id("<|audio_pad|>");
             }
             if (audio_pad_id < 0) {
                 set_error(EngineErrorCode::RuntimeError,
@@ -783,7 +783,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 return "";
             }
 
-            backend_->set_embedding_overrides(audio_positions, audio_embeddings_flat, model_spec_.audio.output_dim);
+            impl_->backend_->set_embedding_overrides(audio_positions, audio_embeddings_flat, impl_->model_spec_.audio.output_dim);
 
             if (!aila::env::read_flag("AILA_NO_MROPE", false)) {
                 int total_len = static_cast<int>(full_ids.size());
@@ -791,21 +791,21 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 for (int i = 0; i < total_len; ++i) {
                     pos_t[i] = i; pos_h[i] = i; pos_w[i] = i;
                 }
-                backend_->set_mrope_positions(*ctx_, pos_t, pos_h, pos_w, 0);
+                impl_->backend_->set_mrope_positions(*impl_->ctx_, pos_t, pos_h, pos_w, 0);
             }
             AILA_LOG_INFO("[Audio] Injecting %zu audio embeddings into prompt", total_audio_tokens);
         }
 
-        int max_ctx = backend_->max_seq_len();
+        int max_ctx = impl_->backend_->max_seq_len();
         int total_prompt_len = static_cast<int>(full_ids.size());
-        last_generation_prompt_tokens_ = total_prompt_len;
+        impl_->last_generation_prompt_tokens_ = total_prompt_len;
         bool debug_token_ids = aila::env::read_flag("AILA_DEBUG_TOKEN_IDS", false);
         if (debug_token_ids) {
             int show_n = std::min<int>(static_cast<int>(full_ids.size()), 64);
             AILA_LOG_INFO("[DebugToken] prompt_tokens=%d (showing %d)", total_prompt_len, show_n);
             for (int i = 0; i < show_n; ++i) {
                 int tid = full_ids[(size_t)i];
-                std::string piece = tokenizer_.decode(tid);
+                std::string piece = impl_->tokenizer_.decode(tid);
                 AILA_LOG_INFO("[DebugToken] prompt[%d]=%d text='%s'", i, tid, piece.c_str());
             }
         }
@@ -820,20 +820,20 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             ? std::min(gen_config.max_new_tokens, available_decode_tokens)
             : available_decode_tokens;
 
-        if (model_spec_.family == ModelFamily::DiffusionGemma) {
+        if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
             if (total_audio_tokens > 0) {
                 set_error(EngineErrorCode::ModelCapability,
                           "DiffusionGemma does not support audio prompts");
                 return "";
             }
             auto* dg_backend =
-                dynamic_cast<DiffusionGemmaBnb4Backend*>(backend_.get());
+                dynamic_cast<DiffusionGemmaBnb4Backend*>(impl_->backend_.get());
             if (!dg_backend) {
                 set_error(EngineErrorCode::RuntimeError,
                           "DiffusionGemma backend is unavailable");
                 return "";
             }
-            const auto& dgc = model_spec_.diffusion_gemma;
+            const auto& dgc = impl_->model_spec_.diffusion_gemma;
             DiffusionGemmaGeneratorConfig dg_cfg;
             dg_cfg.canvas_length = dgc.canvas_length;
             // The 26B checkpoint converges reliably at 25 steps in the
@@ -864,12 +864,12 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             if (token_callback) {
                 canvas_callback = [&](const std::vector<int>& canvas_tokens) {
                     for (int token : canvas_tokens) {
-                        token_callback(tokenizer_.decode(token));
+                        token_callback(impl_->tokenizer_.decode(token));
                     }
                 };
             }
             try {
-                if (!generator.generate(*ctx_, *dg_backend, full_ids, dg_cfg,
+                if (!generator.generate(*impl_->ctx_, *dg_backend, full_ids, dg_cfg,
                                         max_new_tokens, generated_ids, &dg_error,
                                         canvas_callback)) {
                     set_error(EngineErrorCode::RuntimeError, dg_error);
@@ -884,10 +884,10 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             std::string output_text;
             output_text.reserve(generated_ids.size() * 4);
             for (int token : generated_ids) {
-                output_text += tokenizer_.decode(token);
+                output_text += impl_->tokenizer_.decode(token);
             }
-            last_generation_generated_tokens_ = static_cast<int>(generated_ids.size());
-            last_generation_finish_reason_ =
+            impl_->last_generation_generated_tokens_ = static_cast<int>(generated_ids.size());
+            impl_->last_generation_finish_reason_ =
                 (generated_ids.size() >= static_cast<size_t>(max_new_tokens))
                     ? "length"
                     : "stop";
@@ -900,50 +900,50 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         bool allow_incremental_prefill = retain_prefix &&
                                         (total_vision_tokens == 0 && total_audio_tokens == 0);
         if (allow_incremental_prefill) {
-            int max_possible_match = std::min(static_cast<int>(cached_ids_.size()),
+            int max_possible_match = std::min(static_cast<int>(impl_->cached_ids_.size()),
                                               static_cast<int>(full_ids.size()));
             while (reusable_prefix < max_possible_match &&
-                   cached_ids_[reusable_prefix] == full_ids[reusable_prefix]) {
+                   impl_->cached_ids_[reusable_prefix] == full_ids[reusable_prefix]) {
                 reusable_prefix++;
             }
         }
         int requested_reusable_prefix = reusable_prefix;
-        if (backend_) {
-            bool trunc_ok = backend_->truncate_kv_cache(reusable_prefix);
+        if (impl_->backend_) {
+            bool trunc_ok = impl_->backend_->truncate_kv_cache(reusable_prefix);
             if (!trunc_ok) {
                 // Backend could not partially truncate (e.g. DeltaNet
                 // recurrent state requires a full rebuild).  Reset and
                 // fall back to a full prefill of all prompt tokens.
-                backend_->reset();
-                if (mtp_ && mtp_state_) {
-                    mtp_->RestoreSnapshot(*mtp_state_, 0);
+                impl_->backend_->reset();
+                if (impl_->mtp_ && impl_->mtp_state_) {
+                    impl_->mtp_->RestoreSnapshot(*impl_->mtp_state_, 0);
                 }
-                cached_ids_.clear();
+                impl_->cached_ids_.clear();
                 reusable_prefix = 0;
             } else {
-                reusable_prefix = backend_->get_current_context_len();
-                if (mtp_ && mtp_state_) {
-                    mtp_->RestoreSnapshot(*mtp_state_, reusable_prefix);
+                reusable_prefix = impl_->backend_->get_current_context_len();
+                if (impl_->mtp_ && impl_->mtp_state_) {
+                    impl_->mtp_->RestoreSnapshot(*impl_->mtp_state_, reusable_prefix);
                 }
                 if (requested_reusable_prefix > reusable_prefix) {
                     AILA_LOG_INFO("[GenerateMessages] Incremental prefill rollback: requested reuse=%d actual reuse=%d reprefill=%d",
                                   requested_reusable_prefix, reusable_prefix,
                                   requested_reusable_prefix - reusable_prefix);
                 }
-                cached_ids_.resize(reusable_prefix);
+                impl_->cached_ids_.resize(reusable_prefix);
             }
         } else {
-            cached_ids_.resize(reusable_prefix);
+            impl_->cached_ids_.resize(reusable_prefix);
         }
 
         int prefill_start = reusable_prefix;
         int new_tokens_to_prefill = total_prompt_len - prefill_start;
         if (new_tokens_to_prefill <= 0) {
-            if (backend_) backend_->reset();
-            if (mtp_ && mtp_state_) {
-                mtp_->RestoreSnapshot(*mtp_state_, 0);
+            if (impl_->backend_) impl_->backend_->reset();
+            if (impl_->mtp_ && impl_->mtp_state_) {
+                impl_->mtp_->RestoreSnapshot(*impl_->mtp_state_, 0);
             }
-            cached_ids_.clear();
+            impl_->cached_ids_.clear();
             prefill_start = 0;
             new_tokens_to_prefill = total_prompt_len;
         }
@@ -955,30 +955,30 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             AILA_LOG_INFO("[GenerateMessages] Full prefill: %d tokens", total_prompt_len);
         }
 
-        if (mtp_state_ && (total_vision_tokens > 0 || total_audio_tokens > 0)) {
-            mtp_state_->valid = false;
+        if (impl_->mtp_state_ && (total_vision_tokens > 0 || total_audio_tokens > 0)) {
+            impl_->mtp_state_->valid = false;
         }
 
-        if (dflash2_ && dflash2_state_) {
+        if (impl_->dflash2_ && impl_->dflash2_state_) {
             const bool df_sample_ok = !tuned_cfg.do_sample ||
-                ops::can_use_device_sampling(config_.vocab_size, tuned_cfg);
+                ops::can_use_device_sampling(impl_->config_.vocab_size, tuned_cfg);
             const bool dflash2_eligible =
                 (total_vision_tokens == 0 && total_audio_tokens == 0) &&
                 df_sample_ok && !tuned_cfg.has_penalties() &&
                 (gen_config.thinking_budget_tokens <= 0) &&
-                (model_spec_.family == ModelFamily::Qwen4Exp || model_spec_.family == ModelFamily::Qwen35Hybrid);
+                (impl_->model_spec_.family == ModelFamily::Qwen4Exp || impl_->model_spec_.family == ModelFamily::Qwen35Hybrid);
             if (!dflash2_eligible) {
-                if (!dflash2_fallback_logged_) {
+                if (!impl_->dflash2_fallback_logged_) {
                     AILA_LOG_WARN("[DFlash2] Falling back to normal decode (requires text-only without penalties, thinking budget, or top-k > 64)");
-                    dflash2_fallback_logged_ = true;
+                    impl_->dflash2_fallback_logged_ = true;
                 }
             } else {
                 auto t_df_start = std::chrono::high_resolution_clock::now();
-                dflash2_->SyncPendingL0();
-                backend_->reset();
-                cached_ids_.clear();
-                dflash2_->ResetStats();
-                dflash2_state_->Reset();
+                impl_->dflash2_->SyncPendingL0();
+                impl_->backend_->reset();
+                impl_->cached_ids_.clear();
+                impl_->dflash2_->ResetStats();
+                impl_->dflash2_state_->Reset();
 
                 std::mt19937 df_rng(
                     (gen_config.do_sample && gen_config.use_fixed_seed)
@@ -996,18 +996,18 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 }
 
                 std::vector<int32_t> prompt_i32(full_ids.begin(), full_ids.end());
-                auto* q4e_df = (model_spec_.family == ModelFamily::Qwen4Exp)
-                    ? dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get()) : nullptr;
-                auto* q35_df = (model_spec_.family == ModelFamily::Qwen35Hybrid)
-                    ? dynamic_cast<Qwen35HybridBackend*>(backend_.get()) : nullptr;
+                auto* q4e_df = (impl_->model_spec_.family == ModelFamily::Qwen4Exp)
+                    ? dynamic_cast<Qwen4ExpBnb4Backend*>(impl_->backend_.get()) : nullptr;
+                auto* q35_df = (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid)
+                    ? dynamic_cast<Qwen35HybridBackend*>(impl_->backend_.get()) : nullptr;
 
                 int32_t anchor_tok = 0;
                 if (q4e_df) {
-                    anchor_tok = dflash2_->PrefillQwen4Exp(
-                        *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32, df_sample_ptr);
+                    anchor_tok = impl_->dflash2_->PrefillQwen4Exp(
+                        *impl_->ctx_, *q4e_df, q4e_df->DefaultSession(*impl_->ctx_), *impl_->dflash2_state_, prompt_i32, df_sample_ptr);
                 } else {
-                    anchor_tok = dflash2_->PrefillQwen35(
-                        *ctx_, *q35_df, q35_df->DefaultSession(*ctx_), *dflash2_state_, prompt_i32, df_sample_ptr);
+                    anchor_tok = impl_->dflash2_->PrefillQwen35(
+                        *impl_->ctx_, *q35_df, q35_df->DefaultSession(*impl_->ctx_), *impl_->dflash2_state_, prompt_i32, df_sample_ptr);
                 }
                 auto t_df_prefill = std::chrono::high_resolution_clock::now();
 
@@ -1017,13 +1017,13 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 bool streaming = (token_callback != nullptr);
                 bool think_prefix_restored = false;
                 auto emit_stream_piece = [&](const std::string& piece) {
-                    if (generation_abort_requested_) return;
+                    if (impl_->generation_abort_requested_) return;
                     if (restore_open_think_prefix && !think_prefix_restored) {
                         think_prefix_restored = true;
                         if (piece != "<think>") {
                             output_text += "<think>\n";
                             token_callback("<think>\n");
-                            if (generation_abort_requested_) return;
+                            if (impl_->generation_abort_requested_) return;
                         }
                     }
                     output_text += piece;
@@ -1038,7 +1038,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 int same_token_run = 0;
 
                 auto emit_df_token = [&](int current_token) -> bool {
-                    if (tokenizer_.is_eos(current_token)) {
+                    if (impl_->tokenizer_.is_eos(current_token)) {
                         hit_eos = true;
                         stop_decode = true;
                         return false;
@@ -1054,8 +1054,8 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         return false;
                     }
                     if (streaming) {
-                        emit_stream_piece(tokenizer_.decode(current_token));
-                        if (generation_abort_requested_) {
+                        emit_stream_piece(impl_->tokenizer_.decode(current_token));
+                        if (impl_->generation_abort_requested_) {
                             stop_decode = true;
                             return false;
                         }
@@ -1063,20 +1063,20 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     return true;
                 };
 
-                auto is_eos_fn = [&](int32_t tok) { return tokenizer_.is_eos(tok); };
+                auto is_eos_fn = [&](int32_t tok) { return impl_->tokenizer_.is_eos(tok); };
                 if (max_new_tokens > 0 && emit_df_token(anchor_tok)) {
-                    const int B = dflash2_->Draft().Config().block_size;
+                    const int B = impl_->dflash2_->Draft().Config().block_size;
                     while (generated_count < max_new_tokens && !stop_decode) {
-                        const int cur_len = backend_->get_current_context_len();
-                        if (cur_len + B > backend_->max_seq_len()) break;
+                        const int cur_len = impl_->backend_->get_current_context_len();
+                        if (cur_len + B > impl_->backend_->max_seq_len()) break;
                         const int rem = max_new_tokens - generated_count;
                         aila::DFlash2StepResult step = q4e_df
-                            ? dflash2_->StepQwen4Exp(
-                                  *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_),
-                                  *dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr)
-                            : dflash2_->StepQwen35(
-                                  *ctx_, *q35_df, q35_df->DefaultSession(*ctx_),
-                                  *dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr);
+                            ? impl_->dflash2_->StepQwen4Exp(
+                                  *impl_->ctx_, *q4e_df, q4e_df->DefaultSession(*impl_->ctx_),
+                                  *impl_->dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr)
+                            : impl_->dflash2_->StepQwen35(
+                                  *impl_->ctx_, *q35_df, q35_df->DefaultSession(*impl_->ctx_),
+                                  *impl_->dflash2_state_, anchor_tok, rem, is_eos_fn, df_sample_ptr);
                         for (int32_t t : step.emitted_tokens) {
                             if (!emit_df_token(t)) break;
                         }
@@ -1094,29 +1094,29 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 const double tps = decode_ms > 1e-3 ? (1000.0 * dec_n / decode_ms) : 0.0;
                 AILA_LOG_INFO("[DFlash2] Prompt=%d Generated=%zu prefill=%.1fms decode=%.1fms (%.1f tok/s) | %s",
                               total_prompt_len, generated_token_ids.size(), prefill_ms, decode_ms, tps,
-                              dflash2_->Stats().FormatSummary().c_str());
+                              impl_->dflash2_->Stats().FormatSummary().c_str());
 
                 bool hit_length = !hit_eos && !hit_loop_guard && (generated_count >= max_new_tokens);
-                last_generation_generated_tokens_ = static_cast<int>(generated_token_ids.size());
-                last_generation_finish_reason_ =
+                impl_->last_generation_generated_tokens_ = static_cast<int>(generated_token_ids.size());
+                impl_->last_generation_finish_reason_ =
                     aila::chat::decode_finish_reason(hit_loop_guard, hit_length, false);
                 if (!streaming && !generated_token_ids.empty()) {
-                    output_text = tokenizer_.decode(generated_token_ids);
+                    output_text = impl_->tokenizer_.decode(generated_token_ids);
                 }
                 if (restore_open_think_prefix && !output_text.empty() &&
                     output_text.compare(0, 7, "<think>") != 0) {
                     output_text.insert(0, "<think>\n");
                 }
-                backend_->reset();
-                dflash2_state_->Reset();
-                cached_ids_.clear();
+                impl_->backend_->reset();
+                impl_->dflash2_state_->Reset();
+                impl_->cached_ids_.clear();
                 return output_text;
             }
         }
 
         auto t_start = std::chrono::high_resolution_clock::now();
         Tensor* logits_ptr = nullptr;
-        bool tokenwise_prefill = (model_spec_.family == ModelFamily::Qwen35Hybrid || model_spec_.family == ModelFamily::Qwen4Exp) &&
+        bool tokenwise_prefill = (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid || impl_->model_spec_.family == ModelFamily::Qwen4Exp) &&
                                  aila::env::read_flag("AILA_Q35_PREFILL_TOKENWISE", false);
         if (!tokenwise_prefill) {
             int snapshot_after_len =
@@ -1129,34 +1129,34 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                                                snapshot_after_len, false, forward_options);
         } else {
             AILA_LOG_INFO("[Qwen3.5] Tokenwise prefill enabled for debug");
-            int* one_token_device = token_input_staging_.data_as<int>();
+            int* one_token_device = impl_->token_input_staging_.data_as<int>();
             try {
                 for (int i = 0; i < new_tokens_to_prefill; ++i) {
                     int tok = full_ids[static_cast<size_t>(prefill_start + i)];
-                    ctx_->memcpy_h2d(one_token_device, &tok, sizeof(int));
+                    impl_->ctx_->memcpy_h2d(one_token_device, &tok, sizeof(int));
                     ForwardOptions step_options = forward_options;
                     step_options.need_logits = i + 1 == new_tokens_to_prefill;
                     step_options.capture_snapshot = prefill_start + i + 1 == recurrent_prefill_anchor;
-                    logits_ptr = &backend_->forward(*ctx_, one_token_device, 1, step_options);
+                    logits_ptr = &impl_->backend_->forward(*impl_->ctx_, one_token_device, 1, step_options);
                 }
-                ctx_->synchronize();
+                impl_->ctx_->synchronize();
             } catch (...) {
-                ctx_->synchronize();
+                impl_->ctx_->synchronize();
                 throw;
             }
         }
         Tensor& logits = *logits_ptr;
 
         if (aila::env::read_flag("AILA_DEBUG_Q35_LOGITS", false)) {
-            int vocab = config_.vocab_size;
+            int vocab = impl_->config_.vocab_size;
             std::vector<float> host_logits((size_t)vocab, 0.0f);
             if (logits.dtype() == aila::DType::f32) {
-                ctx_->memcpy_d2h(host_logits.data(), logits.data(),
+                impl_->ctx_->memcpy_d2h(host_logits.data(), logits.data(),
                                  host_logits.size() * sizeof(float));
             } else {
                 using bf16 = sycl::ext::oneapi::bfloat16;
                 std::vector<bf16> tmp((size_t)vocab);
-                ctx_->memcpy_d2h(tmp.data(), logits.data(), tmp.size() * sizeof(bf16));
+                impl_->ctx_->memcpy_d2h(tmp.data(), logits.data(), tmp.size() * sizeof(bf16));
                 for (int i = 0; i < vocab; ++i) {
                     host_logits[(size_t)i] = static_cast<float>(tmp[(size_t)i]);
                 }
@@ -1171,7 +1171,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             AILA_LOG_INFO("[DebugLogits] top-%d after prefill:", topn);
             for (int i = 0; i < topn; ++i) {
                 int tid = order[(size_t)i];
-                std::string piece = tokenizer_.decode(tid);
+                std::string piece = impl_->tokenizer_.decode(tid);
                 AILA_LOG_INFO("  rank=%d id=%d logit=%.4f text='%s'",
                               i + 1, tid, host_logits[(size_t)tid], piece.c_str());
             }
@@ -1183,13 +1183,13 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         if (gen_config.do_sample && gen_config.use_fixed_seed) {
             ops::set_sampling_seed(tuned_cfg.sampling_seed);
         }
-        bool can_use_device_sample = ops::can_use_device_sampling(config_.vocab_size, tuned_cfg);
+        bool can_use_device_sample = ops::can_use_device_sampling(impl_->config_.vocab_size, tuned_cfg);
 
         std::string output_text;
         bool streaming = (token_callback != nullptr);
         bool think_prefix_restored = false;
         auto emit_stream_piece = [&](const std::string& piece) {
-            if (generation_abort_requested_) {
+            if (impl_->generation_abort_requested_) {
                 return;
             }
             if (restore_open_think_prefix && !think_prefix_restored) {
@@ -1197,7 +1197,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 if (piece != "<think>") {
                     output_text += "<think>\n";
                     token_callback("<think>\n");
-                    if (generation_abort_requested_) {
+                    if (impl_->generation_abort_requested_) {
                         return;
                     }
                 }
@@ -1209,11 +1209,11 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         think_budget.start(
             restore_open_think_prefix,
             tuned_cfg.thinking_budget_tokens,
-            tokenizer_.special_token_id("<think>"),
-            tokenizer_.special_token_id("</think>"));
+            impl_->tokenizer_.special_token_id("<think>"),
+            impl_->tokenizer_.special_token_id("</think>"));
         int effective_chunk_size = streaming ? std::max(1, tuned_cfg.stream_chunk_size)
                                              : std::max(1, tuned_cfg.decode_chunk_size);
-        if (model_spec_.family == ModelFamily::Qwen4Exp) {
+        if (impl_->model_spec_.family == ModelFamily::Qwen4Exp) {
             // Every Qwen4Exp forward already syncs with the host per layer (expert routing),
             // so decoding ahead saves nothing and an EOS inside the chunk costs a replay.
             effective_chunk_size = 1;
@@ -1228,14 +1228,14 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         bool hit_eos = false;
         bool hit_loop_guard = false;
         auto* q4e_mtp_backend =
-            (model_spec_.family == ModelFamily::Qwen4Exp && mtp_ && mtp_state_ &&
+            (impl_->model_spec_.family == ModelFamily::Qwen4Exp && impl_->mtp_ && impl_->mtp_state_ &&
              total_vision_tokens == 0 && total_audio_tokens == 0)
-            ? dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get())
+            ? dynamic_cast<Qwen4ExpBnb4Backend*>(impl_->backend_.get())
             : nullptr;
         if (use_chunked_fast_decode && q4e_mtp_backend) {
             bool stop_decode = false;
             int* generated_tokens_device = static_cast<int*>(
-                ctx_->alloc_device(sizeof(int)));
+                impl_->ctx_->alloc_device(sizeof(int)));
             std::mt19937 mtp_rng(
                 (gen_config.do_sample && gen_config.use_fixed_seed)
                     ? static_cast<uint32_t>(tuned_cfg.sampling_seed)
@@ -1243,15 +1243,15 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             std::uniform_real_distribution<float> mtp_udist(0.0f, 1.0f);
             int pending_token = 0;
             if (tuned_cfg.do_sample) {
-                ops::sample_with_config_device(*ctx_, logits, config_.vocab_size,
+                ops::sample_with_config_device(*impl_->ctx_, logits, impl_->config_.vocab_size,
                                                tuned_cfg, mtp_udist(mtp_rng),
                                                generated_tokens_device);
-                ctx_->memcpy_d2h(&pending_token, generated_tokens_device, sizeof(int));
+                impl_->ctx_->memcpy_d2h(&pending_token, generated_tokens_device, sizeof(int));
             } else {
-                pending_token = mtp_->Select(1)[0].index;
+                pending_token = impl_->mtp_->Select(1)[0].index;
             }
             auto emit_mtp_token = [&](int current_token) -> bool {
-                if (tokenizer_.is_eos(current_token)) {
+                if (impl_->tokenizer_.is_eos(current_token)) {
                     hit_eos = true;
                     stop_decode = true;
                     return false;
@@ -1272,14 +1272,14 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     return false;
                 }
                 if (debug_token_ids && step_index < 64) {
-                    std::string piece = tokenizer_.decode(current_token);
+                    std::string piece = impl_->tokenizer_.decode(current_token);
                     AILA_LOG_INFO("[DebugToken] step=%d id=%d text='%s'",
                                   step_index, current_token, piece.c_str());
                 }
                 if (streaming) {
-                    std::string token_text = tokenizer_.decode(current_token);
+                    std::string token_text = impl_->tokenizer_.decode(current_token);
                     emit_stream_piece(token_text);
-                    if (generation_abort_requested_) {
+                    if (impl_->generation_abort_requested_) {
                         stop_decode = true;
                         return false;
                     }
@@ -1289,23 +1289,23 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             if (max_new_tokens > 0) {
                 emit_mtp_token(pending_token);
             }
-            auto& q4e_session = q4e_mtp_backend->DefaultSession(*ctx_);
+            auto& q4e_session = q4e_mtp_backend->DefaultSession(*impl_->ctx_);
             while (generated_count < max_new_tokens && !stop_decode) {
                 const int avail_width = std::min<int>({
-                    mtp_->ConfiguredWidth(),
+                    impl_->mtp_->ConfiguredWidth(),
                     max_new_tokens - generated_count,
-                    mtp_->Capacity() - q4e_session.CurrentLength()});
+                    impl_->mtp_->Capacity() - q4e_session.CurrentLength()});
                 const bool window_ok = (avail_width >= 2) &&
-                    mtp_state_->valid &&
-                    (mtp_state_->length == q4e_session.CurrentLength()) &&
+                    impl_->mtp_state_->valid &&
+                    (impl_->mtp_state_->length == q4e_session.CurrentLength()) &&
                     (q4e_session.CurrentLength() >= 1);
                 if (window_ok) {
                     int check_last = last_token;
                     int check_run = same_token_run;
                     aila::inference::SamplingInput mtp_sampling{
                         tuned_cfg, generated_token_ids, mtp_rng, false, false};
-                    auto win = mtp_->ForwardWindow(q4e_session, *mtp_state_, pending_token, [&](int first) {
-                        if (generation_abort_requested_ || tokenizer_.is_eos(first)) return false;
+                    auto win = impl_->mtp_->ForwardWindow(q4e_session, *impl_->mtp_state_, pending_token, [&](int first) {
+                        if (impl_->generation_abort_requested_ || impl_->tokenizer_.is_eos(first)) return false;
                         check_run = (first == check_last) ? (check_run + 1) : 1;
                         check_last = first;
                         return check_run < 48;
@@ -1327,43 +1327,43 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 } else {
                     ForwardOptions decode_opts = forward_options;
                     decode_opts.host_token_ids = &pending_token;
-                    ctx_->memcpy_h2d_async(generated_tokens_device, &pending_token, sizeof(int));
-                    Tensor& logits_next = backend_->forward(*ctx_, generated_tokens_device, 1, decode_opts);
-                    mtp_->AfterForward(*mtp_state_, q4e_session.CurrentLength() - 1, {pending_token});
-                    if (mtp_state_->valid && q4e_session.HasSnapshotAt(mtp_state_->length)) {
-                        mtp_->SaveSnapshot(*mtp_state_);
+                    impl_->ctx_->memcpy_h2d_async(generated_tokens_device, &pending_token, sizeof(int));
+                    Tensor& logits_next = impl_->backend_->forward(*impl_->ctx_, generated_tokens_device, 1, decode_opts);
+                    impl_->mtp_->AfterForward(*impl_->mtp_state_, q4e_session.CurrentLength() - 1, {pending_token});
+                    if (impl_->mtp_state_->valid && q4e_session.HasSnapshotAt(impl_->mtp_state_->length)) {
+                        impl_->mtp_->SaveSnapshot(*impl_->mtp_state_);
                     }
                     if (tuned_cfg.do_sample) {
-                        ops::sample_with_config_device(*ctx_, logits_next, config_.vocab_size,
+                        ops::sample_with_config_device(*impl_->ctx_, logits_next, impl_->config_.vocab_size,
                                                        tuned_cfg, mtp_udist(mtp_rng),
                                                        generated_tokens_device);
                     } else {
-                        ops::argmax(*ctx_, logits_next, config_.vocab_size, generated_tokens_device);
+                        ops::argmax(*impl_->ctx_, logits_next, impl_->config_.vocab_size, generated_tokens_device);
                     }
-                    ctx_->memcpy_d2h(&pending_token, generated_tokens_device, sizeof(int));
+                    impl_->ctx_->memcpy_d2h(&pending_token, generated_tokens_device, sizeof(int));
                     if (!emit_mtp_token(pending_token)) break;
                 }
             }
-            ctx_->free_device(generated_tokens_device);
+            impl_->ctx_->free_device(generated_tokens_device);
         } else if (use_chunked_fast_decode) {
             bool stop_decode = false;
             int available_tokens = 1;
             std::vector<int> host_tokens(static_cast<size_t>(max_new_tokens));
             std::vector<uint8_t> host_token_ready(static_cast<size_t>(max_new_tokens), 0);
             int* generated_tokens_device = static_cast<int*>(
-                ctx_->alloc_device(static_cast<size_t>(max_new_tokens + 1) * sizeof(int)));
+                impl_->ctx_->alloc_device(static_cast<size_t>(max_new_tokens + 1) * sizeof(int)));
             if (tuned_cfg.do_sample) {
-                ops::sample_with_config_device(*ctx_, logits, config_.vocab_size,
+                ops::sample_with_config_device(*impl_->ctx_, logits, impl_->config_.vocab_size,
                                                tuned_cfg, ops::next_sampling_uniform(),
                                                generated_tokens_device);
             } else {
                 int precomputed_id = 0;
-                if (ctx_->consume_precomputed_argmax(logits.data(), config_.vocab_size, &precomputed_id)) {
+                if (impl_->ctx_->consume_precomputed_argmax(logits.data(), impl_->config_.vocab_size, &precomputed_id)) {
                     host_tokens[0] = precomputed_id;
                     host_token_ready[0] = 1;
-                    ctx_->set_cached_device_token(generated_tokens_device, precomputed_id);
+                    impl_->ctx_->set_cached_device_token(generated_tokens_device, precomputed_id);
                 } else {
-                    ops::argmax(*ctx_, logits, config_.vocab_size, generated_tokens_device);
+                    ops::argmax(*impl_->ctx_, logits, impl_->config_.vocab_size, generated_tokens_device);
                 }
             }
 
@@ -1378,19 +1378,19 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         current_index < chunk_begin) {
                         step_options.host_token_ids = &host_tokens[static_cast<size_t>(current_index)];
                     }
-                    Tensor& logits_next = backend_->forward(*ctx_, generated_tokens_device + current_index, 1, step_options);
+                    Tensor& logits_next = impl_->backend_->forward(*impl_->ctx_, generated_tokens_device + current_index, 1, step_options);
                     if (tuned_cfg.do_sample) {
-                        ops::sample_with_config_device(*ctx_, logits_next, config_.vocab_size,
+                        ops::sample_with_config_device(*impl_->ctx_, logits_next, impl_->config_.vocab_size,
                                                        tuned_cfg, ops::next_sampling_uniform(),
                                                        generated_tokens_device + available_tokens);
                     } else {
                         int precomputed_id = 0;
-                        if (ctx_->consume_precomputed_argmax(logits_next.data(), config_.vocab_size, &precomputed_id)) {
+                        if (impl_->ctx_->consume_precomputed_argmax(logits_next.data(), impl_->config_.vocab_size, &precomputed_id)) {
                             host_tokens[static_cast<size_t>(available_tokens)] = precomputed_id;
                             host_token_ready[static_cast<size_t>(available_tokens)] = 1;
-                            ctx_->set_cached_device_token(generated_tokens_device + available_tokens, precomputed_id);
+                            impl_->ctx_->set_cached_device_token(generated_tokens_device + available_tokens, precomputed_id);
                         } else {
-                            ops::argmax(*ctx_, logits_next, config_.vocab_size,
+                            ops::argmax(*impl_->ctx_, logits_next, impl_->config_.vocab_size,
                                         generated_tokens_device + available_tokens);
                         }
                     }
@@ -1410,7 +1410,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         ++idx;
                     }
                     int run_len = idx - run_begin;
-                    last_copy_evt = ctx_->memcpy_d2h_async(
+                    last_copy_evt = impl_->ctx_->memcpy_d2h_async(
                         host_tokens.data() + run_begin,
                         generated_tokens_device + run_begin,
                         static_cast<size_t>(run_len) * sizeof(int));
@@ -1425,7 +1425,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
 
                 for (int i = chunk_begin; i < chunk_end; ++i) {
                     int current_token = host_tokens[i];
-                    if (tokenizer_.is_eos(current_token)) {
+                    if (impl_->tokenizer_.is_eos(current_token)) {
                         hit_eos = true;
                         stop_decode = true;
                         break;
@@ -1449,28 +1449,28 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     }
 
                     if (debug_token_ids && step_index < 64) {
-                        std::string piece = tokenizer_.decode(current_token);
+                        std::string piece = impl_->tokenizer_.decode(current_token);
                         AILA_LOG_INFO("[DebugToken] step=%d id=%d text='%s'",
                                       step_index, current_token, piece.c_str());
                     }
                     if (streaming) {
-                        std::string token_text = tokenizer_.decode(current_token);
+                        std::string token_text = impl_->tokenizer_.decode(current_token);
                         emit_stream_piece(token_text);
-                        if (generation_abort_requested_) {
+                        if (impl_->generation_abort_requested_) {
                             stop_decode = true;
                             break;
                         }
                     }
                 }
             }
-            ctx_->free_device(generated_tokens_device);
+            impl_->ctx_->free_device(generated_tokens_device);
         } else {
                 ops::TokenFrequencyTracker token_frequencies;
-                int next_token = ops::sample_with_config(*ctx_, logits, config_.vocab_size,
+                int next_token = ops::sample_with_config(*impl_->ctx_, logits, impl_->config_.vocab_size,
                                                          tuned_cfg, token_frequencies);
-                int* current_token_device = static_cast<int*>(ctx_->alloc_device(sizeof(int)));
-                int* next_token_device = static_cast<int*>(ctx_->alloc_device(sizeof(int)));
-                ctx_->memcpy_h2d(current_token_device, &next_token, sizeof(int));
+                int* current_token_device = static_cast<int*>(impl_->ctx_->alloc_device(sizeof(int)));
+                int* next_token_device = static_cast<int*>(impl_->ctx_->alloc_device(sizeof(int)));
+                impl_->ctx_->memcpy_h2d(current_token_device, &next_token, sizeof(int));
 
                 int current_token = next_token;
                 std::vector<int> forced_tokens;
@@ -1487,7 +1487,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                 decode_opts.host_token_ids = &next_token;
 
                 while (generated_count < max_new_tokens) {
-                    if (tokenizer_.is_eos(current_token)) {
+                    if (impl_->tokenizer_.is_eos(current_token)) {
                         hit_eos = true;
                         break;
                     }
@@ -1510,14 +1510,14 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     }
 
                     if (debug_token_ids && step_index < 64) {
-                        std::string piece = tokenizer_.decode(current_token);
+                        std::string piece = impl_->tokenizer_.decode(current_token);
                         AILA_LOG_INFO("[DebugToken] step=%d id=%d text='%s'",
                                       step_index, current_token, piece.c_str());
                     }
                     if (streaming) {
-                        std::string token_text = tokenizer_.decode(current_token);
+                        std::string token_text = impl_->tokenizer_.decode(current_token);
                         emit_stream_piece(token_text);
-                        if (generation_abort_requested_) {
+                        if (impl_->generation_abort_requested_) {
                             break;
                         }
                     }
@@ -1527,44 +1527,44 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                         std::vector<int> close_ids = thinking_close_token_ids();
                         const int remaining_slots = max_new_tokens - generated_count;
                         if (remaining_slots < static_cast<int>(close_ids.size())) {
-                            last_generation_think_close_truncated_ = true;
+                            impl_->last_generation_think_close_truncated_ = true;
                             break;
                         }
                         forced_tokens = std::move(close_ids);
                         forced_token_index = 0;
                         think_budget.mark_forced_close();
-                        last_generation_forced_think_close_ = true;
+                        impl_->last_generation_forced_think_close_ = true;
                     }
 
                     if (generated_count >= max_new_tokens) {
                         break;
                     }
 
-                    Tensor& logits_next = backend_->forward(*ctx_, current_token_device, 1, decode_opts);
+                    Tensor& logits_next = impl_->backend_->forward(*impl_->ctx_, current_token_device, 1, decode_opts);
                     if (has_forced_token()) {
                         next_token = pop_forced_token();
                     } else {
-                        next_token = ops::sample_with_config(*ctx_, logits_next, config_.vocab_size,
+                        next_token = ops::sample_with_config(*impl_->ctx_, logits_next, impl_->config_.vocab_size,
                                                              tuned_cfg, token_frequencies);
                     }
-                    ctx_->memcpy_h2d(next_token_device, &next_token, sizeof(int));
+                    impl_->ctx_->memcpy_h2d(next_token_device, &next_token, sizeof(int));
                     std::swap(current_token_device, next_token_device);
                     current_token = next_token;
                 }
-                ctx_->synchronize();
-                ctx_->free_device(current_token_device);
-                ctx_->free_device(next_token_device);
+                impl_->ctx_->synchronize();
+                impl_->ctx_->free_device(current_token_device);
+                impl_->ctx_->free_device(next_token_device);
         }
         auto t_end = std::chrono::high_resolution_clock::now();
         bool hit_length = !hit_eos && !hit_loop_guard &&
                           (generated_count >= max_new_tokens ||
-                           last_generation_think_close_truncated_);
-        last_generation_generated_tokens_ = static_cast<int>(generated_token_ids.size());
-        last_generation_finish_reason_ =
+                           impl_->last_generation_think_close_truncated_);
+        impl_->last_generation_generated_tokens_ = static_cast<int>(generated_token_ids.size());
+        impl_->last_generation_finish_reason_ =
             aila::chat::decode_finish_reason(hit_loop_guard, hit_length, false);
 
         if (!streaming && !generated_token_ids.empty()) {
-            output_text = tokenizer_.decode(generated_token_ids);
+            output_text = impl_->tokenizer_.decode(generated_token_ids);
         }
         if (restore_open_think_prefix && !output_text.empty() &&
             output_text.compare(0, 7, "<think>") != 0) {
@@ -1580,14 +1580,14 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                       total_prompt_len, generated_token_ids.size(), ms);
 
         if (retain_prefix) {
-            cached_ids_ = full_ids;
-            cached_ids_.insert(cached_ids_.end(), generated_token_ids.begin(), generated_token_ids.end());
+            impl_->cached_ids_ = full_ids;
+            impl_->cached_ids_.insert(impl_->cached_ids_.end(), generated_token_ids.begin(), generated_token_ids.end());
         } else {
-            backend_->reset();
-            if (mtp_ && mtp_state_) {
-                mtp_->RestoreSnapshot(*mtp_state_, 0);
+            impl_->backend_->reset();
+            if (impl_->mtp_ && impl_->mtp_state_) {
+                impl_->mtp_->RestoreSnapshot(*impl_->mtp_state_, 0);
             }
-            cached_ids_.clear();
+            impl_->cached_ids_.clear();
         }
         return output_text;
     }
@@ -1618,19 +1618,19 @@ aila::chat::AssistantChatResult InferenceEngine::generate_chat_request_result(
         const aila::chat::ChatRequest& request,
         std::function<void(const std::string&)> token_callback) {
         std::string raw = generate_chat_request_text(request, token_callback);
-        if (last_error_code_ != EngineErrorCode::Ok) {
+        if (impl_->last_error_code_ != EngineErrorCode::Ok) {
             return {};
         }
         aila::chat::AssistantChatResult result = aila::chat::parse_assistant_output(raw);
         result.finish_reason =
             aila::chat::decode_finish_reason(
-                last_generation_finish_reason_ == "loop_guard",
-                last_generation_finish_reason_ == "length",
+                impl_->last_generation_finish_reason_ == "loop_guard",
+                impl_->last_generation_finish_reason_ == "length",
                 !result.tool_calls.empty());
-        if (last_generation_forced_think_close_) {
+        if (impl_->last_generation_forced_think_close_) {
             result.warnings.emplace_back("reasoning budget exhausted; forced </think>");
         }
-        if (last_generation_think_close_truncated_) {
+        if (impl_->last_generation_think_close_truncated_) {
             result.warnings.emplace_back("reasoning budget exhausted but max_new_tokens prevented forced close");
         }
         const aila::chat::ToolPolicyValidation policy_validation =
@@ -1641,11 +1641,11 @@ aila::chat::AssistantChatResult InferenceEngine::generate_chat_request_result(
         if (policy_validation.hard_error) {
             result.finish_reason = "tool_policy";
         }
-        result.metadata.template_name = last_generation_template_name_;
+        result.metadata.template_name = impl_->last_generation_template_name_;
         result.metadata.model_family = current_model_family_name();
         result.metadata.reasoning_budget_tokens = request.generation_config.thinking_budget_tokens;
-        result.metadata.reasoning_budget_forced_close = last_generation_forced_think_close_;
-        result.metadata.reasoning_budget_truncated = last_generation_think_close_truncated_;
+        result.metadata.reasoning_budget_forced_close = impl_->last_generation_forced_think_close_;
+        result.metadata.reasoning_budget_truncated = impl_->last_generation_think_close_truncated_;
         result.metadata.tool_policy = tool_policy_name(request.tool_policy);
         result.metadata.tool_choice = tool_choice_name(request);
         return result;
@@ -1667,10 +1667,10 @@ int InferenceEngine::generate_chat_request_stream(
         aila::chat::StructuredStreamParser parser;
         bool aborted = false;
 
-        generation_abort_requested_ = false;
+        impl_->generation_abort_requested_ = false;
         auto token_callback = [&](const std::string& piece) {
             if (aborted) {
-                generation_abort_requested_ = true;
+                impl_->generation_abort_requested_ = true;
                 return;
             }
 
@@ -1679,7 +1679,7 @@ int InferenceEngine::generate_chat_request_stream(
             for (const auto& event : events) {
                 if (!callback(event)) {
                     aborted = true;
-                    generation_abort_requested_ = true;
+                    impl_->generation_abort_requested_ = true;
                     break;
                 }
             }
@@ -1687,9 +1687,9 @@ int InferenceEngine::generate_chat_request_stream(
 
         aila::chat::AssistantChatResult result =
             generate_chat_request_result(request, token_callback);
-        generation_abort_requested_ = false;
+        impl_->generation_abort_requested_ = false;
 
-        if (last_error_code_ != EngineErrorCode::Ok) {
+        if (impl_->last_error_code_ != EngineErrorCode::Ok) {
             return -1;
         }
         if (aborted) {
@@ -1737,7 +1737,7 @@ std::string InferenceEngine::generate_chat_json(const std::string& chat_request_
         }
 
         aila::chat::AssistantChatResult result = generate_chat_request_result(request, token_callback);
-        if (last_error_code_ != EngineErrorCode::Ok) {
+        if (impl_->last_error_code_ != EngineErrorCode::Ok) {
             return "";
         }
         return aila::chat::assistant_result_to_json(result);

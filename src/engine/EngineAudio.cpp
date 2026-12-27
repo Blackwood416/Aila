@@ -1,4 +1,4 @@
-#include "engine/Engine.hpp"
+#include "engine/EngineImpl.hpp"
 #include "utils/Sha256.hpp"
 
 #include <atomic>
@@ -60,11 +60,11 @@ std::string InferenceEngine::transcribe_segment_raw(const std::vector<float>& se
                                        std::string* language_out) {
         using bf16 = sycl::ext::oneapi::bfloat16;
 
-        int audio_start_id = model_spec_.audio_start_token_id;
-        int audio_end_id   = model_spec_.audio_end_token_id;
-        int audio_pad_id   = model_spec_.audio_token_id;
-        int im_start_id    = config_.im_start_id;
-        int im_end_id      = config_.im_end_id;
+        int audio_start_id = impl_->model_spec_.audio_start_token_id;
+        int audio_end_id   = impl_->model_spec_.audio_end_token_id;
+        int audio_pad_id   = impl_->model_spec_.audio_token_id;
+        int im_start_id    = impl_->config_.im_start_id;
+        int im_end_id      = impl_->config_.im_end_id;
 
         // 2.1 Compute Mel spectrogram for the segment
         MelSpectrogram mel;
@@ -83,27 +83,27 @@ std::string InferenceEngine::transcribe_segment_raw(const std::vector<float>& se
             for (int m = 0; m < nM; ++m)
                 mel_bf16[m * mel_padded_frames + f] = bf16(mel.data[f * nM + m]);
 
-        Tensor mel_device = Tensor::allocate(*ctx_, {1, nM, mel_padded_frames});
-        ctx_->memcpy_h2d(mel_device.data(), mel_bf16.data(), mel_bf16.size() * sizeof(bf16));
+        Tensor mel_device = Tensor::allocate(*impl_->ctx_, {1, nM, mel_padded_frames});
+        impl_->ctx_->memcpy_h2d(mel_device.data(), mel_bf16.data(), mel_bf16.size() * sizeof(bf16));
 
         int audio_len = 0;
-        int od = model_spec_.audio.output_dim;
+        int od = impl_->model_spec_.audio.output_dim;
         int max_audio_len = ((mel_actual_frames + 99) / 100) * 13 + 32;
-        Tensor af_tmp = Tensor::allocate(*ctx_, {max_audio_len, od});
+        Tensor af_tmp = Tensor::allocate(*impl_->ctx_, {max_audio_len, od});
         std::string enc_error;
-        if (!audio_encoder_->encode(*ctx_, mel_device, mel_actual_frames,
+        if (!impl_->audio_encoder_->encode(*impl_->ctx_, mel_device, mel_actual_frames,
                                      af_tmp, audio_len, &enc_error)) {
             set_error(EngineErrorCode::RuntimeError, "Audio encoding failed: " + enc_error);
             return "";
         }
-        Tensor audio_features = Tensor::allocate(*ctx_, {audio_len, od});
+        Tensor audio_features = Tensor::allocate(*impl_->ctx_, {audio_len, od});
         bf16* af_dst = audio_features.data_as<bf16>();
         bf16* af_src = af_tmp.data_as<bf16>();
-        ctx_->queue().memcpy(af_dst, af_src, static_cast<size_t>(audio_len) * od * sizeof(bf16));
+        impl_->ctx_->queue().memcpy(af_dst, af_src, static_cast<size_t>(audio_len) * od * sizeof(bf16));
 
-        std::vector<bf16> audio_bf16(static_cast<size_t>(audio_len) * model_spec_.audio.output_dim);
-        ctx_->memcpy_d2h(audio_bf16.data(), audio_features.data(), audio_bf16.size() * sizeof(bf16));
-        ctx_->synchronize();
+        std::vector<bf16> audio_bf16(static_cast<size_t>(audio_len) * impl_->model_spec_.audio.output_dim);
+        impl_->ctx_->memcpy_d2h(audio_bf16.data(), audio_features.data(), audio_bf16.size() * sizeof(bf16));
+        impl_->ctx_->synchronize();
 
         // Collapse guard loop
         bool use_past = (!past_text.empty());
@@ -114,7 +114,7 @@ std::string InferenceEngine::transcribe_segment_raw(const std::vector<float>& se
         while (retry_count < 2) {
             std::vector<int> prompt_ids;
             auto add_text = [&](const std::string& t) {
-                auto ids = tokenizer_.encode(t);
+                auto ids = impl_->tokenizer_.encode(t);
                 prompt_ids.insert(prompt_ids.end(), ids.begin(), ids.end());
             };
 
@@ -144,16 +144,16 @@ std::string InferenceEngine::transcribe_segment_raw(const std::vector<float>& se
             if (!forced_language.empty()) {
                 std::string normalized_forced = aila_asr::normalize_language_name(forced_language);
                 add_text("language " + normalized_forced);
-                int asr_text_id = tokenizer_.special_token_id("<asr_text>");
+                int asr_text_id = impl_->tokenizer_.special_token_id("<asr_text>");
                 if (asr_text_id != -1) {
                     prompt_ids.push_back(asr_text_id);
                 }
             }
 
             if (use_past && !past_text.empty()) {
-                std::vector<int> past_ids = tokenizer_.encode(past_text);
+                std::vector<int> past_ids = impl_->tokenizer_.encode(past_text);
                 prompt_ids.insert(prompt_ids.end(), past_ids.begin(), past_ids.end());
-                int asr_text_id = tokenizer_.special_token_id("<asr_text>");
+                int asr_text_id = impl_->tokenizer_.special_token_id("<asr_text>");
                 if (asr_text_id != -1) {
                     prompt_ids.push_back(asr_text_id);
                 }
@@ -163,9 +163,9 @@ std::string InferenceEngine::transcribe_segment_raw(const std::vector<float>& se
             for (size_t i = 0; i < prompt_ids.size(); ++i)
                 if (prompt_ids[i] == audio_pad_id) pad_positions.push_back(static_cast<int>(i));
 
-            backend_->reset();
-            cached_ids_.clear();
-            backend_->set_embedding_overrides(pad_positions, audio_bf16, model_spec_.audio.output_dim);
+            impl_->backend_->reset();
+            impl_->cached_ids_.clear();
+            impl_->backend_->set_embedding_overrides(pad_positions, audio_bf16, impl_->model_spec_.audio.output_dim);
 
             if (!aila::env::read_flag("AILA_NO_MROPE", false)) {
                 int total_len = static_cast<int>(prompt_ids.size());
@@ -173,45 +173,45 @@ std::string InferenceEngine::transcribe_segment_raw(const std::vector<float>& se
                 for (int i = 0; i < total_len; ++i) {
                     pos_t[i] = i; pos_h[i] = i; pos_w[i] = i;
                 }
-                backend_->set_mrope_positions(*ctx_, pos_t, pos_h, pos_w, 0);
+                impl_->backend_->set_mrope_positions(*impl_->ctx_, pos_t, pos_h, pos_w, 0);
             }
 
-            int* device_ids = static_cast<int*>(ctx_->alloc_device(prompt_ids.size() * sizeof(int)));
-            ctx_->memcpy_h2d_async(device_ids, prompt_ids.data(), prompt_ids.size() * sizeof(int));
+            int* device_ids = static_cast<int*>(impl_->ctx_->alloc_device(prompt_ids.size() * sizeof(int)));
+            impl_->ctx_->memcpy_h2d_async(device_ids, prompt_ids.data(), prompt_ids.size() * sizeof(int));
             GenerationConfig tuned_gen = gen_config;
             if (tuned_gen.max_new_tokens <= 0) tuned_gen.max_new_tokens = 256;
 
             int prompt_len = static_cast<int>(prompt_ids.size());
-            Tensor* logits_ptr = &backend_->forward(*ctx_, device_ids, prompt_len);
-            ctx_->free_device(device_ids);
+            Tensor* logits_ptr = &impl_->backend_->forward(*impl_->ctx_, device_ids, prompt_len);
+            impl_->ctx_->free_device(device_ids);
 
-            if (backend_->supports_vision_embedding_override())
-                backend_->clear_mrope_positions();
+            if (impl_->backend_->supports_vision_embedding_override())
+                impl_->backend_->clear_mrope_positions();
 
             std::vector<int> generated_ids;
             ops::TokenFrequencyTracker token_frequencies;
-            int* one_token_dev = static_cast<int*>(ctx_->alloc_device(sizeof(int)));
+            int* one_token_dev = static_cast<int*>(impl_->ctx_->alloc_device(sizeof(int)));
             for (int step = 0; step < tuned_gen.max_new_tokens; ++step) {
                 int next_token;
                 if (!tuned_gen.do_sample) {
-                    int* argmax_dev = static_cast<int*>(ctx_->alloc_device(sizeof(int)));
-                    ops::argmax(*ctx_, *logits_ptr, config_.vocab_size, argmax_dev);
-                    ctx_->memcpy_d2h(&next_token, argmax_dev, sizeof(int));
-                    ctx_->free_device(argmax_dev);
+                    int* argmax_dev = static_cast<int*>(impl_->ctx_->alloc_device(sizeof(int)));
+                    ops::argmax(*impl_->ctx_, *logits_ptr, impl_->config_.vocab_size, argmax_dev);
+                    impl_->ctx_->memcpy_d2h(&next_token, argmax_dev, sizeof(int));
+                    impl_->ctx_->free_device(argmax_dev);
                 } else {
-                    next_token = ops::sample_with_config(*ctx_, *logits_ptr, config_.vocab_size,
+                    next_token = ops::sample_with_config(*impl_->ctx_, *logits_ptr, impl_->config_.vocab_size,
                                                          tuned_gen, token_frequencies);
                 }
 
-                if (next_token == config_.eos_token_id || next_token == config_.im_end_id) break;
+                if (next_token == impl_->config_.eos_token_id || next_token == impl_->config_.im_end_id) break;
                 generated_ids.push_back(next_token);
                 token_frequencies.record(next_token);
-                ctx_->memcpy_h2d(one_token_dev, &next_token, sizeof(int));
-                logits_ptr = &backend_->forward(*ctx_, one_token_dev, 1);
+                impl_->ctx_->memcpy_h2d(one_token_dev, &next_token, sizeof(int));
+                logits_ptr = &impl_->backend_->forward(*impl_->ctx_, one_token_dev, 1);
             }
-            ctx_->free_device(one_token_dev);
+            impl_->ctx_->free_device(one_token_dev);
 
-            std::string raw = tokenizer_.decode(generated_ids);
+            std::string raw = impl_->tokenizer_.decode(generated_ids);
             aila_asr::parse_asr_output(raw, forced_language, seg_lang, seg_text);
 
             // Collapse detection: if core audio is long (>= 8s) and we generated too few tokens
@@ -233,7 +233,7 @@ std::string InferenceEngine::transcribe_segment_raw(const std::vector<float>& se
                 retry_count++;
                 continue;
             }
-            last_transcribe_tokens_ += static_cast<int>(generated_ids.size());
+            impl_->last_transcribe_tokens_ += static_cast<int>(generated_ids.size());
             break;
         }
 
@@ -251,18 +251,18 @@ bool InferenceEngine::synthesize_codes(const std::vector<int>& text_tokens,
                           int& out_n_frames) {
         clear_error();
         if (reject_yolo_capability("TTS")) return false;
-        if (model_spec_.family != ModelFamily::Qwen3TTS || !backend_) {
+        if (impl_->model_spec_.family != ModelFamily::Qwen3TTS || !impl_->backend_) {
             set_error(EngineErrorCode::RuntimeError, "TTS backend not initialized");
             return false;
         }
 
-        auto tts_backend = dynamic_cast<Qwen3TTSBackend*>(backend_.get());
+        auto tts_backend = dynamic_cast<Qwen3TTSBackend*>(impl_->backend_.get());
         if (!tts_backend) {
             set_error(EngineErrorCode::RuntimeError, "Invalid TTS backend class");
             return false;
         }
 
-        return tts_backend->synthesize_codes(*ctx_, text_tokens, speaker_embedding, 0, {}, 0, gen_config, out_codes, out_n_frames);
+        return tts_backend->synthesize_codes(*impl_->ctx_, text_tokens, speaker_embedding, 0, {}, 0, gen_config, out_codes, out_n_frames);
     }
 
 bool InferenceEngine::synthesize_wav(const std::vector<int>& text_tokens,
@@ -271,12 +271,12 @@ bool InferenceEngine::synthesize_wav(const std::vector<int>& text_tokens,
                         std::vector<float>& out_samples) {
         clear_error();
         if (reject_yolo_capability("TTS")) return false;
-        if (model_spec_.family != ModelFamily::Qwen3TTS || !backend_) {
+        if (impl_->model_spec_.family != ModelFamily::Qwen3TTS || !impl_->backend_) {
             set_error(EngineErrorCode::RuntimeError, "TTS backend not initialized");
             return false;
         }
 
-        auto tts_backend = dynamic_cast<Qwen3TTSBackend*>(backend_.get());
+        auto tts_backend = dynamic_cast<Qwen3TTSBackend*>(impl_->backend_.get());
         if (!tts_backend) {
             set_error(EngineErrorCode::RuntimeError, "Invalid TTS backend class");
             return false;
@@ -284,13 +284,13 @@ bool InferenceEngine::synthesize_wav(const std::vector<int>& text_tokens,
 
         std::vector<int32_t> codes;
         int n_frames = 0;
-        bool ok = tts_backend->synthesize_codes(*ctx_, text_tokens, speaker_embedding, 0, {}, 0, gen_config, codes, n_frames);
+        bool ok = tts_backend->synthesize_codes(*impl_->ctx_, text_tokens, speaker_embedding, 0, {}, 0, gen_config, codes, n_frames);
         if (!ok) {
             set_error(EngineErrorCode::RuntimeError, "TTS synthesize_codes failed");
             return false;
         }
 
-        return tts_backend->decode_mimi_vocoder(*ctx_, codes, n_frames, out_samples);
+        return tts_backend->decode_mimi_vocoder(*impl_->ctx_, codes, n_frames, out_samples);
     }
 
 bool InferenceEngine::synthesize_text_to_wav(const std::string& text,
@@ -299,13 +299,13 @@ bool InferenceEngine::synthesize_text_to_wav(const std::string& text,
                                std::vector<float>& out_samples) {
         clear_error();
         if (reject_yolo_capability("TTS")) return false;
-        if (model_spec_.family != ModelFamily::Qwen3TTS || !backend_) {
+        if (impl_->model_spec_.family != ModelFamily::Qwen3TTS || !impl_->backend_) {
             set_error(EngineErrorCode::RuntimeError, "TTS backend not initialized");
             return false;
         }
 
         std::string formatted_text = "<|im_start|>assistant\n" + text + "<|im_end|>\n<|im_start|>assistant\n";
-        std::vector<int> tokens = tokenizer_.encode(formatted_text);
+        std::vector<int> tokens = impl_->tokenizer_.encode(formatted_text);
 
         std::string ids_str = "";
         for (int id : tokens) {
@@ -329,7 +329,7 @@ bool InferenceEngine::synthesize_text_to_wav(const std::string& text,
     }
 
 std::vector<int> InferenceEngine::tokenize_tts_text(const std::string& text) const {
-        return tokenizer_.encode(text);
+        return impl_->tokenizer_.encode(text);
     }
 
 bool InferenceEngine::synthesizeSpeech(const std::string& text,
@@ -343,8 +343,8 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
                           VoiceCloneMode clone_mode) {
         clear_error();
         if (reject_yolo_capability("TTS")) return false;
-        if (model_spec_.family == ModelFamily::VoxCPM2) {
-            if (!voxcpm2_engine_) {
+        if (impl_->model_spec_.family == ModelFamily::VoxCPM2) {
+            if (!impl_->voxcpm2_engine_) {
                 set_error(EngineErrorCode::RuntimeError, "VoxCPM2 engine not initialized");
                 return false;
             }
@@ -361,8 +361,8 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
             options.inference_timesteps = gen_config.vox_inference_timesteps;
             options.cfg_value = gen_config.vox_cfg_value;
             options.max_patches = gen_config.vox_max_patches;
-            bool ok = voxcpm2_engine_->synthesize(
-                *ctx_, text, reference_audio_path, reference_text, instruct_text,
+            bool ok = impl_->voxcpm2_engine_->synthesize(
+                *impl_->ctx_, text, reference_audio_path, reference_text, instruct_text,
                 options, out_samples, nullptr, &vox_error);
             const auto t1 = std::chrono::high_resolution_clock::now();
             if (!ok) {
@@ -376,12 +376,12 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
                           elapsed_ms, audio_s, audio_s > 0 ? elapsed_ms / 1000.0 / audio_s : 0.0);
             return true;
         }
-        if (model_spec_.family != ModelFamily::Qwen3TTS || !backend_) {
+        if (impl_->model_spec_.family != ModelFamily::Qwen3TTS || !impl_->backend_) {
             set_error(EngineErrorCode::RuntimeError, "TTS backend not initialized");
             return false;
         }
 
-        auto tts_backend = dynamic_cast<Qwen3TTSBackend*>(backend_.get());
+        auto tts_backend = dynamic_cast<Qwen3TTSBackend*>(impl_->backend_.get());
         if (!tts_backend) {
             set_error(EngineErrorCode::RuntimeError, "Invalid TTS backend class");
             return false;
@@ -421,17 +421,17 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
             if (enable_icl) {
                 TTSReferenceCodes ref_codes;
                 if (!lookupRefCodesCache(reference_audio_path, ref_codes)) {
-                    if (!mimi_encoder_ || !mimi_encoder_->isLoaded()) {
-                        std::string tokenizer_path = model_dir_ + "/speech_tokenizer/model.safetensors";
-                        mimi_encoder_ = std::make_unique<aila::audio::MimiEncoder>();
+                    if (!impl_->mimi_encoder_ || !impl_->mimi_encoder_->isLoaded()) {
+                        std::string tokenizer_path = impl_->model_dir_ + "/speech_tokenizer/model.safetensors";
+                        impl_->mimi_encoder_ = std::make_unique<aila::audio::MimiEncoder>();
                         std::string enc_err;
-                        if (!mimi_encoder_->loadWeights(tokenizer_path, &enc_err)) {
+                        if (!impl_->mimi_encoder_->loadWeights(tokenizer_path, &enc_err)) {
                             set_error(EngineErrorCode::RuntimeError, "Failed to load Mimi Audio Encoder: " + enc_err);
                             return false;
                         }
                     }
                     std::string enc_err;
-                    if (!mimi_encoder_->encodeFromFile(reference_audio_path, ref_codes, &enc_err)) {
+                    if (!impl_->mimi_encoder_->encodeFromFile(reference_audio_path, ref_codes, &enc_err)) {
                         set_error(EngineErrorCode::RuntimeError, "Failed to encode reference audio codes: " + enc_err);
                         return false;
                     }
@@ -441,7 +441,7 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
                 clone_prompt.reference_codes = std::move(ref_codes);
                 clone_prompt.reference_text = reference_text;
                 if (!reference_text.empty()) {
-                    clone_prompt.reference_text_tokens = tokenizer_.encode(reference_text);
+                    clone_prompt.reference_text_tokens = impl_->tokenizer_.encode(reference_text);
                 }
                 bool audio_hash_ok = false;
                 const std::string audio_digest = aila::crypto::Sha256File(reference_audio_path, &audio_hash_ok);
@@ -475,7 +475,7 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
         // The Python reference tokenizes instruct directly without <|im_start|>/<|im_end|>.
         std::vector<int> instruct_tokens;
         if (!instruct_text.empty()) {
-            instruct_tokens = tokenizer_.encode(instruct_text);
+            instruct_tokens = impl_->tokenizer_.encode(instruct_text);
             AILA_LOG_INFO("[TTS] Instruct: \"%s\", %zu tokens",
                 instruct_text.c_str(), instruct_tokens.size());
         }
@@ -494,7 +494,7 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
         auto t0 = std::chrono::high_resolution_clock::now();
         std::vector<int32_t> codes;
         int n_frames = 0;
-        bool ok = tts_backend->synthesize_codes(*ctx_, tokens, spk_emb, spk_id,
+        bool ok = tts_backend->synthesize_codes(*impl_->ctx_, tokens, spk_emb, spk_id,
                                                  instruct_tokens, lang_id,
                                                  gen_config, codes, n_frames,
                                                  p_clone_prompt);
@@ -510,7 +510,7 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
             std::vector<int32_t> full_codes = p_clone_prompt->reference_codes.codes;
             full_codes.insert(full_codes.end(), codes.begin(), codes.end());
             std::vector<float> full_samples;
-            ok = tts_backend->decode_mimi_vocoder(*ctx_, full_codes, ref_frames + n_frames, full_samples);
+            ok = tts_backend->decode_mimi_vocoder(*impl_->ctx_, full_codes, ref_frames + n_frames, full_samples);
             if (ok) {
                 // Official Mimi 12Hz upsample rate is exactly 1920 samples/frame (24000 / 12.5)
                 size_t cut_samples = static_cast<size_t>(ref_frames) * 1920;
@@ -521,7 +521,7 @@ bool InferenceEngine::synthesizeSpeech(const std::string& text,
                 }
             }
         } else {
-            ok = tts_backend->decode_mimi_vocoder(*ctx_, codes, n_frames, out_samples);
+            ok = tts_backend->decode_mimi_vocoder(*impl_->ctx_, codes, n_frames, out_samples);
         }
         auto t1 = std::chrono::high_resolution_clock::now();
 
@@ -553,8 +553,8 @@ std::thread InferenceEngine::synthesizeSpeechStream(
             if (status_out) status_out->store(static_cast<int>(EngineErrorCode::ModelCapability));
             return {};
         }
-        if (model_spec_.family == ModelFamily::VoxCPM2) {
-            if (!voxcpm2_engine_) {
+        if (impl_->model_spec_.family == ModelFamily::VoxCPM2) {
+            if (!impl_->voxcpm2_engine_) {
                 if (status_out) status_out->store(static_cast<int>(EngineErrorCode::RuntimeError));
                 if (err_msg_out) *err_msg_out = "VoxCPM2 engine not initialized";
                 return {};
@@ -575,8 +575,8 @@ std::thread InferenceEngine::synthesizeSpeechStream(
                 options.on_audio = callback;
                 std::vector<float> pcm;
                 std::string vox_error;
-                const bool ok = voxcpm2_engine_->synthesize(
-                    *ctx_, text, reference_audio_path, reference_text, instruct_text,
+                const bool ok = impl_->voxcpm2_engine_->synthesize(
+                    *impl_->ctx_, text, reference_audio_path, reference_text, instruct_text,
                     options, pcm, nullptr, &vox_error);
                 if (!ok) {
                     if (status_out) status_out->store(static_cast<int>(EngineErrorCode::RuntimeError));
@@ -624,15 +624,15 @@ std::thread InferenceEngine::synthesizeSpeechStream(
                 if (enable_icl) {
                     TTSReferenceCodes ref_codes;
                     if (!lookupRefCodesCache(reference_audio_path, ref_codes)) {
-                        if (!mimi_encoder_ || !mimi_encoder_->isLoaded()) {
-                            std::string tokenizer_path = model_dir_ + "/speech_tokenizer/model.safetensors";
-                            mimi_encoder_ = std::make_unique<aila::audio::MimiEncoder>();
+                        if (!impl_->mimi_encoder_ || !impl_->mimi_encoder_->isLoaded()) {
+                            std::string tokenizer_path = impl_->model_dir_ + "/speech_tokenizer/model.safetensors";
+                            impl_->mimi_encoder_ = std::make_unique<aila::audio::MimiEncoder>();
                             std::string enc_err;
-                            mimi_encoder_->loadWeights(tokenizer_path, &enc_err);
+                            impl_->mimi_encoder_->loadWeights(tokenizer_path, &enc_err);
                         }
-                        if (mimi_encoder_ && mimi_encoder_->isLoaded()) {
+                        if (impl_->mimi_encoder_ && impl_->mimi_encoder_->isLoaded()) {
                             std::string enc_err;
-                            if (mimi_encoder_->encodeFromFile(reference_audio_path, ref_codes, &enc_err)) {
+                            if (impl_->mimi_encoder_->encodeFromFile(reference_audio_path, ref_codes, &enc_err)) {
                                 cacheRefCodes(reference_audio_path, ref_codes);
                             } else {
                                 if (status_out) status_out->store(static_cast<int>(EngineErrorCode::RuntimeError));
@@ -648,7 +648,7 @@ std::thread InferenceEngine::synthesizeSpeechStream(
                     clone_prompt.reference_codes = std::move(ref_codes);
                     clone_prompt.reference_text = reference_text;
                     if (!reference_text.empty()) {
-                        clone_prompt.reference_text_tokens = tokenizer_.encode(reference_text);
+                        clone_prompt.reference_text_tokens = impl_->tokenizer_.encode(reference_text);
                     }
                     bool audio_hash_ok = false;
                     const std::string audio_digest = aila::crypto::Sha256File(reference_audio_path, &audio_hash_ok);
@@ -668,14 +668,14 @@ std::thread InferenceEngine::synthesizeSpeechStream(
             // Tokenize
             std::vector<int> instruct_tokens;
             if (!instruct_text.empty()) {
-                instruct_tokens = tokenizer_.encode(instruct_text);
+                instruct_tokens = impl_->tokenizer_.encode(instruct_text);
             }
             int lang_id = getLanguageId(language);
             // 4. Tokenize the main text (pure text tokens without ChatML tags, identical to blocking mode)
             std::vector<int> tokens = tokenize_tts_text(text);
 
             // Run streaming synthesis
-            auto tts_backend = dynamic_cast<Qwen3TTSBackend*>(backend_.get());
+            auto tts_backend = dynamic_cast<Qwen3TTSBackend*>(impl_->backend_.get());
             if (!tts_backend) {
                 if (status_out) status_out->store(static_cast<int>(EngineErrorCode::RuntimeError));
                 if (err_msg_out) *err_msg_out = "TTS backend not initialized";
@@ -683,7 +683,7 @@ std::thread InferenceEngine::synthesizeSpeechStream(
             }
 
             bool ok = tts_backend->synthesize_codes_stream(
-                *ctx_, tokens, spk_emb, spk_id, instruct_tokens, lang_id,
+                *impl_->ctx_, tokens, spk_emb, spk_id, instruct_tokens, lang_id,
                 gen_config, stream_batch_frames,
                 [&](const std::vector<float>& chunk) {
                     if (!chunk.empty()) {
@@ -703,18 +703,18 @@ bool InferenceEngine::decode_mimi_vocoder(const std::vector<int32_t>& codes,
                              std::vector<float>& out_samples) {
         clear_error();
         if (reject_yolo_capability("TTS")) return false;
-        if (model_spec_.family != ModelFamily::Qwen3TTS || !backend_) {
+        if (impl_->model_spec_.family != ModelFamily::Qwen3TTS || !impl_->backend_) {
             set_error(EngineErrorCode::RuntimeError, "TTS backend not initialized");
             return false;
         }
 
-        auto tts_backend = dynamic_cast<Qwen3TTSBackend*>(backend_.get());
+        auto tts_backend = dynamic_cast<Qwen3TTSBackend*>(impl_->backend_.get());
         if (!tts_backend) {
             set_error(EngineErrorCode::RuntimeError, "Invalid TTS backend class");
             return false;
         }
 
-        return tts_backend->decode_mimi_vocoder(*ctx_, codes, n_frames, out_samples);
+        return tts_backend->decode_mimi_vocoder(*impl_->ctx_, codes, n_frames, out_samples);
     }
 
 bool InferenceEngine::extractSpeakerEmbedding(const std::string& audio_path,
@@ -724,7 +724,7 @@ bool InferenceEngine::extractSpeakerEmbedding(const std::string& audio_path,
 
         // 1. Load CPU encoder first to determine the correct embedding dimension
         //    (1024 for 0.6B, 2048 for 1.7B) — this is fast (~100ms, weights are mmap'd).
-        std::string safetensors_path = model_dir_ + "/model.safetensors";
+        std::string safetensors_path = impl_->model_dir_ + "/model.safetensors";
         std::string error;
         aila::audio::SpeakerEncoder cpu_enc;
         if (!cpu_enc.loadWeights(safetensors_path, &error)) {
@@ -804,12 +804,12 @@ std::vector<aila::AlignedWord> InferenceEngine::align(
         clear_error();
         if (reject_yolo_capability("ASR/forced alignment")) return {};
 
-        if (model_spec_.family != ModelFamily::Qwen3ForceAligner || !audio_encoder_) {
+        if (impl_->model_spec_.family != ModelFamily::Qwen3ForceAligner || !impl_->audio_encoder_) {
             set_error(EngineErrorCode::RuntimeError, "ForceAligner backend not initialized");
             return {};
         }
 
-        auto fa = dynamic_cast<Qwen3ForceAlignerBackend*>(backend_.get());
+        auto fa = dynamic_cast<Qwen3ForceAlignerBackend*>(impl_->backend_.get());
         if (!fa) {
             set_error(EngineErrorCode::RuntimeError, "Invalid ForceAligner backend class");
             return {};
@@ -859,41 +859,41 @@ std::vector<aila::AlignedWord> InferenceEngine::align(
         int mel_padded_frames = mel.n_frames;
         int mel_actual_frames = mel.actual_frames;
         int nM = mel.n_mels;
-        int od = model_spec_.audio.output_dim;
+        int od = impl_->model_spec_.audio.output_dim;
 
         std::vector<bf16> mel_bf16(static_cast<size_t>(mel_padded_frames) * nM);
         for (int f = 0; f < mel_padded_frames; ++f)
             for (int m = 0; m < nM; ++m)
                 mel_bf16[m * mel_padded_frames + f] = bf16(mel.data[f * nM + m]);
 
-        Tensor mel_device = Tensor::allocate(*ctx_, {1, nM, mel_padded_frames});
-        ctx_->memcpy_h2d(mel_device.data(), mel_bf16.data(), mel_bf16.size() * sizeof(bf16));
+        Tensor mel_device = Tensor::allocate(*impl_->ctx_, {1, nM, mel_padded_frames});
+        impl_->ctx_->memcpy_h2d(mel_device.data(), mel_bf16.data(), mel_bf16.size() * sizeof(bf16));
 
         int audio_len = 0;
         int max_audio_len = ((mel_actual_frames + 99) / 100) * 13 + 32;
-        Tensor af_tmp = Tensor::allocate(*ctx_, {max_audio_len, od});
+        Tensor af_tmp = Tensor::allocate(*impl_->ctx_, {max_audio_len, od});
         std::string enc_error;
-        if (!audio_encoder_->encode(*ctx_, mel_device, mel_actual_frames,
+        if (!impl_->audio_encoder_->encode(*impl_->ctx_, mel_device, mel_actual_frames,
                                      af_tmp, audio_len, &enc_error)) {
             set_error(EngineErrorCode::RuntimeError, "Audio encoding failed: " + enc_error);
             return {};
         }
-        Tensor audio_features = Tensor::allocate(*ctx_, {audio_len, od});
+        Tensor audio_features = Tensor::allocate(*impl_->ctx_, {audio_len, od});
         {
             bf16* af_dst = audio_features.data_as<bf16>();
             bf16* af_src = af_tmp.data_as<bf16>();
-            ctx_->queue().memcpy(af_dst, af_src, static_cast<size_t>(audio_len) * od * sizeof(bf16));
+            impl_->ctx_->queue().memcpy(af_dst, af_src, static_cast<size_t>(audio_len) * od * sizeof(bf16));
         }
 
         std::vector<bf16> audio_bf16(static_cast<size_t>(audio_len) * od);
-        ctx_->memcpy_d2h(audio_bf16.data(), audio_features.data(), audio_bf16.size() * sizeof(bf16));
-        ctx_->synchronize();
+        impl_->ctx_->memcpy_d2h(audio_bf16.data(), audio_features.data(), audio_bf16.size() * sizeof(bf16));
+        impl_->ctx_->synchronize();
 
         // 5. Build prompt token IDs
-        int audio_start_id = model_spec_.audio_start_token_id;
-        int audio_end_id   = model_spec_.audio_end_token_id;
-        int audio_pad_id   = model_spec_.audio_token_id;
-        int ts_token_id    = model_spec_.timestamp_token_id;
+        int audio_start_id = impl_->model_spec_.audio_start_token_id;
+        int audio_end_id   = impl_->model_spec_.audio_end_token_id;
+        int audio_pad_id   = impl_->model_spec_.audio_token_id;
+        int ts_token_id    = impl_->model_spec_.timestamp_token_id;
 
         std::vector<int> prompt_ids;
         prompt_ids.push_back(audio_start_id);
@@ -903,7 +903,7 @@ std::vector<aila::AlignedWord> InferenceEngine::align(
         // Tokenize each word and insert explicit timestamp tokens between them.
         // This ensures timestamp_token_id (151705) is used, not text "<timestamp>".
         for (size_t wi = 0; wi < word_list.size(); ++wi) {
-            auto word_ids = tokenizer_.encode(word_list[wi]);
+            auto word_ids = impl_->tokenizer_.encode(word_list[wi]);
             prompt_ids.insert(prompt_ids.end(), word_ids.begin(), word_ids.end());
             prompt_ids.push_back(ts_token_id);  // <timestamp>
             prompt_ids.push_back(ts_token_id);  // <timestamp>
@@ -914,9 +914,9 @@ std::vector<aila::AlignedWord> InferenceEngine::align(
             if (prompt_ids[i] == audio_pad_id) pad_positions.push_back(static_cast<int>(i));
 
         // 6. Run ForceAligner forward
-        backend_->reset();
-        cached_ids_.clear();
-        backend_->set_embedding_overrides(pad_positions, audio_bf16, od);
+        impl_->backend_->reset();
+        impl_->cached_ids_.clear();
+        impl_->backend_->set_embedding_overrides(pad_positions, audio_bf16, od);
 
         if (!aila::env::read_flag("AILA_NO_MROPE", false)) {
             int total_len = static_cast<int>(prompt_ids.size());
@@ -924,25 +924,25 @@ std::vector<aila::AlignedWord> InferenceEngine::align(
             for (int i = 0; i < total_len; ++i) {
                 pos_t[i] = i; pos_h[i] = i; pos_w[i] = i;
             }
-            backend_->set_mrope_positions(*ctx_, pos_t, pos_h, pos_w, 0);
+            impl_->backend_->set_mrope_positions(*impl_->ctx_, pos_t, pos_h, pos_w, 0);
         }
 
-        int* device_ids = static_cast<int*>(ctx_->alloc_device(prompt_ids.size() * sizeof(int)));
-        ctx_->memcpy_h2d_async(device_ids, prompt_ids.data(), prompt_ids.size() * sizeof(int));
+        int* device_ids = static_cast<int*>(impl_->ctx_->alloc_device(prompt_ids.size() * sizeof(int)));
+        impl_->ctx_->memcpy_h2d_async(device_ids, prompt_ids.data(), prompt_ids.size() * sizeof(int));
         int prompt_len = static_cast<int>(prompt_ids.size());
 
-        Tensor& logits_all = fa->forward_all(*ctx_, device_ids, prompt_len);
+        Tensor& logits_all = fa->forward_all(*impl_->ctx_, device_ids, prompt_len);
         int classify_num = fa->classify_num();
-        ctx_->free_device(device_ids);
+        impl_->ctx_->free_device(device_ids);
 
-        if (backend_->supports_vision_embedding_override())
-            backend_->clear_mrope_positions();
+        if (impl_->backend_->supports_vision_embedding_override())
+            impl_->backend_->clear_mrope_positions();
 
         // 7. Download logits (GPU bf16 → host bf16 → float conversion)
         size_t total_elts = static_cast<size_t>(prompt_len) * classify_num;
         std::vector<bf16> host_bf16(total_elts);
-        ctx_->memcpy_d2h(host_bf16.data(), logits_all.data(), total_elts * sizeof(bf16));
-        ctx_->synchronize();
+        impl_->ctx_->memcpy_d2h(host_bf16.data(), logits_all.data(), total_elts * sizeof(bf16));
+        impl_->ctx_->synchronize();
         std::vector<float> host_logits(total_elts);
         for (size_t i = 0; i < total_elts; ++i) {
             host_logits[i] = static_cast<float>(host_bf16[i]);
@@ -952,7 +952,7 @@ std::vector<aila::AlignedWord> InferenceEngine::align(
         auto raw_ts = aila::ForceAlignerPostProcess::extract_timestamps(
             host_logits.data(), prompt_len, classify_num,
             prompt_ids.data(), prompt_len,
-            ts_token_id, model_spec_.timestamp_segment_time);
+            ts_token_id, impl_->model_spec_.timestamp_segment_time);
 
         AILA_LOG_INFO("[Align] Raw timestamps: %zu values for %zu words",
                       raw_ts.size(), word_list.size());
@@ -971,7 +971,7 @@ std::vector<aila::AlignedWord> InferenceEngine::align_words(
         clear_error();
         if (reject_yolo_capability("ASR/forced alignment")) return {};
 
-        if (model_spec_.family != ModelFamily::Qwen3ForceAligner || !audio_encoder_) {
+        if (impl_->model_spec_.family != ModelFamily::Qwen3ForceAligner || !impl_->audio_encoder_) {
             set_error(EngineErrorCode::RuntimeError, "ForceAligner backend not initialized");
             return {};
         }
@@ -1022,46 +1022,46 @@ std::vector<aila::AlignedWord> InferenceEngine::align_words(
         int mel_padded_frames = mel.n_frames;
         int mel_actual_frames = mel.actual_frames;
         int nM = mel.n_mels;
-        int od = model_spec_.audio.output_dim;
+        int od = impl_->model_spec_.audio.output_dim;
 
         std::vector<bf16> mel_bf16(static_cast<size_t>(mel_padded_frames) * nM);
         for (int f = 0; f < mel_padded_frames; ++f)
             for (int m = 0; m < nM; ++m)
                 mel_bf16[m * mel_padded_frames + f] = bf16(mel.data[f * nM + m]);
-        Tensor mel_device = Tensor::allocate(*ctx_, {1, nM, mel_padded_frames});
-        ctx_->memcpy_h2d(mel_device.data(), mel_bf16.data(), mel_bf16.size() * sizeof(bf16));
+        Tensor mel_device = Tensor::allocate(*impl_->ctx_, {1, nM, mel_padded_frames});
+        impl_->ctx_->memcpy_h2d(mel_device.data(), mel_bf16.data(), mel_bf16.size() * sizeof(bf16));
 
         int audio_len = 0;
         int max_audio_len = ((mel_actual_frames + 99) / 100) * 13 + 32;
-        Tensor af_tmp = Tensor::allocate(*ctx_, {max_audio_len, od});
+        Tensor af_tmp = Tensor::allocate(*impl_->ctx_, {max_audio_len, od});
         std::string enc_error;
-        if (!audio_encoder_->encode(*ctx_, mel_device, mel_actual_frames,
+        if (!impl_->audio_encoder_->encode(*impl_->ctx_, mel_device, mel_actual_frames,
                                      af_tmp, audio_len, &enc_error)) {
             set_error(EngineErrorCode::RuntimeError, "Audio encoding failed: " + enc_error);
             return {};
         }
-        Tensor audio_features = Tensor::allocate(*ctx_, {audio_len, od});
+        Tensor audio_features = Tensor::allocate(*impl_->ctx_, {audio_len, od});
         {
             bf16* af_dst = audio_features.data_as<bf16>();
             bf16* af_src = af_tmp.data_as<bf16>();
-            ctx_->queue().memcpy(af_dst, af_src, static_cast<size_t>(audio_len) * od * sizeof(bf16));
+            impl_->ctx_->queue().memcpy(af_dst, af_src, static_cast<size_t>(audio_len) * od * sizeof(bf16));
         }
         std::vector<bf16> audio_bf16(static_cast<size_t>(audio_len) * od);
-        ctx_->memcpy_d2h(audio_bf16.data(), audio_features.data(), audio_bf16.size() * sizeof(bf16));
-        ctx_->synchronize();
+        impl_->ctx_->memcpy_d2h(audio_bf16.data(), audio_features.data(), audio_bf16.size() * sizeof(bf16));
+        impl_->ctx_->synchronize();
 
         // 4. Build prompt token IDs from word list
-        int audio_start_id = model_spec_.audio_start_token_id;
-        int audio_end_id   = model_spec_.audio_end_token_id;
-        int audio_pad_id   = model_spec_.audio_token_id;
-        int ts_token_id    = model_spec_.timestamp_token_id;
+        int audio_start_id = impl_->model_spec_.audio_start_token_id;
+        int audio_end_id   = impl_->model_spec_.audio_end_token_id;
+        int audio_pad_id   = impl_->model_spec_.audio_token_id;
+        int ts_token_id    = impl_->model_spec_.timestamp_token_id;
 
         std::vector<int> prompt_ids;
         prompt_ids.push_back(audio_start_id);
         for (int i = 0; i < audio_len; ++i) prompt_ids.push_back(audio_pad_id);
         prompt_ids.push_back(audio_end_id);
         for (size_t wi = 0; wi < word_list.size(); ++wi) {
-            auto word_ids = tokenizer_.encode(word_list[wi]);
+            auto word_ids = impl_->tokenizer_.encode(word_list[wi]);
             prompt_ids.insert(prompt_ids.end(), word_ids.begin(), word_ids.end());
             prompt_ids.push_back(ts_token_id);
             prompt_ids.push_back(ts_token_id);
@@ -1072,39 +1072,39 @@ std::vector<aila::AlignedWord> InferenceEngine::align_words(
             if (prompt_ids[i] == audio_pad_id) pad_positions.push_back(static_cast<int>(i));
 
         // 5. Run ForceAligner forward
-        backend_->reset();
-        cached_ids_.clear();
-        backend_->set_embedding_overrides(pad_positions, audio_bf16, od);
+        impl_->backend_->reset();
+        impl_->cached_ids_.clear();
+        impl_->backend_->set_embedding_overrides(pad_positions, audio_bf16, od);
         if (!aila::env::read_flag("AILA_NO_MROPE", false)) {
             int total_len = static_cast<int>(prompt_ids.size());
             std::vector<int> pos_t(total_len), pos_h(total_len), pos_w(total_len);
             for (int i = 0; i < total_len; ++i) {
                 pos_t[i] = i; pos_h[i] = i; pos_w[i] = i;
             }
-            backend_->set_mrope_positions(*ctx_, pos_t, pos_h, pos_w, 0);
+            impl_->backend_->set_mrope_positions(*impl_->ctx_, pos_t, pos_h, pos_w, 0);
         }
 
-        int* device_ids = static_cast<int*>(ctx_->alloc_device(prompt_ids.size() * sizeof(int)));
-        ctx_->memcpy_h2d_async(device_ids, prompt_ids.data(), prompt_ids.size() * sizeof(int));
+        int* device_ids = static_cast<int*>(impl_->ctx_->alloc_device(prompt_ids.size() * sizeof(int)));
+        impl_->ctx_->memcpy_h2d_async(device_ids, prompt_ids.data(), prompt_ids.size() * sizeof(int));
         int prompt_len = static_cast<int>(prompt_ids.size());
 
-        auto* fa = dynamic_cast<Qwen3ForceAlignerBackend*>(backend_.get());
+        auto* fa = dynamic_cast<Qwen3ForceAlignerBackend*>(impl_->backend_.get());
         if (!fa) {
-            ctx_->free_device(device_ids);
+            impl_->ctx_->free_device(device_ids);
             set_error(EngineErrorCode::RuntimeError, "Invalid ForceAligner backend class");
             return {};
         }
-        Tensor& logits_all = fa->forward_all(*ctx_, device_ids, prompt_len);
+        Tensor& logits_all = fa->forward_all(*impl_->ctx_, device_ids, prompt_len);
         int classify_num = fa->classify_num();
-        ctx_->free_device(device_ids);
-        if (backend_->supports_vision_embedding_override())
-            backend_->clear_mrope_positions();
+        impl_->ctx_->free_device(device_ids);
+        if (impl_->backend_->supports_vision_embedding_override())
+            impl_->backend_->clear_mrope_positions();
 
         // 6. Download + post-process
         size_t total_elts = static_cast<size_t>(prompt_len) * classify_num;
         std::vector<bf16> host_bf16(total_elts);
-        ctx_->memcpy_d2h(host_bf16.data(), logits_all.data(), total_elts * sizeof(bf16));
-        ctx_->synchronize();
+        impl_->ctx_->memcpy_d2h(host_bf16.data(), logits_all.data(), total_elts * sizeof(bf16));
+        impl_->ctx_->synchronize();
         std::vector<float> host_logits(total_elts);
         for (size_t i = 0; i < total_elts; ++i)
             host_logits[i] = static_cast<float>(host_bf16[i]);
@@ -1112,7 +1112,7 @@ std::vector<aila::AlignedWord> InferenceEngine::align_words(
         auto raw_ts = aila::ForceAlignerPostProcess::extract_timestamps(
             host_logits.data(), prompt_len, classify_num,
             prompt_ids.data(), prompt_len,
-            ts_token_id, model_spec_.timestamp_segment_time);
+            ts_token_id, impl_->model_spec_.timestamp_segment_time);
         auto fixed_ts = aila::ForceAlignerPostProcess::fix_timestamp(raw_ts);
         return aila::ForceAlignerPostProcess::build_output(word_list, fixed_ts);
     }
@@ -1126,13 +1126,13 @@ std::string InferenceEngine::transcribe(const std::string& wav_path,
                            bool past_text_conditioning,
                            std::function<void(const std::string&)> token_callback) {
         clear_error();
-        last_transcribe_duration_s_ = 0.0;
-        last_transcribe_latency_ms_ = 0.0;
-        last_transcribe_tokens_ = 0;
+        impl_->last_transcribe_duration_s_ = 0.0;
+        impl_->last_transcribe_latency_ms_ = 0.0;
+        impl_->last_transcribe_tokens_ = 0;
         if (reject_yolo_capability("ASR")) return "";
         auto t_start = std::chrono::high_resolution_clock::now();
 
-        if (model_spec_.family != ModelFamily::Qwen3ASR || !audio_encoder_) {
+        if (impl_->model_spec_.family != ModelFamily::Qwen3ASR || !impl_->audio_encoder_) {
             set_error(EngineErrorCode::RuntimeError, "ASR backend not initialized");
             return "";
         }
@@ -1242,8 +1242,8 @@ std::string InferenceEngine::transcribe(const std::string& wav_path,
         }
 
         auto t_end = std::chrono::high_resolution_clock::now();
-        last_transcribe_latency_ms_ = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-        last_transcribe_duration_s_ = static_cast<double>(audio_n_samples) / 16000.0;
+        impl_->last_transcribe_latency_ms_ = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        impl_->last_transcribe_duration_s_ = static_cast<double>(audio_n_samples) / 16000.0;
 
         return accumulated_result;
     }

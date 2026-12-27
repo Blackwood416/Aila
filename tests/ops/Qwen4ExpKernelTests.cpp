@@ -11,7 +11,7 @@
 #include "ops/Ops.hpp"
 #include "ops/AttentionOps.hpp"
 #include "ops/Qwen4ExpAttentionPair.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include "../models/Qwen4ExpGreedyProbe.hpp"
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/oneapi/experimental/graph.hpp>

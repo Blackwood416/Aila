@@ -2,7 +2,9 @@
 #include "api/aila_internal.hpp"
 #include "engine/Engine.hpp"
 #include "chat/ChatJson.hpp"
-#include "profile/Profiling.hpp"
+#include "chat/StructuredStreamParser.hpp"
+#include "utils/ForceAlignerPostProcess.hpp"
+#include "base/Profiling.hpp"
 #include "AudioPreprocessor.hpp"
 #include <algorithm>
 #include <cmath>

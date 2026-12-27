@@ -5,7 +5,7 @@
 #include <level_zero/ze_api.h>
 #include "../ops/GatedDeltaNetOps.hpp"
 #include "../ops/Ops.hpp"
-#include "../profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include <algorithm>
 #include <chrono>
 #include <iomanip>

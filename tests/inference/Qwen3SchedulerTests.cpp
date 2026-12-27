@@ -1,6 +1,6 @@
 #include "inference/Model.hpp"
 #include "inference/Scheduler.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include "utils/Tokenizer.hpp"
 
 #include <algorithm>

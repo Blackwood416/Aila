@@ -1,7 +1,7 @@
 #include "Qwen3TTSBackend.hpp"
 #include "../ops/ConvOps.hpp"
-#include "profile/Profiling.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/Profiling.hpp"
+#include "base/EnvUtils.hpp"
 #include "utils/TtsSamplingRng.hpp"
 #include <aurex/aurex.hpp>
 #include <string>

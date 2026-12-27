@@ -5,12 +5,14 @@
 #include "bench/Benchmark.hpp"
 #include "AudioPreprocessor.hpp"
 #include "profile/Device.hpp"
-#include "profile/Profiling.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/Profiling.hpp"
+#include "base/EnvUtils.hpp"
+#include "utils/ForceAlignerPostProcess.hpp"
 #include "utils/ModelSpec.hpp"
 #include "vision/DetectionRenderer.hpp"
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <fstream>

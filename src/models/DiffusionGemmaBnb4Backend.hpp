@@ -4,7 +4,7 @@
 #include "../ops/Bnb4BitLinear.hpp"
 #include "../ops/Ops.hpp"
 #include "../core/Tensor.hpp"
-#include "engine/Types.hpp"
+#include "types/Types.hpp"
 #include <cstdint>
 #include <memory>
 #include <string>

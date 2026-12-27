@@ -1,7 +1,7 @@
 #pragma once
 
-#include "engine/Types.hpp"
-#include "utils/EnvUtils.hpp"
+#include "types/Types.hpp"
+#include "base/EnvUtils.hpp"
 
 #include <cstddef>
 #include <limits>

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "engine/Types.hpp"
-#include "profile/Profiling.hpp"
+#include "types/Types.hpp"
+#include "base/Profiling.hpp"
 #include <string>
 #include <vector>
 #include <functional>

@@ -8,9 +8,9 @@
 #include "../ops/Qwen4ExpAttentionPair.hpp"
 #include "models/Qwen4ExpHotsetPolicy.hpp"
 #include "models/Qwen4ExpMoeCopyQueue.hpp"
-#include "../utils/EnvUtils.hpp"
-#include "../utils/DxgiMemory.hpp"
-#include "../profile/Profiling.hpp"
+#include "base/EnvUtils.hpp"
+#include "base/DxgiMemory.hpp"
+#include "base/Profiling.hpp"
 #include <sycl/sycl.hpp>
 #include <algorithm>
 #include <array>

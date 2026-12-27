@@ -2,7 +2,7 @@
 
 #include "worker/InferenceWorker.hpp"
 #include "core/ExecutionTrace.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 
 #ifdef _WIN32
 #include <bcrypt.h>

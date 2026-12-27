@@ -25,7 +25,7 @@
 #include <unistd.h>
 #endif
 
-#include "ops/CpuTilePool.hpp"
+#include "base/CpuCorePartition.hpp"
 
 namespace aila::ipc {
 

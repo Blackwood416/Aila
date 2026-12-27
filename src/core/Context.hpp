@@ -15,16 +15,16 @@
 #include <unordered_map>
 #include <memory>
 #include <typeindex>
-#include "memory/AllocationBudget.hpp"
-#include "memory/LargePages.hpp"
+#include "base/AllocationBudget.hpp"
+#include "base/LargePages.hpp"
 #include "core/AsyncErrorState.hpp"
 #include "core/GpuTopologyGuard.hpp"
 #include "core/ExecutionTrace.hpp"
 #include "core/UncachedHostAllocation.hpp"
 #ifdef __linux__
-#include "utils/DxgiMemory.hpp"
+#include "base/DxgiMemory.hpp"
 #endif
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 
 // ============================================================
 // SYCL + Aurex 运行时上下文

@@ -10,9 +10,9 @@
 
 #include "inference/Scheduler.hpp"
 #include "ipc/InferenceProtocol.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include "simdjson.h"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 
 #include <algorithm>
 #include <atomic>

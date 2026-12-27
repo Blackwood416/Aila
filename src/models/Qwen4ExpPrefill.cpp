@@ -2,8 +2,8 @@
 #include "../ops/AttentionOps.hpp"
 #include "../ops/QsaIndexerOps.hpp"
 #include "../ops/Qwen4ExpAttentionPair.hpp"
-#include "../utils/EnvUtils.hpp"
-#include "../profile/Profiling.hpp"
+#include "base/EnvUtils.hpp"
+#include "base/Profiling.hpp"
 #include <algorithm>
 #include <exception>
 

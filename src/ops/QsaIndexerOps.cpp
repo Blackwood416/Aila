@@ -1,5 +1,5 @@
 #include "ops/QsaIndexerOps.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
 #include <algorithm>

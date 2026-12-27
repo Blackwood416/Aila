@@ -6,7 +6,7 @@
 #include "models/Qwen4ExpPle.hpp"
 #include "ops/QsaIndexerOps.hpp"
 #include "utils/SafeTensors.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 
 #include <algorithm>
 #include <array>

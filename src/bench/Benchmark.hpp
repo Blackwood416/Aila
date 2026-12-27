@@ -1,7 +1,7 @@
 #pragma once
 
 #include <string>
-#include "engine/Types.hpp"
+#include "types/Types.hpp"
 
 class InferenceEngine;
 

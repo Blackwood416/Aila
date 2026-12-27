@@ -1,5 +1,5 @@
 #include "Qwen3ForceAlignerBackend.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 

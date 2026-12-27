@@ -1,6 +1,6 @@
 #include "KVCache.hpp"
-#include "profile/Profiling.hpp"
-#include "../utils/EnvUtils.hpp"
+#include "base/Profiling.hpp"
+#include "base/EnvUtils.hpp"
 
 void KVCache::init(Context& ctx,
                    const Qwen3Config& config,

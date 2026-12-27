@@ -1,6 +1,6 @@
 #pragma once
 #include "Qwen4ExpMtpDraft.hpp"
-#include "inference/Session.hpp"
+#include "models/DecodeWindowTypes.hpp"
 #include "ops/GreedyOps.hpp"
 #include <array>
 #include <memory>

@@ -38,6 +38,9 @@ jobs:
       - name: Run Python tool test suites
         run: python scripts/aila.py test --suite python
 
+      - name: Check C++ module include graph
+        run: python scripts/check_include_graph.py
+
       - name: Run CMake script tests
         run: python scripts/aila.py test --suite cmake-scripts
 

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "inference/Session.hpp"
-#include "memory/AllocationBudget.hpp"
+#include "base/AllocationBudget.hpp"
 
 #include <algorithm>
 #include <array>

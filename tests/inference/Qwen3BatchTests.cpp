@@ -1,5 +1,5 @@
 #include "models/Qwen3Backend.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/SafeTensors.hpp"
 

@@ -1,6 +1,6 @@
 #include "LoraLoader.hpp"
 #include "LoraConfig.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include "utils/MemoryMappedFile.hpp"
 #include "simdjson.h"
 #include <aurex/aurex.hpp>

@@ -1,6 +1,6 @@
 #include "inference/Session.hpp"
 #include "ipc/InferenceProtocol.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 
 #include <algorithm>
 #include <functional>

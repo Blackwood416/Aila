@@ -1,15 +1,15 @@
-#include "engine/Engine.hpp"
+#include "engine/EngineImpl.hpp"
 
 bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
               const std::string& lora_dir) {
         clear_error();
-        dflash2_state_.reset();
-        dflash2_.reset();
-        dflash2_fallback_logged_ = false;
-        mtp_state_.reset();
-        mtp_.reset();
-        model_dir_ = model_dir;
-        lora_dir_ = lora_dir;
+        impl_->dflash2_state_.reset();
+        impl_->dflash2_.reset();
+        impl_->dflash2_fallback_logged_ = false;
+        impl_->mtp_state_.reset();
+        impl_->mtp_.reset();
+        impl_->model_dir_ = model_dir;
+        impl_->lora_dir_ = lora_dir;
 
         AILA_LOG_INFO("========================================");
         AILA_LOG_INFO("  Aila Inference Engine");
@@ -17,7 +17,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
         // 1. Create context
         AILA_LOG_INFO("[1/3] Initializing GPU context...");
-        ctx_ = Context::make_primary_context(
+        impl_->ctx_ = Context::make_primary_context(
             nullptr, aila::env::read_flag("AILA_PROFILE_Q4E_COLD_DEVICE", false));
 
         // Detection models are self-contained and intentionally do not initialize
@@ -38,30 +38,30 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                               "YOLO26 detection models do not support LoRA adapters");
                     return false;
                 }
-                model_spec_ = std::move(detected_spec);
+                impl_->model_spec_ = std::move(detected_spec);
                 try {
                     AILA_LOG_INFO("[2/3] Loading YOLO26 %s FP16 weights...",
-                                  model_spec_.yolo26.scale.c_str());
-                    weights_ = std::make_unique<ModelWeights>(
-                        LoadModelWeightsFromDir(model_dir, *ctx_));
-                    detector_ = std::make_unique<aila::vision::Yolo26Detector>();
+                                  impl_->model_spec_.yolo26.scale.c_str());
+                    impl_->weights_ = std::make_unique<ModelWeights>(
+                        LoadModelWeightsFromDir(model_dir, *impl_->ctx_));
+                    impl_->detector_ = std::make_unique<aila::vision::Yolo26Detector>();
                     std::string detector_error;
-                    if (!detector_->init(*ctx_, *weights_, model_spec_.yolo26, &detector_error)) {
+                    if (!impl_->detector_->init(*impl_->ctx_, *impl_->weights_, impl_->model_spec_.yolo26, &detector_error)) {
                         set_error(EngineErrorCode::RuntimeError, detector_error);
                         AILA_LOG_ERROR("[YOLO26] Detector initialization failed: %s", detector_error.c_str());
-                        detector_.reset();
+                        impl_->detector_.reset();
                         return false;
                     }
                 } catch (const std::exception& error) {
                     set_error(EngineErrorCode::RuntimeError, error.what());
                     AILA_LOG_ERROR("[YOLO26] Detector initialization failed: %s", error.what());
-                    detector_.reset();
+                    impl_->detector_.reset();
                     return false;
                 }
                 AILA_LOG_INFO("[3/3] YOLO26 detector ready (input=%dx%d classes=%d)",
-                              model_spec_.yolo26.input_width,
-                              model_spec_.yolo26.input_height,
-                              model_spec_.yolo26.num_classes);
+                              impl_->model_spec_.yolo26.input_width,
+                              impl_->model_spec_.yolo26.input_height,
+                              impl_->model_spec_.yolo26.num_classes);
                 return true;
             }
             if (detected && detected_spec.family == ModelFamily::VoxCPM2) {
@@ -70,18 +70,18 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                               "VoxCPM2 does not support LoRA adapters in this engine");
                     return false;
                 }
-                model_spec_ = std::move(detected_spec);
+                impl_->model_spec_ = std::move(detected_spec);
                 try {
-                    voxcpm2_engine_ = std::make_unique<voxcpm2::Engine>();
+                    impl_->voxcpm2_engine_ = std::make_unique<voxcpm2::Engine>();
                     std::string vox_error;
-                    if (!voxcpm2_engine_->load(*ctx_, model_dir, &vox_error)) {
-                        voxcpm2_engine_.reset();
+                    if (!impl_->voxcpm2_engine_->load(*impl_->ctx_, model_dir, &vox_error)) {
+                        impl_->voxcpm2_engine_.reset();
                         set_error(EngineErrorCode::RuntimeError, vox_error);
                         AILA_LOG_ERROR("[VoxCPM2] load failed: %s", vox_error.c_str());
                         return false;
                     }
                 } catch (const std::exception& error) {
-                    voxcpm2_engine_.reset();
+                    impl_->voxcpm2_engine_.reset();
                     set_error(EngineErrorCode::RuntimeError, error.what());
                     AILA_LOG_ERROR("[VoxCPM2] load failed: %s", error.what());
                     return false;
@@ -93,7 +93,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
         // 2. Load tokenizer
         AILA_LOG_INFO("[2/4] Loading tokenizer...");
-        if (!tokenizer_.load(model_dir)) {
+        if (!impl_->tokenizer_.load(model_dir)) {
             AILA_LOG_ERROR("Failed to load tokenizer");
             return false;
         }
@@ -174,130 +174,130 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         AILA_LOG_INFO("[3/4] Loading model metadata...");
         {
             std::string spec_error;
-            if (!aila::modelspec::load_from_dir(model_dir, model_spec_, &spec_error)) {
+            if (!aila::modelspec::load_from_dir(model_dir, impl_->model_spec_, &spec_error)) {
                 AILA_LOG_WARN("[ModelSpec] %s (fallback to legacy qwen3 defaults)", spec_error.c_str());
-                model_spec_.family = ModelFamily::Qwen3Dense;
-                model_spec_.qwen3 = config_;
+                impl_->model_spec_.family = ModelFamily::Qwen3Dense;
+                impl_->model_spec_.qwen3 = impl_->config_;
             }
 
-            if (model_spec_.family == ModelFamily::Qwen35Hybrid) {
+            if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid) {
                 AILA_LOG_INFO("[ModelSpec] model_type=%s family=qwen3_5_hybrid text_hidden=%d layers=%d vocab=%d",
-                              model_spec_.model_type.c_str(),
-                              model_spec_.qwen35_text.hidden_size,
-                              model_spec_.qwen35_text.num_hidden_layers,
-                              model_spec_.qwen35_text.vocab_size);
-                config_.hidden_size = model_spec_.qwen35_text.hidden_size;
-                config_.num_hidden_layers = model_spec_.qwen35_text.num_hidden_layers;
-                config_.num_attention_heads = model_spec_.qwen35_text.num_attention_heads;
-                config_.num_key_value_heads = model_spec_.qwen35_text.num_key_value_heads;
-                config_.head_dim = model_spec_.qwen35_text.head_dim;
-                config_.intermediate_size = model_spec_.qwen35_text.intermediate_size;
-                config_.vocab_size = model_spec_.qwen35_text.vocab_size;
-                config_.max_position_embeddings = model_spec_.qwen35_text.max_position_embeddings;
-                config_.rope_theta = model_spec_.qwen35_text.rope.rope_theta;
-                config_.rms_norm_eps = model_spec_.qwen35_text.rms_norm_eps;
-                config_.tie_word_embeddings = model_spec_.qwen35_text.tie_word_embeddings;
-                config_.eos_token_id = model_spec_.qwen35_text.eos_token_id;
-                if (model_spec_.vision.enabled) {
+                              impl_->model_spec_.model_type.c_str(),
+                              impl_->model_spec_.qwen35_text.hidden_size,
+                              impl_->model_spec_.qwen35_text.num_hidden_layers,
+                              impl_->model_spec_.qwen35_text.vocab_size);
+                impl_->config_.hidden_size = impl_->model_spec_.qwen35_text.hidden_size;
+                impl_->config_.num_hidden_layers = impl_->model_spec_.qwen35_text.num_hidden_layers;
+                impl_->config_.num_attention_heads = impl_->model_spec_.qwen35_text.num_attention_heads;
+                impl_->config_.num_key_value_heads = impl_->model_spec_.qwen35_text.num_key_value_heads;
+                impl_->config_.head_dim = impl_->model_spec_.qwen35_text.head_dim;
+                impl_->config_.intermediate_size = impl_->model_spec_.qwen35_text.intermediate_size;
+                impl_->config_.vocab_size = impl_->model_spec_.qwen35_text.vocab_size;
+                impl_->config_.max_position_embeddings = impl_->model_spec_.qwen35_text.max_position_embeddings;
+                impl_->config_.rope_theta = impl_->model_spec_.qwen35_text.rope.rope_theta;
+                impl_->config_.rms_norm_eps = impl_->model_spec_.qwen35_text.rms_norm_eps;
+                impl_->config_.tie_word_embeddings = impl_->model_spec_.qwen35_text.tie_word_embeddings;
+                impl_->config_.eos_token_id = impl_->model_spec_.qwen35_text.eos_token_id;
+                if (impl_->model_spec_.vision.enabled) {
                     AILA_LOG_INFO("[ModelSpec] vision encoder found");
                 }
 
-                if (!model_spec_.vision.enabled && system_prompt_ == "You are a helpful assistant.") {
-                    system_prompt_ =
+                if (!impl_->model_spec_.vision.enabled && impl_->system_prompt_ == "You are a helpful assistant.") {
+                    impl_->system_prompt_ =
                         "You are a helpful text assistant. "
                         "Reply in the user's language when possible. "
                         "Do not assume images or videos unless explicitly provided.";
                     AILA_LOG_INFO("[Config] Applied Qwen3.5 text-only default system prompt");
                 }
-            } else if (model_spec_.family == ModelFamily::Qwen3ASR) {
-                config_ = model_spec_.qwen3;
+            } else if (impl_->model_spec_.family == ModelFamily::Qwen3ASR) {
+                impl_->config_ = impl_->model_spec_.qwen3;
                 AILA_LOG_INFO("[ModelSpec] model_type=qwen3_asr text_hidden=%d layers=%d vocab=%d audio_enc_layers=%d audio_d_model=%d",
-                              config_.hidden_size, config_.num_hidden_layers, config_.vocab_size,
-                              model_spec_.audio.encoder_layers, model_spec_.audio.d_model);
-            } else if (model_spec_.family == ModelFamily::Qwen3ForceAligner) {
-                config_ = model_spec_.qwen3;
+                              impl_->config_.hidden_size, impl_->config_.num_hidden_layers, impl_->config_.vocab_size,
+                              impl_->model_spec_.audio.encoder_layers, impl_->model_spec_.audio.d_model);
+            } else if (impl_->model_spec_.family == ModelFamily::Qwen3ForceAligner) {
+                impl_->config_ = impl_->model_spec_.qwen3;
                 AILA_LOG_INFO("[ModelSpec] model_type=qwen3_asr subtype=forced_aligner classify_num=%d "
                               "text_hidden=%d layers=%d audio_enc_layers=%d audio_d_model=%d",
-                              model_spec_.classify_num,
-                              config_.hidden_size, config_.num_hidden_layers,
-                              model_spec_.audio.encoder_layers, model_spec_.audio.d_model);
-            } else if (model_spec_.family == ModelFamily::Qwen4Exp) {
-                const auto& q4e_cfg = model_spec_.qwen4exp_text;
+                              impl_->model_spec_.classify_num,
+                              impl_->config_.hidden_size, impl_->config_.num_hidden_layers,
+                              impl_->model_spec_.audio.encoder_layers, impl_->model_spec_.audio.d_model);
+            } else if (impl_->model_spec_.family == ModelFamily::Qwen4Exp) {
+                const auto& q4e_cfg = impl_->model_spec_.qwen4exp_text;
                 AILA_LOG_INFO("[ModelSpec] model_type=%s family=qwen4_exp text_hidden=%d layers=%d vocab=%d",
-                              model_spec_.model_type.c_str(),
+                              impl_->model_spec_.model_type.c_str(),
                               q4e_cfg.hidden_size,
                               q4e_cfg.num_hidden_layers,
                               q4e_cfg.vocab_size);
-                config_.hidden_size = q4e_cfg.hidden_size;
-                config_.num_hidden_layers = q4e_cfg.num_hidden_layers;
-                config_.num_attention_heads = q4e_cfg.num_attention_heads;
-                config_.num_key_value_heads = q4e_cfg.num_key_value_heads;
-                config_.head_dim = q4e_cfg.head_dim;
-                config_.intermediate_size = q4e_cfg.moe_intermediate_size;
-                config_.vocab_size = q4e_cfg.vocab_size;
-                config_.max_position_embeddings = q4e_cfg.max_position_embeddings;
-                config_.rope_theta = q4e_cfg.rope.rope_theta;
-                config_.rms_norm_eps = q4e_cfg.rms_norm_eps;
-                config_.tie_word_embeddings = q4e_cfg.tie_word_embeddings;
-                config_.eos_token_id = q4e_cfg.eos_token_id;
-                config_.bos_token_id = q4e_cfg.bos_token_id;
-            } else if (model_spec_.family == ModelFamily::DiffusionGemma) {
-                const auto& dg_cfg = model_spec_.diffusion_gemma.text;
-                config_.hidden_size = dg_cfg.hidden_size;
-                config_.num_hidden_layers = dg_cfg.num_hidden_layers;
-                config_.num_attention_heads = dg_cfg.num_attention_heads;
-                config_.num_key_value_heads = dg_cfg.num_key_value_heads;
-                config_.head_dim = dg_cfg.head_dim;
-                config_.intermediate_size = dg_cfg.intermediate_size;
-                config_.vocab_size = dg_cfg.vocab_size;
-                config_.max_position_embeddings = dg_cfg.max_position_embeddings;
-                config_.rms_norm_eps = dg_cfg.rms_norm_eps;
-                config_.tie_word_embeddings = dg_cfg.tie_word_embeddings;
-                config_.bos_token_id = dg_cfg.bos_token_id;
-                config_.eos_token_id = dg_cfg.eos_token_id;
+                impl_->config_.hidden_size = q4e_cfg.hidden_size;
+                impl_->config_.num_hidden_layers = q4e_cfg.num_hidden_layers;
+                impl_->config_.num_attention_heads = q4e_cfg.num_attention_heads;
+                impl_->config_.num_key_value_heads = q4e_cfg.num_key_value_heads;
+                impl_->config_.head_dim = q4e_cfg.head_dim;
+                impl_->config_.intermediate_size = q4e_cfg.moe_intermediate_size;
+                impl_->config_.vocab_size = q4e_cfg.vocab_size;
+                impl_->config_.max_position_embeddings = q4e_cfg.max_position_embeddings;
+                impl_->config_.rope_theta = q4e_cfg.rope.rope_theta;
+                impl_->config_.rms_norm_eps = q4e_cfg.rms_norm_eps;
+                impl_->config_.tie_word_embeddings = q4e_cfg.tie_word_embeddings;
+                impl_->config_.eos_token_id = q4e_cfg.eos_token_id;
+                impl_->config_.bos_token_id = q4e_cfg.bos_token_id;
+            } else if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
+                const auto& dg_cfg = impl_->model_spec_.diffusion_gemma.text;
+                impl_->config_.hidden_size = dg_cfg.hidden_size;
+                impl_->config_.num_hidden_layers = dg_cfg.num_hidden_layers;
+                impl_->config_.num_attention_heads = dg_cfg.num_attention_heads;
+                impl_->config_.num_key_value_heads = dg_cfg.num_key_value_heads;
+                impl_->config_.head_dim = dg_cfg.head_dim;
+                impl_->config_.intermediate_size = dg_cfg.intermediate_size;
+                impl_->config_.vocab_size = dg_cfg.vocab_size;
+                impl_->config_.max_position_embeddings = dg_cfg.max_position_embeddings;
+                impl_->config_.rms_norm_eps = dg_cfg.rms_norm_eps;
+                impl_->config_.tie_word_embeddings = dg_cfg.tie_word_embeddings;
+                impl_->config_.bos_token_id = dg_cfg.bos_token_id;
+                impl_->config_.eos_token_id = dg_cfg.eos_token_id;
 
-                if (model_spec_.diffusion_gemma.boi_token_id > 0) {
-                    tokenizer_.register_special_token("<|image>", static_cast<int>(model_spec_.diffusion_gemma.boi_token_id));
+                if (impl_->model_spec_.diffusion_gemma.boi_token_id > 0) {
+                    impl_->tokenizer_.register_special_token("<|image>", static_cast<int>(impl_->model_spec_.diffusion_gemma.boi_token_id));
                 }
-                if (model_spec_.diffusion_gemma.image_token_id > 0) {
-                    tokenizer_.register_special_token("<|image|>", static_cast<int>(model_spec_.diffusion_gemma.image_token_id));
+                if (impl_->model_spec_.diffusion_gemma.image_token_id > 0) {
+                    impl_->tokenizer_.register_special_token("<|image|>", static_cast<int>(impl_->model_spec_.diffusion_gemma.image_token_id));
                 }
-                if (model_spec_.diffusion_gemma.eoi_token_id > 0) {
-                    tokenizer_.register_special_token("<image|>", static_cast<int>(model_spec_.diffusion_gemma.eoi_token_id));
+                if (impl_->model_spec_.diffusion_gemma.eoi_token_id > 0) {
+                    impl_->tokenizer_.register_special_token("<image|>", static_cast<int>(impl_->model_spec_.diffusion_gemma.eoi_token_id));
                 }
 
                 AILA_LOG_INFO("[ModelSpec] model_type=%s family=diffusion_gemma text_hidden=%d layers=%d vocab=%d canvas=%d",
-                              model_spec_.model_type.c_str(),
-                              config_.hidden_size, config_.num_hidden_layers,
-                              config_.vocab_size,
-                              model_spec_.diffusion_gemma.canvas_length);
+                              impl_->model_spec_.model_type.c_str(),
+                              impl_->config_.hidden_size, impl_->config_.num_hidden_layers,
+                              impl_->config_.vocab_size,
+                              impl_->model_spec_.diffusion_gemma.canvas_length);
             } else {
-                config_ = model_spec_.qwen3;
+                impl_->config_ = impl_->model_spec_.qwen3;
                 AILA_LOG_INFO("[ModelSpec] model_type=%s family=qwen3_dense hidden=%d layers=%d vocab=%d",
-                              model_spec_.model_type.empty() ? "qwen3" : model_spec_.model_type.c_str(),
-                              config_.hidden_size, config_.num_hidden_layers, config_.vocab_size);
+                              impl_->model_spec_.model_type.empty() ? "qwen3" : impl_->model_spec_.model_type.c_str(),
+                              impl_->config_.hidden_size, impl_->config_.num_hidden_layers, impl_->config_.vocab_size);
             }
 
-            if (model_spec_.is_quantized()) {
+            if (impl_->model_spec_.is_quantized()) {
                 AILA_LOG_INFO("[ModelSpec] quantization method=%s 4bit=%s type=%s compute_dtype=%s storage=%s double_quant=%s",
-                              model_spec_.quantization.quant_method.c_str(),
-                              model_spec_.quantization.load_in_4bit ? "true" : "false",
-                              model_spec_.quantization.bnb_4bit_quant_type.c_str(),
-                              model_spec_.quantization.bnb_4bit_compute_dtype.c_str(),
-                              model_spec_.quantization.bnb_4bit_quant_storage.c_str(),
-                              model_spec_.quantization.bnb_4bit_use_double_quant ? "true" : "false");
+                              impl_->model_spec_.quantization.quant_method.c_str(),
+                              impl_->model_spec_.quantization.load_in_4bit ? "true" : "false",
+                              impl_->model_spec_.quantization.bnb_4bit_quant_type.c_str(),
+                              impl_->model_spec_.quantization.bnb_4bit_compute_dtype.c_str(),
+                              impl_->model_spec_.quantization.bnb_4bit_quant_storage.c_str(),
+                              impl_->model_spec_.quantization.bnb_4bit_use_double_quant ? "true" : "false");
                 std::string quant_error;
-                if (!validate_quantization(model_spec_, &quant_error)) {
+                if (!validate_quantization(impl_->model_spec_, &quant_error)) {
                     AILA_LOG_ERROR("[ModelSpec] %s", quant_error.c_str());
                     return false;
                 }
             }
         }
 
-        if (max_seq_len > config_.max_position_embeddings) {
+        if (max_seq_len > impl_->config_.max_position_embeddings) {
             AILA_LOG_WARN("[Config] max_seq_len=%d exceeds model max_position_embeddings=%d, clamping",
-                          max_seq_len, config_.max_position_embeddings);
-            max_seq_len = config_.max_position_embeddings;
+                          max_seq_len, impl_->config_.max_position_embeddings);
+            max_seq_len = impl_->config_.max_position_embeddings;
         }
 
         // 4. Load model weights
@@ -305,23 +305,23 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         const bool skip_q35_vision = aila::env::read_flag("AILA_Q35_SKIP_VISION", false);
         const bool skip_q4e_vision = aila::env::read_flag("AILA_Q4E_SKIP_VISION", false);
         const bool q35_use_lazy =
-            model_spec_.family == ModelFamily::Qwen35Hybrid &&
-            (model_spec_.is_bitsandbytes_4bit() || lora_dir_.empty());
-        if (model_spec_.family == ModelFamily::Qwen4Exp) {
-            const bool include_visual = model_spec_.vision.enabled && !skip_q4e_vision;
-            weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_, include_visual));
+            impl_->model_spec_.family == ModelFamily::Qwen35Hybrid &&
+            (impl_->model_spec_.is_bitsandbytes_4bit() || impl_->lora_dir_.empty());
+        if (impl_->model_spec_.family == ModelFamily::Qwen4Exp) {
+            const bool include_visual = impl_->model_spec_.vision.enabled && !skip_q4e_vision;
+            impl_->weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *impl_->ctx_, include_visual));
         } else if (q35_use_lazy) {
-            const bool include_visual = model_spec_.vision.enabled && !skip_q35_vision;
-            weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *ctx_, include_visual));
+            const bool include_visual = impl_->model_spec_.vision.enabled && !skip_q35_vision;
+            impl_->weights_ = std::make_unique<ModelWeights>(LoadModelWeightsLazy(model_dir, *impl_->ctx_, include_visual));
         } else {
-            weights_ = std::make_unique<ModelWeights>(LoadModelWeightsFromDir(model_dir, *ctx_));
+            impl_->weights_ = std::make_unique<ModelWeights>(LoadModelWeightsFromDir(model_dir, *impl_->ctx_));
         }
 
         // Retain DiffusionGemma vision weights unless explicitly released by env
         const bool release_dg_vision = aila::env::read_flag("AILA_DG_RELEASE_VISION", false);
-        if (model_spec_.family == ModelFamily::DiffusionGemma && release_dg_vision) {
-            auto vision_stats = weights_->erase_with_prefix("model.encoder.vision_tower");
-            auto embed_stats = weights_->erase_with_prefix("model.encoder.embed_vision");
+        if (impl_->model_spec_.family == ModelFamily::DiffusionGemma && release_dg_vision) {
+            auto vision_stats = impl_->weights_->erase_with_prefix("model.encoder.vision_tower");
+            auto embed_stats = impl_->weights_->erase_with_prefix("model.encoder.embed_vision");
             AILA_LOG_INFO("[DiffusionGemma] Released vision weights (%zu tensors, %.1f MB)",
                           vision_stats.count + embed_stats.count,
                           (vision_stats.bytes + embed_stats.bytes) / (1024.0 * 1024.0));
@@ -330,10 +330,10 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         // 4.5. Load LoRA adapter (if provided)
         aila::lora::LoraAdapter lora_adapter;
         bool has_nf4_lora = false;
-        if (!lora_dir_.empty()) {
-            AILA_LOG_INFO("[LoRA] Loading adapter from: %s", lora_dir_.c_str());
+        if (!impl_->lora_dir_.empty()) {
+            AILA_LOG_INFO("[LoRA] Loading adapter from: %s", impl_->lora_dir_.c_str());
             std::string lora_error;
-            if (!aila::lora::LoraLoader::load(lora_dir_, lora_adapter, &lora_error)) {
+            if (!aila::lora::LoraLoader::load(impl_->lora_dir_, lora_adapter, &lora_error)) {
                 AILA_LOG_ERROR("[LoRA] Failed to load adapter: %s", lora_error.c_str());
                 return false;
             }
@@ -343,9 +343,9 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
             // Dense models: merge LoRA delta into base weights before backend sees them.
             // NF4 models: defer to backend (weights are packed uint8, cannot merge in-place).
-            if (!model_spec_.is_bitsandbytes_4bit()) {
+            if (!impl_->model_spec_.is_bitsandbytes_4bit()) {
                 std::string merge_error;
-                int merged = aila::lora::LoraLoader::merge_into_weights(*ctx_, lora_adapter, *weights_, &merge_error);
+                int merged = aila::lora::LoraLoader::merge_into_weights(*impl_->ctx_, lora_adapter, *impl_->weights_, &merge_error);
                 if (merged < 0) {
                     AILA_LOG_ERROR("[LoRA] Merge failed: %s", merge_error.c_str());
                     return false;
@@ -359,32 +359,32 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         // For Qwen4Exp, load the vision encoder BEFORE backend_->load() so its
         // static VRAM footprint (~230 MB NF4) is already counted in
         // ctx_->current_allocated_bytes() when Qwen4ExpLoader sizes the expert cache.
-        vision_backend_enabled_ = false;
-        vision_encoder_.reset();
-        if (model_spec_.family == ModelFamily::Qwen4Exp && model_spec_.vision.enabled && !skip_q4e_vision) {
-            vision_encoder_ = std::make_unique<aila::vision::Qwen35VisionEncoder>();
+        impl_->vision_backend_enabled_ = false;
+        impl_->vision_encoder_.reset();
+        if (impl_->model_spec_.family == ModelFamily::Qwen4Exp && impl_->model_spec_.vision.enabled && !skip_q4e_vision) {
+            impl_->vision_encoder_ = std::make_unique<aila::vision::Qwen35VisionEncoder>();
             std::string vision_error;
-            if (vision_encoder_->load(*ctx_, *weights_, model_spec_, model_dir_, &vision_error)) {
-                vision_backend_enabled_ = true;
+            if (impl_->vision_encoder_->load(*impl_->ctx_, *impl_->weights_, impl_->model_spec_, impl_->model_dir_, &vision_error)) {
+                impl_->vision_backend_enabled_ = true;
                 AILA_LOG_INFO("[Vision] Qwen4Exp vision encoder loaded (out_hidden=%d)",
-                              vision_encoder_->out_hidden_size());
+                              impl_->vision_encoder_->out_hidden_size());
             } else {
                 AILA_LOG_WARN("[Vision] Qwen4Exp vision encoder init failed, falling back to text-only: %s",
                               vision_error.c_str());
-                vision_encoder_.reset();
-                vision_backend_enabled_ = false;
-                if (weights_) {
-                    ctx_->synchronize();
-                    weights_->erase_with_prefix("model.visual.");
-                    weights_->erase_with_prefix("visual.");
+                impl_->vision_encoder_.reset();
+                impl_->vision_backend_enabled_ = false;
+                if (impl_->weights_) {
+                    impl_->ctx_->synchronize();
+                    impl_->weights_->erase_with_prefix("model.visual.");
+                    impl_->weights_->erase_with_prefix("visual.");
                 }
             }
-        } else if (model_spec_.family == ModelFamily::Qwen4Exp && skip_q4e_vision) {
+        } else if (impl_->model_spec_.family == ModelFamily::Qwen4Exp && skip_q4e_vision) {
             AILA_LOG_INFO("[Vision] Qwen4Exp vision encoder skipped via AILA_Q4E_SKIP_VISION=1");
         }
 
         // 5. Initialize backend
-        if (model_spec_.family == ModelFamily::Qwen4Exp &&
+        if (impl_->model_spec_.family == ModelFamily::Qwen4Exp &&
             max_seq_len > 65536 &&
             !aila::env::g_kv_quant_override &&
             aila::env::read_string("AILA_KV_QUANT", "").empty()) {
@@ -401,46 +401,46 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 #endif
             AILA_LOG_INFO("[Qwen4Exp] Context %d > 65536: auto-selecting INT8 KV cache", max_seq_len);
         }
-        if (model_spec_.family == ModelFamily::Qwen3TTS) {
-            backend_ = std::make_unique<Qwen3TTSBackend>();
-        } else if (model_spec_.family == ModelFamily::Qwen3ASR) {
-            backend_ = std::make_unique<Qwen3ASRBackend>();
-        } else if (model_spec_.family == ModelFamily::Qwen3ForceAligner) {
-            backend_ = std::make_unique<Qwen3ForceAlignerBackend>();
-        } else if (model_spec_.family == ModelFamily::Qwen4Exp) {
-            backend_ = std::make_unique<Qwen4ExpBnb4Backend>();
-        } else if (model_spec_.family == ModelFamily::DiffusionGemma) {
-            backend_ = std::make_unique<DiffusionGemmaBnb4Backend>();
-        } else if (model_spec_.family == ModelFamily::Qwen35Hybrid) {
-            backend_ = std::make_unique<Qwen35HybridBackend>();
+        if (impl_->model_spec_.family == ModelFamily::Qwen3TTS) {
+            impl_->backend_ = std::make_unique<Qwen3TTSBackend>();
+        } else if (impl_->model_spec_.family == ModelFamily::Qwen3ASR) {
+            impl_->backend_ = std::make_unique<Qwen3ASRBackend>();
+        } else if (impl_->model_spec_.family == ModelFamily::Qwen3ForceAligner) {
+            impl_->backend_ = std::make_unique<Qwen3ForceAlignerBackend>();
+        } else if (impl_->model_spec_.family == ModelFamily::Qwen4Exp) {
+            impl_->backend_ = std::make_unique<Qwen4ExpBnb4Backend>();
+        } else if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
+            impl_->backend_ = std::make_unique<DiffusionGemmaBnb4Backend>();
+        } else if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid) {
+            impl_->backend_ = std::make_unique<Qwen35HybridBackend>();
         } else {
-            backend_ = std::make_unique<Qwen3Backend>();
+            impl_->backend_ = std::make_unique<Qwen3Backend>();
         }
 
         std::string backend_error;
-        if (!backend_->load(*ctx_, *weights_, model_spec_, max_seq_len, &backend_error)) {
+        if (!impl_->backend_->load(*impl_->ctx_, *impl_->weights_, impl_->model_spec_, max_seq_len, &backend_error)) {
             AILA_LOG_ERROR("Failed to initialize model backend: %s", backend_error.c_str());
             return false;
         }
 
-        if (model_spec_.family == ModelFamily::Qwen3TTS) {
-            auto tts_backend = dynamic_cast<Qwen3TTSBackend*>(backend_.get());
+        if (impl_->model_spec_.family == ModelFamily::Qwen3TTS) {
+            auto tts_backend = dynamic_cast<Qwen3TTSBackend*>(impl_->backend_.get());
             if (tts_backend) {
                 std::string mimi_error;
-                if (!tts_backend->load_mimi_vocoder(*ctx_, model_dir_, &mimi_error)) {
+                if (!tts_backend->load_mimi_vocoder(*impl_->ctx_, impl_->model_dir_, &mimi_error)) {
                     AILA_LOG_ERROR("Failed to load Mimi Vocoder for Qwen3TTS: %s", mimi_error.c_str());
                     return false;
                 }
             }
-            std::string tokenizer_path = model_dir_ + "/speech_tokenizer/model.safetensors";
+            std::string tokenizer_path = impl_->model_dir_ + "/speech_tokenizer/model.safetensors";
             if (std::filesystem::exists(tokenizer_path)) {
-                mimi_encoder_ = std::make_unique<aila::audio::MimiEncoder>();
+                impl_->mimi_encoder_ = std::make_unique<aila::audio::MimiEncoder>();
                 std::string enc_error;
-                if (mimi_encoder_->loadWeights(tokenizer_path, &enc_error)) {
+                if (impl_->mimi_encoder_->loadWeights(tokenizer_path, &enc_error)) {
                     AILA_LOG_INFO("[TTS] Mimi 12Hz Audio Encoder loaded successfully");
                 } else {
                     AILA_LOG_WARN("[TTS] Failed to load Mimi Audio Encoder: %s", enc_error.c_str());
-                    mimi_encoder_.reset();
+                    impl_->mimi_encoder_.reset();
                 }
             }
         }
@@ -448,69 +448,69 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         // Apply LoRA to NF4 backend (weights are packed uint8, must be done at runtime)
         if (has_nf4_lora) {
             std::string lora_apply_error;
-            if (!backend_->apply_lora(*ctx_, lora_adapter, &lora_apply_error)) {
+            if (!impl_->backend_->apply_lora(*impl_->ctx_, lora_adapter, &lora_apply_error)) {
                 AILA_LOG_ERROR("[LoRA] NF4 apply_lora failed: %s", lora_apply_error.c_str());
                 return false;
             }
             AILA_LOG_INFO("[LoRA] NF4 runtime LoRA applied to backend");
         }
 
-        audio_encoder_.reset();
-        if (model_spec_.family == ModelFamily::Qwen3ASR ||
-            model_spec_.family == ModelFamily::Qwen3ForceAligner) {
-            audio_encoder_ = std::make_unique<aila::audio::Qwen3ASRAudioEncoder>();
+        impl_->audio_encoder_.reset();
+        if (impl_->model_spec_.family == ModelFamily::Qwen3ASR ||
+            impl_->model_spec_.family == ModelFamily::Qwen3ForceAligner) {
+            impl_->audio_encoder_ = std::make_unique<aila::audio::Qwen3ASRAudioEncoder>();
             std::string audio_error;
-            if (audio_encoder_->load(*ctx_, *weights_, model_spec_.audio, &audio_error)) {
+            if (impl_->audio_encoder_->load(*impl_->ctx_, *impl_->weights_, impl_->model_spec_.audio, &audio_error)) {
                 AILA_LOG_INFO("[Audio] Qwen3-ASR audio encoder loaded (output_dim=%d)",
-                              audio_encoder_->output_dim());
+                              impl_->audio_encoder_->output_dim());
             } else {
                 AILA_LOG_ERROR("[Audio] Audio encoder init failed: %s", audio_error.c_str());
                 return false;
             }
         }
 
-        if (model_spec_.family == ModelFamily::Qwen35Hybrid && model_spec_.vision.enabled && !skip_q35_vision) {
-            vision_encoder_ = std::make_unique<aila::vision::Qwen35VisionEncoder>();
+        if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid && impl_->model_spec_.vision.enabled && !skip_q35_vision) {
+            impl_->vision_encoder_ = std::make_unique<aila::vision::Qwen35VisionEncoder>();
             std::string vision_error;
-            if (vision_encoder_->load(*ctx_, *weights_, model_spec_, model_dir_, &vision_error)) {
-                vision_backend_enabled_ = true;
+            if (impl_->vision_encoder_->load(*impl_->ctx_, *impl_->weights_, impl_->model_spec_, impl_->model_dir_, &vision_error)) {
+                impl_->vision_backend_enabled_ = true;
                 AILA_LOG_INFO("[Vision] Qwen3.5 vision encoder loaded (out_hidden=%d)",
-                              vision_encoder_->out_hidden_size());
+                              impl_->vision_encoder_->out_hidden_size());
             } else {
                 AILA_LOG_WARN("[Vision] Vision encoder init failed, falling back to text-only: %s",
                               vision_error.c_str());
-                vision_encoder_.reset();
-                vision_backend_enabled_ = false;
-                if (weights_) {
-                    ctx_->synchronize();
-                    weights_->erase_with_prefix("model.visual.");
-                    weights_->erase_with_prefix("visual.");
+                impl_->vision_encoder_.reset();
+                impl_->vision_backend_enabled_ = false;
+                if (impl_->weights_) {
+                    impl_->ctx_->synchronize();
+                    impl_->weights_->erase_with_prefix("model.visual.");
+                    impl_->weights_->erase_with_prefix("visual.");
                 }
             }
-        } else if (model_spec_.family == ModelFamily::Qwen35Hybrid && skip_q35_vision) {
+        } else if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid && skip_q35_vision) {
             AILA_LOG_INFO("[Vision] Qwen3.5 vision encoder skipped via AILA_Q35_SKIP_VISION=1");
-        } else if (model_spec_.family == ModelFamily::DiffusionGemma) {
-            vision_encoder_ = std::make_unique<aila::vision::Gemma4VisionEncoder>();
+        } else if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
+            impl_->vision_encoder_ = std::make_unique<aila::vision::Gemma4VisionEncoder>();
             std::string vision_error;
-            if (vision_encoder_->load(*ctx_, *weights_, model_spec_, model_dir_, &vision_error)) {
-                vision_backend_enabled_ = true;
+            if (impl_->vision_encoder_->load(*impl_->ctx_, *impl_->weights_, impl_->model_spec_, impl_->model_dir_, &vision_error)) {
+                impl_->vision_backend_enabled_ = true;
                 AILA_LOG_INFO("[Vision] Gemma4/DiffusionGemma vision encoder loaded (out_hidden=%d)",
-                              vision_encoder_->out_hidden_size());
+                              impl_->vision_encoder_->out_hidden_size());
             } else {
                 AILA_LOG_WARN("[Vision] Gemma4 vision encoder init failed, falling back to text-only: %s",
                               vision_error.c_str());
-                vision_encoder_.reset();
-                vision_backend_enabled_ = false;
+                impl_->vision_encoder_.reset();
+                impl_->vision_backend_enabled_ = false;
             }
         }
 
-        if (q35_use_lazy && weights_) {
-            auto* q35_backend = dynamic_cast<Qwen35HybridBackend*>(backend_.get());
+        if (q35_use_lazy && impl_->weights_) {
+            auto* q35_backend = dynamic_cast<Qwen35HybridBackend*>(impl_->backend_.get());
             std::vector<std::string> keep_prefixes;
             if (q35_backend && q35_backend->HasHostEmbedding()) {
                 keep_prefixes.emplace_back("model.language_model.embed_tokens.weight");
             }
-            const size_t released_shards = weights_->release_unused_shards(keep_prefixes);
+            const size_t released_shards = impl_->weights_->release_unused_shards(keep_prefixes);
             if (released_shards > 0) {
                 AILA_LOG_INFO("[Qwen3.5] Released %zu unused safetensors shard mapping(s)",
                               released_shards);
@@ -521,11 +521,11 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             return static_cast<double>(bytes) / (1024.0 * 1024.0);
         };
         AILA_LOG_INFO("[Memory] After model load: current=%.2f MB, peak=%.2f MB",
-                      to_mb(ctx_->current_allocated_bytes()),
-                      to_mb(ctx_->peak_allocated_bytes()));
+                      to_mb(impl_->ctx_->current_allocated_bytes()),
+                      to_mb(impl_->ctx_->peak_allocated_bytes()));
 
         // 5. Warmup to amortize first-run JIT/primitive costs
-        auto* q4e_warmup_backend=dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get());
+        auto* q4e_warmup_backend=dynamic_cast<Qwen4ExpBnb4Backend*>(impl_->backend_.get());
         if(q4e_warmup_backend)q4e_warmup_backend->SetColdEpochEnabled(false);
         std::string dflash2_dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
         bool requested_engine_mtp = q4e_warmup_backend != nullptr &&
@@ -536,10 +536,10 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         }
         const bool enable_engine_mtp = requested_engine_mtp && dflash2_dir.empty();
         if (enable_engine_mtp) {
-            const int mtp_cap = Qwen4ExpMtpRuntime::EffectiveCapacity(backend_->max_seq_len());
-            if (mtp_cap >= 2 && mtp_cap <= backend_->max_seq_len()) {
-                mtp_ = std::make_unique<Qwen4ExpMtpRuntime>(*ctx_, *q4e_warmup_backend, *weights_, mtp_cap);
-                mtp_state_ = mtp_->CreateState();
+            const int mtp_cap = Qwen4ExpMtpRuntime::EffectiveCapacity(impl_->backend_->max_seq_len());
+            if (mtp_cap >= 2 && mtp_cap <= impl_->backend_->max_seq_len()) {
+                impl_->mtp_ = std::make_unique<Qwen4ExpMtpRuntime>(*impl_->ctx_, *q4e_warmup_backend, *impl_->weights_, mtp_cap);
+                impl_->mtp_state_ = impl_->mtp_->CreateState();
             }
         }
         if (!dflash2_dir.empty()) {
@@ -552,42 +552,42 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             auto df_rt = std::make_unique<aila::DFlash2Runtime>();
             bool df_ok = false;
             if (q4e_warmup_backend != nullptr) {
-                df_ok = df_rt->InitQwen4Exp(*ctx_, *q4e_warmup_backend, dflash2_dir, df_opts, &df_err);
-            } else if (auto* q35_b = dynamic_cast<Qwen35HybridBackend*>(backend_.get())) {
-                df_ok = df_rt->InitQwen35(*ctx_, *q35_b, dflash2_dir, df_opts, &df_err);
+                df_ok = df_rt->InitQwen4Exp(*impl_->ctx_, *q4e_warmup_backend, dflash2_dir, df_opts, &df_err);
+            } else if (auto* q35_b = dynamic_cast<Qwen35HybridBackend*>(impl_->backend_.get())) {
+                df_ok = df_rt->InitQwen35(*impl_->ctx_, *q35_b, dflash2_dir, df_opts, &df_err);
             } else {
                 df_err = "DFlash 2 is only supported for Qwen4Exp and Qwen35Hybrid target models";
             }
             if (!df_ok) {
                 throw std::runtime_error("Failed to initialize DFlash 2 drafter: " + df_err);
             }
-            dflash2_state_ = df_rt->CreateState(*ctx_, backend_->max_seq_len());
-            dflash2_ = std::move(df_rt);
+            impl_->dflash2_state_ = df_rt->CreateState(*impl_->ctx_, impl_->backend_->max_seq_len());
+            impl_->dflash2_ = std::move(df_rt);
             AILA_LOG_INFO("[DFlash2] Opt-in drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d)",
                           dflash2_dir.c_str(), aila::DFlash2QuantModeName(df_opts.quant_mode),
                           df_opts.codebooks_on_host ? 1 : 0,
-                          dflash2_->Draft().Config().block_size);
+                          impl_->dflash2_->Draft().Config().block_size);
         }
-        if (q4e_warmup_backend && weights_) {
+        if (q4e_warmup_backend && impl_->weights_) {
             std::vector<std::string> keep_prefixes;
             if (!q4e_warmup_backend->HasResidentPleShards()) {
                 keep_prefixes.emplace_back(
                     "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.");
             }
-            if (mtp_) keep_prefixes.emplace_back("mtp.layers.0.mlp.experts.");
+            if (impl_->mtp_) keep_prefixes.emplace_back("mtp.layers.0.mlp.experts.");
             if (!q4e_warmup_backend->HasResidentEmbedding()) {
                 keep_prefixes.emplace_back("model.language_model.embed_tokens.weight");
             }
-            const size_t released_shards = weights_->release_unused_shards(keep_prefixes);
+            const size_t released_shards = impl_->weights_->release_unused_shards(keep_prefixes);
             if (released_shards > 0) {
                 AILA_LOG_INFO("[Qwen4Exp] Released %zu unused safetensors shard mapping(s)",
                               released_shards);
             }
         }
         bool is_exact_q35_0p8b_spec =
-            (model_spec_.family == ModelFamily::Qwen35Hybrid) &&
-            is_exact_qwen35_hybrid_0p8b_spec(model_spec_.qwen35_text);
-        token_input_staging_ = Tensor::allocate(*ctx_, {backend_->max_seq_len()},
+            (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid) &&
+            is_exact_qwen35_hybrid_0p8b_spec(impl_->model_spec_.qwen35_text);
+        impl_->token_input_staging_ = Tensor::allocate(*impl_->ctx_, {impl_->backend_->max_seq_len()},
                                                aila::DType::s32);
         int init_warmup_mode = aila::env::read_int_raw("AILA_INIT_WARMUP", -1);
         bool run_init_warmup = true;
@@ -595,11 +595,11 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             run_init_warmup = false;
         } else if (init_warmup_mode == 1) {
             run_init_warmup = true;
-        } else if (model_spec_.family == ModelFamily::Qwen35Hybrid && !is_supported_qwen35_hybrid_text_spec(model_spec_.qwen35_text)) {
+        } else if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid && !is_supported_qwen35_hybrid_text_spec(impl_->model_spec_.qwen35_text)) {
             run_init_warmup = false;
-        } else if (model_spec_.family == ModelFamily::Qwen3TTS) {
+        } else if (impl_->model_spec_.family == ModelFamily::Qwen3TTS) {
             run_init_warmup = false;
-        } else if (model_spec_.family == ModelFamily::DiffusionGemma) {
+        } else if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
             // vLLM-style warmup: one or more dummy full-canvas decoder passes
             // at init amortize SYCL kernel JIT, oneDNN primitive creation,
             // buffer allocation, and GPU clock ramp before the first real
@@ -611,32 +611,32 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         if (run_init_warmup) {
             if (init_warmup_mode == 1) {
                 AILA_LOG_INFO("[Warmup] Running init warmup (forced via AILA_INIT_WARMUP=1)");
-            } else if (model_spec_.family == ModelFamily::DiffusionGemma) {
+            } else if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
                 AILA_LOG_INFO("[Warmup] Running DiffusionGemma canvas warmup");
-            } else if (model_spec_.family == ModelFamily::Qwen35Hybrid) {
+            } else if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid) {
                 AILA_LOG_INFO("[Warmup] Running init warmup for Qwen3.5 hybrid spec (hidden=%d layers=%d)",
-                              model_spec_.qwen35_text.hidden_size,
-                              model_spec_.qwen35_text.num_hidden_layers);
+                              impl_->model_spec_.qwen35_text.hidden_size,
+                              impl_->model_spec_.qwen35_text.num_hidden_layers);
             } else {
                 AILA_LOG_INFO("[Warmup] Running init warmup");
             }
 
-            backend_->reset();
+            impl_->backend_->reset();
 
             auto t_warmup_start = std::chrono::high_resolution_clock::now();
             auto t_warmup_end = t_warmup_start;
-            if (model_spec_.family == ModelFamily::DiffusionGemma) {
+            if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
                 auto* dg_backend =
-                    dynamic_cast<DiffusionGemmaBnb4Backend*>(backend_.get());
+                    dynamic_cast<DiffusionGemmaBnb4Backend*>(impl_->backend_.get());
                 if (!dg_backend) {
                     AILA_LOG_WARN(
                         "[Warmup] DiffusionGemma backend unavailable; skipping warmup");
-                    backend_->reset();
+                    impl_->backend_->reset();
                 } else {
                     const int canvas_len =
-                        model_spec_.diffusion_gemma.canvas_length;
+                        impl_->model_spec_.diffusion_gemma.canvas_length;
                     const int hidden =
-                        model_spec_.diffusion_gemma.text.hidden_size;
+                        impl_->model_spec_.diffusion_gemma.text.hidden_size;
                     const int warmup_passes = aila::env::read_int_raw(
                         "AILA_DG_WARMUP_PASSES", 1);
                     int warmup_canvas = aila::env::read_int_raw(
@@ -654,15 +654,15 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                     constexpr int kWarmupPromptTokens = 8;
                     std::vector<int> dummy_prompt(kWarmupPromptTokens, 0);
                     int* prompt_dev = static_cast<int*>(
-                        ctx_->alloc_device(kWarmupPromptTokens * sizeof(int)));
-                    ctx_->memcpy_h2d_async(prompt_dev, dummy_prompt.data(),
+                        impl_->ctx_->alloc_device(kWarmupPromptTokens * sizeof(int)));
+                    impl_->ctx_->memcpy_h2d_async(prompt_dev, dummy_prompt.data(),
                                            dummy_prompt.size() * sizeof(int));
                     std::string encode_error;
-                    dg_backend->diffusion_encode(*ctx_, prompt_dev,
+                    dg_backend->diffusion_encode(*impl_->ctx_, prompt_dev,
                                                  kWarmupPromptTokens,
                                                  &encode_error);
-                    ctx_->synchronize();
-                    ctx_->free_device(prompt_dev);
+                    impl_->ctx_->synchronize();
+                    impl_->ctx_->free_device(prompt_dev);
 
                     // Dummy full-canvas decoder passes with zero soft
                     // self-conditioning exercise every layer: full/linear
@@ -675,18 +675,18 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                         static_cast<size_t>(warmup_canvas));
                     for (int i = 0; i < warmup_canvas; ++i) {
                         dummy_canvas[static_cast<size_t>(i)] =
-                            i % model_spec_.diffusion_gemma.text.vocab_size;
+                            i % impl_->model_spec_.diffusion_gemma.text.vocab_size;
                     }
                     int* canvas_dev = static_cast<int*>(
-                        ctx_->alloc_device(
+                        impl_->ctx_->alloc_device(
                             static_cast<size_t>(warmup_canvas) * sizeof(int)));
-                    ctx_->memcpy_h2d_async(canvas_dev, dummy_canvas.data(),
+                    impl_->ctx_->memcpy_h2d_async(canvas_dev, dummy_canvas.data(),
                                            dummy_canvas.size() * sizeof(int));
                     auto* sc_dev = static_cast<sycl::ext::oneapi::bfloat16*>(
-                        ctx_->alloc_device(
+                        impl_->ctx_->alloc_device(
                             static_cast<size_t>(warmup_canvas) * hidden *
                             sizeof(sycl::ext::oneapi::bfloat16)));
-                    ctx_->queue().memset(sc_dev, 0,
+                    impl_->ctx_->queue().memset(sc_dev, 0,
                                          static_cast<size_t>(warmup_canvas) *
                                              hidden *
                                              sizeof(sycl::ext::oneapi::bfloat16));
@@ -695,36 +695,36 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                     try {
                         for (int pass = 0; pass < warmup_passes; ++pass) {
                             warmup_logits = &dg_backend->diffusion_decode_canvas(
-                                *ctx_, canvas_dev, sc_dev, warmup_canvas);
+                                *impl_->ctx_, canvas_dev, sc_dev, warmup_canvas);
                         }
                         if (warmup_logits != nullptr) {
                             dg_backend->diffusion_compute_soft_embeds(
-                                *ctx_, *warmup_logits, warmup_canvas);
+                                *impl_->ctx_, *warmup_logits, warmup_canvas);
                             const int vocab =
-                                model_spec_.diffusion_gemma.text.vocab_size;
+                                impl_->model_spec_.diffusion_gemma.text.vocab_size;
                             int* dummy_argmax_dev = static_cast<int*>(
-                                ctx_->alloc_device(
+                                impl_->ctx_->alloc_device(
                                     static_cast<size_t>(warmup_canvas) *
                                     sizeof(int)));
                             float* dummy_entropy_dev = static_cast<float*>(
-                                ctx_->alloc_device(
+                                impl_->ctx_->alloc_device(
                                     static_cast<size_t>(warmup_canvas) *
                                     sizeof(float)));
                             ops::diffusion_argmax_device(
-                                *ctx_,
+                                *impl_->ctx_,
                                 static_cast<const float*>(
                                     warmup_logits->data()),
                                 dummy_argmax_dev, warmup_canvas, vocab);
                             ops::diffusion_softmax_entropy_device(
-                                *ctx_,
+                                *impl_->ctx_,
                                 static_cast<const float*>(
                                     warmup_logits->data()),
                                 dummy_entropy_dev, warmup_canvas, vocab);
-                            ctx_->synchronize();
-                            ctx_->free_device(dummy_argmax_dev);
-                            ctx_->free_device(dummy_entropy_dev);
+                            impl_->ctx_->synchronize();
+                            impl_->ctx_->free_device(dummy_argmax_dev);
+                            impl_->ctx_->free_device(dummy_entropy_dev);
                         }
-                        ctx_->synchronize();
+                        impl_->ctx_->synchronize();
                     } catch (const std::exception& error) {
                         AILA_LOG_ERROR(
                             "[Warmup] DiffusionGemma warmup failed: %s",
@@ -732,9 +732,9 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                         throw;
                     }
 
-                    ctx_->free_device(canvas_dev);
-                    ctx_->free_device(sc_dev);
-                    backend_->reset();
+                    impl_->ctx_->free_device(canvas_dev);
+                    impl_->ctx_->free_device(sc_dev);
+                    impl_->backend_->reset();
 
                     t_warmup_end =
                         std::chrono::high_resolution_clock::now();
@@ -746,71 +746,71 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             // and occasionally trigger GPU-level crashes on Arc A770.  Two tokens
             // trigger the prefill path with a 2×2 score buffer (~tens of bytes),
             // exercising the same allocation path as a real prefill at minimal cost.
-            int warmup_token_id = (config_.bos_token_id >= 0) ? config_.bos_token_id : 0;
+            int warmup_token_id = (impl_->config_.bos_token_id >= 0) ? impl_->config_.bos_token_id : 0;
             const int warmup_prefill_len = q4e_warmup_backend ? 16 : 2;
             int warmup_arr[16] = {};
             for (int i = 0; i < warmup_prefill_len; ++i) warmup_arr[i] = warmup_token_id;
             int* warmup_token_ids = static_cast<int*>(
-                ctx_->alloc_device(static_cast<size_t>(warmup_prefill_len) * sizeof(int)));
-            ctx_->memcpy_h2d_async(warmup_token_ids, warmup_arr,
+                impl_->ctx_->alloc_device(static_cast<size_t>(warmup_prefill_len) * sizeof(int)));
+            impl_->ctx_->memcpy_h2d_async(warmup_token_ids, warmup_arr,
                                    static_cast<size_t>(warmup_prefill_len) * sizeof(int));
 
             int* warmup_argmax = nullptr;
             try {
                 Tensor& warmup_logits =
-                    backend_->forward(*ctx_, warmup_token_ids, warmup_prefill_len);
-                warmup_argmax = static_cast<int*>(ctx_->alloc_device(sizeof(int)));
-                ops::argmax(*ctx_, warmup_logits, config_.vocab_size, warmup_argmax);
-                ctx_->synchronize();
+                    impl_->backend_->forward(*impl_->ctx_, warmup_token_ids, warmup_prefill_len);
+                warmup_argmax = static_cast<int*>(impl_->ctx_->alloc_device(sizeof(int)));
+                ops::argmax(*impl_->ctx_, warmup_logits, impl_->config_.vocab_size, warmup_argmax);
+                impl_->ctx_->synchronize();
 
                 if (q4e_warmup_backend) {
-                    q4e_warmup_backend->WarmupPrefillKernels(*ctx_);
+                    q4e_warmup_backend->WarmupPrefillKernels(*impl_->ctx_);
                 }
 
                 // H0: exercise count=1 decode step while session has cached tokens,
                 // compiling decode GEMV, decode attention / JM, decode MoE, and LM head.
-                Tensor& warmup_decode_logits = backend_->forward(*ctx_, warmup_token_ids, 1);
-                ops::argmax(*ctx_, warmup_decode_logits, config_.vocab_size, warmup_argmax);
-                ctx_->synchronize();
+                Tensor& warmup_decode_logits = impl_->backend_->forward(*impl_->ctx_, warmup_token_ids, 1);
+                ops::argmax(*impl_->ctx_, warmup_decode_logits, impl_->config_.vocab_size, warmup_argmax);
+                impl_->ctx_->synchronize();
 
-                if (q4e_warmup_backend && mtp_ && mtp_state_) {
-                    backend_->reset();
-                    mtp_state_->length = 0;
-                    mtp_state_->valid = true;
+                if (q4e_warmup_backend && impl_->mtp_ && impl_->mtp_state_) {
+                    impl_->backend_->reset();
+                    impl_->mtp_state_->length = 0;
+                    impl_->mtp_state_->valid = true;
                     ForwardOptions warm_opts;
                     warm_opts.host_token_ids = warmup_arr;
-                    (void)backend_->forward(*ctx_, warmup_token_ids, 2, warm_opts);
+                    (void)impl_->backend_->forward(*impl_->ctx_, warmup_token_ids, 2, warm_opts);
                     std::vector<int> warm_vec(warmup_arr, warmup_arr + 2);
-                    mtp_->AfterForward(*mtp_state_, 0, warm_vec);
-                    auto& warm_sess = q4e_warmup_backend->DefaultSession(*ctx_);
-                    (void)mtp_->ForwardWindow(warm_sess, *mtp_state_, warmup_token_id,
+                    impl_->mtp_->AfterForward(*impl_->mtp_state_, 0, warm_vec);
+                    auto& warm_sess = q4e_warmup_backend->DefaultSession(*impl_->ctx_);
+                    (void)impl_->mtp_->ForwardWindow(warm_sess, *impl_->mtp_state_, warmup_token_id,
                                               [](int) { return false; }, 2);
-                    for (int w = 2; w <= mtp_->ConfiguredWidth(); ++w) {
-                        if (warm_sess.CurrentLength() + w <= mtp_->Capacity()) {
-                            (void)mtp_->ForwardWindow(warm_sess, *mtp_state_, warmup_token_id,
+                    for (int w = 2; w <= impl_->mtp_->ConfiguredWidth(); ++w) {
+                        if (warm_sess.CurrentLength() + w <= impl_->mtp_->Capacity()) {
+                            (void)impl_->mtp_->ForwardWindow(warm_sess, *impl_->mtp_state_, warmup_token_id,
                                                       [](int) { return true; }, w);
                         }
                     }
-                    mtp_->ResetStats();
+                    impl_->mtp_->ResetStats();
                 }
                 t_warmup_end = std::chrono::high_resolution_clock::now();
 
-                ctx_->free_device(warmup_argmax);
+                impl_->ctx_->free_device(warmup_argmax);
                 warmup_argmax = nullptr;
-                ctx_->free_device(warmup_token_ids);
+                impl_->ctx_->free_device(warmup_token_ids);
                 warmup_token_ids = nullptr;
-                backend_->reset();
-                if (mtp_state_) {
-                    mtp_state_->length = 0;
-                    mtp_state_->valid = true;
+                impl_->backend_->reset();
+                if (impl_->mtp_state_) {
+                    impl_->mtp_state_->length = 0;
+                    impl_->mtp_state_->valid = true;
                 }
 
                 AILA_LOG_DEBUG("[Warmup Manifest] reached: %d-token prefill (gemm, score buf), prefill kernel warmup, 1-token decode (gemv, decode attn, moe), state reset", warmup_prefill_len);
             } catch (const std::exception& e) {
                 AILA_LOG_ERROR("[Warmup] Lightweight warmup failed: %s", e.what());
-                try { ctx_->queue().wait_and_throw(); } catch (...) {}
-                if (warmup_argmax) ctx_->free_device(warmup_argmax);
-                ctx_->free_device(warmup_token_ids);
+                try { impl_->ctx_->queue().wait_and_throw(); } catch (...) {}
+                if (warmup_argmax) impl_->ctx_->free_device(warmup_argmax);
+                impl_->ctx_->free_device(warmup_token_ids);
                 throw;
             }
             }
@@ -818,13 +818,13 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             double warmup_ms = std::chrono::duration<double, std::milli>(t_warmup_end - t_warmup_start).count();
             AILA_LOG_INFO("[Warmup] Completed in %.2f ms", warmup_ms);
             AILA_LOG_INFO("[Memory] After warmup: current=%.2f MB, peak=%.2f MB",
-                          to_mb(ctx_->current_allocated_bytes()),
-                          to_mb(ctx_->peak_allocated_bytes()));
+                          to_mb(impl_->ctx_->current_allocated_bytes()),
+                          to_mb(impl_->ctx_->peak_allocated_bytes()));
 
-            if (vision_backend_enabled_ && vision_encoder_) {
+            if (impl_->vision_backend_enabled_ && impl_->vision_encoder_) {
                 auto t_vision_warmup_start = std::chrono::high_resolution_clock::now();
                 std::string vision_warmup_error;
-                if (vision_encoder_->warmup(&vision_warmup_error)) {
+                if (impl_->vision_encoder_->warmup(&vision_warmup_error)) {
                     auto t_vision_warmup_end = std::chrono::high_resolution_clock::now();
                     double vision_warmup_ms = std::chrono::duration<double, std::milli>(
                         t_vision_warmup_end - t_vision_warmup_start).count();
@@ -834,24 +834,24 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 }
             }
         } else {
-            backend_->reset();
-            if (mtp_state_) {
-                mtp_state_->length = 0;
-                mtp_state_->valid = true;
+            impl_->backend_->reset();
+            if (impl_->mtp_state_) {
+                impl_->mtp_state_->length = 0;
+                impl_->mtp_state_->valid = true;
             }
-            if (model_spec_.family == ModelFamily::Qwen35Hybrid) {
+            if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid) {
                 if (init_warmup_mode == 0) {
                     AILA_LOG_INFO("[Warmup] Skipping init warmup (AILA_INIT_WARMUP=0, hidden=%d layers=%d attn_heads=%d kv_heads=%d)",
-                                  model_spec_.qwen35_text.hidden_size,
-                                  model_spec_.qwen35_text.num_hidden_layers,
-                                  model_spec_.qwen35_text.num_attention_heads,
-                                  model_spec_.qwen35_text.num_key_value_heads);
+                                  impl_->model_spec_.qwen35_text.hidden_size,
+                                  impl_->model_spec_.qwen35_text.num_hidden_layers,
+                                  impl_->model_spec_.qwen35_text.num_attention_heads,
+                                  impl_->model_spec_.qwen35_text.num_key_value_heads);
                 } else {
                     AILA_LOG_INFO("[Warmup] Skipping init warmup for unsupported Qwen3.5 hybrid spec (hidden=%d layers=%d attn_heads=%d kv_heads=%d). Set AILA_INIT_WARMUP=1 to force.",
-                                  model_spec_.qwen35_text.hidden_size,
-                                  model_spec_.qwen35_text.num_hidden_layers,
-                                  model_spec_.qwen35_text.num_attention_heads,
-                                  model_spec_.qwen35_text.num_key_value_heads);
+                                  impl_->model_spec_.qwen35_text.hidden_size,
+                                  impl_->model_spec_.qwen35_text.num_hidden_layers,
+                                  impl_->model_spec_.qwen35_text.num_attention_heads,
+                                  impl_->model_spec_.qwen35_text.num_key_value_heads);
                 }
             } else if (init_warmup_mode == 0) {
                 AILA_LOG_INFO("[Warmup] Skipping init warmup (AILA_INIT_WARMUP=0)");
@@ -859,8 +859,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 AILA_LOG_INFO("[Warmup] Skipping init warmup for this model family. Set AILA_INIT_WARMUP=1 to force.");
             }
             AILA_LOG_INFO("[Memory] Warmup skipped: current=%.2f MB, peak=%.2f MB",
-                          to_mb(ctx_->current_allocated_bytes()),
-                          to_mb(ctx_->peak_allocated_bytes()));
+                          to_mb(impl_->ctx_->current_allocated_bytes()),
+                          to_mb(impl_->ctx_->peak_allocated_bytes()));
         }
 
         AILA_LOG_INFO("========================================");

@@ -1,7 +1,7 @@
 #include "Qwen3Backend.hpp"
 #include "core/AurexBridge.hpp"
-#include "profile/Profiling.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/Profiling.hpp"
+#include "base/EnvUtils.hpp"
 #include <aurex/aurex.hpp>
 #if defined(AILA_HAS_LEVEL_ZERO)
 #include <level_zero/ze_api.h>

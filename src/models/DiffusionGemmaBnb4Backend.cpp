@@ -1,9 +1,9 @@
 #include "DiffusionGemmaBnb4Backend.hpp"
 
 #include "../utils/SafeTensors.hpp"
-#include "../utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include "core/Context.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 
 #include <aurex/aurex.hpp>
 #include <sycl/sycl.hpp>

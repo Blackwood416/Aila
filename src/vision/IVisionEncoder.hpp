@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/Types.hpp"
+#include "types/Types.hpp"
 #include "utils/SafeTensors.hpp"
 #include <string>
 #include <vector>

@@ -1,8 +1,8 @@
 #include "Yolo26Detector.hpp"
 
 #include "core/AurexBridge.hpp"
-#include "profile/Profiling.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/Profiling.hpp"
+#include "base/EnvUtils.hpp"
 
 #include <aurex/aurex.hpp>
 #include <sycl/sycl.hpp>

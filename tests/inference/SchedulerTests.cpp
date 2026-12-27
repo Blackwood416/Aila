@@ -1,5 +1,5 @@
 #include "inference/Scheduler.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 
 #include <algorithm>
 #include <atomic>

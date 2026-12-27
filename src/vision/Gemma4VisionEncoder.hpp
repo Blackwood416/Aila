@@ -1,7 +1,7 @@
 #pragma once
 
 #include "IVisionEncoder.hpp"
-#include "engine/Types.hpp"
+#include "types/Types.hpp"
 #include "utils/SafeTensors.hpp"
 #include "../ops/Bnb4BitLinear.hpp"
 #include "../ops/Ops.hpp"

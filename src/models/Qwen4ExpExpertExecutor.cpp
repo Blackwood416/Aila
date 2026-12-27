@@ -1,9 +1,9 @@
 #include "models/Qwen4ExpExpertExecutor.hpp"
 #include "models/Qwen4ExpHostArena.hpp"
 #include "models/Qwen4ExpMoeCopyQueue.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include "ops/CpuTilePool.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include <algorithm>
 #include <chrono>
 #include <stdexcept>

@@ -1,5 +1,5 @@
 #include "../TestCommon.hpp"
-#include "engine/Types.hpp"
+#include "types/Types.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/SafeTensors.hpp"
 #include "core/Context.hpp"

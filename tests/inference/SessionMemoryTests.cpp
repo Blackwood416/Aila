@@ -1,5 +1,5 @@
 #include "memory/SessionMemory.hpp"
-#include "memory/AllocationBudget.hpp"
+#include "base/AllocationBudget.hpp"
 
 #include <climits>
 #include <cstdlib>

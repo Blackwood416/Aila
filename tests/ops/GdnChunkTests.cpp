@@ -1,7 +1,7 @@
 #include "../TestEnvUtils.hpp"
 #include "ops/GatedDeltaNetOps.hpp"
 #include "ops/GdnChunkOps.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include <array>
 #include <chrono>
 #include <cstdlib>

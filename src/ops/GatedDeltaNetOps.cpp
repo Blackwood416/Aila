@@ -1,5 +1,5 @@
 #include "GatedDeltaNetOps.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include <aurex/aurex.hpp>
 
 namespace ops {

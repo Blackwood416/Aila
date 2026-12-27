@@ -5,7 +5,7 @@
 #include "aila_api.h"
 #include "ipc/IpcProtocol.hpp"
 #include "ipc/Win32Pipe.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include "worker/CApiWorkerEngine.hpp"
 #include "worker/WorkerDispatcher.hpp"
 #include "worker/InferenceWorkerMain.hpp"

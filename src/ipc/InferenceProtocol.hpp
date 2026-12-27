@@ -1,8 +1,8 @@
 #pragma once
 
 #include "ipc/IpcProtocol.hpp"
-#include "generation/ThinkingBudget.hpp"
-#include "generation/ToolCallGuard.hpp"
+#include "base/ThinkingBudget.hpp"
+#include "base/ToolCallGuard.hpp"
 
 #include <cstddef>
 #include <cstdint>
