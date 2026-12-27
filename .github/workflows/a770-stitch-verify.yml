@@ -1,0 +1,149 @@
+name: A770 Windows Verify (Stitch)
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or SHA to verify (defaults to workflow branch)"
+        required: false
+        default: ""
+        type: string
+      run_gpu_smoke:
+        description: "Run lightweight A770 GPU kernel smoke tests"
+        required: false
+        default: true
+        type: boolean
+      clean_build:
+        description: "Wipe cached SYCL and AilaServer build directories before building"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a770-stitch-verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  a770-windows-verify:
+    name: Windows SYCL Build, Host/Server & Light GPU Smoke (A770)
+    runs-on: [self-hosted, windows, x64, a770]
+    timeout-minutes: 35
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+       github.actor == github.repository_owner) ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login == 'google-labs-stitch[bot]' &&
+       startsWith(github.event.pull_request.head.ref, 'stitch/') &&
+       (github.actor == 'google-labs-stitch[bot]' || github.actor == github.repository_owner))
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: "1"
+      AILA_CI_BUILD_DIR: ${{ runner.workspace }}\cache\build-sycl
+      AILA_CI_SERVER_DIR: ${{ runner.workspace }}\cache\build-server
+      AILA_CI_AUREX_DIR: ${{ runner.workspace }}\Aurex
+    steps:
+      - name: Checkout Aila target commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Sync sibling Aurex (main)
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = "Stop"
+          $aurexDir = $env:AILA_CI_AUREX_DIR
+          if (-not (Test-Path (Join-Path $aurexDir ".git"))) {
+            if (Test-Path $aurexDir) { Remove-Item -Recurse -Force $aurexDir }
+            git clone --branch main --single-branch https://github.com/Blackwood416/Aurex.git $aurexDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            git -C $aurexDir fetch origin main
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $localSha = (git -C $aurexDir rev-parse HEAD).Trim()
+            $remoteSha = (git -C $aurexDir rev-parse origin/main).Trim()
+            if ($localSha -ne $remoteSha) {
+              git -C $aurexDir checkout -B main origin/main
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          Write-Host "Aurex HEAD:" (git -C $aurexDir rev-parse --short HEAD)
+
+      - name: Run fast static and script checks
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/check_include_graph.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/aila.py test --suite cmake-scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/aila.py test --suite python
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/aila.py test --suite webui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build all Windows SYCL/MSVC targets
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ("${{ inputs.clean_build }}" -eq "true" -and (Test-Path $env:AILA_CI_BUILD_DIR)) {
+            Remove-Item -Recurse -Force $env:AILA_CI_BUILD_DIR
+          }
+          pwsh -NoProfile -File .\build.ps1 `
+            -BuildDir $env:AILA_CI_BUILD_DIR `
+            -AurexDir $env:AILA_CI_AUREX_DIR `
+            -Targets all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build AilaServer (Windows)
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ("${{ inputs.clean_build }}" -eq "true" -and (Test-Path $env:AILA_CI_SERVER_DIR)) {
+            Remove-Item -Recurse -Force $env:AILA_CI_SERVER_DIR
+          }
+          pwsh -NoProfile -File .\tools\server\build.ps1 `
+            -BuildRoot $env:AILA_CI_SERVER_DIR `
+            -WorkerBuildDir $env:AILA_CI_BUILD_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run CPU CTest suite
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/aila.py test --suite cpu --build-dir $env:AILA_CI_BUILD_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run AilaServer CTest suite
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/aila.py test --suite server --server-dir $env:AILA_CI_SERVER_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run fake-worker socket test suites
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/aila.py test --suite socket-fake `
+            --build-dir $env:AILA_CI_BUILD_DIR `
+            --server-dir $env:AILA_CI_SERVER_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run lightweight A770 GPU kernel smoke tests
+        if: github.event_name != 'workflow_dispatch' || inputs.run_gpu_smoke
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = "Stop"
+          ctest --test-dir $env:AILA_CI_BUILD_DIR `
+            -R "^(AilaBnb4BitLinearKernelTests|AilaInterGpuTransportTests|AilaConvOpsKernelTests)$" `
+            --output-on-failure --no-tests=error
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
