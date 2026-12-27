@@ -87,6 +87,7 @@ public:
                     const int* token_ids_device, int count,
                     const ForwardOptions& options = {});
     void Reset(Session& session);
+    int Truncate(Session& session, int new_length);
 
     void SetExecutionPolicy(const aila::ExecutionPolicy& policy) { policy_ = policy; }
     void SetAdaptiveEnabled(bool enabled) noexcept { expert_cache_.SetAdaptiveEnabled(enabled); }

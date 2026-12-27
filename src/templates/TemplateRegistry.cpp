@@ -287,6 +287,26 @@ bool TemplateRegistry::render(const ModelSpec& spec,
         return render_chatml(tokenizer, messages, vision_enabled, add_generation_prompt, true,
                              closed_think_prompt, out_ids, error_message);
     }
+    if (spec.family == ModelFamily::MistralLarge5) {
+        std::string sys;
+        ChatHistory hist;
+        for (const auto& m : messages) {
+            std::string txt;
+            for (const auto& p : m.content) {
+                if (p.type == ContentType::Text) txt += p.text;
+            }
+            if (m.role == "system" || m.role == "developer") {
+                if (!sys.empty()) sys += "\n";
+                sys += txt;
+            } else if (m.role == "user") {
+                hist.add_user(txt);
+            } else if (m.role == "assistant") {
+                hist.add_assistant(txt);
+            }
+        }
+        out_ids = tokenizer.apply_chat_template(sys, hist);
+        return true;
+    }
     return render_chatml(tokenizer, messages, false, add_generation_prompt, false,
                          false, out_ids, error_message);
 }

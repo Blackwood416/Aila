@@ -175,7 +175,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             }
             if (!spec.is_bitsandbytes_4bit()) {
                 if (error_message) {
-                    *error_message = "Only bitsandbytes 4-bit and MLX affine 4/8-bit checkpoints are supported in the quantized path";
+                    *error_message = "Only bitsandbytes 4-bit and MLX affine 2/3/4/5/6/8-bit checkpoints are supported in the quantized path";
                 }
                 return false;
             }

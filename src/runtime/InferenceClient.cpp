@@ -1291,6 +1291,16 @@ std::shared_ptr<InferenceModel> InferenceClient::LoadQwen4Exp(
     return LoadModel("qwen4exp_nf4", directory, options, timeout);
 }
 
+std::shared_ptr<InferenceModel> InferenceClient::LoadMuseGlimmer(
+    const std::string& directory, InferenceModelOptions options, std::chrono::milliseconds timeout) {
+    return LoadModel("muse_glimmer_mlx4", directory, options, timeout);
+}
+
+std::shared_ptr<InferenceModel> InferenceClient::LoadMistralLarge5(
+    const std::string& directory, InferenceModelOptions options, std::chrono::milliseconds timeout) {
+    return LoadModel("mistral_large5_mxfp4", directory, options, timeout);
+}
+
 std::shared_ptr<InferenceModel> InferenceClient::LoadModel(
     const std::string& backend, const std::string& directory, InferenceModelOptions options,
     std::chrono::milliseconds timeout) {

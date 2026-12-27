@@ -228,6 +228,7 @@ size_t safetensors_dtype_size(DataType dt) {
             return 2;
         case DT_F32:
         case DT_I32:
+        case DT_U32:
             return 4;
         case DT_F64:
         case DT_I64:

@@ -1288,7 +1288,7 @@
       batch: state.server.maxDecodeBatchSize,
     });
     const hintEl = $('concurrent-batch-hint');
-    if (state.server.maxDecodeBatchSize <= 1 && state.server.backend !== 'qwen4exp_nf4' && state.server.backend !== 'diffusion_gemma_nf4') {
+    if (state.server.maxDecodeBatchSize <= 1 && state.server.backend !== 'qwen4exp_nf4' && state.server.backend !== 'muse_glimmer_mlx4' && state.server.backend !== 'mistral_large5_mxfp4' && state.server.backend !== 'diffusion_gemma_nf4') {
       hintEl.textContent = t('concurrentBatchHint', { sessions: state.server.maxSessions });
       hintEl.classList.remove('hidden');
     } else {
@@ -2891,7 +2891,7 @@
       '<span class="badge badge-warn">' + esc(t('cfgRestartBadge')) + '</span></div>' +
       '<div class="config-grid">' +
       cfgInputField('restart_required', 'model', 'text', 'cfgModelDir', t('cfgModelDirHint'), actRr.model, savRr.model) +
-      cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: ['auto', 'qwen3_nf4', 'qwen3_bf16', 'qwen35_nf4', 'qwen35_bf16', 'qwen4exp_nf4', 'diffusion_gemma_nf4', 'qwen3_asr', 'qwen3_forced_aligner', 'qwen3_tts', 'yolo26'] }) +
+      cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: ['auto', 'qwen3_nf4', 'qwen3_bf16', 'qwen35_nf4', 'qwen35_bf16', 'qwen4exp_nf4', 'muse_glimmer_mlx4', 'mistral_large5_mxfp4', 'diffusion_gemma_nf4', 'qwen3_asr', 'qwen3_forced_aligner', 'qwen3_tts', 'voxcpm2', 'yolo26'] }) +
       cfgInputField('restart_required', 'kv_type', 'select', 'cfgKvType', t('cfgKvTypeHint'), actRr.kv_type, savRr.kv_type, { options: ['auto', 'bf16', 'int8'] }) +
       cfgInputField('restart_required', 'llm_device_selector', 'text', 'cfgLlmDeviceSelector', t('cfgLlmDeviceSelectorHint'), actRr.llm_device_selector || '', savRr.llm_device_selector || '') +
       cfgInputField('restart_required', 'media_device_selector', 'text', 'cfgMediaDeviceSelector', t('cfgMediaDeviceSelectorHint'), actRr.media_device_selector || '', savRr.media_device_selector || '') +

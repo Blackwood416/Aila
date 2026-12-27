@@ -1367,7 +1367,7 @@ target_include_directories(AilaMuseGlimmerTests PRIVATE
 target_link_libraries(AilaMuseGlimmerTests PRIVATE AilaModelDense)
 add_test(NAME AilaMuseGlimmerTests COMMAND AilaMuseGlimmerTests)
 set_tests_properties(AilaMuseGlimmerTests PROPERTIES
-    LABELS "gpu;models;muse_glimmer" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+    LABELS "gpu;models;muse_glimmer" RESOURCE_LOCK aila_gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
 
 add_executable(AilaMistralLarge5Tests
     tests/models/MistralLarge5Tests.cpp
@@ -1384,7 +1384,7 @@ if(NOT MSVC)
 endif()
 add_test(NAME AilaMistralLarge5Tests COMMAND AilaMistralLarge5Tests)
 set_tests_properties(AilaMistralLarge5Tests PROPERTIES
-    LABELS "gpu;models;mistral5" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+    LABELS "gpu;models;mistral5" RESOURCE_LOCK aila_gpu TIMEOUT 300 SKIP_RETURN_CODE 77)
 
 add_executable(AilaQwen4ExpModuleTests
     tests/models/Qwen4ExpModuleTests.cpp

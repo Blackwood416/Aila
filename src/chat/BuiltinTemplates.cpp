@@ -338,4 +338,53 @@ Reminder:
     return tmpl;
 }
 
+
+const std::string& mistral_tekken_v15_chat_template() {
+    static const std::string tmpl = R"JINJA({%- set _effort = reasoning_effort if (reasoning_effort is defined and reasoning_effort) else '' -%}
+{%- set _thinking = enable_thinking if (enable_thinking is defined and enable_thinking is not none) else true -%}
+{%- if _effort and _effort not in ('low', 'high', 'max') -%}
+    {%- set _effort = 'high' -%}
+{%- endif -%}
+{{- '<s>' -}}
+{%- if _thinking -%}
+    {%- set _eff = _effort if _effort else 'low' -%}
+    {{- '[MODEL_SETTINGS]{"reasoning_effort": "' ~ _eff ~ '"}[/MODEL_SETTINGS]' -}}
+{%- endif -%}
+{%- set ns = namespace(sys='', rest=[]) -%}
+{%- for m in messages -%}
+    {%- if loop.first and (m.role == 'system' or m.role == 'developer') -%}
+        {%- set ns.sys = m.content if (m.content is string) else '' -%}
+    {%- else -%}
+        {%- set ns.rest = ns.rest + [m] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if ns.sys -%}
+    {{- '[SYSTEM_PROMPT]' ~ ns.sys ~ '[/SYSTEM_PROMPT]' -}}
+{%- endif -%}
+{%- if tools is defined and tools -%}
+    {{- '[AVAILABLE_TOOLS]' ~ (tools | tojson) ~ '[/AVAILABLE_TOOLS]' -}}
+{%- endif -%}
+{%- for m in ns.rest -%}
+    {%- set content = m.content if (m.content is string) else '' -%}
+    {%- if m.role == 'user' or m.role == 'system' or m.role == 'developer' -%}
+        {{- '[INST]' ~ content ~ '[/INST]' -}}
+    {%- elif m.role == 'assistant' -%}
+        {%- set r = m.reasoning_content if (m.reasoning_content is defined and m.reasoning_content) else '' -%}
+        {%- if r -%}
+            {{- '[THINK]' ~ r ~ '[/THINK]' -}}
+        {%- endif -%}
+        {%- if content -%}
+            {{- content -}}
+        {%- endif -%}
+        {%- if m.tool_calls is defined and m.tool_calls -%}
+            {{- '[TOOL_CALLS]' ~ (m.tool_calls | tojson) -}}
+        {%- endif -%}
+        {{- '</s>' -}}
+    {%- elif m.role == 'tool' -%}
+        {{- '[TOOL_RESULTS]{"content": ' ~ (content | tojson) ~ (', "call_id": ' ~ (m.tool_call_id | tojson) if (m.tool_call_id is defined and m.tool_call_id) else '') ~ '}[/TOOL_RESULTS]' -}}
+    {%- endif -%}
+{%- endfor -%})JINJA";
+    return tmpl;
+}
+
 } // namespace aila::chat

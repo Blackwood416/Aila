@@ -1460,6 +1460,7 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
                        "Qwen4Exp requires the checkpoint chat_template; the service has no Qwen4Exp fallback");
     renderRequest.template_options.template_override_text = !tokenizer.chat_template().empty() ? tokenizer.chat_template()
         : settings.family == ModelFamily::Qwen35Hybrid ? chat::qwen35_fixed_chat_template()
+        : settings.family == ModelFamily::MistralLarge5 ? chat::mistral_tekken_v15_chat_template()
         : useToolFallback ? ToolFallbackTemplate() : FallbackTemplate();
     chat::ChatFormatInput input;
     input.request = &renderRequest;
@@ -1497,7 +1498,7 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
         prepared.renderedPromptTemplate = std::move(rendered.text);
         prepared.visionSentinelPrefix = std::move(sentinelPrefix);
     }
-    for (const int candidate : {tokenizer.eos_id(), tokenizer.im_end_id(), tokenizer.special_token_id("<|endoftext|>")}) {
+    for (const int candidate : {tokenizer.eos_id(), tokenizer.im_end_id(), tokenizer.special_token_id("<|endoftext|>"), tokenizer.special_token_id("<|end_of_text|>"), tokenizer.special_token_id("<|eot|>")}) {
         if (candidate >= 0 && candidate < tokenizer.vocab_size() && tokenizer.is_eos(candidate) &&
             std::find(prepared.options.stopTokenIds.begin(), prepared.options.stopTokenIds.end(), candidate) == prepared.options.stopTokenIds.end()) {
             prepared.options.stopTokenIds.push_back(candidate);
@@ -1654,7 +1655,7 @@ PreparedChat PrepareCompletion(std::string_view body, const Tokenizer& tokenizer
         }
         prepared.promptIds.push_back(static_cast<int32_t>(token));
     }
-    for (const int candidate : {tokenizer.eos_id(), tokenizer.im_end_id(), tokenizer.special_token_id("<|endoftext|>")}) {
+    for (const int candidate : {tokenizer.eos_id(), tokenizer.im_end_id(), tokenizer.special_token_id("<|endoftext|>"), tokenizer.special_token_id("<|end_of_text|>"), tokenizer.special_token_id("<|eot|>")}) {
         if (candidate >= 0 && candidate < tokenizer.vocab_size() && tokenizer.is_eos(candidate) &&
             std::find(prepared.options.stopTokenIds.begin(), prepared.options.stopTokenIds.end(), candidate) == prepared.options.stopTokenIds.end()) {
             prepared.options.stopTokenIds.push_back(candidate);

@@ -1847,6 +1847,14 @@ void MistralLarge5Backend::Reset(Session& session) {
     session.current_len_ = 0;
 }
 
+int MistralLarge5Backend::Truncate(Session& session, int new_length) {
+    if (new_length >= session.current_len_) {
+        return session.current_len_;
+    }
+    Reset(session);
+    return 0;
+}
+
 bool MistralLarge5Backend::truncate_kv_cache(int new_len) {
     if (!default_session_) return new_len == 0;
     if (new_len == default_session_->current_len_) return true;

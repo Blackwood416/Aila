@@ -85,6 +85,9 @@ private:
     std::string buffer_;
     size_t scan_offset_ = 0;
     size_t next_tool_call_index_ = 0;
+    std::string active_think_close_ = "</think>";
+    std::string active_tool_close_ = "</tool_call>";
+    bool at_turn_boundary_ = true;
 
     // Fenced code block & inline quoted marker protection inside State::Reasoning and State::Content.
     FenceQuoteTracker reasoning_tracker_;

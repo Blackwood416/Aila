@@ -1259,7 +1259,8 @@ std::string Tokenizer::decode(int token_id) const {
 
     if (true_special_token_ids_.count(token_id)) {
         // Keep think markers and ASR text tags visible so users and downstreams can parse them.
-        if (token == "<think>" || token == "</think>" || token == "<asr_text>") {
+        if (token == "<think>" || token == "</think>" || token == "<asr_text>" ||
+            token == "<|start|>" || token == "<|message|>" || token == "<|eom|>") {
             return token;
         }
         return "";

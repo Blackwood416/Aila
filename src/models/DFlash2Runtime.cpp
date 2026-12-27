@@ -3037,6 +3037,29 @@ void DFlash2Runtime::EndAuxCapture(Qwen35HybridBackend& target) noexcept {
     target.dflash2_capture_ = {};
 }
 
+void DFlash2Runtime::BeginAuxCapture(Context& ctx, MuseGlimmerBackend& target, int count) {
+    if (!IsReady() || count <= 0) return;
+    const auto& cfg = draft_.Config();
+    bf16* dst = aux_capture_buf_.data_as<bf16>();
+    int cap = std::max(kPrefillChunkCap, cfg.block_size);
+    if (count > cap) {
+        aux_capture_tmp_ = Tensor::allocate(ctx, {count, cfg.num_taps() * cfg.hidden_size}, aila::DType::bf16);
+        dst = aux_capture_tmp_.data_as<bf16>();
+        cap = count;
+    } else {
+        aux_capture_tmp_ = Tensor{};
+    }
+    aux_capture_active_rows_ = count;
+    aux_capture_row_offset_ = 0;
+    target.dflash2_capture_.capture_layer_indices = &cfg.capture_layer_indices;
+    target.dflash2_capture_.aux_hidden_concat_dev = dst;
+    target.dflash2_capture_.aux_max_rows = cap;
+}
+
+void DFlash2Runtime::EndAuxCapture(MuseGlimmerBackend& target) noexcept {
+    target.dflash2_capture_ = {};
+}
+
 void DFlash2Runtime::CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& state,
                                       int start_pos, int count) {
     if (!IsReady() || count <= 0 || aux_capture_active_rows_ < count) return;

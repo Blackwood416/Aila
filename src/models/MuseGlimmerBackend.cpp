@@ -17,8 +17,31 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#ifdef _WIN32
 #include <malloc.h>
+#else
+#include <cstdlib>
+#endif
 #include <stdexcept>
+
+namespace {
+inline void* mg_aligned_alloc(size_t size, size_t alignment) {
+#ifdef _WIN32
+    return _aligned_malloc(size, alignment);
+#else
+    const size_t aligned_size = ((size + alignment - 1) / alignment) * alignment;
+    return std::aligned_alloc(alignment, aligned_size > 0 ? aligned_size : alignment);
+#endif
+}
+inline void mg_aligned_free(void* ptr) {
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+} // namespace
+
 
 namespace {
 
@@ -215,7 +238,7 @@ void MuseGlimmerBackend::DestroyOffloadResources() noexcept {
         if (a.is_large_pages) {
             aila::memory::FreeLargePages(a.ptr, a.bytes);
         } else {
-            _aligned_free(a.ptr);
+            mg_aligned_free(a.ptr);
         }
     }
     host_arenas_.clear();
@@ -492,7 +515,7 @@ bool MuseGlimmerBackend::load(Context& ctx,
             }
         }
         if (!arena_cursor) {
-            void* p = _aligned_malloc(total_host_arena_bytes, 4096);
+            void* p = mg_aligned_alloc(total_host_arena_bytes, 4096);
             if (!p) {
                 return fail("MuseGlimmerBackend: failed to allocate host MLP arena (" +
                             std::to_string(total_host_arena_bytes) + " bytes)");

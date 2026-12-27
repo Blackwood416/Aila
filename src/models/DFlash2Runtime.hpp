@@ -206,6 +206,8 @@ public:
     void EndAuxCapture(Qwen4ExpBnb4Backend& target) noexcept;
     void BeginAuxCapture(Context& ctx, Qwen35HybridBackend& target, int count);
     void EndAuxCapture(Qwen35HybridBackend& target) noexcept;
+    void BeginAuxCapture(Context& ctx, MuseGlimmerBackend& target, int count);
+    void EndAuxCapture(MuseGlimmerBackend& target) noexcept;
     void CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& state, int start_pos, int count);
     void SyncPendingL0();
     void SaveSnapshot(Context& ctx, DFlash2DraftModel::State& state);

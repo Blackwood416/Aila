@@ -322,6 +322,20 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
             }
             if (detail) *detail = "Qwen4Exp server backend requires bitsandbytes 4-bit NF4 or MLX 4-bit weights";
             return std::nullopt;
+        case ModelFamily::MuseGlimmer:
+            if (spec.is_mlx_affine() && spec.quantization.bits == 4 && spec.quantization.group_size == 64) {
+                if (detail) *detail = "model_type=" + spec.model_type + ", mlx4_g64";
+                return std::string("muse_glimmer_mlx4");
+            }
+            if (detail) *detail = "MuseGlimmer server backend requires MLX affine 4-bit (group_size=64) weights";
+            return std::nullopt;
+        case ModelFamily::MistralLarge5:
+            if (spec.is_mlx_mxfp4()) {
+                if (detail) *detail = "model_type=" + spec.model_type + ", mxfp4";
+                return std::string("mistral_large5_mxfp4");
+            }
+            if (detail) *detail = "MistralLarge5 server backend requires MXFP4 weights";
+            return std::nullopt;
         case ModelFamily::DiffusionGemma:
             if (spec.is_bitsandbytes_4bit()) {
                 if (detail) {
@@ -418,6 +432,8 @@ std::string DefaultFallbackModelId(std::string_view backend) {
     if (backend == "qwen3_nf4" || backend == "qwen3_bf16") return "qwen3";
     if (backend == "qwen35_nf4" || backend == "qwen35_bf16") return "qwen3.5";
     if (backend == "qwen4exp_nf4") return "qwen4exp";
+    if (backend == "muse_glimmer_mlx4") return "muse-glimmer";
+    if (backend == "mistral_large5_mxfp4") return "mistral-large5";
     if (backend == "diffusion_gemma_nf4") return "diffusion-gemma";
     if (backend == "qwen3_asr") return "qwen3-asr";
     if (backend == "qwen3_forced_aligner") return "qwen3-forced-aligner";
@@ -500,7 +516,7 @@ bool IsValidHost(std::string_view value) noexcept {
 
 bool IsConcreteBackend(std::string_view value) noexcept {
     return value == "qwen3_nf4" || value == "qwen3_bf16" || value == "qwen35_nf4" ||
-           value == "qwen35_bf16" || value == "qwen4exp_nf4" || value == "diffusion_gemma_nf4" ||
+           value == "qwen35_bf16" || value == "qwen4exp_nf4" || value == "muse_glimmer_mlx4" || value == "mistral_large5_mxfp4" || value == "diffusion_gemma_nf4" ||
            value == "qwen3_asr" || value == "qwen3_forced_aligner" || value == "qwen3_tts" || value == "voxcpm2" ||
            value == "yolo26";
 }
@@ -1011,7 +1027,7 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     }
     if (!IsValidBackend(config.backend)) {
         InvalidParam("restart_required.backend",
-                     "backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2 or yolo26");
+                     "backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, muse_glimmer_mlx4, mistral_large5_mxfp4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2 or yolo26");
     }
     if (!IsValidKvType(config.kvType)) {
         InvalidParam("restart_required.kv_type", "kv_type must be auto, bf16 or int8");
@@ -1827,7 +1843,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--config", {}, CliArgKind::Required, "--config PATH",
      "Persistent JSON config file (default: aila-server.json beside " AILA_SERVER_TEXT ")"},
     {"--backend", {}, CliArgKind::Required, "--backend NAME",
-     "auto (default: infer from --model), qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2, yolo26"},
+     "auto (default: infer from --model), qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, muse_glimmer_mlx4, mistral_large5_mxfp4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2, yolo26"},
     {"--model-id", {}, CliArgKind::Required, "--model-id NAME",
      "HTTP model name (default: sanitized model directory name; fallback per backend)"},
     {"--asr-model", {}, CliArgKind::Required, "--asr-model PATH",
@@ -2714,7 +2730,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     }
     if (!IsValidBackend(options.configuredBackend)) {
         throw std::invalid_argument(
-            "--backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2 or yolo26");
+            "--backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, muse_glimmer_mlx4, mistral_large5_mxfp4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2 or yolo26");
     }
 
     if (options.tui && !options.enableWebUi) {
@@ -2800,10 +2816,16 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         // avoiding synthetic pollution of options.env.
         const bool explicitCliChunkEnv = parsed.cliEnvOverrides.count("AILA_Q35_PREFILL_CHUNK") > 0;
         const bool explicitFileChunkEnv = fileConfig.restartRequired.env.count("AILA_Q35_PREFILL_CHUNK") > 0;
-        if (cliProvided.prefillChunkSize && !explicitCliChunkEnv) {
-            _putenv_s("AILA_Q35_PREFILL_CHUNK", std::to_string(options.prefillChunkSize).c_str());
-        } else if (filePresence.prefillChunkSize && !explicitCliChunkEnv && !explicitFileChunkEnv) {
-            _putenv_s("AILA_Q35_PREFILL_CHUNK", std::to_string(options.prefillChunkSize).c_str());
+        const char* chunkEnvName =
+            options.backend == "mistral_large5_mxfp4" ? "AILA_ML5_PREFILL_CHUNK" :
+            options.backend == "muse_glimmer_mlx4" ? "AILA_MG_PREFILL_CHUNK" :
+            "AILA_Q35_PREFILL_CHUNK";
+        const bool explicitBackendCli = parsed.cliEnvOverrides.count(chunkEnvName) > 0;
+        const bool explicitBackendFile = fileConfig.restartRequired.env.count(chunkEnvName) > 0;
+        if (cliProvided.prefillChunkSize && !explicitBackendCli) {
+            _putenv_s(chunkEnvName, std::to_string(options.prefillChunkSize).c_str());
+        } else if (filePresence.prefillChunkSize && !explicitBackendCli && !explicitBackendFile) {
+            _putenv_s(chunkEnvName, std::to_string(options.prefillChunkSize).c_str());
         }
     }
     if (!cliProvided.kvType && !filePresence.kvType) {
@@ -2917,8 +2939,10 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         if (options.modelDirectory.empty()) {
             throw std::invalid_argument("--pd-prefill-devices / --pd-decode-devices require --model");
         }
-        if (options.backend == "diffusion_gemma_nf4") {
-            throw std::invalid_argument("PD disaggregation is not supported for diffusion_gemma_nf4");
+        if (options.backend == "diffusion_gemma_nf4" ||
+            options.backend == "muse_glimmer_mlx4" ||
+            options.backend == "mistral_large5_mxfp4") {
+            throw std::invalid_argument("PD disaggregation is not supported for " + options.backend);
         }
         if (hasPpMultiGpu) {
             throw std::invalid_argument("PD disaggregation cannot be combined with --pp-devices / AILA_PP_DEVICES");

@@ -2628,6 +2628,42 @@ void TestVoxCpm2BackendAndHttpParsing() {
 
     std::filesystem::remove_all(tempDir);
 }
+
+void TestMuseGlimmerAndMistralLarge5Inference() {
+    using namespace aila::server;
+    const auto tempDir = std::filesystem::temp_directory_path() / "aila_mlx_backends_server_test";
+    std::filesystem::remove_all(tempDir);
+    const auto mgDir = tempDir / "mg_model";
+    const auto ml5Dir = tempDir / "ml5_model";
+    std::filesystem::create_directories(mgDir);
+    std::filesystem::create_directories(ml5Dir);
+    {
+        std::ofstream(mgDir / "config.json") << R"({
+            "model_type": "muse_glimmer",
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "text_config": {"model_type":"muse_glimmer_text","hidden_size":4096,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":200064,"max_position_embeddings":131072},
+            "quantization": {"group_size": 64, "bits": 4}
+        })";
+        std::ofstream(ml5Dir / "config.json") << R"({
+            "model_type": "mistral_large5",
+            "architectures": ["MistralLarge5ForConditionalGeneration"],
+            "text_config": {"model_type":"mistral_large5_text","hidden_size":4096,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":262144,"max_position_embeddings":262144},
+            "quantization": {"mode": "mxfp4", "bits": 4, "group_size": 32}
+        })";
+    }
+    std::string detail;
+    const auto mgBackend = InferServerBackendFromModelDir(mgDir, &detail);
+    Expect(mgBackend.has_value() && *mgBackend == "muse_glimmer_mlx4",
+           "InferServerBackendFromModelDir must detect muse_glimmer_mlx4 (got: " + detail + ")");
+    const auto ml5Backend = InferServerBackendFromModelDir(ml5Dir, &detail);
+    Expect(ml5Backend.has_value() && *ml5Backend == "mistral_large5_mxfp4",
+           "InferServerBackendFromModelDir must detect mistral_large5_mxfp4 (got: " + detail + ")");
+    Expect(IsValidBackend("muse_glimmer_mlx4") && IsValidBackend("mistral_large5_mxfp4"),
+           "IsValidBackend must accept muse_glimmer_mlx4 and mistral_large5_mxfp4");
+    Expect(IsAllowedConfigEnvKey("AILA_MG_VRAM_RESERVE_MB") && IsAllowedConfigEnvKey("AILA_ML5_PREFILL_CHUNK"),
+           "EnvCatalog must allow AILA_MG_* and AILA_ML5_* keys");
+    std::filesystem::remove_all(tempDir);
+}
 } // namespace
 
 int main() {
@@ -2657,6 +2693,7 @@ int main() {
         TestMultiGpuTopologyGuard();
         TestTelemetryMutexDecouplingAndHealthFields();
         TestVoxCpm2BackendAndHttpParsing();
+        TestMuseGlimmerAndMistralLarge5Inference();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

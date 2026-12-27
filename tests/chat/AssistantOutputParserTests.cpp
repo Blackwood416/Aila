@@ -213,6 +213,38 @@ void run_assistant_output_parser_tests() {
             call.function.arguments_json,
             std::string(R"({"text_num":"42","text_bool":"true","text_null":"null","text_json":"{\"k\":1}","line":42})"));
     }
+
+    // NemoChonk / MistralLarge5 [THINK]...[/THINK]
+    {
+        const AssistantChatResult r = parse_assistant_output("[THINK]step 1 + 1 = 2[/THINK]\nAnswer is 2.");
+        AILA_CHAT_EXPECT_EQ(r.reasoning_content, std::string("step 1 + 1 = 2"));
+        AILA_CHAT_EXPECT_EQ(r.content, std::string("Answer is 2."));
+    }
+    // MuseGlimmer recipient segments + <atem:function_calls>
+    {
+        const std::string raw =
+            " to=self<|message|>Let me think.<|eom|>"
+            "<|start|>assistant to=user<|message|>Final answer.";
+        const AssistantChatResult r = parse_assistant_output(raw);
+        AILA_CHAT_EXPECT_EQ(r.reasoning_content, std::string("Let me think."));
+        AILA_CHAT_EXPECT_EQ(r.content, std::string("Final answer."));
+    }
+    {
+        const std::string raw =
+            " to=self<|message|>Need weather.<|eom|>"
+            "<|start|>assistant to=get_weather<|message|>"
+            "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+            "<atem:parameter name=\"city\">Shanghai</atem:parameter>\n"
+            "<atem:parameter name=\"days\">3</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls><|eom|>";
+        const AssistantChatResult r = parse_assistant_output(raw);
+        AILA_CHAT_EXPECT_EQ(r.reasoning_content, std::string("Need weather."));
+        AILA_CHAT_EXPECT_EQ(r.tool_calls.size(), size_t{1});
+        if (!r.tool_calls.empty()) {
+            AILA_CHAT_EXPECT_EQ(r.tool_calls[0].function.name, std::string("get_weather"));
+            AILA_CHAT_EXPECT_EQ(r.tool_calls[0].function.arguments_json, std::string(R"({"city":"Shanghai","days":3})"));
+        }
+    }
 }
 
 } // namespace aila::chat::test

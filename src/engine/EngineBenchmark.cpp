@@ -15,6 +15,11 @@ double InferenceEngine::benchmark_prefill(const std::vector<int>& token_ids) {
             } else if (auto* q35_df = dynamic_cast<Qwen35HybridBackend*>(backend_.get())) {
                 benchmark_seed_token_ = dflash2_->PrefillQwen35(
                     *ctx_, *q35_df, q35_df->DefaultSession(*ctx_), *dflash2_state_, ids_i32);
+            } else if (auto* mg_df = dynamic_cast<MuseGlimmerBackend*>(backend_.get())) {
+                benchmark_seed_token_ = dflash2_->PrefillMuseGlimmer(
+                    *ctx_, *mg_df, mg_df->DefaultSession(*ctx_), *dflash2_state_, ids_i32);
+            } else {
+                throw std::runtime_error("DFlash2 benchmark_prefill: unsupported backend");
             }
             ctx_->synchronize();
             auto t1 = std::chrono::high_resolution_clock::now();
@@ -66,6 +71,10 @@ double InferenceEngine::benchmark_decode(int num_tokens, const GenerationConfig*
             dflash2_->ResetStats();
             auto* q4e_df = dynamic_cast<Qwen4ExpBnb4Backend*>(backend_.get());
             auto* q35_df = dynamic_cast<Qwen35HybridBackend*>(backend_.get());
+            auto* mg_df = dynamic_cast<MuseGlimmerBackend*>(backend_.get());
+            if (!q4e_df && !q35_df && !mg_df) {
+                throw std::runtime_error("DFlash2 benchmark_decode: unsupported backend");
+            }
             auto never_eos = [](int32_t) { return false; };
             int32_t anchor = benchmark_seed_token_;
             int emitted = 0;
@@ -76,9 +85,13 @@ double InferenceEngine::benchmark_decode(int num_tokens, const GenerationConfig*
                     ? dflash2_->StepGreedyQwen4Exp(
                           *ctx_, *q4e_df, q4e_df->DefaultSession(*ctx_),
                           *dflash2_state_, anchor, rem, never_eos)
-                    : dflash2_->StepGreedyQwen35(
-                          *ctx_, *q35_df, q35_df->DefaultSession(*ctx_),
-                          *dflash2_state_, anchor, rem, never_eos);
+                    : (q35_df
+                        ? dflash2_->StepGreedyQwen35(
+                              *ctx_, *q35_df, q35_df->DefaultSession(*ctx_),
+                              *dflash2_state_, anchor, rem, never_eos)
+                        : dflash2_->StepMuseGlimmer(
+                              *ctx_, *mg_df, mg_df->DefaultSession(*ctx_),
+                              *dflash2_state_, anchor, rem, never_eos));
                 emitted += static_cast<int>(step.emitted_tokens.size());
                 if (step.emitted_tokens.empty()) break;
                 anchor = step.next_anchor;

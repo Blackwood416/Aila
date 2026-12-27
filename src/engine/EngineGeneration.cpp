@@ -306,6 +306,21 @@ std::string InferenceEngine::tool_policy_name(aila::chat::ToolPolicyMode policy)
 
 std::vector<int> InferenceEngine::thinking_close_token_ids() const {
         std::vector<int> ids;
+        if (model_spec_.family == ModelFamily::MistralLarge5) {
+            const int end_think = tokenizer_.special_token_id("[/THINK]");
+            if (end_think >= 0) {
+                ids.push_back(end_think);
+            } else {
+                auto fallback = tokenizer_.encode("[/THINK]");
+                ids.insert(ids.end(), fallback.begin(), fallback.end());
+            }
+            return ids;
+        }
+        if (model_spec_.family == ModelFamily::MuseGlimmer) {
+            auto close_seq = tokenizer_.encode("<|eom|><|start|>assistant to=user<|message|>");
+            ids.insert(ids.end(), close_seq.begin(), close_seq.end());
+            return ids;
+        }
         int end_think = tokenizer_.special_token_id("</think>");
         if (end_think >= 0) {
             ids.push_back(end_think);
@@ -607,30 +622,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             make_chat_request_from_legacy(render_messages, tuned_cfg, structured_request);
         aila::chat::ChatFormatTextResult rendered;
         std::vector<int> full_ids;
-        if (model_spec_.family == ModelFamily::MistralLarge5 && tokenizer_.chat_template().empty()) {
-            std::string sys_prompt;
-            ChatHistory hist;
-            for (const auto& m : chat_request.messages) {
-                std::string txt;
-                for (const auto& p : m.content) {
-                    if (p.type == ContentType::Text) txt += p.text;
-                }
-                if (m.role == aila::chat::ChatRole::System) {
-                    if (!sys_prompt.empty()) sys_prompt += "\n";
-                    sys_prompt += txt;
-                } else if (m.role == aila::chat::ChatRole::User) {
-                    hist.add_user(txt);
-                } else if (m.role == aila::chat::ChatRole::Assistant) {
-                    hist.add_assistant(txt);
-                }
-            }
-            full_ids = tokenizer_.apply_chat_template(sys_prompt, hist);
-            last_generation_template_name_ = "mistral_v15_tekken";
-            if (aila::env::read_flag("AILA_DEBUG_CHAT_TEMPLATE", false) ||
-                aila::env::read_flag("AILA_DEBUG_PROMPT_TEXT", false)) {
-                AILA_LOG_INFO("[ChatTemplate] source=mistral_v15_tekken tokens=%zu", full_ids.size());
-            }
-        } else {
+        {
             std::string render_error;
             if (!chat_formatter_.render_text(make_chat_format_input(chat_request), true, rendered, &render_error)) {
                 AILA_LOG_ERROR("[GenerateMessages] Template render failed: %s", render_error.c_str());

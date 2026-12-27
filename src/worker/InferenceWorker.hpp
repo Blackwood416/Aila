@@ -49,6 +49,14 @@ public:
     // fail only at load time behind a default throw.
     virtual std::shared_ptr<InferenceModel> LoadQwen4Exp(
         const std::string& directory, InferenceModelOptions options) = 0;
+    virtual std::shared_ptr<InferenceModel> LoadMuseGlimmer(
+        const std::string& /*directory*/, InferenceModelOptions /*options*/) {
+        throw aila::inference::Error(aila::inference::ErrorCode::UnsupportedModel, "MuseGlimmer backend not supported by this factory");
+    }
+    virtual std::shared_ptr<InferenceModel> LoadMistralLarge5(
+        const std::string& /*directory*/, InferenceModelOptions /*options*/) {
+        throw aila::inference::Error(aila::inference::ErrorCode::UnsupportedModel, "MistralLarge5 backend not supported by this factory");
+    }
     // Called on the lifecycle executor after resource destruction. A recorded
     // asynchronous error must propagate even when a destructor could not throw.
     virtual std::string RuntimeFaultMessage() const { return {}; }
