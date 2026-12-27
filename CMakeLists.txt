@@ -1049,6 +1049,10 @@ target_link_libraries(AilaBnb4BitLinearKernelTests PRIVATE
 add_test(NAME AilaBnb4BitLinearKernelTests COMMAND AilaBnb4BitLinearKernelTests)
 set_tests_properties(AilaBnb4BitLinearKernelTests PROPERTIES
     LABELS "gpu;ops" RESOURCE_LOCK aila_gpu TIMEOUT 180)
+add_test(NAME AilaBnb4BitLinearKernelRealFixtureTests
+    COMMAND AilaBnb4BitLinearKernelTests --real-only)
+set_tests_properties(AilaBnb4BitLinearKernelRealFixtureTests PROPERTIES
+    LABELS "gpu;ops" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 180)
 
 add_executable(AilaQsaAttentionProbe
     tests/ops/QsaAttentionProbe.cpp

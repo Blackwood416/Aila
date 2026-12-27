@@ -99,16 +99,40 @@ void test_default_stderr_fallback() {
     expect(output == "default fallback\n", "NULL callback did not use exact stderr fallback");
 }
 
+struct ScopedBlockingCallbackGuard {
+    BlockingCallback& state;
+    aila::proxy::logging::Source source;
+    std::thread worker;
+
+    ScopedBlockingCallbackGuard(BlockingCallback& callback_state,
+                                aila::proxy::logging::Source log_source)
+        : state(callback_state), source(log_source) {}
+
+    ~ScopedBlockingCallbackGuard() {
+        release_callback(state);
+        if (worker.joinable()) {
+            worker.join();
+        }
+        aila::proxy::logging::deactivate(source);
+        aila::proxy::logging::set_callback(nullptr, nullptr);
+    }
+
+    ScopedBlockingCallbackGuard(const ScopedBlockingCallbackGuard&) = delete;
+    ScopedBlockingCallbackGuard& operator=(const ScopedBlockingCallbackGuard&) = delete;
+};
+
 void test_callback_replacement_waits_for_old_user_data() {
     const auto source = aila::proxy::logging::create_source();
     BlockingCallback old;
+    std::atomic_bool replacement_called{false};
+    std::atomic_bool replacement_returned{false};
+    ScopedBlockingCallbackGuard guard(old, source);
+
     aila::proxy::logging::set_callback(blocking_callback, &old);
     aila::proxy::logging::enqueue(source, 1, "old");
     wait_for_callback(old);
 
-    std::atomic_bool replacement_called{false};
-    std::atomic_bool replacement_returned{false};
-    std::thread replace([&] {
+    guard.worker = std::thread([&] {
         aila::proxy::logging::set_callback(recording_callback, &replacement_called);
         replacement_returned.store(true, std::memory_order_release);
     });
@@ -116,7 +140,7 @@ void test_callback_replacement_waits_for_old_user_data() {
     expect(!replacement_returned.load(std::memory_order_acquire),
            "callback replacement returned while old user_data was in flight");
     release_callback(old);
-    replace.join();
+    guard.worker.join();
     expect(replacement_returned.load(std::memory_order_acquire),
            "callback replacement did not complete after old callback returned");
 
@@ -124,19 +148,19 @@ void test_callback_replacement_waits_for_old_user_data() {
     wait_until(replacement_called, "replacement callback was not invoked");
     expect(old.calls.load(std::memory_order_relaxed) == 1,
            "old callback ran after replacement returned");
-    aila::proxy::logging::deactivate(source);
-    aila::proxy::logging::set_callback(nullptr, nullptr);
 }
 
 void test_source_deactivation_waits_for_in_flight_callback() {
     const auto source = aila::proxy::logging::create_source();
     BlockingCallback callback;
+    std::atomic_bool deactivated{false};
+    ScopedBlockingCallbackGuard guard(callback, source);
+
     aila::proxy::logging::set_callback(blocking_callback, &callback);
     aila::proxy::logging::enqueue(source, 1, "active");
     wait_for_callback(callback);
 
-    std::atomic_bool deactivated{false};
-    std::thread deactivate([&] {
+    guard.worker = std::thread([&] {
         aila::proxy::logging::deactivate(source);
         deactivated.store(true, std::memory_order_release);
     });
@@ -144,12 +168,11 @@ void test_source_deactivation_waits_for_in_flight_callback() {
     expect(!deactivated.load(std::memory_order_acquire),
            "source deactivation returned while callback was in flight");
     release_callback(callback);
-    deactivate.join();
+    guard.worker.join();
     aila::proxy::logging::enqueue(source, 1, "inactive");
     std::this_thread::sleep_for(50ms);
     expect(callback.calls.load(std::memory_order_relaxed) == 1,
            "callback ran after source deactivation returned");
-    aila::proxy::logging::set_callback(nullptr, nullptr);
 }
 
 struct ReentrantCallback {

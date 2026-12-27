@@ -1,11 +1,21 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <initializer_list>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace aila::test {
 
@@ -84,6 +94,78 @@ private:
 
     std::string name_;
     std::optional<std::string> original_;
+};
+
+class ScopedTempDir final {
+public:
+    explicit ScopedTempDir(std::string prefix = "aila_test") {
+        if (prefix.empty()) {
+            prefix = "aila_test";
+        }
+        std::error_code base_ec;
+        const std::filesystem::path base = std::filesystem::temp_directory_path(base_ec);
+        require(!base_ec, "Could not resolve temporary directory: " + base_ec.message());
+
+#ifdef _WIN32
+        const unsigned long pid = static_cast<unsigned long>(_getpid());
+#else
+        const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+        static std::atomic<uint64_t> counter{0};
+        for (int attempt = 0; attempt < 1024; ++attempt) {
+            const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
+            const std::filesystem::path candidate =
+                base / (prefix + "_" + std::to_string(pid) + "_" + std::to_string(seq));
+            std::error_code ec;
+            const bool created = std::filesystem::create_directory(candidate, ec);
+            if (created && !ec) {
+                path_ = candidate;
+                return;
+            }
+            if (ec) {
+                throw std::runtime_error(
+                    "Could not create temporary directory '" + candidate.string() +
+                    "': " + ec.message());
+            }
+        }
+        throw std::runtime_error(
+            "Could not create unique temporary directory with prefix '" + prefix + "'");
+    }
+
+    ~ScopedTempDir() { cleanup(); }
+
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+
+    ScopedTempDir(ScopedTempDir&& other) noexcept : path_(std::move(other.path_)) {
+        other.path_.clear();
+    }
+
+    ScopedTempDir& operator=(ScopedTempDir&& other) noexcept {
+        if (this != &other) {
+            cleanup();
+            path_ = std::move(other.path_);
+            other.path_.clear();
+        }
+        return *this;
+    }
+
+    const std::filesystem::path& path() const noexcept { return path_; }
+
+    std::filesystem::path operator/(const std::filesystem::path& child) const {
+        return path_ / child;
+    }
+
+private:
+    void cleanup() noexcept {
+        if (!path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path_, ec);
+            path_.clear();
+        }
+    }
+
+    std::filesystem::path path_;
 };
 
 } // namespace aila::test

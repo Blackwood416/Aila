@@ -1,10 +1,12 @@
+#include "../TestCommon.hpp"
 #include "core/ExecutionPolicy.hpp"
 
 #include <cstdlib>
+#include <deque>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 namespace aila::env {
 int g_q35_prefill_step_override = -1;
@@ -26,19 +28,15 @@ void set_env_var(const char* name, const char* value) {
 }
 
 struct EnvGuard {
-    std::vector<std::string> names;
+    std::deque<aila::test::ScopedEnv> guards;
     explicit EnvGuard(std::initializer_list<const char*> vars) {
         for (const char* v : vars) {
-            names.emplace_back(v);
-            set_env_var(v, "");
+            guards.emplace_back(v, std::nullopt);
         }
         aila::env::g_q35_prefill_step_override = -1;
         aila::env::g_kv_quant_override = false;
     }
     ~EnvGuard() {
-        for (const auto& v : names) {
-            set_env_var(v.c_str(), "");
-        }
         aila::env::g_q35_prefill_step_override = -1;
         aila::env::g_kv_quant_override = false;
     }
@@ -52,7 +50,7 @@ void test_defaults() {
     EnvGuard guard{
         "AILA_BF16_GEMV", "AILA_KV_QUANT", "AILA_VLM_KV_QUANT", "AILA_KV_QUANT_FORMAT",
         "AILA_BNB4_FUSED_PREFILL", "AILA_BNB4_GEMM_XMX", "AILA_BNB4_ONEDNN_MIN_M",
-        "AILA_PROFILE_Q3_DECODE", "AILA_PROFILE_Q35_DECODE",
+        "AILA_PROFILE_Q3_DECODE", "AILA_PROFILE_Q3_DECODE_EVERY", "AILA_PROFILE_Q35_DECODE",
         "AILA_Q35_LINEAR_DELTA", "AILA_Q35_FORCE_HOST_GROUPED_LINEAR",
         "AILA_Q35_PREFILL_XMX", "AILA_Q35_PREFILL_STEP", "AILA_DEBUG_Q35_LAYER_DETAIL"
     };

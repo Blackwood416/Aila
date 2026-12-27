@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "core/GpuTopologyGuard.hpp"
 #include "server/ChatCodec.hpp"
 #include "server/EnvCatalog.hpp"
@@ -101,9 +102,9 @@ void TestServerLog() {
     Expect(sinceTwo.size() == 2, "since=2 & level>=warning should return 2 entries");
     Expect(sinceTwo[0].seq == 3 && sinceTwo[1].seq == 4, "Filtered seq mismatch");
 
-    const auto tmpLogDir = std::filesystem::temp_directory_path() / "aila_server_log_test_dir";
+    aila::test::ScopedTempDir tmpLogRoot("aila_server_log_test");
+    const auto tmpLogDir = tmpLogRoot.path() / "logs";
     std::error_code ec;
-    std::filesystem::remove_all(tmpLogDir, ec);
     log.SetAllowedLogDirectory(tmpLogDir);
     std::string err;
     Expect(log.OpenFile(std::filesystem::path("aila_server_log_test.log"), &err), "OpenFile failed: " + err);
@@ -122,23 +123,18 @@ void TestServerLog() {
     // Reject path traversal, subdirectories, and outside absolute paths.
     Expect(!log.OpenFile(std::filesystem::path("../escape.log"), &err), "OpenFile must reject '..' traversal");
     Expect(!log.OpenFile(std::filesystem::path("sub/nested.log"), &err), "OpenFile must reject subdirectories");
-    Expect(!log.OpenFile(std::filesystem::temp_directory_path() / "outside_escape.log", &err),
+    Expect(!log.OpenFile(tmpLogRoot.path() / "outside_escape.log", &err),
            "OpenFile must reject absolute paths outside allowed log directory");
 #ifndef _WIN32
     {
-        const auto outsideTarget = std::filesystem::temp_directory_path() / "aila_symlink_target.log";
+        const auto outsideTarget = tmpLogRoot.path() / "aila_symlink_target.log";
         const auto symlinkPath = tmpLogDir / "link.log";
-        std::filesystem::remove(outsideTarget, ec);
-        std::filesystem::remove(symlinkPath, ec);
         std::filesystem::create_symlink(outsideTarget, symlinkPath, ec);
         if (!ec) {
             Expect(!log.OpenFile(std::filesystem::path("link.log"), &err), "OpenFile must reject symlinks");
         }
-        std::filesystem::remove(symlinkPath, ec);
-        std::filesystem::remove(outsideTarget, ec);
     }
 #endif
-    std::filesystem::remove_all(tmpLogDir, ec);
 
     Expect(TryParseLogLevel("VERBOSE") == aila::LogLevel::Verbose, "TryParseLogLevel verbose");
     Expect(TryParseLogLevel("warn") == aila::LogLevel::Warning, "TryParseLogLevel warn");
@@ -807,10 +803,9 @@ void TestForcedAlignerConfigAndPayload() {
 
 void TestModelSpecBackendInference() {
     using namespace aila::server;
-    const auto base = std::filesystem::temp_directory_path() / "aila_v4_modelspec_test";
+    aila::test::ScopedTempDir baseDir("aila_v4_modelspec_test");
+    const auto& base = baseDir.path();
     std::error_code ec;
-    std::filesystem::remove_all(base, ec);
-    std::filesystem::create_directories(base, ec);
     auto writeJson = [&](const std::string& sub, const std::string& filename, const std::string& json) {
         const auto dir = base / sub;
         std::filesystem::create_directories(dir, ec);
@@ -912,8 +907,6 @@ void TestModelSpecBackendInference() {
     const auto tts = writeJson("tts", "config.json", R"({"model_type": "qwen3_tts"})");
     Expect(InferServerBackendFromModelDir(tts) == std::optional<std::string>("qwen3_tts"),
            "Qwen3-TTS should infer qwen3_tts");
-
-    std::filesystem::remove_all(base, ec);
 }
 
 void TestCliUsageAlignmentModelIdAndResolution() {
@@ -1167,10 +1160,9 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     Expect(DeriveDefaultModelId({}, "qwen3_asr") == "qwen3-asr", "Empty dir uses backend fallback");
 
     // 4. End-to-end ResolveServerStartupOptions with isolated temp config & model dirs.
-    const auto base = std::filesystem::temp_directory_path() / "aila_v4_cli_resolve_test";
+    aila::test::ScopedTempDir baseDir("aila_v4_cli_resolve_test");
+    const auto& base = baseDir.path();
     std::error_code ec;
-    std::filesystem::remove_all(base, ec);
-    std::filesystem::create_directories(base, ec);
 
     const auto fakeWorker = base / "AilaFakeWorker.exe";
     {
@@ -1415,7 +1407,6 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         std::filesystem::current_path(prevCwd);
     } catch (...) {
         std::filesystem::current_path(prevCwd);
-        std::filesystem::remove_all(base, ec);
         throw;
     }
 
@@ -1426,15 +1417,13 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     _wputenv_s(L"AILA_INIT_WARMUP", L"");
     _wputenv_s(L"AILA_INIT_WARMUP_BATCH", L"");
     _wputenv_s(L"AILA_SERVER_PRIORITY", L"");
-    std::filesystem::remove_all(base, ec);
 }
 
 void TestDFlash2RelativePathResolution() {
     using namespace aila::server;
-    const auto base = std::filesystem::temp_directory_path() / "aila_v4_dflash2_rel_test";
+    aila::test::ScopedTempDir baseDir("aila_v4_dflash2_rel_test");
+    const auto& base = baseDir.path();
     std::error_code ec;
-    std::filesystem::remove_all(base, ec);
-    std::filesystem::create_directories(base, ec);
     const auto fakeWorker = base / "AilaFakeWorker.exe";
     { std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc); ofs << "stub"; }
     const auto q4Dir = base / "Qwen4-35B-A3B-BNB-NF4";
@@ -1450,7 +1439,6 @@ void TestDFlash2RelativePathResolution() {
     const auto prevCwd = std::filesystem::current_path();
     struct CwdAndEnvGuard {
         std::filesystem::path prev;
-        std::filesystem::path baseDir;
         ~CwdAndEnvGuard() {
             std::error_code e;
             std::filesystem::current_path(prev, e);
@@ -1459,9 +1447,8 @@ void TestDFlash2RelativePathResolution() {
             _wputenv_s(L"AILA_Q4E_SERVER_MTP", L"");
             _wputenv_s(L"AILA_Q4E_MTP_DRAFT", L"");
             _wputenv_s(L"AILA_Q4E_VRAM_RESERVE_MB", L"");
-            std::filesystem::remove_all(baseDir, e);
         }
-    } guard{prevCwd, base};
+    } guard{prevCwd};
 
     std::filesystem::current_path(base);
     _wputenv_s(L"AILA_DFLASH2_MODEL", L"");
@@ -1634,10 +1621,9 @@ void TestProcessPriorityConfigAndPrecedence() {
     }
 
     // 3. Precedence: CLI > Config > Env (AILA_SERVER_PRIORITY) > Default
-    const auto base = std::filesystem::temp_directory_path() / "aila_v4_priority_test";
+    aila::test::ScopedTempDir baseDir("aila_v4_priority_test");
+    const auto& base = baseDir.path();
     std::error_code ec;
-    std::filesystem::remove_all(base, ec);
-    std::filesystem::create_directories(base, ec);
     const auto fakeWorker = base / "AilaFakeWorker.exe";
     { std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc); ofs << "stub"; }
     const auto q4Dir = base / "Qwen4-35B-A3B-BNB-NF4";
@@ -1698,10 +1684,9 @@ void TestProcessPriorityConfigAndPrecedence() {
         }, "Invalid AILA_SERVER_PRIORITY must throw");
         _wputenv_s(L"AILA_SERVER_PRIORITY", L"");
     } catch (...) {
-        std::filesystem::remove_all(base, ec);
+        _wputenv_s(L"AILA_SERVER_PRIORITY", L"");
         throw;
     }
-    std::filesystem::remove_all(base, ec);
 }
 
 void TestMultimodalPrefixReuseHelpers() {
@@ -1839,10 +1824,9 @@ void TestDpDevicesConfigAndPrecedence() {
     }
 
     // 3. Precedence (CLI > Config > Env) and mutual-exclusion checks
-    const auto base = std::filesystem::temp_directory_path() / "aila_v4_dp_test";
+    aila::test::ScopedTempDir baseDir("aila_v4_dp_test");
+    const auto& base = baseDir.path();
     std::error_code ec;
-    std::filesystem::remove_all(base, ec);
-    std::filesystem::create_directories(base, ec);
     const auto fakeWorker = base / "AilaFakeWorker.exe";
     { std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc); ofs << "stub"; }
     const auto q4Dir = base / "Qwen4-35B-A3B-BNB-NF4";
@@ -1909,10 +1893,8 @@ void TestDpDevicesConfigAndPrecedence() {
             ResolveServerStartupOptions(parsed, opts);
         }, "--dp-devices with --llm-device-selector must throw");
     } catch (...) {
-        std::filesystem::remove_all(base, ec);
         throw;
     }
-    std::filesystem::remove_all(base, ec);
 }
 
 
@@ -1920,9 +1902,9 @@ void TestDpDevicesConfigAndPrecedence() {
 void TestPdDevicesConfigAndPrecedence() {
     using namespace aila::server;
     namespace fs = std::filesystem;
-    const auto dir = fs::temp_directory_path() / "aila_v4_pd_test";
+    aila::test::ScopedTempDir dirGuard("aila_v4_pd_test");
+    const auto& dir = dirGuard.path();
     std::error_code initEc;
-    fs::remove_all(dir, initEc);
     const auto modelDir = dir / "Qwen4-35B-A3B-BNB-NF4";
     fs::create_directories(modelDir, initEc);
     {
@@ -2054,9 +2036,6 @@ void TestPdDevicesConfigAndPrecedence() {
         }, opts);
         ResolveServerStartupOptions(parsed, opts);
     }, "PD with --llm-device-selector must throw");
-
-    std::error_code ec;
-    fs::remove_all(dir, ec);
 }
 
 
@@ -2448,8 +2427,8 @@ void TestMultiGpuTopologyGuard() {
         using aila::server::ReadProcessEnvUtf8;
         using aila::server::ResolveServerStartupOptions;
         using aila::server::ServerOptions;
-        const auto tempDir = std::filesystem::temp_directory_path() / "aila_topo_guard_tests";
-        std::filesystem::create_directories(tempDir);
+        aila::test::ScopedTempDir tempDirGuard("aila_topo_guard_tests");
+        const auto& tempDir = tempDirGuard.path();
         const auto emptyCfg = tempDir / "empty.json";
         const auto fakeWorker = tempDir / "fake_worker.exe";
         { std::ofstream f(emptyCfg); f << "{}"; }
@@ -2513,7 +2492,6 @@ void TestMultiGpuTopologyGuard() {
         restore("AILA_PD_PREFILL_DEVICES", prevPdP);
         restore("AILA_PD_DECODE_DEVICES", prevPdD);
         restore("AILA_PP_DEVICES", prevPp);
-        std::filesystem::remove_all(tempDir);
     }
 }
 
@@ -2560,9 +2538,8 @@ void TestTelemetryMutexDecouplingAndHealthFields() {
 
 void TestVoxCpm2BackendAndHttpParsing() {
     using namespace aila::server;
-    const auto tempDir = std::filesystem::temp_directory_path() / "aila_voxcpm2_server_test";
-    std::filesystem::remove_all(tempDir);
-    std::filesystem::create_directories(tempDir);
+    aila::test::ScopedTempDir tempDirGuard("aila_voxcpm2_server_test");
+    const auto& tempDir = tempDirGuard.path();
     const auto voxDir = tempDir / "my_custom_tts_dir";
     std::filesystem::create_directories(voxDir);
     const auto fakeWorker = tempDir / "AilaWorker.exe";
@@ -2625,8 +2602,6 @@ void TestVoxCpm2BackendAndHttpParsing() {
         badCfg->setBody(R"({"input":"Bad","cfg_value":0})");
         ExpectThrows([&] { (void)aila::server::detail::ParseTtsHttpRequest(badCfg); }, "cfg_value <= 0 must throw");
     }
-
-    std::filesystem::remove_all(tempDir);
 }
 } // namespace
 

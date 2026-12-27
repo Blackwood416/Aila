@@ -5,6 +5,7 @@
 // on are asserted: packed 8-bit RGB output, geometry, and the rejection of
 // inputs that must not be decoded.
 
+#include "../TestCommon.hpp"
 #include "vision/ImageDecode.hpp"
 
 #include "utils/Base64.hpp"
@@ -390,21 +391,8 @@ void converts_uris_and_percent_escapes(TestResults& results) {
 }
 
 void decodes_files_and_file_uris(TestResults& results) {
-    std::error_code ec;
-    const std::filesystem::path dir =
-        std::filesystem::temp_directory_path(ec) / "aila_vision_decode_tests";
-    if (ec) {
-        report_failure(results, "cannot resolve the temporary directory: " + ec.message(), __FILE__,
-                       __LINE__);
-        return;
-    }
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-        report_failure(results, "cannot create " + dir.string() + ": " + ec.message(), __FILE__,
-                       __LINE__);
-        return;
-    }
+    aila::test::ScopedTempDir temp_dir("aila_vision_decode_tests");
+    const std::filesystem::path& dir = temp_dir.path();
 
     // A space in the name exercises the percent-encoded URI form below.
     const std::filesystem::path file = dir / "synthetic a.png";
@@ -488,8 +476,6 @@ void decodes_files_and_file_uris(TestResults& results) {
         const bool ok = read_image_rgb(big.string(), width, height, rgb, &error);
         AILA_EXPECT_DECODE_ERROR(results, ok, error, "too large");
     }
-
-    std::filesystem::remove_all(dir, ec);
 }
 
 } // namespace

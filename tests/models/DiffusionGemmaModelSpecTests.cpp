@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "engine/Types.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/SafeTensors.hpp"
@@ -127,10 +128,8 @@ std::string diffusion_gemma_generation_config() {
 }
 
 int run_model_spec_tests() {
-    const fs::path root =
-        fs::temp_directory_path() / "aila-diffusiongemma-modelspec-tests";
-    fs::remove_all(root);
-    fs::create_directories(root);
+    aila::test::ScopedTempDir temp_dir("aila_diffusiongemma_modelspec_tests");
+    const fs::path& root = temp_dir.path();
 
     write_text(root / "config.json", diffusion_gemma_config());
     write_text(root / "generation_config.json",
