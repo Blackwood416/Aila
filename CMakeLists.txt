@@ -253,13 +253,10 @@ set(JINJA_SOURCES
     src/templates/jinja/value.cpp
 )
 
-# Core CPU-only library sources (no SYCL / GPU runtime dependency)
+# Core CPU-only library sources (no SYCL / GPU runtime dependency).
+# Trace/profiling/large-pages live in AilaTraceProfile; chat/jinja live in AilaChatJinja.
 set(CORE_CPU_SOURCES
-    ${CHAT_SOURCES}
-    ${JINJA_SOURCES}
     src/engine/AsrText.cpp
-    src/base/LargePages.cpp
-    src/core/ExecutionTrace.cpp
     src/utils/Tokenizer.cpp
     src/utils/ModelConfig.cpp
     src/utils/ModelSpec.cpp
@@ -270,13 +267,10 @@ set(CORE_CPU_SOURCES
     src/utils/Sha256.cpp
     src/vision/DetectionRenderer.cpp
     src/audio/AudioPreprocessor.cpp
-    src/base/Profiling.cpp
 )
 
-# Core SYCL/Aurex operator sources (no model backends)
+# Core SYCL/Aurex operator sources (no model backends; Context/InterGpuTransport live in AilaSyclContext)
 set(CORE_OPS_SOURCES
-    src/core/ContextAurex.cpp
-    src/core/InterGpuTransport.cpp
     src/memory/KVCache.cpp
     src/utils/SafeTensors.cpp
     src/lora/LoraLoader.cpp
@@ -293,7 +287,6 @@ set(CORE_OPS_SOURCES
     src/ops/ConvOps.cpp
     src/ops/DFlash2Ops.cpp
     src/ops/DFlash2L0Ops.cpp
-    src/models/DFlash2DraftModel.cpp
     src/ops/GatedDeltaNetOps.cpp
     src/ops/GdnChunkOps.cpp
     src/ops/HyperConnectionOps.cpp
@@ -371,6 +364,8 @@ set(MODEL_DIFFUSION_SOURCES
     src/vision/Yolo26Detector.cpp
 )
 
+# Engine orchestration sources (Session/Request/Scheduler live in AilaInferenceCore;
+# public C API wrapper src/api/aila_api.cpp lives in AilaApiObjects).
 set(ENGINE_SOURCES
     src/engine/EngineLoad.cpp
     src/engine/EngineContext.cpp
@@ -380,30 +375,8 @@ set(ENGINE_SOURCES
     src/engine/EngineBenchmark.cpp
     src/engine/EngineDetection.cpp
     src/inference/Model.cpp
-    src/inference/Session.cpp
-    src/inference/Request.cpp
-    src/inference/Scheduler.cpp
     src/profile/Device.cpp
-    src/api/aila_api.cpp
     src/bench/Benchmark.cpp
-)
-
-# Model backends, engine, inference runtime, vision/audio towers, CLI-facing API
-set(MODEL_SOURCES
-    ${MODEL_DENSE_SOURCES}
-    ${MODEL_QWEN35_SOURCES}
-    ${MODEL_QWEN4EXP_ARENA_SOURCES}
-    ${MODEL_QWEN4EXP_SOURCES}
-    ${MODEL_AUDIO_SOURCES}
-    ${MODEL_DIFFUSION_SOURCES}
-    src/models/DFlash2Runtime.cpp
-    ${ENGINE_SOURCES}
-)
-
-set(LIB_SOURCES
-    ${CORE_CPU_SOURCES}
-    ${CORE_OPS_SOURCES}
-    ${MODEL_SOURCES}
 )
 
 # CLI-only sources
@@ -411,10 +384,8 @@ set(CLI_SOURCES
     src/cli/CLI.cpp
 )
 
-# Lightweight chat tests
+# Lightweight chat tests (link AilaChatJinja instead of recompiling CHAT_SOURCES/JINJA_SOURCES)
 set(CHAT_TEST_SOURCES
-    ${CHAT_SOURCES}
-    ${JINJA_SOURCES}
     tests/chat/ChatTestMain.cpp
     tests/chat/AssistantOutputParserTests.cpp
     tests/chat/ChatJsonTests.cpp
@@ -554,14 +525,50 @@ find_package(Threads REQUIRED)
 find_package(TBB CONFIG REQUIRED)
 
 # ============================================================
-# Split Static Libraries: AilaCore (CPU) -> AilaCoreOps (SYCL Ops) -> Family Models -> AilaEngine
+# Split Static Libraries (acyclic DAG):
+#   AilaTraceProfile -> AilaCore / AilaSyclContext / AilaInferenceCore
+#   AilaChatJinja -> AilaCore
+#   AilaCore + AilaSyclContext -> AilaCoreOps -> Family Models / AilaDFlash2Draft
+#   Family Models + AilaDFlash2Draft -> AilaDFlash2Runtime -> AilaEngine -> AilaLib
 # AilaLib remains an aggregate INTERFACE library for backwards compatibility.
 # ============================================================
+add_library(AilaTraceProfile STATIC
+    src/core/ExecutionTrace.cpp
+    src/base/Profiling.cpp
+    src/base/LargePages.cpp
+)
+target_compile_definitions(AilaTraceProfile PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_compile_options(AilaTraceProfile PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_link_libraries(AilaTraceProfile PUBLIC simdjson Threads::Threads)
+if(WIN32)
+    target_link_directories(AilaTraceProfile PUBLIC "${AILA_COMPILER_ROOT}/lib")
+endif()
+target_include_directories(AilaTraceProfile PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+add_library(AilaChatJinja STATIC
+    ${CHAT_SOURCES}
+    ${JINJA_SOURCES}
+)
+target_compile_definitions(AilaChatJinja PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_compile_options(AilaChatJinja PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_link_libraries(AilaChatJinja PUBLIC simdjson Threads::Threads)
+if(WIN32)
+    target_link_directories(AilaChatJinja PUBLIC "${AILA_COMPILER_ROOT}/lib")
+endif()
+target_include_directories(AilaChatJinja PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/src/templates/jinja
+)
+
 add_library(AilaCore STATIC ${CORE_CPU_SOURCES})
 # The image decoder holds STB_IMAGE_IMPLEMENTATION, so it is compiled exactly
-# once, as a host-only (-fno-sycl) object library that both AilaCore and
-# AilaShared consume. This keeps stb_image out of every SYCL translation unit
-# and out of the dynamic symbol table of libAilaShared.so.
+# once, as a host-only (-fno-sycl) PIC object library embedded in AilaCore.
+# This keeps stb_image out of every SYCL translation unit and out of the
+# dynamic symbol table of libAilaShared.so.
 add_library(AilaVisionDecodeObjects OBJECT src/vision/ImageDecode.cpp)
 target_compile_definitions(AilaVisionDecodeObjects PRIVATE
     NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
@@ -580,7 +587,7 @@ target_include_directories(AilaVisionDecodeObjects SYSTEM PRIVATE
 target_sources(AilaCore PRIVATE $<TARGET_OBJECTS:AilaVisionDecodeObjects>)
 target_compile_definitions(AilaCore PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_compile_options(AilaCore PRIVATE -fno-sycl -Wno-unused-command-line-argument)
-target_link_libraries(AilaCore PUBLIC simdjson soxr Threads::Threads)
+target_link_libraries(AilaCore PUBLIC AilaTraceProfile AilaChatJinja soxr Threads::Threads)
 if(WIN32)
     target_link_libraries(AilaCore PUBLIC windowscodecs ole32)
     target_link_directories(AilaCore PUBLIC "${AILA_COMPILER_ROOT}/lib")
@@ -590,15 +597,46 @@ target_include_directories(AilaCore PUBLIC
     ${PROJECT_SOURCE_DIR}/src
 )
 
+add_library(AilaSyclContext STATIC
+    src/core/ContextAurex.cpp
+    src/core/InterGpuTransport.cpp
+)
+target_compile_definitions(AilaSyclContext PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaSyclContext PUBLIC AilaTraceProfile Aurex::aurex AilaSyclOptions)
+if(TARGET AilaLevelZero)
+    target_link_libraries(AilaSyclContext PUBLIC AilaLevelZero)
+endif()
+target_include_directories(AilaSyclContext PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
+add_library(AilaInferenceCore STATIC
+    src/inference/Session.cpp
+    src/inference/Request.cpp
+    src/inference/Scheduler.cpp
+)
+target_compile_definitions(AilaInferenceCore PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_compile_options(AilaInferenceCore PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+if(MSVC)
+    target_compile_options(AilaInferenceCore PRIVATE /fp:precise)
+else()
+    target_compile_options(AilaInferenceCore PRIVATE -fno-fast-math)
+endif()
+target_link_libraries(AilaInferenceCore PUBLIC AilaTraceProfile Threads::Threads)
+if(WIN32)
+    target_link_directories(AilaInferenceCore PUBLIC "${AILA_COMPILER_ROOT}/lib")
+endif()
+target_include_directories(AilaInferenceCore PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
 add_library(AilaCoreOps STATIC ${CORE_OPS_SOURCES})
 target_compile_definitions(AilaCoreOps PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
-target_link_libraries(AilaCoreOps PUBLIC AilaCore Aurex::aurex AilaSyclOptions)
-target_link_libraries(AilaCoreOps PUBLIC TBB::tbb)
+target_link_libraries(AilaCoreOps PUBLIC AilaCore AilaSyclContext TBB::tbb)
 if(NOT WIN32)
     target_link_libraries(AilaCoreOps PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
-endif()
-if(TARGET AilaLevelZero)
-    target_link_libraries(AilaCoreOps PUBLIC AilaLevelZero)
 endif()
 target_include_directories(AilaCoreOps PUBLIC
     ${PROJECT_SOURCE_DIR}/include
@@ -661,19 +699,47 @@ target_include_directories(AilaModelMistral5 PUBLIC
     ${PROJECT_SOURCE_DIR}/src
 )
 
+add_library(AilaDFlash2Draft STATIC
+    src/models/DFlash2DraftModel.cpp
+)
+target_compile_definitions(AilaDFlash2Draft PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_link_libraries(AilaDFlash2Draft PUBLIC AilaCoreOps)
+target_include_directories(AilaDFlash2Draft PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+)
+
 add_library(AilaDFlash2Runtime STATIC
     src/models/DFlash2Runtime.cpp
 )
 target_compile_definitions(AilaDFlash2Runtime PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
-target_link_libraries(AilaDFlash2Runtime PUBLIC AilaModelDense AilaModelQwen35 AilaModelQwen4Exp)
+target_link_libraries(AilaDFlash2Runtime PUBLIC AilaDFlash2Draft AilaModelDense AilaModelQwen35 AilaModelQwen4Exp)
 target_include_directories(AilaDFlash2Runtime PUBLIC
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
 )
 
+# Public C API wrapper compiled once as a host-only (-fno-sycl) object library
+# (PIC on Linux) so both AilaEngine (for static consumers such as Windows
+# AilaWorker) and Linux AilaShared (guaranteeing default-visibility C API
+# symbol exports without whole-archiving AilaEngine) share the exact object.
+add_library(AilaApiObjects OBJECT src/api/aila_api.cpp)
+target_compile_definitions(AilaApiObjects PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_compile_options(AilaApiObjects PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+if(NOT WIN32)
+    set_target_properties(AilaApiObjects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+target_include_directories(AilaApiObjects PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/src/audio
+)
+
 add_library(AilaEngine STATIC ${ENGINE_SOURCES})
+target_sources(AilaEngine PRIVATE $<TARGET_OBJECTS:AilaApiObjects>)
 target_compile_definitions(AilaEngine PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_link_libraries(AilaEngine PUBLIC
+    AilaInferenceCore
     AilaModelDense
     AilaModelQwen35
     AilaDFlash2Runtime
@@ -698,8 +764,6 @@ list(REMOVE_ITEM AILA_CORE_OPS_SYCL_PCH_SOURCES
     src/ops/Qwen4ExpCpuExpertOps.cpp
     src/ops/MistralLarge5CpuExpertOps.cpp
     src/ops/MlxAffineCpuOps.cpp
-    src/core/ContextAurex.cpp
-    src/core/InterGpuTransport.cpp
 )
 aila_enable_sycl_pch(AilaCoreOps SOURCES ${AILA_CORE_OPS_SYCL_PCH_SOURCES})
 
@@ -716,14 +780,8 @@ aila_enable_sycl_pch(AilaModelQwen4ExpArena SOURCES ${AILA_QWEN4EXP_ARENA_SYCL_P
 aila_enable_sycl_pch(AilaModelQwen4Exp SOURCES ${MODEL_QWEN4EXP_SOURCES})
 aila_enable_sycl_pch(AilaModelAudio SOURCES ${MODEL_AUDIO_SOURCES})
 aila_enable_sycl_pch(AilaModelDiffusion SOURCES ${MODEL_DIFFUSION_SOURCES})
-
-set(AILA_ENGINE_SYCL_PCH_SOURCES ${ENGINE_SOURCES})
-list(REMOVE_ITEM AILA_ENGINE_SYCL_PCH_SOURCES
-    src/inference/Session.cpp
-    src/inference/Request.cpp
-    src/inference/Scheduler.cpp
-)
-aila_enable_sycl_pch(AilaEngine SOURCES ${AILA_ENGINE_SYCL_PCH_SOURCES})
+aila_enable_sycl_pch(AilaDFlash2Draft SOURCES src/models/DFlash2DraftModel.cpp)
+aila_enable_sycl_pch(AilaEngine SOURCES ${ENGINE_SOURCES})
 
 # ============================================================
 # Shared Library: AilaShared
@@ -756,16 +814,34 @@ if(WIN32)
     target_link_directories(AilaShared PRIVATE "${AILA_COMPILER_ROOT}/lib")
     target_link_libraries(AilaShared PRIVATE simdjson_proxy AilaBuildIdentity)
 else()
-    set_target_properties(aurex simdjson soxr PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    add_library(AilaShared SHARED ${LIB_SOURCES})
-    # AilaShared compiles the CPU sources itself instead of linking AilaCore, so
-    # the shared image decoder has to be added explicitly.
-    target_sources(AilaShared PRIVATE $<TARGET_OBJECTS:AilaVisionDecodeObjects>)
-    target_link_libraries(AilaShared PUBLIC Aurex::aurex simdjson soxr AilaSyclOptions
-        TBB::tbb Threads::Threads)
-    if(TARGET AilaLevelZero)
-        target_link_libraries(AilaShared PRIVATE AilaLevelZero)
-    endif()
+    set_target_properties(
+        aurex
+        simdjson
+        soxr
+        AilaTraceProfile
+        AilaChatJinja
+        AilaCore
+        AilaSyclContext
+        AilaCoreOps
+        AilaInferenceCore
+        AilaModelDense
+        AilaModelQwen35
+        AilaModelQwen4ExpArena
+        AilaModelQwen4Exp
+        AilaModelAudio
+        AilaModelDiffusion
+        AilaModelMistral5
+        AilaDFlash2Draft
+        AilaDFlash2Runtime
+        AilaEngine
+        PROPERTIES POSITION_INDEPENDENT_CODE ON
+    )
+    # Link AilaShared directly against the PIC AilaEngine static library chain
+    # instead of recompiling all sources a second time. Passing AilaApiObjects
+    # directly ensures all AILA_API (visibility("default")) C API symbols from
+    # src/api/aila_api.cpp are exported in libAilaShared.so.
+    add_library(AilaShared SHARED $<TARGET_OBJECTS:AilaApiObjects>)
+    target_link_libraries(AilaShared PUBLIC AilaEngine)
 endif()
 target_compile_definitions(AilaShared PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_BUILDING_DLL)
 target_include_directories(AilaShared PUBLIC
@@ -792,7 +868,7 @@ target_include_directories(AilaChatTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/chat
 )
-target_link_libraries(AilaChatTests PRIVATE simdjson Threads::Threads)
+target_link_libraries(AilaChatTests PRIVATE AilaChatJinja Threads::Threads)
 enable_testing()
 add_test(NAME AilaChatTests COMMAND AilaChatTests)
 set_tests_properties(AilaChatTests PROPERTIES LABELS "cpu;chat" TIMEOUT 60)
@@ -808,9 +884,6 @@ endif()
 target_link_libraries(AilaShared PRIVATE Threads::Threads)
 add_executable(AilaRequestStateTests
     tests/inference/RequestStateTests.cpp
-    src/inference/Session.cpp
-    src/inference/Request.cpp
-    src/base/Profiling.cpp
 )
 target_include_directories(AilaRequestStateTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -823,7 +896,7 @@ if(MSVC)
 else()
     target_compile_options(AilaRequestStateTests PRIVATE -fno-fast-math)
 endif()
-target_link_libraries(AilaRequestStateTests PRIVATE Threads::Threads)
+target_link_libraries(AilaRequestStateTests PRIVATE AilaInferenceCore)
 add_test(NAME AilaRequestStateTests COMMAND AilaRequestStateTests)
 set_tests_properties(AilaRequestStateTests PROPERTIES LABELS "cpu;inference" TIMEOUT 30)
 
@@ -841,10 +914,6 @@ set_tests_properties(AilaHostSamplingTests PROPERTIES LABELS "cpu;ops" TIMEOUT 3
 
 add_executable(AilaSchedulerTests
     tests/inference/SchedulerTests.cpp
-    src/inference/Session.cpp
-    src/inference/Request.cpp
-    src/inference/Scheduler.cpp
-    src/base/Profiling.cpp
 )
 target_include_directories(AilaSchedulerTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -857,15 +926,12 @@ if(MSVC)
 else()
     target_compile_options(AilaSchedulerTests PRIVATE -fno-fast-math)
 endif()
-target_link_libraries(AilaSchedulerTests PRIVATE Threads::Threads)
+target_link_libraries(AilaSchedulerTests PRIVATE AilaInferenceCore)
 add_test(NAME AilaSchedulerTests COMMAND AilaSchedulerTests)
 set_tests_properties(AilaSchedulerTests PROPERTIES LABELS "cpu;inference" TIMEOUT 60)
 
 add_executable(AilaSessionBatchTests
-    tests/inference/SessionBatchTests.cpp
-    src/inference/Session.cpp
-    src/inference/Request.cpp
-    src/base/Profiling.cpp)
+    tests/inference/SessionBatchTests.cpp)
 target_include_directories(AilaSessionBatchTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(AilaSessionBatchTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -876,7 +942,7 @@ if(MSVC)
 else()
     target_compile_options(AilaSessionBatchTests PRIVATE -fno-fast-math)
 endif()
-target_link_libraries(AilaSessionBatchTests PRIVATE Threads::Threads)
+target_link_libraries(AilaSessionBatchTests PRIVATE AilaInferenceCore)
 add_test(NAME AilaSessionBatchTests COMMAND AilaSessionBatchTests)
 set_tests_properties(AilaSessionBatchTests PROPERTIES LABELS "cpu;inference;batch" TIMEOUT 30)
 
@@ -1024,13 +1090,12 @@ endif()
 target_link_libraries(AilaQwen35GroupedBf16Tests PRIVATE AilaModelQwen35)
 
 add_executable(AilaDeferredLoggingTests
-    tests/inference/DeferredLoggingTests.cpp
-    src/base/Profiling.cpp)
+    tests/inference/DeferredLoggingTests.cpp)
 target_include_directories(AilaDeferredLoggingTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(AilaDeferredLoggingTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AilaDeferredLoggingTests PRIVATE -fno-sycl)
 target_link_options(AilaDeferredLoggingTests PRIVATE -fno-sycl)
-target_link_libraries(AilaDeferredLoggingTests PRIVATE Threads::Threads)
+target_link_libraries(AilaDeferredLoggingTests PRIVATE AilaTraceProfile)
 add_test(NAME AilaDeferredLoggingTests COMMAND AilaDeferredLoggingTests)
 set_tests_properties(AilaDeferredLoggingTests PROPERTIES LABELS "cpu;inference" TIMEOUT 30)
 
@@ -1053,20 +1118,21 @@ add_test(
     COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/RuntimeDllSelectionTests.cmake"
 )
 set_tests_properties(AilaRuntimeDllSelectionCMakeTests PROPERTIES LABELS "cpu;cmake" TIMEOUT 60)
+add_test(
+    NAME AilaLayeredSublibsTopologyCMakeTests
+    COMMAND ${CMAKE_COMMAND} -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/LayeredSublibsTopologyTests.cmake"
+)
+set_tests_properties(AilaLayeredSublibsTopologyCMakeTests PROPERTIES LABELS "cpu;cmake" TIMEOUT 60)
 
 add_executable(AilaBnb4BitLinearKernelTests
-    tests/ops/Bnb4BitLinearKernelTests.cpp
-    src/core/ContextAurex.cpp
-    src/core/ExecutionTrace.cpp
-    src/base/LargePages.cpp)
+    tests/ops/Bnb4BitLinearKernelTests.cpp)
 target_compile_definitions(AilaBnb4BitLinearKernelTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaBnb4BitLinearKernelTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaBnb4BitLinearKernelTests PRIVATE
-    Aurex::aurex simdjson AilaSyclOptions)
+target_link_libraries(AilaBnb4BitLinearKernelTests PRIVATE AilaSyclContext)
 add_test(NAME AilaBnb4BitLinearKernelTests COMMAND AilaBnb4BitLinearKernelTests)
 set_tests_properties(AilaBnb4BitLinearKernelTests PROPERTIES
     LABELS "gpu;ops" RESOURCE_LOCK aila_gpu TIMEOUT 180)
@@ -1076,26 +1142,17 @@ set_tests_properties(AilaBnb4BitLinearKernelRealFixtureTests PROPERTIES
     LABELS "gpu;ops" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 180)
 
 add_executable(AilaQsaAttentionProbe
-    tests/ops/QsaAttentionProbe.cpp
-    src/core/ContextAurex.cpp
-    src/base/Profiling.cpp
-    src/core/ExecutionTrace.cpp
-    src/base/LargePages.cpp)
+    tests/ops/QsaAttentionProbe.cpp)
 target_compile_definitions(AilaQsaAttentionProbe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaQsaAttentionProbe PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaQsaAttentionProbe PRIVATE
-    Aurex::aurex simdjson AilaSyclOptions)
+target_link_libraries(AilaQsaAttentionProbe PRIVATE AilaSyclContext)
 if(AILA_LEVEL_ZERO_INCLUDE_DIR AND AILA_LEVEL_ZERO_LOADER_LIBRARY)
     add_executable(AilaH2DBandwidthProbe
-        tests/ops/H2DBandwidthProbe.cpp
-        src/core/ContextAurex.cpp
-        src/base/Profiling.cpp
-        src/core/ExecutionTrace.cpp
-        src/base/LargePages.cpp)
+        tests/ops/H2DBandwidthProbe.cpp)
     target_compile_definitions(AilaH2DBandwidthProbe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_include_directories(AilaH2DBandwidthProbe PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1103,8 +1160,7 @@ if(AILA_LEVEL_ZERO_INCLUDE_DIR AND AILA_LEVEL_ZERO_LOADER_LIBRARY)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
         ${AILA_LEVEL_ZERO_INCLUDE_DIR}
     )
-    target_link_libraries(AilaH2DBandwidthProbe PRIVATE
-        Aurex::aurex simdjson AilaSyclOptions ${AILA_LEVEL_ZERO_LOADER_LIBRARY})
+    target_link_libraries(AilaH2DBandwidthProbe PRIVATE AilaSyclContext)
     add_executable(AilaMultiGpuProbe
         tools/diagnostics/MultiGpuProbe.cpp)
     target_compile_features(AilaMultiGpuProbe PRIVATE cxx_std_17)
@@ -1123,53 +1179,35 @@ if(AILA_LEVEL_ZERO_INCLUDE_DIR AND AILA_LEVEL_ZERO_LOADER_LIBRARY)
     endif()
 endif()
 add_executable(AilaInterGpuTransportTests
-    tests/core/InterGpuTransportTests.cpp
-    src/core/InterGpuTransport.cpp
-    src/core/ContextAurex.cpp
-    src/core/ExecutionTrace.cpp
-    src/base/LargePages.cpp
-    src/base/Profiling.cpp)
+    tests/core/InterGpuTransportTests.cpp)
 target_compile_definitions(AilaInterGpuTransportTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaInterGpuTransportTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaInterGpuTransportTests PRIVATE
-    Aurex::aurex simdjson AilaSyclOptions)
-if(TARGET AilaLevelZero)
-    target_link_libraries(AilaInterGpuTransportTests PRIVATE AilaLevelZero)
-endif()
+target_link_libraries(AilaInterGpuTransportTests PRIVATE AilaSyclContext)
 add_test(NAME AilaInterGpuTransportTests COMMAND AilaInterGpuTransportTests)
 set_tests_properties(AilaInterGpuTransportTests PROPERTIES
     LABELS "gpu;core" RESOURCE_LOCK aila_gpu TIMEOUT 180)
 add_executable(AilaKernelSubmitProbe
-    tests/ops/KernelSubmitProbe.cpp
-    src/core/ContextAurex.cpp
-    src/core/ExecutionTrace.cpp
-    src/base/LargePages.cpp
-    src/base/Profiling.cpp)
+    tests/ops/KernelSubmitProbe.cpp)
 target_compile_definitions(AilaKernelSubmitProbe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaKernelSubmitProbe PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaKernelSubmitProbe PRIVATE
-    Aurex::aurex simdjson AilaSyclOptions)
+target_link_libraries(AilaKernelSubmitProbe PRIVATE AilaSyclContext)
 add_executable(AilaConvOpsKernelTests
-    tests/ops/ConvOpsKernelTests.cpp
-    src/core/ContextAurex.cpp
-    src/core/ExecutionTrace.cpp
-    src/base/LargePages.cpp)
+    tests/ops/ConvOpsKernelTests.cpp)
 target_compile_definitions(AilaConvOpsKernelTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaConvOpsKernelTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaConvOpsKernelTests PRIVATE
-    Aurex::aurex simdjson AilaSyclOptions)
+target_link_libraries(AilaConvOpsKernelTests PRIVATE AilaSyclContext)
 add_test(NAME AilaConvOpsKernelTests COMMAND AilaConvOpsKernelTests)
 set_tests_properties(AilaConvOpsKernelTests PROPERTIES
     LABELS "gpu;ops" RESOURCE_LOCK aila_gpu TIMEOUT 120)
@@ -1183,10 +1221,7 @@ target_include_directories(AilaYolo26InferRefAdapter PRIVATE
 target_link_libraries(AilaYolo26InferRefAdapter PRIVATE AilaCoreOps)
 
 add_executable(AilaDiffusionGemmaNf4InferRefAdapter
-    tests/inferref/DiffusionGemmaNf4InferRefAdapter.cpp
-    src/core/ContextAurex.cpp
-    src/core/ExecutionTrace.cpp
-    src/base/LargePages.cpp)
+    tests/inferref/DiffusionGemmaNf4InferRefAdapter.cpp)
 target_compile_definitions(AilaDiffusionGemmaNf4InferRefAdapter PRIVATE
     NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaDiffusionGemmaNf4InferRefAdapter PRIVATE
@@ -1194,14 +1229,10 @@ target_include_directories(AilaDiffusionGemmaNf4InferRefAdapter PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaDiffusionGemmaNf4InferRefAdapter PRIVATE
-    Aurex::aurex simdjson AilaSyclOptions)
+target_link_libraries(AilaDiffusionGemmaNf4InferRefAdapter PRIVATE AilaSyclContext)
 
 add_executable(AilaQwen4ExpInferRefAdapter
-    tests/inferref/Qwen4ExpInferRefAdapter.cpp
-    src/core/ContextAurex.cpp
-    src/core/ExecutionTrace.cpp
-    src/base/LargePages.cpp)
+    tests/inferref/Qwen4ExpInferRefAdapter.cpp)
 target_compile_definitions(AilaQwen4ExpInferRefAdapter PRIVATE
     NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaQwen4ExpInferRefAdapter PRIVATE
@@ -1209,18 +1240,19 @@ target_include_directories(AilaQwen4ExpInferRefAdapter PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson
 )
-target_link_libraries(AilaQwen4ExpInferRefAdapter PRIVATE
-    Aurex::aurex simdjson AilaSyclOptions)
+target_link_libraries(AilaQwen4ExpInferRefAdapter PRIVATE AilaSyclContext)
 
 add_executable(AilaQwen4ExpModelSpecTests
     tests/models/Qwen4ExpModelSpecTests.cpp
 )
 target_compile_definitions(AilaQwen4ExpModelSpecTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_compile_options(AilaQwen4ExpModelSpecTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_link_options(AilaQwen4ExpModelSpecTests PRIVATE -fno-sycl)
 target_include_directories(AilaQwen4ExpModelSpecTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaQwen4ExpModelSpecTests PRIVATE AilaCore AilaSyclOptions)
+target_link_libraries(AilaQwen4ExpModelSpecTests PRIVATE AilaCore)
 add_test(NAME AilaQwen4ExpModelSpecTests COMMAND AilaQwen4ExpModelSpecTests)
 set_tests_properties(AilaQwen4ExpModelSpecTests PROPERTIES LABELS "cpu;modelspec" TIMEOUT 60)
 
@@ -1247,7 +1279,6 @@ set_tests_properties(AilaGdnChunkTests PROPERTIES
 
 add_executable(AilaQwen4ExpMoeBench
     perf/qwen4exp/q4e_moe_bench.cpp
-    src/core/ExecutionTrace.cpp
 )
 target_compile_definitions(AilaQwen4ExpMoeBench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaQwen4ExpMoeBench PRIVATE
@@ -1260,7 +1291,6 @@ target_link_libraries(AilaQwen4ExpMoeBench PRIVATE AilaCoreOps)
 add_executable(AilaQwen4ExpGdnBench
     perf/qwen4exp/q4e_gdn_bench.cpp
     perf/qwen4exp/GdnPrefillVariant.cpp
-    src/core/ExecutionTrace.cpp
 )
 target_compile_definitions(AilaQwen4ExpGdnBench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaQwen4ExpGdnBench PRIVATE
@@ -1273,7 +1303,6 @@ target_link_libraries(AilaQwen4ExpGdnBench PRIVATE AilaCoreOps)
 add_executable(AilaQwen4ExpDecodeMoeBench
     perf/qwen4exp/q4e_decode_moe_bench.cpp
     perf/qwen4exp/MoeDecodeVariant.cpp
-    src/core/ExecutionTrace.cpp
 )
 target_compile_definitions(AilaQwen4ExpDecodeMoeBench PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaQwen4ExpDecodeMoeBench PRIVATE
@@ -1324,7 +1353,7 @@ target_include_directories(AilaDFlash2DraftTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaDFlash2DraftTests PRIVATE AilaCoreOps)
+target_link_libraries(AilaDFlash2DraftTests PRIVATE AilaDFlash2Draft)
 add_test(NAME AilaDFlash2DraftTests COMMAND AilaDFlash2DraftTests)
 set_tests_properties(AilaDFlash2DraftTests PROPERTIES
     LABELS "gpu;models;dflash2" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -1357,7 +1386,6 @@ set_tests_properties(AilaDFlash2Qwen4E2ETests PROPERTIES
 
 add_executable(AilaMuseGlimmerTests
     tests/models/MuseGlimmerTests.cpp
-    src/utils/Tokenizer.cpp
 )
 target_compile_definitions(AilaMuseGlimmerTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaMuseGlimmerTests PRIVATE
@@ -1371,7 +1399,6 @@ set_tests_properties(AilaMuseGlimmerTests PROPERTIES
 
 add_executable(AilaMistralLarge5Tests
     tests/models/MistralLarge5Tests.cpp
-    src/utils/Tokenizer.cpp
 )
 target_compile_definitions(AilaMistralLarge5Tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaMistralLarge5Tests PRIVATE
@@ -1388,7 +1415,6 @@ set_tests_properties(AilaMistralLarge5Tests PROPERTIES
 
 add_executable(AilaQwen4ExpModuleTests
     tests/models/Qwen4ExpModuleTests.cpp
-    src/core/ExecutionTrace.cpp
 )
 target_compile_definitions(AilaQwen4ExpModuleTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaQwen4ExpModuleTests PRIVATE
@@ -1630,14 +1656,15 @@ set_tests_properties(AilaDiffusionGemmaVisionTests PROPERTIES
 
 add_executable(AilaYolo26ModelSpecTests
     tests/vision/Yolo26ModelSpecTests.cpp
-    src/utils/ModelSpec.cpp
 )
-target_compile_definitions(AilaYolo26ModelSpecTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_definitions(AilaYolo26ModelSpecTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_compile_options(AilaYolo26ModelSpecTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_link_options(AilaYolo26ModelSpecTests PRIVATE -fno-sycl)
 target_include_directories(AilaYolo26ModelSpecTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaYolo26ModelSpecTests PRIVATE simdjson)
+target_link_libraries(AilaYolo26ModelSpecTests PRIVATE AilaCore)
 add_test(NAME AilaYolo26ModelSpecTests COMMAND AilaYolo26ModelSpecTests)
 set_tests_properties(AilaYolo26ModelSpecTests PROPERTIES LABELS "cpu;modelspec;vision" TIMEOUT 30)
 
@@ -1809,31 +1836,54 @@ target_link_libraries(AilaVisionDecodeTests PRIVATE AilaCore)
 add_test(NAME AilaVisionDecodeTests COMMAND AilaVisionDecodeTests)
 set_tests_properties(AilaVisionDecodeTests PROPERTIES LABELS "cpu;vision" TIMEOUT 60)
 
+# Host-only IPC transport and companion runtime process management libraries.
+add_library(AilaIpcTransport STATIC
+    src/ipc/IpcProtocol.cpp
+    src/ipc/Win32Pipe.cpp
+)
+target_compile_definitions(AilaIpcTransport PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(AilaIpcTransport PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_include_directories(AilaIpcTransport PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(AilaIpcTransport PUBLIC simdjson Threads::Threads)
+if(WIN32)
+    target_link_directories(AilaIpcTransport PUBLIC "${AILA_COMPILER_ROOT}/lib")
+endif()
+
+add_library(AilaHostRuntime STATIC
+    src/runtime/RuntimeDirectory.cpp
+    src/runtime/ChildEnvironment.cpp
+    src/runtime/WorkerProcess.cpp
+)
+target_compile_definitions(AilaHostRuntime PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(AilaHostRuntime PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_include_directories(AilaHostRuntime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(AilaHostRuntime PUBLIC AilaIpcTransport simdjson Threads::Threads)
+if(WIN32)
+    target_link_directories(AilaHostRuntime PUBLIC "${AILA_COMPILER_ROOT}/lib")
+endif()
+
 add_executable(AilaIpcProtocolTests
     tests/runtime/IpcProtocolTests.cpp
-    src/ipc/IpcProtocol.cpp
 )
-if(WIN32)
-    target_sources(AilaIpcProtocolTests PRIVATE src/ipc/Win32Pipe.cpp)
-endif()
 target_compile_definitions(AilaIpcProtocolTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(AilaIpcProtocolTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_link_options(AilaIpcProtocolTests PRIVATE -fno-sycl)
 target_include_directories(AilaIpcProtocolTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaIpcProtocolTests PRIVATE simdjson)
+target_link_libraries(AilaIpcProtocolTests PRIVATE AilaIpcTransport)
 add_test(NAME AilaIpcProtocolTests COMMAND AilaIpcProtocolTests)
 set_tests_properties(AilaIpcProtocolTests PROPERTIES LABELS "cpu;ipc" TIMEOUT 30)
 
 # IPC v2 is an internal ordinary-C++ API, independent of the legacy ABI and
 # its whole-request WorkerProcess. None of these libraries loads a SYCL runtime.
 add_library(AilaInferenceProtocol STATIC
-    src/ipc/IpcProtocol.cpp
     src/ipc/InferenceProtocol.cpp
     src/ipc/SharedMemorySegment.cpp)
 target_compile_definitions(AilaInferenceProtocol PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AilaInferenceProtocol PRIVATE -fno-sycl -Wno-unused-command-line-argument)
 target_include_directories(AilaInferenceProtocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(AilaInferenceProtocol PUBLIC simdjson Threads::Threads)
+target_link_libraries(AilaInferenceProtocol PUBLIC AilaIpcTransport Threads::Threads)
 if(UNIX AND NOT APPLE)
     target_link_libraries(AilaInferenceProtocol PUBLIC rt)
 endif()
@@ -1853,6 +1903,16 @@ target_include_directories(AilaInferenceWorkerCore PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(AilaInferenceWorkerCore PUBLIC AilaInferenceProtocol Threads::Threads)
 
+if(NOT WIN32)
+    set_target_properties(
+        AilaIpcTransport
+        AilaHostRuntime
+        AilaInferenceProtocol
+        AilaInferenceWorkerCore
+        PROPERTIES POSITION_INDEPENDENT_CODE ON
+    )
+endif()
+
 add_executable(AilaInferenceProtocolTests tests/runtime/InferenceProtocolTests.cpp)
 target_compile_definitions(AilaInferenceProtocolTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AilaInferenceProtocolTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
@@ -1867,15 +1927,11 @@ add_test(NAME AilaInferenceProtocolTests COMMAND AilaInferenceProtocolTests)
 set_tests_properties(AilaInferenceProtocolTests PROPERTIES LABELS "cpu;ipc" TIMEOUT 30)
 
 add_executable(AilaInferenceWorkerTests
-    tests/runtime/InferenceWorkerTests.cpp
-    src/inference/Session.cpp
-    src/inference/Request.cpp
-    src/inference/Scheduler.cpp
-    src/base/Profiling.cpp)
+    tests/runtime/InferenceWorkerTests.cpp)
 target_compile_definitions(AilaInferenceWorkerTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AilaInferenceWorkerTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
 target_link_options(AilaInferenceWorkerTests PRIVATE -fno-sycl)
-target_link_libraries(AilaInferenceWorkerTests PRIVATE AilaInferenceWorkerCore)
+target_link_libraries(AilaInferenceWorkerTests PRIVATE AilaInferenceWorkerCore AilaInferenceCore)
 add_test(NAME AilaInferenceWorkerTests COMMAND AilaInferenceWorkerTests)
 set_tests_properties(AilaInferenceWorkerTests PROPERTIES LABELS "cpu;inference;ipc" TIMEOUT 90)
 
@@ -1893,21 +1949,12 @@ add_test(NAME AilaRuntimeFaultTests COMMAND AilaRuntimeFaultTests)
 set_tests_properties(AilaRuntimeFaultTests PROPERTIES LABELS "cpu;inference" TIMEOUT 30)
 
 add_executable(AilaExecutionTraceTests
-    tests/inference/ExecutionTraceTests.cpp
-    src/core/ExecutionTrace.cpp)
+    tests/inference/ExecutionTraceTests.cpp)
 target_compile_definitions(AilaExecutionTraceTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AilaExecutionTraceTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
 target_link_options(AilaExecutionTraceTests PRIVATE -fno-sycl)
 target_include_directories(AilaExecutionTraceTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(AilaExecutionTraceTests PRIVATE Threads::Threads)
-if(WIN32)
-    target_link_directories(AilaExecutionTraceTests PRIVATE "${AILA_COMPILER_ROOT}/lib")
-    set_target_properties(AilaExecutionTraceTests PROPERTIES
-        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-    target_link_libraries(AilaExecutionTraceTests PRIVATE simdjson_proxy)
-else()
-    target_link_libraries(AilaExecutionTraceTests PRIVATE simdjson)
-endif()
+target_link_libraries(AilaExecutionTraceTests PRIVATE AilaTraceProfile)
 add_test(NAME AilaExecutionTraceTests COMMAND AilaExecutionTraceTests)
 set_tests_properties(AilaExecutionTraceTests PROPERTIES LABELS "cpu;inference;diagnostics" TIMEOUT 30)
 
@@ -1922,7 +1969,6 @@ if(WIN32)
         src/worker/WorkerDispatcher.cpp
         src/worker/InferenceWorkerMain.cpp
         src/worker/SharedInferenceEngine.cpp
-        src/ipc/Win32Pipe.cpp
     )
     target_compile_definitions(AilaWorker PRIVATE
         NOMINMAX
@@ -1935,17 +1981,14 @@ if(WIN32)
     )
     target_link_directories(AilaWorker PRIVATE
         "${AILA_WORKER_COMPILER_ROOT}/lib")
-    target_link_libraries(AilaWorker PRIVATE AilaLib simdjson AilaBuildIdentity AilaInferenceWorkerCore bcrypt)
+    target_link_libraries(AilaWorker PRIVATE AilaLib simdjson AilaBuildIdentity AilaInferenceWorkerCore AilaIpcTransport bcrypt)
 
     add_library(AilaInferenceClient STATIC
         src/runtime/InferenceClient.cpp
-        src/runtime/InferencePipeTransport.cpp
-        src/runtime/RuntimeDirectory.cpp
-        src/runtime/ChildEnvironment.cpp
-        src/ipc/Win32Pipe.cpp)
+        src/runtime/InferencePipeTransport.cpp)
     target_compile_definitions(AilaInferenceClient PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(AilaInferenceClient PRIVATE -fno-sycl -Wno-unused-command-line-argument)
-    target_link_libraries(AilaInferenceClient PUBLIC AilaInferenceProtocol Threads::Threads)
+    target_link_libraries(AilaInferenceClient PUBLIC AilaInferenceProtocol AilaHostRuntime Threads::Threads)
     if(MSVC)
         target_compile_options(AilaInferenceClient PRIVATE /fp:precise)
     else()
@@ -2012,17 +2055,12 @@ if(WIN32)
     endforeach()
     add_executable(AilaFakeInferenceWorker
         tests/runtime/FakeInferenceWorkerMain.cpp
-        src/worker/InferenceWorkerMain.cpp
-        src/core/ExecutionTrace.cpp
-        src/ipc/Win32Pipe.cpp
-        src/inference/Session.cpp
-        src/inference/Request.cpp
-        src/inference/Scheduler.cpp
-        src/base/Profiling.cpp)
+        src/worker/InferenceWorkerMain.cpp)
     target_compile_definitions(AilaFakeInferenceWorker PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(AilaFakeInferenceWorker PRIVATE -fno-sycl -Wno-unused-command-line-argument)
     target_link_options(AilaFakeInferenceWorker PRIVATE -fno-sycl)
-    target_link_libraries(AilaFakeInferenceWorker PRIVATE AilaInferenceWorkerCore AilaBuildIdentity bcrypt winmm)
+    target_link_libraries(AilaFakeInferenceWorker PRIVATE
+        AilaInferenceWorkerCore AilaInferenceCore AilaIpcTransport AilaBuildIdentity bcrypt winmm)
 
     add_executable(AilaInferenceCHeaderTests
         tests/runtime/InferenceCHeaderTests.c tests/runtime/InferenceCHeaderMain.cpp)
@@ -2091,7 +2129,6 @@ if(WIN32)
     add_executable(AilaWorkerDispatcherTests
         tests/runtime/WorkerDispatcherTests.cpp
         src/worker/WorkerDispatcher.cpp
-        src/ipc/IpcProtocol.cpp
     )
     target_compile_definitions(AilaWorkerDispatcherTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(AilaWorkerDispatcherTests PRIVATE
@@ -2104,14 +2141,12 @@ if(WIN32)
     )
     target_link_directories(AilaWorkerDispatcherTests PRIVATE
         "${AILA_WORKER_COMPILER_ROOT}/lib")
-    target_link_libraries(AilaWorkerDispatcherTests PRIVATE simdjson)
+    target_link_libraries(AilaWorkerDispatcherTests PRIVATE AilaIpcTransport)
     add_test(NAME AilaWorkerDispatcherTests COMMAND AilaWorkerDispatcherTests)
     set_tests_properties(AilaWorkerDispatcherTests PROPERTIES LABELS "cpu;ipc" TIMEOUT 30)
 
     add_executable(AilaFakeWorker
         tests/runtime/FakeWorkerMain.cpp
-        src/ipc/IpcProtocol.cpp
-        src/ipc/Win32Pipe.cpp
     )
     target_compile_definitions(AilaFakeWorker PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(AilaFakeWorker PRIVATE
@@ -2126,15 +2161,10 @@ if(WIN32)
         "${AILA_FAKE_WORKER_COMPILER_BIN_DIR}/.." ABSOLUTE)
     target_link_directories(AilaFakeWorker PRIVATE
         "${AILA_FAKE_WORKER_COMPILER_ROOT}/lib")
-    target_link_libraries(AilaFakeWorker PRIVATE simdjson)
+    target_link_libraries(AilaFakeWorker PRIVATE AilaIpcTransport)
 
     add_executable(AilaRuntimeIsolationTests
         tests/runtime/RuntimeIsolationTests.cpp
-        src/runtime/RuntimeDirectory.cpp
-        src/runtime/ChildEnvironment.cpp
-        src/runtime/WorkerProcess.cpp
-        src/ipc/IpcProtocol.cpp
-        src/ipc/Win32Pipe.cpp
     )
     target_compile_definitions(AilaRuntimeIsolationTests PRIVATE
         NOMINMAX
@@ -2150,7 +2180,7 @@ if(WIN32)
         -fno-sycl
         -Wno-unused-command-line-argument)
     target_link_options(AilaRuntimeIsolationTests PRIVATE -fno-sycl)
-    target_link_libraries(AilaRuntimeIsolationTests PRIVATE simdjson)
+    target_link_libraries(AilaRuntimeIsolationTests PRIVATE AilaHostRuntime)
     add_dependencies(AilaRuntimeIsolationTests AilaFakeWorker)
     add_test(NAME AilaRuntimeIsolationTests COMMAND AilaRuntimeIsolationTests)
     set_tests_properties(AilaRuntimeIsolationTests PROPERTIES LABELS "cpu;ipc;runtime" TIMEOUT 60)
@@ -2200,14 +2230,13 @@ else()
     add_executable(AilaWorker
         src/worker/WorkerMain.cpp
         src/worker/InferenceWorkerMain.cpp
-        src/worker/SharedInferenceEngine.cpp
-        src/ipc/Win32Pipe.cpp)
+        src/worker/SharedInferenceEngine.cpp)
     target_compile_definitions(AilaWorker PRIVATE AILA_STATIC_LIB)
     target_include_directories(AilaWorker PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(AilaWorker PRIVATE
-        AilaLib simdjson AilaBuildIdentity AilaInferenceWorkerCore Threads::Threads)
+        AilaLib simdjson AilaBuildIdentity AilaInferenceWorkerCore AilaIpcTransport Threads::Threads)
     message(STATUS "AilaWorker build identity: ${AILA_BUILD_ID}")
 endif()
 

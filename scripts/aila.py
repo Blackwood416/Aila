@@ -163,6 +163,7 @@ PYTHON_TEST_SUITES: tuple[tuple[str, str], ...] = (
 
 CMAKE_SCRIPT_TESTS: tuple[str, ...] = (
     "tests/cmake/RuntimeDllSelectionTests.cmake",
+    "tests/cmake/LayeredSublibsTopologyTests.cmake",
 )
 
 WEBUI_TEST_SUITES: tuple[str, ...] = (
