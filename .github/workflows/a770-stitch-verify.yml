@@ -46,10 +46,15 @@ jobs:
         shell: pwsh
     env:
       PYTHONUTF8: "1"
-      AILA_CI_BUILD_DIR: ${{ runner.workspace }}\cache\build-sycl
-      AILA_CI_SERVER_DIR: ${{ runner.workspace }}\cache\build-server
-      AILA_CI_AUREX_DIR: ${{ runner.workspace }}\Aurex
     steps:
+      - name: Initialize persistent runner cache paths
+        run: |
+          $ws = $env:RUNNER_WORKSPACE
+          if ([string]::IsNullOrWhiteSpace($ws)) { throw "RUNNER_WORKSPACE is not set" }
+          "AILA_CI_BUILD_DIR=$ws\cache\build-sycl" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AILA_CI_SERVER_DIR=$ws\cache\build-server" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AILA_CI_AUREX_DIR=$ws\Aurex" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Checkout Aila target commit
         uses: actions/checkout@v4
         with:
