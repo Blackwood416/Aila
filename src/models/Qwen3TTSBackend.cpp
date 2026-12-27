@@ -308,6 +308,17 @@ bool Qwen3TTSBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
             aila::DType::f32);
     }
 
+    // Persistent Talker decode-loop scratch tensors (allocated once)
+    t_buf_.past_hidden_talker  = Tensor::allocate(ctx, {1, H_talker});
+    t_buf_.pred_input          = Tensor::allocate(ctx, {2, H_talker});
+    t_buf_.first_code_dev      = Tensor::allocate(ctx, {1}, aila::DType::s32);
+    t_buf_.last_id_hidden      = Tensor::allocate(ctx, {1, H_talker});
+    t_buf_.sum_emb             = Tensor::allocate(ctx, {1, H_talker});
+    t_buf_.single_emb          = Tensor::allocate(ctx, {1, H_talker});
+    t_buf_.frame_tokens_dev    = Tensor::allocate(ctx, {1}, aila::DType::s32);
+    t_buf_.step_normed_talker  = Tensor::allocate(ctx, {1, H_talker});
+    t_buf_.final_normed_talker = Tensor::allocate(ctx, {1, H_talker});
+
     // Allocate predictor runtime buffers once
     p_buf_.hidden   = Tensor::allocate(ctx, {17, H_pred});
     p_buf_.normed   = Tensor::allocate(ctx, {17, H_pred});
@@ -330,6 +341,14 @@ bool Qwen3TTSBackend::load(Context& ctx, ModelWeights& weights, const ModelSpec&
             {(int64_t)predictor_cfg_.num_attention_heads, 1, 144},
             aila::DType::f32);
     }
+
+    // Persistent Predictor decode-loop scratch tensors (allocated once)
+    p_buf_.final_hidden_pred = Tensor::allocate(ctx, {1, H_pred});
+    p_buf_.final_normed_pred = Tensor::allocate(ctx, {1, H_pred});
+    p_buf_.tok_dev           = Tensor::allocate(ctx, {1}, aila::DType::s32);
+    p_buf_.emb_h             = Tensor::allocate(ctx, {1, H_talker});
+    p_buf_.emb_pred          = Tensor::allocate(ctx, {1, H_pred});
+    p_buf_.step_normed_pred  = Tensor::allocate(ctx, {1, H_pred});
 
     // Warmup: run one dummy talker layer to trigger oneDNN JIT compilation.
     // Without this, the first real prefill pays ~5s of JIT overhead.
@@ -733,9 +752,9 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         }
     }
 
-    // trailing_text_hidden 初始化
+    // trailing_text_hidden staged on device once before the decode loop
     int trailing_len = 0;
-    std::vector<bf16> trailing_text_hidden;
+    Tensor trailing_text_hidden_dev;
 
     if (is_icl) {
         // ==========================================
@@ -823,31 +842,35 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
 
         if (T1 > T2_frames) {
             trailing_len = T1 - T2_frames;
-            trailing_text_hidden.resize(trailing_len * H_talker);
-            std::memcpy(trailing_text_hidden.data(),
-                        text_embed_cpu.data() + T2_frames * H_talker,
-                        trailing_len * H_talker * sizeof(bf16));
+            trailing_text_hidden_dev = Tensor::allocate(ctx, {trailing_len, H_talker});
+            ctx.memcpy_h2d(trailing_text_hidden_dev.data(),
+                           text_embed_cpu.data() + static_cast<size_t>(T2_frames) * H_talker,
+                           static_cast<size_t>(trailing_len) * H_talker * sizeof(bf16));
         } else {
             trailing_len = 0;
-            trailing_text_hidden.clear();
         }
         AILA_LOG_INFO("[TTS-ICL] total_prefill_len=%d (prefix=%d, T1=%d, T2=%d), trailing_len=%d",
                       total_prefill_len, icl_start_idx, T1, T2_frames, trailing_len);
     } else {
-        // 非 ICL 模式：构建 trailing_text_hidden
+        // 非 ICL 模式：在设备上直接构建 trailing_text_hidden_dev
         if (proj_L > 1) {
             trailing_len = proj_L; // proj_L - 1 text tokens + 1 eos token
-            trailing_text_hidden.resize(trailing_len * H_talker);
+            trailing_text_hidden_dev = Tensor::allocate(ctx, {trailing_len, H_talker});
             // 1. proj_L - 1 text tokens
-            bf16* src_body = projected_text.data_as<bf16>() + 1 * H_talker;
-            ctx.queue().memcpy(trailing_text_hidden.data(), src_body, (proj_L - 1) * H_talker * sizeof(bf16)).wait();
+            const bf16* src_body = projected_text.data_as<bf16>() + static_cast<size_t>(H_talker);
+            ctx.queue().memcpy(trailing_text_hidden_dev.data_as<bf16>(),
+                               src_body,
+                               static_cast<size_t>(proj_L - 1) * H_talker * sizeof(bf16));
             // 2. 1 eos token
-            ctx.queue().memcpy(trailing_text_hidden.data() + (proj_L - 1) * H_talker,
-                               tts_eos_embed.data(), H_talker * sizeof(bf16)).wait();
+            ctx.queue().memcpy(trailing_text_hidden_dev.data_as<bf16>() + static_cast<size_t>(proj_L - 1) * H_talker,
+                               tts_eos_embed.data(),
+                               static_cast<size_t>(H_talker) * sizeof(bf16));
         } else {
             trailing_len = 1; // only eos token
-            trailing_text_hidden.resize(1 * H_talker);
-            ctx.queue().memcpy(trailing_text_hidden.data(), tts_eos_embed.data(), H_talker * sizeof(bf16)).wait();
+            trailing_text_hidden_dev = Tensor::allocate(ctx, {1, H_talker});
+            ctx.queue().memcpy(trailing_text_hidden_dev.data(),
+                               tts_eos_embed.data(),
+                               static_cast<size_t>(H_talker) * sizeof(bf16));
         }
     }
 
@@ -948,7 +971,6 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
                 l_ptr[tok] = bf16(-10000.0f);
             }
         });
-        ctx.queue().wait();
     };
 
     suppress_special_tokens(t_buf_.logits);
@@ -988,13 +1010,15 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
     }
     int gen_step = 0;
 
-    Tensor past_hidden_talker = Tensor::allocate(ctx, {1, H_talker});
-    ctx.queue().memcpy(past_hidden_talker.data(), final_normed.data(), H_talker * sizeof(bf16)).wait();
-    // 临时张量用于拼接 Code Predictor 的输入
-    Tensor pred_input = Tensor::allocate(ctx, {2, H_talker});
+    ctx.queue().memcpy(t_buf_.past_hidden_talker.data(), final_normed.data(),
+                       static_cast<size_t>(H_talker) * sizeof(bf16));
 
     int max_tokens = tts_gen.max_new_tokens;
     out_codes.reserve(max_tokens * 16);
+
+    last_decode_metrics_ = {};
+    last_decode_metrics_.alloc_count_before = ctx.device_allocation_count();
+    last_decode_metrics_.alloc_bytes_before = ctx.current_allocated_bytes();
 
     while (gen_step < max_tokens) {
         if (token == eos_id) {
@@ -1002,29 +1026,27 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         }
 
         // 收集这帧 codebook 0
-        std::vector<int> frame_codes(16, 0);
+        std::array<int, 16> frame_codes{};
         frame_codes[0] = token;
 
         // 获取首码 embedding
-        Tensor first_code_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
-        ctx.memcpy_h2d(first_code_dev.data(), &token, sizeof(int));
-        Tensor last_id_hidden = Tensor::allocate(ctx, {1, H_talker});
-        ops::embedding_lookup(ctx, *talker_codec_embed_weight_, first_code_dev.data_as<int>(), 1, last_id_hidden, H_talker);
+        ctx.queue().fill<int>(t_buf_.first_code_dev.data_as<int>(), token, 1);
+        ops::embedding_lookup(ctx, *talker_codec_embed_weight_, t_buf_.first_code_dev.data_as<int>(), 1, t_buf_.last_id_hidden, H_talker);
 
         // 拼接 past_hidden_talker 与 last_id_hidden -> pred_input [2, H_talker]
         {
-            bf16* dst = pred_input.data_as<bf16>();
-            bf16* src_past = past_hidden_talker.data_as<bf16>();
-            bf16* src_last = last_id_hidden.data_as<bf16>();
-            ctx.queue().memcpy(dst, src_past, H_talker * sizeof(bf16)).wait();
-            ctx.queue().memcpy(dst + H_talker, src_last, H_talker * sizeof(bf16)).wait();
+            bf16* dst = t_buf_.pred_input.data_as<bf16>();
+            const bf16* src_past = t_buf_.past_hidden_talker.data_as<bf16>();
+            const bf16* src_last = t_buf_.last_id_hidden.data_as<bf16>();
+            ctx.queue().memcpy(dst, src_past, static_cast<size_t>(H_talker) * sizeof(bf16));
+            ctx.queue().memcpy(dst + H_talker, src_last, static_cast<size_t>(H_talker) * sizeof(bf16));
         }
 
         // 输入到 Code Predictor
         if (has_predictor_projection_) {
-            predictor_projection_linear_.forward_bias(ctx, pred_input, *predictor_projection_bias_, p_buf_.pred_input_proj, 2);
+            predictor_projection_linear_.forward_bias(ctx, t_buf_.pred_input, *predictor_projection_bias_, p_buf_.pred_input_proj, 2);
         } else {
-            ctx.queue().memcpy(p_buf_.pred_input_proj.data(), pred_input.data(), 2 * H_pred * sizeof(bf16)).wait();
+            ctx.queue().memcpy(p_buf_.pred_input_proj.data(), t_buf_.pred_input.data(), static_cast<size_t>(2 * H_pred) * sizeof(bf16));
         }
 
         // ==========================================
@@ -1033,7 +1055,7 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         predictor_kv_cache_.reset();
 
         // --- Predictor Prefill (seq_len = 2) ---
-        ctx.queue().memcpy(p_buf_.hidden.data(), p_buf_.pred_input_proj.data(), 2 * H_pred * sizeof(bf16)).wait();
+        ctx.queue().memcpy(p_buf_.hidden.data(), p_buf_.pred_input_proj.data(), static_cast<size_t>(2 * H_pred) * sizeof(bf16));
         ops::rms_norm(ctx, p_buf_.hidden, *predictor_layers_[0].input_ln_weight,
                       predictor_cfg_.rms_norm_eps, p_buf_.normed, 2, H_pred);
 
@@ -1074,13 +1096,11 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         }
 
         // Get logits for codebook 1 (cb_idx = 0)
-        Tensor final_hidden_pred = Tensor::allocate(ctx, {1, H_pred});
-        ctx.queue().memcpy(final_hidden_pred.data(), p_buf_.hidden.data_as<bf16>() + 1 * H_pred, H_pred * sizeof(bf16)).wait();
-        
-        Tensor final_normed_pred = Tensor::allocate(ctx, {1, H_pred});
-        ops::rms_norm(ctx, final_hidden_pred, *predictor_final_norm_weight_, predictor_cfg_.rms_norm_eps, final_normed_pred, 1, H_pred);
+        ctx.queue().memcpy(p_buf_.final_hidden_pred.data(), p_buf_.hidden.data_as<bf16>() + 1 * H_pred, static_cast<size_t>(H_pred) * sizeof(bf16));
 
-        predictor_lm_heads_[0].forward(ctx, final_normed_pred, p_buf_.logits, 1);
+        ops::rms_norm(ctx, p_buf_.final_hidden_pred, *predictor_final_norm_weight_, predictor_cfg_.rms_norm_eps, p_buf_.final_normed_pred, 1, H_pred);
+
+        predictor_lm_heads_[0].forward(ctx, p_buf_.final_normed_pred, p_buf_.logits, 1);
         int tok = ops::sample_with_config(ctx, p_buf_.logits, predictor_cfg_.vocab_size, gen_config, std::vector<int>{});
         frame_codes[1] = tok;
 
@@ -1088,30 +1108,26 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
 
         // --- Predictor Decode loop (step 2 to 15, i.e., cb_idx = 1 to 14) ---
         for (int cb_idx = 1; cb_idx < 15; cb_idx++) {
-            Tensor tok_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
-            ctx.memcpy_h2d(tok_dev.data(), &tok, sizeof(int));
-            Tensor emb_h = Tensor::allocate(ctx, {1, H_talker});
-            ops::embedding_lookup(ctx, *predictor_embed_weights_[cb_idx - 1], tok_dev.data_as<int>(), 1, emb_h, H_talker);
+            ctx.queue().fill<int>(p_buf_.tok_dev.data_as<int>(), tok, 1);
+            ops::embedding_lookup(ctx, *predictor_embed_weights_[cb_idx - 1], p_buf_.tok_dev.data_as<int>(), 1, p_buf_.emb_h, H_talker);
 
-            Tensor emb_pred = Tensor::allocate(ctx, {1, H_pred});
             if (has_predictor_projection_) {
-                predictor_projection_linear_.forward_bias(ctx, emb_h, *predictor_projection_bias_, emb_pred, 1);
+                predictor_projection_linear_.forward_bias(ctx, p_buf_.emb_h, *predictor_projection_bias_, p_buf_.emb_pred, 1);
             } else {
-                ctx.queue().memcpy(emb_pred.data(), emb_h.data(), H_pred * sizeof(bf16)).wait();
+                ctx.queue().memcpy(p_buf_.emb_pred.data(), p_buf_.emb_h.data(), static_cast<size_t>(H_pred) * sizeof(bf16));
             }
 
             // Copy to single slot in p_buf_.hidden at position cb_idx + 1 (since prefill took slots 0, 1)
-            ctx.queue().memcpy(p_buf_.hidden.data_as<bf16>() + (cb_idx + 1) * H_pred, emb_pred.data(), H_pred * sizeof(bf16)).wait();
-            
+            ctx.queue().memcpy(p_buf_.hidden.data_as<bf16>() + static_cast<size_t>(cb_idx + 1) * H_pred, p_buf_.emb_pred.data(), static_cast<size_t>(H_pred) * sizeof(bf16));
+
             // Norm
-            Tensor step_normed = Tensor::allocate(ctx, {1, H_pred});
-            ops::rms_norm(ctx, emb_pred, *predictor_layers_[0].input_ln_weight,
-                          predictor_cfg_.rms_norm_eps, step_normed, 1, H_pred);
+            ops::rms_norm(ctx, p_buf_.emb_pred, *predictor_layers_[0].input_ln_weight,
+                          predictor_cfg_.rms_norm_eps, p_buf_.step_normed_pred, 1, H_pred);
 
             // Forward layers with decode path (seq_len = 1)
             for (int i = 0; i < predictor_cfg_.num_hidden_layers; i++) {
                 auto& L = predictor_layers_[i];
-                L.qkv_proj.forward(ctx, step_normed, p_buf_.qkv, 1);
+                L.qkv_proj.forward(ctx, p_buf_.step_normed_pred, p_buf_.qkv, 1);
 
                 bf16* qkv_ptr = p_buf_.qkv.data_as<bf16>();
                 Tensor q_dec = Tensor::view(ctx, qkv_ptr, {1, QD_pred});
@@ -1134,21 +1150,21 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
                                       &p_buf_.decode_attn_partials);
 
                 L.o_proj.forward(ctx, p_buf_.attn_out, p_buf_.gate, 1);
-                ops::fused_add_rms_norm(ctx, emb_pred, p_buf_.gate, *L.post_attn_ln_weight, predictor_cfg_.rms_norm_eps, step_normed, 1, H_pred);
+                ops::fused_add_rms_norm(ctx, p_buf_.emb_pred, p_buf_.gate, *L.post_attn_ln_weight, predictor_cfg_.rms_norm_eps, p_buf_.step_normed_pred, 1, H_pred);
 
-                L.gate_up_proj.forward(ctx, step_normed, p_buf_.gate_up, 1);
+                L.gate_up_proj.forward(ctx, p_buf_.step_normed_pred, p_buf_.gate_up, 1);
                 ops::fused_gate_up_swiglu(ctx, p_buf_.gate_up, p_buf_.gate, FF_pred);
 
                 L.down_proj.forward(ctx, p_buf_.gate, p_buf_.attn_out, 1);
                 Tensor* next_input_ln = (i < predictor_cfg_.num_hidden_layers - 1) ? predictor_layers_[i + 1].input_ln_weight : predictor_final_norm_weight_;
-                ops::fused_add_rms_norm(ctx, emb_pred, p_buf_.attn_out, *next_input_ln, predictor_cfg_.rms_norm_eps, step_normed, 1, H_pred);
+                ops::fused_add_rms_norm(ctx, p_buf_.emb_pred, p_buf_.attn_out, *next_input_ln, predictor_cfg_.rms_norm_eps, p_buf_.step_normed_pred, 1, H_pred);
             }
-            ctx.queue().memcpy(p_buf_.hidden.data_as<bf16>() + (cb_idx + 1) * H_pred, emb_pred.data(), H_pred * sizeof(bf16)).wait();
+            ctx.queue().memcpy(p_buf_.hidden.data_as<bf16>() + static_cast<size_t>(cb_idx + 1) * H_pred, p_buf_.emb_pred.data(), static_cast<size_t>(H_pred) * sizeof(bf16));
 
             // Compute logits and sample tok
-            ops::rms_norm(ctx, emb_pred, *predictor_final_norm_weight_, predictor_cfg_.rms_norm_eps, final_normed_pred, 1, H_pred);
-            predictor_lm_heads_[cb_idx].forward(ctx, final_normed_pred, p_buf_.logits, 1);
-            
+            ops::rms_norm(ctx, p_buf_.emb_pred, *predictor_final_norm_weight_, predictor_cfg_.rms_norm_eps, p_buf_.final_normed_pred, 1, H_pred);
+            predictor_lm_heads_[cb_idx].forward(ctx, p_buf_.final_normed_pred, p_buf_.logits, 1);
+
             tok = ops::sample_with_config(ctx, p_buf_.logits, predictor_cfg_.vocab_size, tts_gen, std::vector<int>{});
             frame_codes[cb_idx + 1] = tok;
 
@@ -1164,59 +1180,37 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         // ==========================================
         // 运行 Talker Decode (seq_len = 1) 并生成下一个首码
         // ==========================================
-        
-        // 查找 16 个 codes 的 embeddings
-        Tensor frame_tokens_dev = Tensor::allocate(ctx, {16}, aila::DType::s32);
-        ctx.memcpy_h2d(frame_tokens_dev.data(), frame_codes.data(), 16 * sizeof(int));
-
-        Tensor sum_emb = Tensor::allocate(ctx, {1, H_talker});
-        
-        // 临时分配用于计算和
-        Tensor single_emb = Tensor::allocate(ctx, {1, H_talker});
 
         // 查找 codebook 0
         int c0 = frame_codes[0];
-        Tensor c0_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
-        ctx.memcpy_h2d(c0_dev.data(), &c0, sizeof(int));
-        ops::embedding_lookup(ctx, *talker_codec_embed_weight_, c0_dev.data_as<int>(), 1, sum_emb, H_talker);
+        ctx.queue().fill<int>(t_buf_.frame_tokens_dev.data_as<int>(), c0, 1);
+        ops::embedding_lookup(ctx, *talker_codec_embed_weight_, t_buf_.frame_tokens_dev.data_as<int>(), 1, t_buf_.sum_emb, H_talker);
 
         // 查找 predictor 对应的 15 个 embeddings 并累加
         for (int i = 0; i < 15; i++) {
             int ci = frame_codes[i + 1];
-            Tensor ci_dev = Tensor::allocate(ctx, {1}, aila::DType::s32);
-            ctx.memcpy_h2d(ci_dev.data(), &ci, sizeof(int));
-            ops::embedding_lookup(ctx, *predictor_embed_weights_[i], ci_dev.data_as<int>(), 1, single_emb, H_talker);
-            
+            ctx.queue().fill<int>(t_buf_.frame_tokens_dev.data_as<int>(), ci, 1);
+            ops::embedding_lookup(ctx, *predictor_embed_weights_[i], t_buf_.frame_tokens_dev.data_as<int>(), 1, t_buf_.single_emb, H_talker);
+
             // 累加：sum_emb += single_emb
-            add_bf16_vec(ctx, sum_emb.data_as<bf16>(), single_emb.data_as<bf16>(), sum_emb.data_as<bf16>(), H_talker);
-            ctx.queue().wait();
+            add_bf16_vec(ctx, t_buf_.sum_emb.data_as<bf16>(), t_buf_.single_emb.data_as<bf16>(), t_buf_.sum_emb.data_as<bf16>(), H_talker);
         }
 
-        // 加上 trailing_text_hidden[gen_step] 或 tts_pad_embed（对齐 ggml）
-        Tensor add_vec = Tensor::allocate(ctx, {1, H_talker});
-        if (gen_step < trailing_len) {
-            // 使用预计算的 trailing text hidden state（正文 token 的 ResizeMLP 投影）
-            ctx.queue().memcpy(add_vec.data(),
-                trailing_text_hidden.data() + gen_step * H_talker,
-                H_talker * sizeof(bf16)).wait();
-        } else {
-            // 超出 trailing text 长度后回落到 tts_pad_embed
-            ctx.queue().memcpy(add_vec.data(), tts_pad_embed.data(), H_talker * sizeof(bf16)).wait();
-        }
-
-        add_bf16_vec(ctx, sum_emb.data_as<bf16>(), add_vec.data_as<bf16>(), sum_emb.data_as<bf16>(), H_talker);
-        ctx.queue().wait();
+        // 加上 trailing_text_hidden_dev[gen_step] 或 tts_pad_embed（对齐 ggml）
+        const bf16* trailing_ptr = (gen_step < trailing_len)
+            ? (trailing_text_hidden_dev.data_as<bf16>() + static_cast<size_t>(gen_step) * H_talker)
+            : tts_pad_embed.data_as<bf16>();
+        add_bf16_vec(ctx, t_buf_.sum_emb.data_as<bf16>(), trailing_ptr, t_buf_.sum_emb.data_as<bf16>(), H_talker);
 
         // 运行 Talker Decode Step (seq_len = 1)
-        Tensor step_normed_talker = Tensor::allocate(ctx, {1, H_talker});
-        ops::rms_norm(ctx, sum_emb, *talker_layers_[0].input_ln_weight,
-                      talker_cfg_.rms_norm_eps, step_normed_talker, 1, H_talker);
+        ops::rms_norm(ctx, t_buf_.sum_emb, *talker_layers_[0].input_ln_weight,
+                      talker_cfg_.rms_norm_eps, t_buf_.step_normed_talker, 1, H_talker);
 
         int current_pos = current_talker_len_;
 
         for (int i = 0; i < talker_cfg_.num_hidden_layers; i++) {
             auto& L = talker_layers_[i];
-            L.qkv_proj.forward(ctx, step_normed_talker, t_buf_.qkv, 1);
+            L.qkv_proj.forward(ctx, t_buf_.step_normed_talker, t_buf_.qkv, 1);
 
             bf16* qkv_ptr = t_buf_.qkv.data_as<bf16>();
             Tensor q_dec = Tensor::view(ctx, qkv_ptr, {1, QD_talker});
@@ -1239,24 +1233,23 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
                                   &t_buf_.decode_attn_partials);
 
             L.o_proj.forward(ctx, t_buf_.attn_out, t_buf_.gate, 1);
-            ops::fused_add_rms_norm(ctx, sum_emb, t_buf_.gate, *L.post_attn_ln_weight, talker_cfg_.rms_norm_eps, step_normed_talker, 1, H_talker);
+            ops::fused_add_rms_norm(ctx, t_buf_.sum_emb, t_buf_.gate, *L.post_attn_ln_weight, talker_cfg_.rms_norm_eps, t_buf_.step_normed_talker, 1, H_talker);
 
-            L.gate_up_proj.forward(ctx, step_normed_talker, t_buf_.gate_up, 1);
+            L.gate_up_proj.forward(ctx, t_buf_.step_normed_talker, t_buf_.gate_up, 1);
             ops::fused_gate_up_swiglu(ctx, t_buf_.gate_up, t_buf_.gate, FF_talker);
 
             L.down_proj.forward(ctx, t_buf_.gate, t_buf_.attn_out, 1);
             Tensor* next_input_ln = (i < talker_cfg_.num_hidden_layers - 1) ? talker_layers_[i + 1].input_ln_weight : talker_final_norm_weight_;
-            ops::fused_add_rms_norm(ctx, sum_emb, t_buf_.attn_out, *next_input_ln, talker_cfg_.rms_norm_eps, step_normed_talker, 1, H_talker);
+            ops::fused_add_rms_norm(ctx, t_buf_.sum_emb, t_buf_.attn_out, *next_input_ln, talker_cfg_.rms_norm_eps, t_buf_.step_normed_talker, 1, H_talker);
         }
 
         // 预测下一个首码
-        Tensor final_normed_talker = Tensor::allocate(ctx, {1, H_talker});
-        ops::rms_norm(ctx, sum_emb, *talker_final_norm_weight_, talker_cfg_.rms_norm_eps, final_normed_talker, 1, H_talker);
+        ops::rms_norm(ctx, t_buf_.sum_emb, *talker_final_norm_weight_, talker_cfg_.rms_norm_eps, t_buf_.final_normed_talker, 1, H_talker);
 
         // 保存新的 past_hidden_talker (保存归一化后的值以对齐 Python)
-        ctx.queue().memcpy(past_hidden_talker.data(), final_normed_talker.data(), H_talker * sizeof(bf16)).wait();
+        ctx.queue().memcpy(t_buf_.past_hidden_talker.data(), t_buf_.final_normed_talker.data(), static_cast<size_t>(H_talker) * sizeof(bf16));
 
-        talker_codec_head_.forward(ctx, final_normed_talker, t_buf_.logits, 1);
+        talker_codec_head_.forward(ctx, t_buf_.final_normed_talker, t_buf_.logits, 1);
         suppress_special_tokens(t_buf_.logits);
         token = ops::sample_with_config(ctx, t_buf_.logits, talker_cfg_.vocab_size, tts_gen, cb0_frequencies);
 
@@ -1268,6 +1261,14 @@ bool Qwen3TTSBackend::synthesize_codes(Context& ctx,
         current_talker_len_++;
         gen_step++;
     }
+
+    last_decode_metrics_.alloc_count_after = ctx.device_allocation_count();
+    last_decode_metrics_.alloc_bytes_after = ctx.current_allocated_bytes();
+    last_decode_metrics_.frames_generated = out_n_frames;
+
+    // Drain asynchronous device operations once after decode so any device faults
+    // surface deterministically before returning out_codes or releasing local tensors.
+    ctx.synchronize();
 
     auto t_decode_end = std::chrono::high_resolution_clock::now();
     double t_decode_ms = std::chrono::duration<double, std::milli>(t_decode_end - t_decode_start).count();
