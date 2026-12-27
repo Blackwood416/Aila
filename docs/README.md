@@ -30,6 +30,7 @@ Architecture guides, API references, operational runbooks, and model notes for *
 | [sessions-and-scheduling.md](sessions-and-scheduling.md) | Shared sessions, Qwen3.5 Hybrid state, fair scheduler, continuous batching, and thinking budget |
 | [resources-and-tracing.md](resources-and-tracing.md) | Explicit USM/host allocation quotas, runtime memory snapshots, and JSONL tracing |
 | [perf-tuning.md](perf-tuning.md) | Benchmarking quick start, profiling trade-offs, and key tuning knobs |
+| [perf/README.md](../perf/README.md) | Active benchmark harnesses (`prefill-bench`, `decode-bench`, `shared-session-bench`) and archived `perf/legacy/` scripts |
 
 ## Model Notes & Diagnostics
 
