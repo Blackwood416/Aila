@@ -14,7 +14,7 @@
 
 ---
 
-**Aila** 是面向 **Intel Arc（Xe-HPG / DG2）** 显卡的原生 C++ / SYCL / Level Zero 推理引擎，底层由 **[Aurex](https://github.com/Blackwood416/Aurex)** 零溢出 ESIMD XMX（`dpasw`）算子库与原生 Level Zero Regular Command List 解码图驱动。引擎支持 bitsandbytes NF4 量化与 BF16 权重，覆盖 **Qwen4-35B-A3B**、**Qwen3.8-Flash-Next（MoE Hybrid）**、**Qwen3.5 Hybrid**、**Qwen3 Dense**、**DiffusionGemma** 以及多模态同服的 **ASR / 强制对齐 / TTS / YOLO26**，并提供拆分布局的纯 MSVC HTTP/SSE 服务与离线可视化监控 WebUI。
+**Aila** 是面向 **Intel Arc（Xe-HPG / DG2）** 显卡的原生 C++ / SYCL / Level Zero 推理引擎，底层由 **[Aurex](https://github.com/Blackwood416/Aurex)** 零溢出 ESIMD XMX（`dpasw`）算子库与原生 Level Zero Regular Command List 解码图驱动。引擎支持 bitsandbytes NF4 量化与 BF16 权重，覆盖 **Qwen4-35B-A3B**、**Qwen3.8-Flash-Next（MoE Hybrid）**、**Qwen3.5 Hybrid**、**Qwen3 Dense**、**DiffusionGemma** 以及多模态同服的 **ASR / 强制对齐 / TTS / YOLO26**，并通过隔离拆分运行时架构提供零构建离线 OpenAI 兼容 HTTP/SSE 服务与实时遥测 WebUI。
 
 ## ✨ 核心特性
 
@@ -128,9 +128,9 @@
 - **显卡（预编译发行包）**：**Intel Arc Alchemist（DG2 / Xe-HPG）** 独立显卡 — **A770（16 GB，主要测试平台）**、A750、A580、A380（`≥ 8 GB` 显存）。
   > [!IMPORTANT]
   > 自 **v0.4.0** 起，官方 Windows 预编译发行包采用 **DG2 AOT（`-device dg2`）**、**Aurex ESIMD XMX（`dpasw`）** 与 **原生 Level Zero** 队列/解码图编译。非 DG2 架构显卡（如旧款 Xe-LP / UHD 核显，或 Xe2 / Battlemage B580）**无法直接二进制运行 DG2 AOT 预编译包**；其他具备 XMX 的 Intel GPU 需从源码开启 JIT（`-Profile Dev`）或指定对应目标设备自行编译。Aurex ESIMD/L0 图路径不再支持 OpenCL 后端。
-- **操作系统**：Windows 10 22H2+ / Windows 11 x64。
+- **操作系统**：Windows 10 22H2+ / Windows 11 x64（预编译发行包）与 Linux x64（源码构建，详见 [docs/Linux-A770.md](docs/Linux-A770.md)）。
 - **显卡驱动**：最新 [Intel Arc 显卡驱动](https://www.intel.cn/content/www/cn/zh/products/docs/discrete-gpus/arc/software/drivers.html)（含 Level Zero 运行时）。
-- **依赖运行库**：`Aila-vX.Y.Z-win64.zip` 已完整内置所需 oneAPI 2026.2、SYCL、oneDNN、TBB 与 MSVC CRT DLL。
+- **依赖运行库**：`Aila-vX.Y.Z-win64.zip` 已完整内置所需 oneAPI 2026.2、SYCL、TBB 与 MSVC CRT DLL。
 
 ---
 
@@ -150,7 +150,7 @@ Aila-v0.4.2-win64/
     ├── AilaWorker.exe          # 隔离的 SYCL / Aurex / Level Zero 推理工作进程
     ├── Aila.exe                # 独立 CLI 可执行文件
     ├── licenses/soxr/
-    └── <oneAPI 2026.2、SYCL、oneDNN、TBB 及运行时 DLL>
+    └── <oneAPI 2026.2、SYCL、TBB 及运行时 DLL>
 ```
 
 - 在解压根目录直接启动 `AilaServer.exe` 时会自动探测 `aila_runtime\AilaWorker.exe`（无需手写 `--worker`）。
@@ -223,13 +223,13 @@ Aila-v0.4.2-win64/
 
 ```powershell
 # PP 流水线并行（单流高速 / 512K 显存池化，Qwen4Exp）
-.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --pp-devices 0,1 --pp-split 20,20 --kv-type int8 --ple-host-ram --context 262144 --sessions 1
+.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --pp-devices 0,1 --pp-split 20,20 --kv-type int8 --ple-host-ram --context 262144 --sessions 1
 
 # DP 数据并行（扩展均衡多并发吞吐）
-.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --dp-devices 0,1 --kv-type int8 --ple-host-ram --context 262144 --sessions 2 --decode-batch-size 2
+.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --dp-devices 0,1 --kv-type int8 --ple-host-ram --context 262144 --sessions 2 --decode-batch-size 2
 
 # PD 分离（长 prefill 突发 + 低尾延迟流式 decode 隔离）
-.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 --pd-prefill-devices 0 --pd-decode-devices 1 --pd-min-prefill-tokens 256 --kv-type int8 --ple-host-ram --context 262144 --sessions 4 --decode-batch-size 4
+.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --pd-prefill-devices 0 --pd-decode-devices 1 --pd-min-prefill-tokens 256 --kv-type int8 --ple-host-ram --context 262144 --sessions 4 --decode-batch-size 4
 ```
 
 ---
@@ -247,7 +247,7 @@ python export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qwen3-AS
 
 ## 🛠️ 从源码构建
 
-**环境要求**：Windows 10/11 x64、Intel oneAPI Base Toolkit **2026.2**（`icx-cl 2026.2.0`、oneDNN、oneTBB）、**Level Zero SDK 1.33+**、Visual Studio 2022+（MSVC C++17/C++20）、CMake >= 3.24、Ninja、PowerShell 7（`pwsh`），以及同级目录的 **[Aurex](https://github.com/Blackwood416/Aurex)** 仓库（`../Aurex`，或通过 `-AurexDir <path>` 指定）。
+**环境要求**：Windows 10/11 x64（Visual Studio 2022+ MSVC C++17/C++20、PowerShell 7 `pwsh`）或 Linux x64（GCC/Clang C++17 用于 `AilaServer`，详见 [docs/Linux-A770.md](docs/Linux-A770.md)）、Intel oneAPI Base Toolkit **2026.2+**（Windows 端 `icx-cl 2026.2.0` / Linux 端 `icx` 与 `icpx`、oneTBB）、**Level Zero SDK 1.33+**、CMake >= 3.24、Ninja，以及同级目录的 **[Aurex](https://github.com/Blackwood416/Aurex)** 仓库（`../Aurex`，或通过 `-AurexDir <path>` 指定）。
 
 ```powershell
 # 1. Release / DG2 AOT 构建（Worker、CLI、共享库与测试）
@@ -310,7 +310,6 @@ pwsh -NoProfile -File tools/package-release.ps1
 ## 🙏 致谢与许可
 
 - **[Aurex](https://github.com/Blackwood416/Aurex)** — ESIMD XMX（`dpasw`）算子库与原生 Level Zero 解码图运行时
-- **[oneDNN](https://github.com/oneapi-src/oneDNN)** — 辅助深度学习原语库
 - **[bitsandbytes](https://github.com/bitsandbytes-foundation/bitsandbytes)** — NF4 量化格式与反量化参考
 - **[Drogon](https://github.com/drogonframework/drogon)** 与 **[simdjson](https://github.com/simdjson/simdjson)** — 高并发 HTTP/SSE 服务与高速 JSON 解析
 - **[llama.cpp jinja](https://github.com/ggml-org/llama.cpp/tree/master/common/jinja)** — 原生 C++ Jinja 聊天模板引擎

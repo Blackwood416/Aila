@@ -13,12 +13,12 @@ pwsh -NoProfile -File tools/server/build.ps1 -WorkerBuildDir build-dg2 -SkipDepe
 
 # Qwen4-35B-A3B (262K context, auto INT8 KV + streaming, MTP, PLE in host RAM)
 .\build-server\AilaServer.exe --worker .\build-dg2\AilaWorker.exe `
-  --model D:\models\Qwen4-35B-A3B-BNB-NF4 --model-id aila-qwen4 `
+  --model .\models\Qwen4-35B-A3B-BNB-NF4 --model-id aila-qwen4 `
   --context 262144 --kv-type auto --ple-host-ram --mtp --port 8080
 
 # With DFlash 2 block-parallel speculative decoding + Obsidian TUI
 .\build-server\AilaServer.exe --worker .\build-dg2\AilaWorker.exe `
-  --model D:\models\Qwen4-35B-A3B-BNB-NF4 --dflash2-model D:\models\Qwen4-35B-A3B-Dflash2 `
+  --model .\models\Qwen4-35B-A3B-BNB-NF4 --dflash2-model .\models\Qwen4-35B-A3B-Dflash2 `
   --context 262144 --kv-type int8 --ple-host-ram --tui --port 8080
 ```
 

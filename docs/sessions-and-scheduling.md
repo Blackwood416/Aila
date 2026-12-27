@@ -5,14 +5,14 @@ Multiple concurrent text requests can share a single loaded model instance with 
 ## 1. Shared Sessions & Device-Domain Lifecycle
 
 - `DeviceRuntime` owns the shared SYCL / `aurex::Context` and execution lock across all active session handles on a GPU.
-- Each `Session` owns its independent KV cache, snapshots/rollback state, RNG, and (for `Qwen3.5 Hybrid` / `Qwen4Exp`) recurrent DeltaNet/GDN and conv state plus per-session `DecodeGraphCache`.
+- Each `Session` owns its independent KV cache, snapshots/rollback state, RNG, and (for `Qwen3.5 Hybrid` / `Qwen4Exp`) recurrent DeltaNet/GDN and conv state plus per-session `DecodeGraphWorkspace`.
 - Model loading and session initialization execute through `RunDeviceLifecycle`: the first synchronous `sycl::exception` / `aurex::AurexException` is preserved and normalized to `RuntimeFault`, and resources are published only after a final queue drain succeeds. Ordinary file/config/host-allocation/busy errors remain local.
 - **KV quantization** is controlled via `AILA_KV_QUANT`, `AILA_KV_QUANT_FORMAT`, and `AILA_VLM_KV_QUANT` (see [Environment_Variables.md](Environment_Variables.md)); decode graphs automatically fall back to eager when quantized KV, sliding window, LoRA, or stage profiling is active.
 
 ### Qwen3.5 Hybrid Sessions
 
 - Each session isolates its linear-attention (GDN) recurrent state, conv buffer, and full-attention KV cache (`AILA_Q35_PREFILL_STEP` configures prefill chunking).
-- Per-session `DecodeGraphCache` uses a fixed `decode_logits` address so long prefills reallocating shared buffers cannot invalidate idle session graphs.
+- Per-session `DecodeGraphWorkspace` uses a fixed `decode_logits` address so long prefills reallocating shared buffers cannot invalidate idle session graphs.
 - Rollback, multi-turn truncation, and mid-stream cancellation restore exact state checkpoints without corrupting sibling sessions.
 
 ## 2. Token-Level Scheduler

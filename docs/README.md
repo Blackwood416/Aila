@@ -52,4 +52,4 @@ Architecture guides, API references, operational runbooks, and model notes for *
 | Qwen3 / Qwen3.5 Hybrid / Qwen4Exp + MTP + DFlash 2 | Supported | Supported | Host Arena uses Win32 Large Pages or Linux `hugetlb`/THP |
 | Multi-GPU `PP` / `DP` / `PD` (`AilaServer`) | Supported (dual A770) | Source-supported | Windows deduplicates `--ple-host-ram` via SHM; Linux allocates per worker |
 | Continuous Decode Batching (`qwen3*`, `qwen35*`) | Supported | Supported | `qwen4exp_nf4` supports interleaved `--sessions > 1` |
-| Shared-Memory Host Isolation (`AILA_RUNTIME_DLL_DIR`) | Supported | N/A (`RPATH`/loader) | Avoids DLL conflicts with Python / ComfyUI |
+| Host DLL Isolation (`AILA_RUNTIME_DLL_DIR`) | Supported | N/A (`RPATH`/loader) | Avoids DLL conflicts with Python / ComfyUI |

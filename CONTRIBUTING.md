@@ -12,8 +12,8 @@ Aila integrates [**Aurex**](https://github.com/Blackwood416/Aurex) (`Aurex::aure
 ## Prerequisites
 
 - **Hardware**: Intel Arc A770 / DG2 GPU for GPU kernel & model tests (CPU/Fake Server suites run without a GPU).
-- **Windows x64**: Visual Studio 2022/Build Tools (MSVC), Intel oneAPI Base Toolkit 2026.2+, Level Zero SDK 1.33.1+, CMake >= 3.24, Ninja, Python >= 3.10, PowerShell 7 (`pwsh`).
-- **Linux x64**: Intel oneAPI Base Toolkit 2026.2+ (`icx`/`icpx`), Level Zero loader & headers, GCC/Clang (for `AilaServer`), CMake >= 3.24, Ninja, Python >= 3.10.
+- **Windows x64**: Visual Studio 2022/Build Tools (MSVC), Intel oneAPI Base Toolkit 2026.2+, Level Zero SDK 1.33.1+, CMake >= 3.24, Ninja, Python >= 3.10, Node.js >= 22 (for `webui`/`portable`/`all` suites), PowerShell 7 (`pwsh`).
+- **Linux x64**: Intel oneAPI Base Toolkit 2026.2+ (`icx`/`icpx`), Level Zero loader & headers, GCC/Clang (for `AilaServer`), CMake >= 3.24, Ninja, Python >= 3.10, Node.js >= 22 (for `webui`/`portable`/`all` suites).
 
 ## Quick Build & Pre-PR Verification Gates
 
@@ -55,12 +55,13 @@ python3 tests/server/socket_tests.py --server build-server/AilaServer --worker b
 > Tip: `python scripts/aila.py build --profile dev-aot --with-server` wraps both Windows and Linux build steps, and `python scripts/aila.py test --suite <suite>` runs standardized verification suites matching `.github/workflows/ci.yml`:
 > - `python` — Python tool unit tests
 > - `cmake-scripts` — CMake script tests
-> - `portable` — `python` + `cmake-scripts` + `server` + `socket-fake`
+> - `webui` — Node.js WebUI unit tests (requires Node.js 22+ / `node` in `PATH`)
+> - `portable` — `python` + `cmake-scripts` + `webui` + `server` + `socket-fake` (runs `webui` and fails without `node`)
 > - `cpu` — Worker CPU/ABI CTest (`cpu|abi` on Windows, `cpu` on Linux)
 > - `server` — Full `AilaServer` CTest suite
 > - `socket-fake` — Fake-worker HTTP/SSE socket suite
 > - `qwen4exp` — Worker `qwen4_exp` CTest suite
-> - `all` — `python` + `cmake-scripts` + `cpu` + `server` + `socket-fake` (pass `--build-dir` / `--server-dir` to override directories)
+> - `all` — `python` + `cmake-scripts` + `webui` + `cpu` + `server` + `socket-fake` (runs `webui` and fails without `node`; pass `--build-dir` / `--server-dir` to override directories)
 >
 > Direct `cmake --preset win-*` invocations require a shell with oneAPI + MSVC already initialized; on Windows prefer `build.ps1` or `scripts/aila.py`.
 
