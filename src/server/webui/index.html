@@ -661,7 +661,7 @@
         </div>
       </div>
       <div class="modal-body">
-        <div id="config-banner" class="config-banner hidden"></div>
+        <div id="config-banner" class="config-banner hidden" aria-live="polite"></div>
         <div id="config-form-body"></div>
       </div>
     </div>
@@ -796,10 +796,10 @@
         </div>
       </div>
       <div class="modal-body">
-        <div id="auth-modal-banner" class="config-banner hidden"></div>
+        <div id="auth-modal-banner" class="config-banner hidden" aria-live="polite"></div>
         <label class="field">
           <span data-i18n="authKeyLabel">Bearer API Key</span>
-          <input id="auth-key-input" type="password" autocomplete="off" data-i18n-placeholder="authKeyPlaceholder">
+          <input id="auth-key-input" type="password" autocomplete="off" aria-describedby="auth-modal-hint" data-i18n-placeholder="authKeyPlaceholder">
         </label>
         <div class="muted" id="auth-modal-hint" data-i18n="authStorageHint">Stored locally in this browser (localStorage) and sent as Authorization: Bearer ... on API requests.</div>
         <div class="auth-modal-actions">

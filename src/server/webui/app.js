@@ -99,6 +99,120 @@
     return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
   }
 
+  const AilaFormValidation = (() => {
+    function getTokenList(el, attr) {
+      const raw = el.getAttribute(attr);
+      return raw ? raw.split(/\s+/).filter(Boolean) : [];
+    }
+
+    function setTokenList(el, attr, tokens) {
+      const uniq = Array.from(new Set(tokens.filter(Boolean)));
+      if (uniq.length) el.setAttribute(attr, uniq.join(' '));
+      else el.removeAttribute(attr);
+    }
+
+    function setFieldError(controlEl, message, opts = {}) {
+      if (!controlEl) return null;
+      const text = String(message || '').trim();
+      controlEl.setAttribute('aria-invalid', 'true');
+
+      let errorEl = opts.errorEl || null;
+      const isExternal = Boolean(opts.errorEl);
+      const errorId = opts.errorId || (errorEl && errorEl.id) || (controlEl.id ? controlEl.id + '-error' : '');
+
+      if (!errorEl && errorId) {
+        errorEl = document.getElementById(errorId);
+      }
+      if (!errorEl) {
+        errorEl = document.createElement('div');
+        if (errorId) errorEl.id = errorId;
+        errorEl.className = 'field-error';
+        if (opts.slotParent) {
+          opts.slotParent.appendChild(errorEl);
+        } else {
+          controlEl.insertAdjacentElement('afterend', errorEl);
+        }
+      }
+      if (!errorEl.id && errorId) {
+        errorEl.id = errorId;
+      }
+      if (text) {
+        errorEl.textContent = text;
+      }
+      errorEl.classList.remove('hidden');
+
+      const prevErrorId = controlEl.dataset.ailaErrorId;
+      let tokens = getTokenList(controlEl, 'aria-describedby');
+      if (prevErrorId && prevErrorId !== errorEl.id) {
+        tokens = tokens.filter((tok) => tok !== prevErrorId);
+      }
+      if (Array.isArray(opts.describedBy)) {
+        for (const extraId of opts.describedBy) {
+          if (extraId && !tokens.includes(extraId)) tokens.push(extraId);
+        }
+      }
+      if (errorEl.id && !tokens.includes(errorEl.id)) {
+        tokens.push(errorEl.id);
+      }
+      setTokenList(controlEl, 'aria-describedby', tokens);
+
+      controlEl.dataset.ailaErrorId = errorEl.id || '';
+      if (isExternal) controlEl.dataset.ailaExternalError = '1';
+      else delete controlEl.dataset.ailaExternalError;
+      return errorEl;
+    }
+
+    function clearFieldError(controlEl) {
+      if (!controlEl) return;
+      controlEl.removeAttribute('aria-invalid');
+      const errId = controlEl.dataset.ailaErrorId || (controlEl.id ? controlEl.id + '-error' : '');
+      const isExternal = controlEl.dataset.ailaExternalError === '1';
+      if (errId) {
+        const tokens = getTokenList(controlEl, 'aria-describedby').filter((tok) => tok !== errId);
+        setTokenList(controlEl, 'aria-describedby', tokens);
+        if (!isExternal) {
+          const errorEl = document.getElementById(errId);
+          if (errorEl && errorEl.classList.contains('field-error')) {
+            errorEl.textContent = '';
+          }
+        }
+      }
+      delete controlEl.dataset.ailaErrorId;
+      delete controlEl.dataset.ailaExternalError;
+    }
+
+    function clearFormErrors(rootEl) {
+      if (!rootEl) return;
+      for (const el of rootEl.querySelectorAll('[aria-invalid="true"]')) {
+        clearFieldError(el);
+      }
+      for (const slot of rootEl.querySelectorAll('.field-error')) {
+        slot.textContent = '';
+      }
+    }
+
+    function focusFirstInvalid(rootEl) {
+      if (!rootEl) return null;
+      const first = rootEl.querySelector('[aria-invalid="true"]');
+      if (!first) return null;
+      if (typeof first.scrollIntoView === 'function') {
+        try { first.scrollIntoView({ block: 'nearest', behavior: 'auto' }); } catch { /* ignore */ }
+      }
+      if (typeof first.focus === 'function') {
+        first.focus();
+      }
+      return first;
+    }
+
+    return {
+      setFieldError,
+      clearFieldError,
+      clearFormErrors,
+      focusFirstInvalid,
+    };
+  })();
+  window.AilaFormValidation = AilaFormValidation;
+
   function updateAuthUi() {
     const btn = $('auth-btn');
     const dot = $('auth-btn-dot');
@@ -113,21 +227,28 @@
   function openAuthModal(open, opts = {}) {
     const modal = $('auth-modal');
     if (!modal) return;
+    const input = $('auth-key-input');
     modal.classList.toggle('hidden', !open);
     if (!open) {
+      if (input) AilaFormValidation.clearFieldError(input);
       if (opts.dismissed) state.authPromptDismissed = true;
       return;
     }
-    const input = $('auth-key-input');
     if (input) {
+      AilaFormValidation.clearFieldError(input);
       input.value = state.apiKey || '';
-      setTimeout(() => { input.focus(); input.select(); }, 20);
     }
     const banner = $('auth-modal-banner');
     if (banner) {
       if (opts.reason === 'unauthorized') {
         banner.className = 'config-banner err';
         banner.textContent = t('authUnauthorizedBanner');
+        if (input) {
+          AilaFormValidation.setFieldError(input, t('authUnauthorizedBanner'), {
+            errorEl: banner,
+            describedBy: ['auth-modal-hint'],
+          });
+        }
       } else if (state.server.authRequired) {
         banner.className = 'config-banner warn';
         banner.textContent = t('authRequiredBanner');
@@ -135,6 +256,16 @@
         banner.className = 'config-banner';
         banner.textContent = t('authNotRequiredBanner');
       }
+    }
+    if (input) {
+      input.focus();
+      input.select();
+      setTimeout(() => {
+        if (!modal.classList.contains('hidden') && document.activeElement !== input) {
+          input.focus();
+          input.select();
+        }
+      }, 20);
     }
   }
 
@@ -2700,34 +2831,40 @@
     const isRestart = section === 'restart_required';
     const isPending = isDiff && isRestart;
     const id = 'cfg-' + section + '-' + key;
+    const hintId = id + '-hint';
+    const errorId = id + '-error';
     let control = '';
     if (type === 'bool') {
       control = '<label class="config-check-row"><span>' + esc(t(labelKey)) + '</span>' +
-        '<input id="' + id + '" data-section="' + section + '" data-key="' + key + '" data-type="bool" type="checkbox"' +
+        '<input id="' + id + '" data-section="' + section + '" data-key="' + key + '" data-type="bool" data-label-key="' + esc(labelKey) + '" aria-describedby="' + hintId + '" type="checkbox"' +
         (savedVal ? ' checked' : '') + '></label>';
     } else if (type === 'select') {
       const opts = (attrs.options || []).map((opt) =>
         '<option value="' + esc(opt) + '"' + (String(savedVal) === opt ? ' selected' : '') + '>' + esc(opt) + '</option>'
       ).join('');
-      control = '<select id="' + id + '" data-section="' + section + '" data-key="' + key + '" data-type="text">' + opts + '</select>';
+      control = '<select id="' + id + '" data-section="' + section + '" data-key="' + key + '" data-type="text" data-label-key="' + esc(labelKey) + '" aria-describedby="' + hintId + '">' + opts + '</select>';
     } else {
       const attrParts = [];
       if (attrs.min !== undefined) attrParts.push('min="' + attrs.min + '"');
       if (attrs.max !== undefined) attrParts.push('max="' + attrs.max + '"');
       if (attrs.step !== undefined) attrParts.push('step="' + attrs.step + '"');
-      control = '<input id="' + id + '" data-section="' + section + '" data-key="' + key + '" data-type="' + type + '" type="' +
+      control = '<input id="' + id + '" data-section="' + section + '" data-key="' + key + '" data-type="' + type + '" data-label-key="' + esc(labelKey) + '" aria-describedby="' + hintId + '" type="' +
         (type === 'int' || type === 'float' ? 'number' : 'text') + '" value="' + esc(String(savedVal ?? '')) + '" ' + attrParts.join(' ') + '>';
     }
 
+    const headLabel = type === 'bool'
+      ? '<span>' + esc(t(labelKey)) + '</span>'
+      : '<label for="' + id + '">' + esc(t(labelKey)) + '</label>';
     const diffTag = isPending
       ? '<span class="config-pending-tag">' + esc(t('cfgPendingTag')) + '</span>'
       : (isDiff ? '<span class="badge">' + esc(t('cfgImmediateDiffTag')) + '</span>' : '');
     return '<div class="config-field' + (isPending ? ' is-pending' : '') + '">' +
-      '<div class="config-field-head"><span>' + esc(t(labelKey)) + '</span>' +
+      '<div class="config-field-head">' + headLabel +
       diffTag +
       '</div>' +
       control +
-      '<div class="config-field-hint">' + esc(hintText) +
+      '<div id="' + errorId + '" class="field-error"></div>' +
+      '<div id="' + hintId + '" class="config-field-hint">' + esc(hintText) +
       (isDiff ? ' · <strong>' + esc(t('cfgActiveValFmt', { val: String(activeVal) })) + '</strong>' : '') +
       '</div></div>';
   }
@@ -2790,15 +2927,16 @@
         const badgeLbl = t(savConf ? 'cfgApiKeyConfigured' : 'cfgApiKeyUnset');
         const ph = t(savConf ? 'cfgApiKeyKeepPlaceholder' : 'cfgApiKeyNewPlaceholder');
         return '<div class="config-field' + (pending ? ' is-pending' : '') + '">' +
-          '<div class="config-field-head"><span>' + esc(t('cfgApiKey')) + '</span>' +
+          '<div class="config-field-head"><label for="cfg-restart_required-api_key">' + esc(t('cfgApiKey')) + '</label>' +
           '<div style="display:flex;align-items:center;gap:6px;">' +
           '<span id="cfg-api-key-status" class="badge ' + badgeCls + '">' + esc(badgeLbl) + '</span>' +
           (pending ? '<span class="config-pending-tag">' + esc(t('cfgPendingTag')) + '</span>' : '') +
           '</div></div>' +
           '<div class="cfg-secret-row">' +
-          '<input id="cfg-restart_required-api_key" type="password" autocomplete="new-password" data-configured="' + (savConf ? '1' : '0') + '" data-clear="0" placeholder="' + esc(ph) + '">' +
+          '<input id="cfg-restart_required-api_key" type="password" autocomplete="new-password" aria-describedby="cfg-api-key-hint" data-configured="' + (savConf ? '1' : '0') + '" data-clear="0" placeholder="' + esc(ph) + '">' +
           '<button id="cfg-api-key-clear-btn" class="btn btn-ghost btn-xs" type="button">' + esc(t('cfgApiKeyClearBtn')) + '</button>' +
           '</div>' +
+          '<div id="cfg-restart_required-api_key-error" class="field-error"></div>' +
           '<div id="cfg-api-key-hint" class="config-field-hint">' + esc(t('cfgApiKeyHint')) + '</div></div>';
       })() +
       cfgInputField('restart_required', 'enable_webui', 'bool', 'cfgEnableWebUi', t('cfgEnableWebUiHint'), actRr.enable_webui, savRr.enable_webui) +
@@ -2863,6 +3001,7 @@
   function openConfigModal(open) {
     const modal = $('config-modal');
     modal.classList.toggle('hidden', !open);
+    AilaFormValidation.clearFormErrors($('config-form-body'));
     if (open) {
       showConfigBanner(null, '');
       loadServerConfig(true);
@@ -2871,30 +3010,54 @@
 
   function collectConfigPayload() {
     const bodyEl = $('config-form-body');
+    AilaFormValidation.clearFormErrors(bodyEl);
     const payload = { immediate: {}, restart_required: {} };
+    const errors = [];
     for (const input of bodyEl.querySelectorAll('[data-section][data-key]')) {
       const section = input.dataset.section;
       const key = input.dataset.key;
       const kind = input.dataset.type;
+      const fieldLabel = input.dataset.labelKey ? t(input.dataset.labelKey) : key;
       if (kind === 'bool') {
         payload[section][key] = Boolean(input.checked);
       } else if (kind === 'int') {
         const raw = input.value.trim();
         if (!/^\d+$/.test(raw)) {
-          showConfigBanner('err', t('configValidationErr', { field: key, msg: 'must be a non-negative integer' }));
-          return null;
+          const msg = t('configValidationErr', {
+            field: fieldLabel,
+            msg: t('configValidationNonNegInt'),
+          });
+          AilaFormValidation.setFieldError(input, msg);
+          errors.push(msg);
+          continue;
         }
         payload[section][key] = Number(raw);
       } else if (kind === 'float') {
-        const num = Number(input.value);
-        if (!Number.isFinite(num)) {
-          showConfigBanner('err', t('configValidationErr', { field: key, msg: 'must be a finite number' }));
-          return null;
+        const raw = input.value.trim();
+        const num = Number(raw);
+        if (!raw || !Number.isFinite(num)) {
+          const msg = t('configValidationErr', {
+            field: fieldLabel,
+            msg: t('configValidationFiniteNum'),
+          });
+          AilaFormValidation.setFieldError(input, msg);
+          errors.push(msg);
+          continue;
         }
         payload[section][key] = num;
       } else {
         payload[section][key] = input.value;
       }
+    }
+    if (errors.length > 0) {
+      showConfigBanner(
+        'err',
+        errors.length === 1
+          ? errors[0]
+          : t('configValidationSummaryMulti', { count: errors.length })
+      );
+      AilaFormValidation.focusFirstInvalid(bodyEl);
+      return null;
     }
     const apiKeyInput = $('cfg-restart_required-api_key');
     if (apiKeyInput) {
@@ -3458,6 +3621,13 @@
     if (!$('api-modal').classList.contains('hidden')) {
       renderApiModal();
     }
+    if ($('auth-modal') && !$('auth-modal').classList.contains('hidden')) {
+      const authInput = $('auth-key-input');
+      const authBanner = $('auth-modal-banner');
+      if (authBanner && authInput && authInput.getAttribute('aria-invalid') === 'true') {
+        authBanner.textContent = t('authUnauthorizedBanner');
+      }
+    }
     if (window.AilaExtras) window.AilaExtras.onLangChange();
     if (window.AilaMonitor && typeof window.AilaMonitor.onLangChange === 'function') {
       window.AilaMonitor.onLangChange();
@@ -3944,6 +4114,7 @@
     $('config-btn').addEventListener('click', () => openConfigModal(true));
     $('config-close-btn').addEventListener('click', () => openConfigModal(false));
     $('config-reload-btn').addEventListener('click', () => {
+      AilaFormValidation.clearFormErrors($('config-form-body'));
       showConfigBanner(null, '');
       loadServerConfig(true);
     });
@@ -3965,6 +4136,9 @@
       }
     });
     $('config-modal').addEventListener('input', (e) => {
+      if (e.target && e.target.getAttribute && e.target.getAttribute('aria-invalid') === 'true') {
+        AilaFormValidation.clearFieldError(e.target);
+      }
       if (e.target && e.target.id === 'cfg-restart_required-api_key' && e.target.value.length > 0) {
         e.target.dataset.clear = '0';
         const statusBadge = $('cfg-api-key-status');
@@ -3972,6 +4146,11 @@
           statusBadge.className = 'badge badge-warn';
           statusBadge.textContent = t('cfgPendingTag');
         }
+      }
+    });
+    $('config-modal').addEventListener('change', (e) => {
+      if (e.target && e.target.getAttribute && e.target.getAttribute('aria-invalid') === 'true') {
+        AilaFormValidation.clearFieldError(e.target);
       }
     });
 
@@ -4015,7 +4194,10 @@
     if ($('auth-clear-btn')) {
       $('auth-clear-btn').addEventListener('click', () => {
         state.apiKey = '';
-        if ($('auth-key-input')) $('auth-key-input').value = '';
+        if ($('auth-key-input')) {
+          $('auth-key-input').value = '';
+          AilaFormValidation.clearFieldError($('auth-key-input'));
+        }
         try { localStorage.removeItem(STORAGE_API_KEY); } catch { /* ignore */ }
         updateAuthUi();
         if (!$('api-modal').classList.contains('hidden')) renderApiModal();
@@ -4023,6 +4205,9 @@
       });
     }
     if ($('auth-key-input')) {
+      $('auth-key-input').addEventListener('input', () => {
+        AilaFormValidation.clearFieldError($('auth-key-input'));
+      });
       $('auth-key-input').addEventListener('keydown', (e) => {
         if (e.key === 'Enter' && !e.isComposing) {
           e.preventDefault();
@@ -4117,6 +4302,7 @@
         getConfigData: () => state.configData,
         showConfigBanner,
         apiFetch,
+        formValidation: AilaFormValidation,
       });
     }
     syncSettingsInputs();

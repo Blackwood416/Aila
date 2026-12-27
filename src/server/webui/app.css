@@ -1358,6 +1358,31 @@ html, body {
   font-size: 12.5px;
 }
 .config-field input[type="text"]:hover, .config-field input[type="password"]:hover, .config-field input[type="number"]:hover, .config-field select:hover { border-color: var(--border-strong); }
+.config-field input[aria-invalid="true"],
+.config-field select[aria-invalid="true"],
+.config-field textarea[aria-invalid="true"],
+.env-custom-add input[aria-invalid="true"],
+#auth-key-input[aria-invalid="true"] {
+  border-color: var(--sem-error);
+  border-width: 1.5px;
+  background: var(--sem-error-soft);
+}
+.config-field input[aria-invalid="true"]:focus,
+.config-field select[aria-invalid="true"]:focus,
+.config-field textarea[aria-invalid="true"]:focus,
+.env-custom-add input[aria-invalid="true"]:focus,
+#auth-key-input[aria-invalid="true"]:focus {
+  border-color: var(--sem-error);
+  box-shadow: 0 0 0 2px var(--sem-error-soft);
+}
+.field-error {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--danger);
+  font-weight: 500;
+  margin-top: 2px;
+}
+.field-error:empty { display: none; }
 .config-check-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 2px; font-size: 12.5px; }
 .config-field-hint { font-size: 11px; color: var(--text-muted); line-height: 1.35; }
 
@@ -1679,6 +1704,13 @@ html, body {
   transition: border-color 0.15s, background 0.15s;
 }
 .media-dropzone:hover, .media-dropzone.drag-over { border-color: var(--sem-info); background: var(--sem-info-soft); color: var(--text); }
+.media-dropzone[aria-invalid="true"] {
+  border-color: var(--sem-error);
+  border-style: solid;
+  border-width: 2px;
+  background: var(--sem-error-soft);
+  color: var(--text);
+}
 .media-drop-input { display: none; }
 .media-dropzone-file { margin-top: 6px; font-size: 12px; color: var(--text); font-weight: 600; }
 

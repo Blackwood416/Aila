@@ -7,6 +7,10 @@
 
   let hostCtx = null;
 
+  function getFormValidation() {
+    return (hostCtx && hostCtx.formValidation) || window.AilaFormValidation || null;
+  }
+
   function doFetch(url, init) {
     if (hostCtx && typeof hostCtx.apiFetch === 'function') {
       return hostCtx.apiFetch(url, init);
@@ -407,10 +411,11 @@
       '<div class="env-custom-box">' +
       '<div class="env-custom-title">' + esc(t('cfgEnvCustomTitle')) + '</div>' +
       '<div class="env-custom-add">' +
-      '<input id="env-custom-key-input" type="text" placeholder="' + esc(t('cfgEnvKeyPlaceholder')) + '">' +
-      '<input id="env-custom-val-input" type="text" placeholder="' + esc(t('cfgEnvValPlaceholder')) + '">' +
+      '<input id="env-custom-key-input" type="text" aria-label="' + esc(t('cfgEnvKeyPlaceholder')) + '" placeholder="' + esc(t('cfgEnvKeyPlaceholder')) + '">' +
+      '<input id="env-custom-val-input" type="text" aria-label="' + esc(t('cfgEnvValPlaceholder')) + '" placeholder="' + esc(t('cfgEnvValPlaceholder')) + '">' +
       '<button id="env-custom-add-btn" type="button" class="btn btn-sm">' + esc(t('cfgEnvAddBtn')) + '</button>' +
       '</div>' +
+      '<div id="env-custom-key-input-error" class="field-error"></div>' +
       '<div id="env-custom-list" class="env-custom-list">' + customRowsHtml + '</div>' +
       '</div>' +
       '</section>';
@@ -455,14 +460,24 @@
         return;
       }
       if (e.target.closest('#env-custom-add-btn')) {
+        const fv = getFormValidation();
         const keyEl = $('env-custom-key-input');
         const valEl = $('env-custom-val-input');
         const key = (keyEl ? keyEl.value : '').trim();
         const val = valEl ? valEl.value : '';
         if (!key || /[\s=]/.test(key)) {
-          if (hostCtx) hostCtx.showConfigBanner('err', 'Invalid environment variable name: ' + (key || '(empty)'));
+          const msg = !key ? t('envKeyEmptyErr') : t('envKeyInvalidErr', { key });
+          if (fv && keyEl) {
+            fv.setFieldError(keyEl, msg);
+            fv.focusFirstInvalid($('cfg-env-section') || formBody);
+          } else if (keyEl) {
+            keyEl.focus();
+          }
+          if (hostCtx) hostCtx.showConfigBanner('err', msg);
           return;
         }
+        if (fv && keyEl) fv.clearFieldError(keyEl);
+        if (hostCtx) hostCtx.showConfigBanner(null, '');
         if (!envState.draftEnv) envState.draftEnv = {};
         envState.draftEnv[key] = val;
         if (keyEl) keyEl.value = '';
@@ -472,6 +487,11 @@
     });
 
     formBody.addEventListener('input', (e) => {
+      if (e.target.id === 'env-custom-key-input') {
+        const fv = getFormValidation();
+        if (fv) fv.clearFieldError(e.target);
+        return;
+      }
       if (e.target.id === 'env-search-input') {
         envState.search = e.target.value;
         refreshEnvSectionInModal();
@@ -816,7 +836,55 @@
     yoloDurationMs: 0,
     yoloError: '',
     yoloBusy: false,
+    validation: {
+      asr: null,
+      align: null,
+      tts: null,
+      yolo: null,
+    },
   };
+
+  function setMediaValidationError(tab, controlId, msgKey) {
+    mediaState.validation[tab] = { controlId, msgKey, shouldFocus: true };
+    if (tab === 'asr') mediaState.asrError = t(msgKey);
+    else if (tab === 'align') mediaState.alignError = t(msgKey);
+    else if (tab === 'tts') mediaState.ttsError = t(msgKey);
+    else if (tab === 'yolo') mediaState.yoloError = t(msgKey);
+  }
+
+  function clearMediaValidation(tab, onlyControlId = '') {
+    if (!tab) {
+      for (const k of ['asr', 'align', 'tts', 'yolo']) {
+        clearMediaValidation(k);
+      }
+      return;
+    }
+    const cur = mediaState.validation[tab];
+    if (onlyControlId && (!cur || cur.controlId !== onlyControlId)) return;
+    if (cur) {
+      if (tab === 'asr' && typeof mediaState.asrError === 'string') mediaState.asrError = '';
+      else if (tab === 'align' && typeof mediaState.alignError === 'string') mediaState.alignError = '';
+      else if (tab === 'tts' && typeof mediaState.ttsError === 'string') mediaState.ttsError = '';
+      else if (tab === 'yolo' && typeof mediaState.yoloError === 'string') mediaState.yoloError = '';
+    }
+    mediaState.validation[tab] = null;
+  }
+
+  function applyMediaValidationState(tab) {
+    const fv = getFormValidation();
+    const body = $('media-lab-body');
+    const v = mediaState.validation && mediaState.validation[tab];
+    if (!fv || !body || !v || !v.controlId) return;
+    const ctrl = $(v.controlId);
+    if (!ctrl) return;
+    const msg = v.msgKey ? t(v.msgKey) : '';
+    if (!msg) return;
+    fv.setFieldError(ctrl, msg);
+    if (v.shouldFocus) {
+      v.shouldFocus = false;
+      fv.focusFirstInvalid(body);
+    }
+  }
 
   function captureMediaInputsBeforeRender() {
     if ($('media-asr-lang')) mediaState.asrLang = $('media-asr-lang').value;
@@ -947,12 +1015,16 @@
         html += '<div class="config-banner warn">' + esc(t('asrNotLoadedHint')) + '</div>';
       }
       const asrFileName = mediaState.asrFile ? mediaState.asrFile.name : '';
+      const asrErr = (mediaState.validation.asr && mediaState.validation.asr.msgKey)
+        ? t(mediaState.validation.asr.msgKey)
+        : mediaState.asrError;
       html += mediaDeckStart() +
         '<div id="media-asr-dropzone" class="media-dropzone" tabindex="0">' +
         '<div>' + esc(t('asrDropHint')) + '</div>' +
         (asrFileName ? '<div class="media-dropzone-file mono">' + esc(asrFileName) + '</div>' : '') +
         '<input id="media-asr-file" class="media-drop-input" type="file" accept="audio/*,.wav,.mp3,.flac">' +
         '</div>' +
+        '<div id="media-asr-dropzone-error" class="field-error"></div>' +
         '<div class="config-grid">' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('asrLanguageLabel')) + '</span></div>' +
         '<input id="media-asr-lang" type="text" value="' + esc(mediaState.asrLang) + '" placeholder="e.g. Chinese / English"></div>' +
@@ -970,9 +1042,9 @@
         esc(mediaState.asrRecording ? t('asrMicStop', { sec: mediaState.asrRecClock }) : t('asrMicStart')) + '</button>' +
         '<button id="media-asr-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.asrBusy || !loaded ? ' disabled' : '') + '>' +
         esc(t(mediaState.asrBusy ? 'asrRunning' : 'asrRunBtn')) + '</button></div>';
-      html += mediaDeckOutput(mediaState.asrError || mediaState.asrResult);
-      if (mediaState.asrError) {
-        html += '<div class="config-banner err">' + (typeof mediaState.asrError === 'string' ? esc(mediaState.asrError) : renderFriendlyErrorHtml(mediaState.asrError)) + '</div>';
+      html += mediaDeckOutput(asrErr || mediaState.asrResult);
+      if (asrErr) {
+        html += '<div id="media-asr-error-banner" class="config-banner err" aria-live="polite">' + (typeof asrErr === 'string' ? esc(asrErr) : renderFriendlyErrorHtml(asrErr)) + '</div>';
       }
       if (mediaState.asrResult) {
         html += '<div class="media-result-box">' +
@@ -987,6 +1059,7 @@
       }
       html += '</section></div>';
       body.innerHTML = html;
+      applyMediaValidationState('asr');
       return;
     }
 
@@ -997,6 +1070,9 @@
         html += '<div class="config-banner warn">' + esc(t('alignNotLoadedHint')) + '</div>';
       }
       const alignFileName = mediaState.alignFile ? mediaState.alignFile.name : '';
+      const alignErr = (mediaState.validation.align && mediaState.validation.align.msgKey)
+        ? t(mediaState.validation.align.msgKey)
+        : mediaState.alignError;
       const alignLangChips = ALIGN_LANG_PRESETS.map((lg) =>
         '<button type="button" class="btn btn-xs preset-chip' + (mediaState.alignLang === lg ? ' btn-active' : '') +
         '" data-align-lang="' + esc(lg) + '">' + esc(lg) + '</button>'
@@ -1007,8 +1083,10 @@
         (alignFileName ? '<div class="media-dropzone-file mono">' + esc(alignFileName) + '</div>' : '') +
         '<input id="media-align-file" class="media-drop-input" type="file" accept="audio/*,.wav,.mp3,.flac">' +
         '</div>' +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('alignTextLabel')) + '</span></div>' +
-        '<textarea id="media-align-text" rows="2" placeholder="' + esc(t('alignTextPlaceholder')) + '">' + esc(mediaState.alignText) + '</textarea></div>' +
+        '<div id="media-align-dropzone-error" class="field-error"></div>' +
+        '<div class="config-field"><div class="config-field-head"><label for="media-align-text">' + esc(t('alignTextLabel')) + '</label></div>' +
+        '<textarea id="media-align-text" rows="2" placeholder="' + esc(t('alignTextPlaceholder')) + '">' + esc(mediaState.alignText) + '</textarea>' +
+        '<div id="media-align-text-error" class="field-error"></div></div>' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('alignLangLabel')) + '</span></div>' +
         '<input id="media-align-lang" type="text" value="' + esc(mediaState.alignLang || 'Chinese') + '" placeholder="Chinese / English">' +
         '<div class="preset-chips-row"><span class="muted">' + esc(t('ttsLangPresetsLabel')) + '</span>' + alignLangChips + '</div></div>' +
@@ -1018,9 +1096,9 @@
         esc(mediaState.alignRecording ? t('alignMicStop', { sec: mediaState.alignRecClock }) : t('asrMicStart')) + '</button>' +
         '<button id="media-align-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.alignBusy || !loaded ? ' disabled' : '') + '>' +
         esc(t(mediaState.alignBusy ? 'alignRunning' : 'alignRunBtn')) + '</button></div>';
-      html += mediaDeckOutput(mediaState.alignError || mediaState.alignAudioUrl || mediaState.alignResult);
-      if (mediaState.alignError) {
-        html += '<div class="config-banner err">' + (typeof mediaState.alignError === 'string' ? esc(mediaState.alignError) : renderFriendlyErrorHtml(mediaState.alignError)) + '</div>';
+      html += mediaDeckOutput(alignErr || mediaState.alignAudioUrl || mediaState.alignResult);
+      if (alignErr) {
+        html += '<div id="media-align-error-banner" class="config-banner err" aria-live="polite">' + (typeof alignErr === 'string' ? esc(alignErr) : renderFriendlyErrorHtml(alignErr)) + '</div>';
       }
       if (mediaState.alignAudioUrl) {
         html += '<audio id="align-audio-player" controls src="' + esc(mediaState.alignAudioUrl) + '" style="width:100%;"></audio>';
@@ -1061,6 +1139,7 @@
       }
       html += '</section></div>';
       body.innerHTML = html;
+      applyMediaValidationState('align');
       return;
     }
 
@@ -1070,6 +1149,9 @@
       if (!loaded) {
         html += '<div class="config-banner warn">' + esc(t('ttsNotLoadedHint')) + '</div>';
       }
+      const ttsErr = (mediaState.validation.tts && mediaState.validation.tts.msgKey)
+        ? t(mediaState.validation.tts.msgKey)
+        : mediaState.ttsError;
       const speakerChips = TTS_SPEAKER_PRESETS.map((sp) =>
         '<button type="button" class="btn btn-xs preset-chip' + (mediaState.ttsVoice === sp ? ' btn-active' : '') +
         '" data-tts-voice="' + esc(sp) + '">' + esc(sp) + '</button>'
@@ -1082,8 +1164,9 @@
       const langOpts = TTS_LANG_PRESETS.map((lg) => '<option value="' + esc(lg) + '">').join('');
 
       html += mediaDeckStart() +
-        '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsTextLabel')) + '</span></div>' +
-        '<textarea id="media-tts-text" rows="3" placeholder="Hello, welcome to Aila local inference!">' + esc(mediaState.ttsText) + '</textarea></div>' +
+        '<div class="config-field"><div class="config-field-head"><label for="media-tts-text">' + esc(t('ttsTextLabel')) + '</label></div>' +
+        '<textarea id="media-tts-text" rows="3" placeholder="Hello, welcome to Aila local inference!">' + esc(mediaState.ttsText) + '</textarea>' +
+        '<div id="media-tts-text-error" class="field-error"></div></div>' +
         '<div class="config-grid">' +
         '<div class="config-field"><div class="config-field-head"><span>' + esc(t('ttsVoiceLabel')) + '</span></div>' +
         '<input id="media-tts-voice" type="text" list="tts-speaker-presets" value="' + esc(mediaState.ttsVoice) + '" placeholder="e.g. vivian">' +
@@ -1126,9 +1209,9 @@
         '<div class="media-actions-row">' +
         '<button id="media-tts-run" class="btn btn-primary btn-sm" type="button"' + (mediaState.ttsBusy || !loaded ? ' disabled' : '') + '>' +
         esc(t(mediaState.ttsBusy ? 'ttsRunning' : 'ttsRunBtn')) + '</button></div>';
-      html += mediaDeckOutput(mediaState.ttsError || mediaState.ttsAudioUrl);
-      if (mediaState.ttsError) {
-        html += '<div class="config-banner err">' + (typeof mediaState.ttsError === 'string' ? esc(mediaState.ttsError) : renderFriendlyErrorHtml(mediaState.ttsError)) + '</div>';
+      html += mediaDeckOutput(ttsErr || mediaState.ttsAudioUrl);
+      if (ttsErr) {
+        html += '<div id="media-tts-error-banner" class="config-banner err" aria-live="polite">' + (typeof ttsErr === 'string' ? esc(ttsErr) : renderFriendlyErrorHtml(ttsErr)) + '</div>';
       }
       if (mediaState.ttsAudioUrl) {
         html += '<div class="media-result-box">' +
@@ -1139,6 +1222,7 @@
       }
       html += '</section></div>';
       body.innerHTML = html;
+      applyMediaValidationState('tts');
       return;
     }
 
@@ -1149,12 +1233,16 @@
       html += '<div class="config-banner warn">' + esc(t('yoloNotLoadedHint')) + '</div>';
     }
     const yoloFileName = mediaState.yoloFile ? mediaState.yoloFile.name : '';
+    const yoloErr = (mediaState.validation.yolo && mediaState.validation.yolo.msgKey)
+      ? t(mediaState.validation.yolo.msgKey)
+      : mediaState.yoloError;
     html += mediaDeckStart() +
       '<div id="media-yolo-dropzone" class="media-dropzone" tabindex="0">' +
       '<div>' + esc(t('yoloDropHint')) + '</div>' +
       (yoloFileName ? '<div class="media-dropzone-file mono">' + esc(yoloFileName) + '</div>' : '') +
       '<input id="media-yolo-file" class="media-drop-input" type="file" accept="image/*">' +
       '</div>' +
+      '<div id="media-yolo-dropzone-error" class="field-error"></div>' +
       '<div class="config-grid">' +
       '<div class="config-field"><div class="config-field-head"><span>' + esc(t('yoloConfLabel')) + '</span><span id="yolo-conf-val" class="mono">' +
       esc(Number(mediaState.yoloConf || 0.25).toFixed(2)) + '</span></div>' +
@@ -1169,9 +1257,9 @@
         ? '<button id="media-yolo-download" class="btn btn-sm" type="button">' + esc(t('yoloDownloadPng')) + '</button>'
         : '') +
       '</div>';
-    html += mediaDeckOutput(mediaState.yoloError || mediaState.yoloImageUrl || Array.isArray(mediaState.yoloDetections));
-    if (mediaState.yoloError) {
-      html += '<div class="config-banner err">' + (typeof mediaState.yoloError === 'string' ? esc(mediaState.yoloError) : renderFriendlyErrorHtml(mediaState.yoloError)) + '</div>';
+    html += mediaDeckOutput(yoloErr || mediaState.yoloImageUrl || Array.isArray(mediaState.yoloDetections));
+    if (yoloErr) {
+      html += '<div id="media-yolo-error-banner" class="config-banner err" aria-live="polite">' + (typeof yoloErr === 'string' ? esc(yoloErr) : renderFriendlyErrorHtml(yoloErr)) + '</div>';
     }
     if (mediaState.yoloImageUrl) {
       const yoloLabel = formatYoloCanvasLabel(mediaState.yoloDetections);
@@ -1196,6 +1284,7 @@
     }
     html += '</section></div>';
     body.innerHTML = html;
+    applyMediaValidationState('yolo');
     if (mediaState.yoloImageUrl) {
       renderYoloCanvas(mediaState.yoloImageUrl, mediaState.yoloDetections);
     }
@@ -1219,10 +1308,11 @@
     const fileInput = $('media-asr-file');
     const file = (fileInput && fileInput.files && fileInput.files[0]) || mediaState.asrFile;
     if (!file) {
-      mediaState.asrError = 'Please select an audio file first.';
+      setMediaValidationError('asr', 'media-asr-dropzone', 'mediaErrSelectAudio');
       renderMediaLab(true);
       return;
     }
+    clearMediaValidation('asr');
     mediaState.asrFile = file;
     const fd = new FormData();
     fd.append('file', file, file.name || 'audio.wav');
@@ -1291,6 +1381,7 @@
   function setAlignAudioFile(file) {
     if (!file) return;
     mediaState.alignFile = file;
+    clearMediaValidation('align', 'media-align-dropzone');
     mediaState.alignError = '';
     mediaState.alignResult = null;
     mediaState.alignActiveIdx = -1;
@@ -1321,16 +1412,17 @@
     const fileInput = $('media-align-file');
     const file = (fileInput && fileInput.files && fileInput.files[0]) || mediaState.alignFile;
     if (!file) {
-      mediaState.alignError = 'Please select an audio file first.';
+      setMediaValidationError('align', 'media-align-dropzone', 'mediaErrSelectAudio');
       renderMediaLab(true);
       return;
     }
     const text = (mediaState.alignText || '').trim();
     if (!text) {
-      mediaState.alignError = 'Please enter transcript text to align.';
+      setMediaValidationError('align', 'media-align-text', 'mediaErrEnterAlignText');
       renderMediaLab(true);
       return;
     }
+    clearMediaValidation('align');
     mediaState.alignFile = file;
     if (!mediaState.alignAudioUrl) {
       mediaState.alignAudioUrl = URL.createObjectURL(file);
@@ -1398,10 +1490,11 @@
     captureMediaInputsBeforeRender();
     const text = (mediaState.ttsText || '').trim();
     if (!text) {
-      mediaState.ttsError = 'Please enter text to synthesize.';
+      setMediaValidationError('tts', 'media-tts-text', 'mediaErrEnterTtsText');
       renderMediaLab();
       return;
     }
+    clearMediaValidation('tts');
     const format = mediaState.ttsFormat || 'wav';
     const payload = { input: text, response_format: format };
     const voice = (mediaState.ttsVoice || '').trim();
@@ -1467,6 +1560,7 @@
   function setYoloPreviewFile(file) {
     if (!file) return;
     mediaState.yoloFile = file;
+    clearMediaValidation('yolo', 'media-yolo-dropzone');
     mediaState.yoloError = '';
     mediaState.yoloDetections = null;
     if (mediaState.yoloImageUrl) URL.revokeObjectURL(mediaState.yoloImageUrl);
@@ -1479,10 +1573,11 @@
     const fileInput = $('media-yolo-file');
     const file = (fileInput && fileInput.files && fileInput.files[0]) || mediaState.yoloFile;
     if (!file) {
-      mediaState.yoloError = 'Please select an image file first.';
+      setMediaValidationError('yolo', 'media-yolo-dropzone', 'mediaErrSelectImage');
       renderMediaLab();
       return;
     }
+    clearMediaValidation('yolo');
     mediaState.yoloFile = file;
     const conf = mediaState.yoloConf || '0.25';
     const maxDet = mediaState.yoloMaxDet || '100';
@@ -1533,8 +1628,10 @@
     if (!modal) return;
     modal.classList.toggle('hidden', !open);
     if (open) {
+      clearMediaValidation();
       renderMediaLab();
     } else {
+      clearMediaValidation();
       if (mediaState.asrRecorder && mediaState.asrRecorder.isRecording()) {
         mediaState.asrRecorder.cancel();
         mediaState.asrRecording = false;
@@ -1615,6 +1712,7 @@
         const tabBtn = e.target.closest('.media-tab-btn');
         if (tabBtn) {
           captureMediaInputsBeforeRender();
+          clearMediaValidation(mediaState.tab);
           mediaState.tab = tabBtn.dataset.mediaTab || 'asr';
           renderMediaLab();
           return;
@@ -1700,6 +1798,7 @@
       $('media-modal').addEventListener('change', (e) => {
         if (e.target.id === 'media-asr-file' && e.target.files && e.target.files[0]) {
           mediaState.asrFile = e.target.files[0];
+          clearMediaValidation('asr', 'media-asr-dropzone');
           mediaState.asrError = '';
           renderMediaLab(true);
         } else if (e.target.id === 'media-align-file' && e.target.files && e.target.files[0]) {
@@ -1728,6 +1827,7 @@
         if (!file) return;
         if (dz.id === 'media-asr-dropzone') {
           mediaState.asrFile = file;
+          clearMediaValidation('asr', 'media-asr-dropzone');
           mediaState.asrError = '';
           renderMediaLab(true);
         } else if (dz.id === 'media-align-dropzone') {
@@ -1736,9 +1836,27 @@
           setYoloPreviewFile(file);
         }
       });
+      $('media-modal').addEventListener('keydown', (e) => {
+        const dz = e.target.closest && e.target.closest('.media-dropzone');
+        if (dz && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          const inp = dz.querySelector('input[type="file"]');
+          if (inp) inp.click();
+        }
+      });
       $('media-modal').addEventListener('input', (e) => {
         if (e.target.id === 'media-yolo-conf' && $('yolo-conf-val')) {
           $('yolo-conf-val').textContent = Number(e.target.value).toFixed(2);
+        }
+        if (e.target.id === 'media-align-text' || e.target.id === 'media-tts-text') {
+          const tab = e.target.id === 'media-align-text' ? 'align' : 'tts';
+          const fv = getFormValidation();
+          if (e.target.getAttribute('aria-invalid') === 'true') {
+            clearMediaValidation(tab, e.target.id);
+            if (fv) fv.clearFieldError(e.target);
+            const banner = $('media-' + tab + '-error-banner');
+            if (banner) banner.remove();
+          }
         }
       });
     }
