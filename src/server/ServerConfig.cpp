@@ -320,6 +320,9 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
         case ModelFamily::Qwen3TTS:
             if (detail) *detail = "model_type=" + spec.model_type;
             return std::string("qwen3_tts");
+        case ModelFamily::VoxCPM2:
+            if (detail) *detail = "model_type=" + spec.model_type;
+            return std::string("voxcpm2");
         case ModelFamily::Yolo26:
             if (detail) *detail = "yolo26";
             return std::string("yolo26");
@@ -398,6 +401,7 @@ std::string DefaultFallbackModelId(std::string_view backend) {
     if (backend == "qwen3_asr") return "qwen3-asr";
     if (backend == "qwen3_forced_aligner") return "qwen3-forced-aligner";
     if (backend == "qwen3_tts") return "qwen3-tts";
+    if (backend == "voxcpm2") return "voxcpm2";
     if (backend == "yolo26") return "yolo26";
     if (backend == "multimodal") return "aila-multimodal";
     return "qwen3.5";
@@ -476,7 +480,7 @@ bool IsValidHost(std::string_view value) noexcept {
 bool IsConcreteBackend(std::string_view value) noexcept {
     return value == "qwen3_nf4" || value == "qwen3_bf16" || value == "qwen35_nf4" ||
            value == "qwen35_bf16" || value == "qwen4exp_nf4" || value == "diffusion_gemma_nf4" ||
-           value == "qwen3_asr" || value == "qwen3_forced_aligner" || value == "qwen3_tts" ||
+           value == "qwen3_asr" || value == "qwen3_forced_aligner" || value == "qwen3_tts" || value == "voxcpm2" ||
            value == "yolo26";
 }
 
@@ -986,7 +990,7 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     }
     if (!IsValidBackend(config.backend)) {
         InvalidParam("restart_required.backend",
-                     "backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
+                     "backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2 or yolo26");
     }
     if (!IsValidKvType(config.kvType)) {
         InvalidParam("restart_required.kv_type", "kv_type must be auto, bf16 or int8");
@@ -1802,7 +1806,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--config", {}, CliArgKind::Required, "--config PATH",
      "Persistent JSON config file (default: aila-server.json beside " AILA_SERVER_TEXT ")"},
     {"--backend", {}, CliArgKind::Required, "--backend NAME",
-     "auto (default: infer from --model), qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, yolo26"},
+     "auto (default: infer from --model), qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2, yolo26"},
     {"--model-id", {}, CliArgKind::Required, "--model-id NAME",
      "HTTP model name (default: sanitized model directory name; fallback per backend)"},
     {"--asr-model", {}, CliArgKind::Required, "--asr-model PATH",
@@ -2686,7 +2690,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     }
     if (!IsValidBackend(options.configuredBackend)) {
         throw std::invalid_argument(
-            "--backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts or yolo26");
+            "--backend must be auto, qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2 or yolo26");
     }
 
     if (options.tui && !options.enableWebUi) {
@@ -2733,7 +2737,10 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             if (mediaCount == 1) {
                 if (!options.asrModelDirectory.empty()) options.backend = "qwen3_asr";
                 else if (!options.alignModelDirectory.empty()) options.backend = "qwen3_forced_aligner";
-                else if (!options.ttsModelDirectory.empty()) options.backend = "qwen3_tts";
+                else if (!options.ttsModelDirectory.empty()) {
+                    const auto inferredTts = InferServerBackendFromModelDir(options.ttsModelDirectory);
+                    options.backend = (inferredTts && *inferredTts == "voxcpm2") ? "voxcpm2" : "qwen3_tts";
+                }
                 else if (!options.yoloModelDirectory.empty()) options.backend = "yolo26";
             } else {
                 options.backend = "multimodal";
@@ -2743,7 +2750,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
 
     // Single-modality convenience: --backend qwen3_asr|qwen3_forced_aligner|qwen3_tts|yolo26 with --model PATH
     if ((options.backend == "qwen3_asr" || options.backend == "qwen3_forced_aligner" ||
-         options.backend == "qwen3_tts" || options.backend == "yolo26") &&
+         options.backend == "qwen3_tts" || options.backend == "voxcpm2" || options.backend == "yolo26") &&
         !options.modelDirectory.empty()) {
         auto assignSingleMedia = [&](std::filesystem::path& targetDir, const char* conflictFlag) {
             if (!targetDir.empty()) {
@@ -2755,7 +2762,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         };
         if (options.backend == "qwen3_asr") assignSingleMedia(options.asrModelDirectory, "--asr-model");
         else if (options.backend == "qwen3_forced_aligner") assignSingleMedia(options.alignModelDirectory, "--align-model");
-        else if (options.backend == "qwen3_tts") assignSingleMedia(options.ttsModelDirectory, "--tts-model");
+        else if (options.backend == "qwen3_tts" || options.backend == "voxcpm2") assignSingleMedia(options.ttsModelDirectory, "--tts-model");
         else if (options.backend == "yolo26") assignSingleMedia(options.yoloModelDirectory, "--yolo-model");
     }
 

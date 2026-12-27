@@ -1,4 +1,5 @@
 #include "engine/Engine.hpp"
+#include "utils/Sha256.hpp"
 
 int InferenceEngine::getSpeakerId(const std::string& name) const {
         if (name.empty()) return 0;
@@ -25,8 +26,13 @@ int InferenceEngine::getLanguageId(const std::string& lang) const {
     }
 
 std::string InferenceEngine::refCacheKey(const std::string& audio_path, int dim) {
+        bool ok = false;
+        const std::string digest = aila::crypto::Sha256File(audio_path, &ok);
+        if (ok && !digest.empty()) {
+            return "sha256:" + digest + ":dim" + std::to_string(dim);
+        }
         return audio_path + ":dim" + std::to_string(dim);
-    }
+}
 
 std::string InferenceEngine::refDiskCachePath(const std::string& audio_path, int dim) const {
         std::string suffix = ".dim" + std::to_string(dim) + ".ref.bin";
@@ -85,6 +91,9 @@ void InferenceEngine::cacheRefEmbedding(const std::string& audio_path,
         int dim = static_cast<int>(embedding.size());
         std::string key = refCacheKey(audio_path, dim);
         ref_cache_[key] = embedding;
+        // Host-side metadata is tiny, but still keep it bounded. The LRU/TTL
+        // device cache is the separately budgeted copy that matters for VRAM.
+        while (ref_cache_.size() > 16) ref_cache_.erase(ref_cache_.begin());
         std::string disk_path = refDiskCachePath(audio_path, dim);
         std::error_code ec;
         std::filesystem::create_directories(
@@ -145,12 +154,21 @@ bool InferenceEngine::lookupRefCodesCache(const std::string& audio_path, TTSRefe
         std::string tok_path = model_dir_ + "/speech_tokenizer/model.safetensors";
         bool has_tok_meta = getFileMeta(tok_path, curr_tok_size, curr_tok_mtime);
 
-        // 1. Check in-memory cache with full metadata validation
-        auto mem_it = ref_codes_cache_.find(audio_path);
+        // 1. Check in-memory cache by content, not by temporary file path.
+        bool hash_ok = false;
+        const std::string digest = aila::crypto::Sha256File(audio_path, &hash_ok);
+        const std::string mem_key = hash_ok && !digest.empty()
+            ? "sha256:" + digest
+            : audio_path;
+        auto mem_it = ref_codes_cache_.find(mem_key);
         if (mem_it != ref_codes_cache_.end()) {
             const auto& item = mem_it->second;
             bool valid = true;
-            if (has_audio_meta && (item.source_size != curr_audio_size || item.source_mtime != curr_audio_mtime)) {
+            // Content-addressed entries stay valid when the same bytes arrive
+            // under a new temporary path with a new mtime. Only the legacy
+            // path-keyed fallback needs file metadata validation.
+            if (!hash_ok && has_audio_meta &&
+                (item.source_size != curr_audio_size || item.source_mtime != curr_audio_mtime)) {
                 valid = false;
             }
             if (has_tok_meta && (item.tokenizer_size != curr_tok_size || item.tokenizer_mtime != curr_tok_mtime)) {
@@ -207,7 +225,7 @@ bool InferenceEngine::lookupRefCodesCache(const std::string& audio_path, TTSRefe
                             item.source_mtime = curr_audio_mtime;
                             item.tokenizer_size = curr_tok_size;
                             item.tokenizer_mtime = curr_tok_mtime;
-                            ref_codes_cache_[audio_path] = std::move(item);
+                            ref_codes_cache_[mem_key] = std::move(item);
                             return true;
                         }
                     }
@@ -235,7 +253,13 @@ void InferenceEngine::cacheRefCodes(const std::string& audio_path, const TTSRefe
         item.source_mtime = curr_audio_mtime;
         item.tokenizer_size = curr_tok_size;
         item.tokenizer_mtime = curr_tok_mtime;
-        ref_codes_cache_[audio_path] = item;
+        bool hash_ok = false;
+        const std::string digest = aila::crypto::Sha256File(audio_path, &hash_ok);
+        const std::string mem_key = hash_ok && !digest.empty()
+            ? "sha256:" + digest
+            : audio_path;
+        ref_codes_cache_[mem_key] = item;
+        while (ref_codes_cache_.size() > 16) ref_codes_cache_.erase(ref_codes_cache_.begin());
 
         std::string disk_path = refCodesDiskCachePath(audio_path);
         std::error_code ec;

@@ -100,6 +100,10 @@ struct VoiceClonePrompt {
     TTSReferenceCodes reference_codes;
     std::vector<int> reference_text_tokens;
     std::string reference_text;
+    // Internal content-addressed key for the backend's bounded device cache.
+    // Includes audio bytes, reference transcript, clone mode, and a recipe
+    // version; never derived from a temporary path or mtime.
+    std::string voice_cache_key;
 
     bool is_icl() const {
         if (mode == VoiceCloneMode::Icl) return true;
@@ -141,6 +145,7 @@ enum class ModelFamily {
     Qwen3ForceAligner,  // NEW
     Yolo26,
     DiffusionGemma,
+    VoxCPM2,
     Unknown
 };
 
@@ -571,6 +576,10 @@ struct GenerationConfig {
     float repetition_penalty = 1.0f;   // > 1.0 penalizes repeated tokens multiplicatively
     float presence_penalty   = 0.0f;   // > 0.0 penalizes any token that has appeared
     float frequency_penalty  = 0.0f;   // > 0.0 penalizes based on how often token appeared
+    // VoxCPM2 is a continuous flow-matching model rather than a token sampler.
+    int vox_inference_timesteps = 10;
+    float vox_cfg_value = 2.0f;
+    int vox_max_patches = 0;           // 0 = automatic from target length
 
     bool has_penalties() const {
         return repetition_penalty != 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f;

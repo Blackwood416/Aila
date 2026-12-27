@@ -489,7 +489,7 @@ AILA_API int aila_synthesize_text_to_wav(
  * @param instruct_text       VoiceDesign: style description text (NULL for none)
  * @param language            Language code: "chinese", "english", "japanese", "korean" (NULL for auto)
  * @param config              Generation config (NULL for defaults)
- * @param output_wav_path     Output WAV file path (24kHz, mono, 16-bit PCM)
+ * @param output_wav_path     Output WAV file path (mono, 16-bit PCM; 24kHz Qwen3TTS / 48kHz VoxCPM2)
  * @return 0 on success, non-zero on error (check aila_last_error_code/aila_last_error_message)
  */
 AILA_API int aila_synthesize(
@@ -513,7 +513,13 @@ typedef struct AilaTTSOptions {
     uint32_t struct_size;                /* set to sizeof(AilaTTSOptions) */
     const char* reference_text;          /* UTF-8 reference transcript for ICL */
     AilaVoiceCloneMode voice_clone_mode; /* Auto, Icl, or XVectorOnly */
-    int reserved[6];                     /* must be zero */
+    uint64_t sampling_seed;              /* valid when use_fixed_seed != 0 */
+    int use_fixed_seed;                  /* 0=default, 1=use sampling_seed */
+    int reserved[3];                     /* must be zero */
+    /* VoxCPM2-only generation controls; zero selects the engine default. */
+    int inference_timesteps;             /* 0 = default (10), valid 1..100 */
+    float cfg_value;                     /* 0 = default (2.0), valid 0..10 */
+    int max_patches;                     /* 0 = automatic from target length */
 } AilaTTSOptions;
 
 AILA_API AilaTTSOptions aila_tts_options_default(void);
@@ -532,7 +538,7 @@ AILA_API int aila_synthesize_ex(
 
 /**
  * Audio streaming callback for TTS.
- * @param samples   PCM float audio samples (24kHz mono)
+ * @param samples   PCM float audio samples (mono; 24kHz for Qwen3TTS, 48kHz for VoxCPM2)
  * @param count     Number of samples in this chunk
  * @param user_data Opaque pointer passed to aila_synthesize_stream
  */

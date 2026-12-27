@@ -67,6 +67,11 @@ struct AudioRequest {
     std::string output_wav_path;
     bool has_config = false;
     AilaGenConfig config{};
+    bool has_sampling_seed = false;
+    uint64_t sampling_seed = 0;
+    int inference_timesteps = 0;
+    float cfg_value = 0.0f;
+    int max_patches = 0;
 };
 
 struct AsrRequest {

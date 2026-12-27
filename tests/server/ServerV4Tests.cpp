@@ -2,6 +2,7 @@
 #include "server/ChatCodec.hpp"
 #include "server/EnvCatalog.hpp"
 #include "server/HttpServer.hpp"
+#include "server/HttpMediaParsers.hpp"
 #include "server/HttpServerHelpers.hpp"
 #include "server/MediaWorkerClient.hpp"
 #include "server/ServerConfig.hpp"
@@ -2556,6 +2557,77 @@ void TestTelemetryMutexDecouplingAndHealthFields() {
     Expect(reportBody.find("value[\"decode_tok_per_s\"]") != std::string::npos,
            "/health Report() must include decode_tok_per_s");
 }
+
+void TestVoxCpm2BackendAndHttpParsing() {
+    using namespace aila::server;
+    const auto tempDir = std::filesystem::temp_directory_path() / "aila_voxcpm2_server_test";
+    std::filesystem::remove_all(tempDir);
+    std::filesystem::create_directories(tempDir);
+    const auto voxDir = tempDir / "my_custom_tts_dir";
+    std::filesystem::create_directories(voxDir);
+    const auto fakeWorker = tempDir / "AilaWorker.exe";
+    const auto emptyCfg = tempDir / "empty.json";
+    {
+        std::ofstream(voxDir / "config.json") << R"({"architecture":"voxcpm2","hidden_size":2048})";
+        std::ofstream(fakeWorker) << "stub";
+        std::ofstream(emptyCfg) << "{}";
+    }
+    std::string detail;
+    const auto inferred = InferServerBackendFromModelDir(voxDir, &detail);
+    Expect(inferred.has_value() && *inferred == "voxcpm2",
+           "InferServerBackendFromModelDir must detect voxcpm2 regardless of directory name");
+
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+            "--worker", fakeWorker.u8string(),
+            "--tts-model", voxDir.u8string(),
+            "--config", emptyCfg.u8string(),
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        Expect(opts.backend == "voxcpm2", "--tts-model pointing to VoxCPM2 must resolve backend=voxcpm2");
+    }
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+            "--worker", fakeWorker.u8string(),
+            "--model", voxDir.u8string(),
+            "--config", emptyCfg.u8string(),
+        }, opts);
+        ResolveServerStartupOptions(parsed, opts);
+        Expect(opts.backend == "voxcpm2", "--model pointing to VoxCPM2 with --backend auto must resolve voxcpm2");
+        Expect(opts.ttsModelDirectory == voxDir, "Single-modality VoxCPM2 --model must map to ttsModelDirectory");
+    }
+
+    // ParseTtsHttpRequest VoxCPM2 + seed fields
+    {
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setMethod(drogon::Post);
+        req->addHeader("Content-Type", "application/json");
+        req->setBody(R"({"input":"Hello VoxCPM2","seed":42,"inference_timesteps":12,"cfg_value":2.5,"max_patches":300})");
+        const auto parsed = aila::server::detail::ParseTtsHttpRequest(req);
+        Expect(parsed.useFixedSeed && parsed.samplingSeed == 42, "seed=42 must parse");
+        Expect(parsed.inferenceTimesteps.has_value() && *parsed.inferenceTimesteps == 12, "inference_timesteps=12 must parse");
+        Expect(parsed.cfgValue.has_value() && std::abs(*parsed.cfgValue - 2.5) < 1e-6, "cfg_value=2.5 must parse");
+        Expect(parsed.maxPatches.has_value() && *parsed.maxPatches == 300, "max_patches=300 must parse");
+    }
+    {
+        auto badReq = drogon::HttpRequest::newHttpRequest();
+        badReq->setMethod(drogon::Post);
+        badReq->addHeader("Content-Type", "application/json");
+        badReq->setBody(R"({"input":"Bad","inference_timesteps":101})");
+        ExpectThrows([&] { (void)aila::server::detail::ParseTtsHttpRequest(badReq); }, "inference_timesteps > 100 must throw");
+    }
+    {
+        auto badCfg = drogon::HttpRequest::newHttpRequest();
+        badCfg->setMethod(drogon::Post);
+        badCfg->addHeader("Content-Type", "application/json");
+        badCfg->setBody(R"({"input":"Bad","cfg_value":0})");
+        ExpectThrows([&] { (void)aila::server::detail::ParseTtsHttpRequest(badCfg); }, "cfg_value <= 0 must throw");
+    }
+
+    std::filesystem::remove_all(tempDir);
+}
 } // namespace
 
 int main() {
@@ -2584,6 +2656,7 @@ int main() {
         TestIssue48MultiGpuTelemetryAndStageExperts();
         TestMultiGpuTopologyGuard();
         TestTelemetryMutexDecouplingAndHealthFields();
+        TestVoxCpm2BackendAndHttpParsing();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

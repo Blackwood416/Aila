@@ -1483,9 +1483,22 @@ void verify_audio_proxy(const Api& api, AilaEngine* engine) {
            "synthesize_stream_ex accepted non-zero reserved[0]");
 
     bad_reserved = def_opts;
-    bad_reserved.reserved[5] = 42;
+    bad_reserved.reserved[2] = 42;
     expect(api.synthesize_file_ex(engine, u8"文字", nullptr, "", nullptr, "chinese", nullptr, &bad_reserved, u8R"(C:\输出\结果.wav)") == AILA_ERR_INVALID_ARGUMENT,
-           "synthesize_file_ex accepted non-zero reserved[5]");
+           "synthesize_file_ex accepted non-zero reserved[2]");
+
+    AilaTTSOptions bad_vox = def_opts;
+    bad_vox.inference_timesteps = 101;
+    expect(api.synthesize_file_ex(engine, u8"文字", nullptr, "", nullptr, "chinese", nullptr, &bad_vox, u8R"(C:\输出\结果.wav)") == AILA_ERR_INVALID_ARGUMENT,
+           "synthesize_file_ex accepted invalid inference_timesteps");
+    bad_vox = def_opts;
+    bad_vox.cfg_value = 10.1f;
+    expect(api.synthesize_file_ex(engine, u8"文字", nullptr, "", nullptr, "chinese", nullptr, &bad_vox, u8R"(C:\输出\结果.wav)") == AILA_ERR_INVALID_ARGUMENT,
+           "synthesize_file_ex accepted invalid cfg_value");
+    bad_vox = def_opts;
+    bad_vox.max_patches = 2001;
+    expect(api.synthesize_file_ex(engine, u8"文字", nullptr, "", nullptr, "chinese", nullptr, &bad_vox, u8R"(C:\输出\结果.wav)") == AILA_ERR_INVALID_ARGUMENT,
+           "synthesize_file_ex accepted invalid max_patches");
 
     // Test truncated prefix safety with guard pages
     {

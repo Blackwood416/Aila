@@ -272,6 +272,7 @@ set(CORE_CPU_SOURCES
     src/utils/ForceAlignerPostProcess.cpp
     src/utils/Base64.cpp
     src/utils/JsonParser.cpp
+    src/utils/Sha256.cpp
     src/vision/DetectionRenderer.cpp
     src/audio/AudioPreprocessor.cpp
     src/profile/Profiling.cpp
@@ -346,6 +347,13 @@ set(MODEL_AUDIO_SOURCES
     src/audio/SpeakerEncoder.cpp
     src/audio/GpuSpeakerEncoder.cpp
     src/audio/MimiEncoder.cpp
+    src/ops/VoxCPM2Ops.cpp
+    src/models/VoxCPM2Layers.cpp
+    src/models/VoxCPM2DiT.cpp
+    src/models/VoxCPM2LocEnc.cpp
+    src/models/VoxCPM2FSQ.cpp
+    src/audio/VoxCPM2AudioVAE.cpp
+    src/models/VoxCPM2Engine.cpp
 )
 
 set(MODEL_DIFFUSION_SOURCES
@@ -1672,6 +1680,37 @@ target_link_libraries(AilaTTSVoiceCloneAlignmentTests PRIVATE AilaLib simdjson)
 add_test(NAME AilaTTSVoiceCloneAlignmentTests COMMAND AilaTTSVoiceCloneAlignmentTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 set_tests_properties(AilaTTSVoiceCloneAlignmentTests PROPERTIES
     LABELS "gpu;audio" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+add_executable(AilaTtsSamplingRngTests tests/audio/TtsSamplingRngTests.cpp)
+target_include_directories(AilaTtsSamplingRngTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+add_test(NAME AilaTtsSamplingRngTests COMMAND AilaTtsSamplingRngTests)
+set_tests_properties(AilaTtsSamplingRngTests PROPERTIES LABELS "cpu;audio" TIMEOUT 30)
+
+add_executable(AilaVoxCPM2LayerTests tests/models/VoxCPM2LayerTests.cpp)
+target_compile_definitions(AilaVoxCPM2LayerTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaVoxCPM2LayerTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaVoxCPM2LayerTests PRIVATE AilaModelAudio)
+
+add_executable(AilaVoxCPM2EngineTests tests/models/VoxCPM2EngineTests.cpp)
+target_compile_definitions(AilaVoxCPM2EngineTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaVoxCPM2EngineTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaVoxCPM2EngineTests PRIVATE AilaModelAudio)
+
+add_executable(AilaVoxCPM2Tts EXCLUDE_FROM_ALL tools/voxcpm2/voxcpm2_tts.cpp)
+target_compile_definitions(AilaVoxCPM2Tts PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaVoxCPM2Tts PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaVoxCPM2Tts PRIVATE AilaModelAudio)
+if(WIN32)
+    target_link_libraries(AilaVoxCPM2Tts PRIVATE shell32)
+endif()
 
 add_executable(AilaLoraLoaderTests tests/lora/LoraLoaderTests.cpp)
 target_compile_definitions(AilaLoraLoaderTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)

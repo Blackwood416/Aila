@@ -434,16 +434,30 @@ Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3
 | `AILA_TTS_STREAM_BATCH` | int | `4` | CLI streaming TTS (`--stream-tts`) fallback batch size (audio frames per chunk when `--stream-batch` is not passed on CLI; higher values reduce callback overhead at the cost of latency) |
 | `AILA_TTS_MIMI_TRANSPOSE_CONV_VEC8` | bool | `1` | Reorder Mimi transpose-conv weights for contiguous vec8 input/weight loads |
 | `AILA_TTS_MIMI_DECODER_FUSED_CONV2_RESIDUAL` | bool | `1` | Fuse Mimi decoder kernel-1 conv2 output with residual accumulation |
+| `AILA_TTS_VOICE_CACHE` | bool | `1` | Device-resident cache of prepared ICL reference codec embeddings. `0` bypasses cache for controlled A/B comparison |
+| `AILA_TTS_VOICE_CACHE_BYTES` | int | `16777216` | Hard byte budget for cached device tensors (0..1 GiB); one entry larger than the budget is served without caching |
+| `AILA_TTS_VOICE_CACHE_ENTRIES` | int | `4` | Maximum cache entries (0..256); least-recently-used unpinned entry is evicted first |
+| `AILA_TTS_VOICE_CACHE_TTL_MS` | int | `300000` | Idle TTL; expired unpinned entries are reclaimed on the next cache access. `0` disables expiry |
 
 ## TTS Reference Embedding Cache (AILA_REF_*)
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_REF_CACHE_DIR` | string | `""` | Directory for persistent speaker embedding cache. When set, cache files are stored as `<dir>/<basename>.dim<dim>.ref.bin` (keyed by basename, so avoid basename collisions across directories; ICL caches additionally include a path hash). When empty (default), cache files are stored alongside the reference audio (`<audio_path>.dim<dim>.ref.bin`). |
+| `AILA_REF_CACHE_DIR` | string | `""` | Directory for the optional persistent speaker-embedding cache. In-memory caches are content-addressed by SHA-256, so HTTP temporary filenames do not defeat reuse. Persistent files keep their legacy naming; avoid basename collisions across directories. |
 
-The speaker embedding cache avoids re-extracting the same reference audio on every TTS run.
-Embeddings are cached in memory (session-lifetime) and persisted to disk.
-Set `AILA_REF_CACHE_DIR` to a shared directory to reuse embeddings across different reference audio locations.
+Speaker embeddings and Mimi reference codes are cached in memory by audio content
+(not by the temporary upload path). The first ICL request also places the prepared
+BF16 codec embeddings in the bounded device cache described above; later requests
+with the same audio, reference text, and clone mode reuse that tensor directly.
+The legacy optional disk cache remains for cross-process embedding reuse.
+
+---
+
+## VoxCPM2 (`AILA_VOXCPM2_*`)
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_VOXCPM2_DISABLE_WARMUP` | bool | `0` | Set to `1` to skip the one-time VoxCPM2 load-time warmup (one zero-shot patch through CFM + AudioVAE decode, plus a silent VAE encode). Keep it at `0` for production; it is only for cold-start diagnostics. |
 
 ---
 

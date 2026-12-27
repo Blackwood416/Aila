@@ -23,7 +23,7 @@
 - **🚀 DFlash 2 块并行投机解码（`--dflash2-model`）** — 支持 `Qwen4-35B-A3B`（`B=8`）与 `Qwen3.5`（`B=16`）外部 5 层并行草稿器（CLI 与 `AilaServer` 均已接入）。同时支持 **greedy 与无损投机拒绝采样**（`temperature > 0`、`top_p`、`top_k <= 64`）、多轮快照回滚（`SaveSnapshot`/`RestoreSnapshot`）与空闲卸载恢复（`262K` 上下文 L0 对等恢复）、默认在线 `Q2/nf4` 量化（仅占 `151.4 MB` 显存 + 主机码本）、单 Level Zero 图融合 Drafter+LM Head+Top-K+Selector、单遍 7/8-row ESIMD W8A16 LM Head、零 Barrier Subgroup-16 Split-K FlashDecoding 块注意力、显存驻留感知的 2/3/4 行自适应 Verify 分块，并与内置 MTP 严格互斥释放 `545 MB` 显存；`Qwen4-35B-A3B` 实测可达 **`126.9 tok/s`（`1.82–1.90×`）**。
 - **🌐 Unified Console WebUI 与黑白双极 TUI 监控（`AilaServer`）** — 跨平台隔离式 C++17 Drogon 服务（Windows 命名管道 / Linux POSIX 管道），支持 `/v1/chat/completions`（SSE 流式、思考预算、跨轮短 `tool_call_id` 复用、LCP 前缀复用与取消保留 N-1 快照、最高 **16 张** 视觉图片、连续批处理）、`/v1/audio/*` 与 `/v1/vision/detections`。内置改版 **Unified Console WebUI**（Chat 支持 `>10K` 增量尾部 Markdown 渲染与剔除 TTFT 的纯 Decode `tok/s`，Monitor 集成 `GET /api/telemetry` 1 Hz 遥测与 MoE 蜂窝驻留热力图，以及 Media Lab、Config、Logs）与交互式 **Obsidian Monochrome TUI**（`--tui` / `AilaServer top`，支持 `--tui-seam block|smooth|tri`）。
 - **🐧 原生 Linux Intel Arc 支持** — 支持 Linux x64 下运行 `Qwen4Exp`（`262K` INT8 KV、DFlash 2）与原生 `AilaServer` / `AilaWorker`，并提供 `process_madvise` 批量 PLE 页预取（`AILA_Q4E_PLE_PREFETCH=1`）。
-- **🎙️ 全栈多模态能力** — Qwen4 / Qwen3.8 / Qwen3.5 视觉理解、Qwen3-ASR（离线与流式转录）、Qwen3-ForcedAligner 词级对齐、Qwen3-TTS（ICL 与 x-vector 零样本音色克隆、CustomVoice、VoiceDesign、24 kHz 流式 PCM，RTF `0.89`）、DiffusionGemma-26B-A4B 块扩散以及 NMS-free YOLO26 目标检测。
+- **🎙️ 全栈多模态能力** — Qwen4 / Qwen3.8 / Qwen3.5 视觉理解、Qwen3-ASR（离线与流式转录）、Qwen3-ForcedAligner 词级对齐、Qwen3-TTS（ICL 与 x-vector 零样本音色克隆、CustomVoice、VoiceDesign、24 kHz 流式 PCM，RTF `0.89`）、VoxCPM2（原生 SYCL TSLM + flow-matching DiT，48 kHz，RTF `0.45`）、DiffusionGemma-26B-A4B 块扩散以及 NMS-free YOLO26 目标检测。
 - **🖥️ 多卡并行推理（`PP` / `DP` / `PD` 分离）** — `AilaServer` 提供三种无需 P2P 的双卡 Intel Arc A770（DG2）部署模式（特别感谢 **`大地女神`** 提供双卡 A770 实机支持）：流水线并行（`--pp-devices`，当前支持 `qwen4exp_nf4`，异构显存 DG2 自动按显存加权切分）用于单流提速与 512K 显存池化、数据并行（`--dp-devices`）扩展并发吞吐、PD 分离（`--pd-prefill-devices` / `--pd-decode-devices`）经命名共享内存隔离长 prefill 与实时流式 decode 尾延迟，并内置复杂拓扑准入守卫与 Windows `--ple-host-ram` 跨进程共享去重 — 详见 [docs/multi-gpu.md](docs/multi-gpu.md)。
 - **🔌 稳定隔离的 C API** — 拆分布局的 `AilaShared.dll` 与 `AilaInference.dll` 宿主代理层（无 oneAPI 导入），便于 Python、C#、Rust、Go 与 ComfyUI 安全集成，详见 [docs/C_API.md](docs/C_API.md)。
 
@@ -63,11 +63,13 @@
 | [Qwen3-ASR-0.6B](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) / [1.7B](https://huggingface.co/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ ASR |
 | [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForcedAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ 对齐 |
 | [Qwen3-TTS-12Hz-0.6B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) / [1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | Talker + Mimi Vocoder（Base / CustomVoice / VoiceDesign） | BF16 | ❌ | ✅ TTS |
+| [VoxCPM2](https://huggingface.co/OpenBMB/VoxCPM2) | TSLM + RALM + LocDiT flow-matching + AudioVAE V2 | BF16 LM/DiT, FP32 VAE | ❌ | ✅ TTS（48 kHz） |
 | [YOLO26 n/s/m/l/x](https://docs.ultralytics.com/models/yolo26/) | 端到端 NMS-Free 目标检测（640×640） | FP16 | ✅ 检测 | ❌ |
 | **DFlash 2 草稿模型（Qwen4-35B-A3B）** — [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) / [ModelScope](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) | 5 层因果块并行草稿器（`B=8`，`sw=2048`） | 在线 NF4（默认）, BF16 | ❌ | ❌ |
 | **DFlash 2 草稿模型（Qwen3.5-4B）** — [Hugging Face](https://huggingface.co/nchapman/Qwen3.5-4B-DFlash2) / [vLLM 镜像](https://huggingface.co/vllm/Qwen3.5-4B-DFlash2) | 5 层双向块并行草稿器（`B=16`） | 在线 NF4（默认）, BF16 | ❌ | ❌ |
 
 > YOLO26 权重需先转换为 Aila 稳定格式，详见 [docs/YOLO26.md](docs/YOLO26.md)。
+> VoxCPM2 需要派生的 AudioVAE 权重，见 [docs/VoxCPM2_A770.md](docs/VoxCPM2_A770.md)。
 
 ---
 
@@ -281,10 +283,11 @@ pwsh -NoProfile -File tools/package-release.ps1
   <a href="https://github.com/qqjoyko" title="@qqjoyko"><img src="https://github.com/qqjoyko.png?size=88" width="44" height="44" alt="qqjoyko" /></a>
   <a href="https://github.com/aslater3" title="@aslater3"><img src="https://github.com/aslater3.png?size=88" width="44" height="44" alt="aslater3" /></a>
   <a href="https://github.com/rtlinux" title="@rtlinux"><img src="https://github.com/rtlinux.png?size=88" width="44" height="44" alt="rtlinux" /></a>
+  <a href="https://github.com/NINE-99-nine" title="@NINE-99-nine"><img src="https://github.com/NINE-99-nine.png?size=88" width="44" height="44" alt="NINE-99-nine" /></a>
 </p>
 
 <details>
-<summary>查看全部 10 位贡献者与主要贡献明细</summary>
+<summary>查看全部 11 位贡献者与主要贡献明细</summary>
 
 | 贡献者 | PR | 主要贡献 |
 | :--- | :---: | :--- |
@@ -298,6 +301,7 @@ pwsh -NoProfile -File tools/package-release.ps1
 | **[@qqjoyko](https://github.com/qqjoyko)** | **1** ([#44](https://github.com/Blackwood416/Aila/pull/44)) | Linux 混合 P/E 核物理拓扑发现与 `pthread_setaffinity_np` 线程绑核（`CpuTilePool`），以及基于 Level Zero Sysman（`zesMemoryGetState`）的实时显存预算保护 |
 | **[@aslater3](https://github.com/aslater3)** | **1** ([#46](https://github.com/Blackwood416/Aila/pull/46)) | Linux GPU 遥测在读取 `/proc/<pid>/fdinfo` 前通过 `fstatat` 预过滤 DRM 字符设备（主设备号 226），避免扫描超大 `fanotify` 描述符导致的 CPU 开销与 `kswapd` 唤醒 |
 | **[@rtlinux](https://github.com/rtlinux)** | **1** ([#54](https://github.com/Blackwood416/Aila/pull/54), `d8867b4`) | 放宽 `tool_call_id` 校验（支持 `/` 与 `:`）、`cache_prompt` 前缀缓存控制、延迟 SSE 首帧 assistant role 修复 `llama-benchy` 指标（[#51](https://github.com/Blackwood416/Aila/issues/51)、[#52](https://github.com/Blackwood416/Aila/issues/52)）及长会话 MTP 诊断 |
+| **[@NINE-99-nine](https://github.com/NINE-99-nine)** | **1** ([#76](https://github.com/Blackwood416/Aila/pull/76)) | 原生 C++/SYCL **VoxCPM2** 48 kHz TTS 引擎（TSLM/RALM/LocEnc/LocDiT/AudioVAE V2）、请求级 64-bit 固定种子确定性 TTS 采样、SHA-256 参考音色显存缓存及 Server/WebUI 媒体任务跟踪 |
 
 </details>
 
