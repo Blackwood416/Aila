@@ -55,12 +55,14 @@ python3 tests/server/socket_tests.py --server build-server/AilaServer --worker b
 > Tip: `python scripts/aila.py build --profile dev-aot --with-server` wraps both Windows and Linux build steps, and `python scripts/aila.py test --suite <suite>` runs standardized verification suites matching `.github/workflows/ci.yml`:
 > - `python` — Python tool unit tests
 > - `cmake-scripts` — CMake script tests
-> - `portable` — `python` + `cmake-scripts` + `server` + `socket-fake`
+> - `webui` — Node.js WebUI unit tests (requires `node` in `PATH`)
+> - `webui-browser` — Headless Chromium WebUI accessibility tests (requires Python `playwright` and system Chrome/Chromium or `python -m playwright install chromium`; intentionally excluded from `portable` and `all`)
+> - `portable` — `python` + `cmake-scripts` + `webui` + `server` + `socket-fake`
 > - `cpu` — Worker CPU/ABI CTest (`cpu|abi` on Windows, `cpu` on Linux)
 > - `server` — Full `AilaServer` CTest suite
 > - `socket-fake` — Fake-worker HTTP/SSE socket suite
 > - `qwen4exp` — Worker `qwen4_exp` CTest suite
-> - `all` — `python` + `cmake-scripts` + `cpu` + `server` + `socket-fake` (pass `--build-dir` / `--server-dir` to override directories)
+> - `all` — `python` + `cmake-scripts` + `webui` + `cpu` + `server` + `socket-fake` (pass `--build-dir` / `--server-dir` to override directories)
 >
 > Direct `cmake --preset win-*` invocations require a shell with oneAPI + MSVC already initialized; on Windows prefer `build.ps1` or `scripts/aila.py`.
 

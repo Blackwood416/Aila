@@ -150,10 +150,12 @@ pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier real
 ```
 
 ### 1. Unified Portable & CI Test Coordinator (`scripts/aila.py test`)
-Matches `.github/workflows/ci.yml` across Windows and Linux (`--suite`: `python`, `cmake-scripts`, `portable`, `cpu`, `server`, `socket-fake`, `qwen4exp`, `all`; use `--build-dir` / `--server-dir` to override defaults):
+Matches `.github/workflows/ci.yml` across Windows and Linux (`--suite`: `python`, `cmake-scripts`, `webui`, `webui-browser`, `portable`, `cpu`, `server`, `socket-fake`, `qwen4exp`, `all`; `webui` is included in `portable` and `all`, whereas `webui-browser` is opt-in and requires Python `playwright` plus system Chrome/Chromium or `python -m playwright install chromium`; use `--build-dir` / `--server-dir` to override defaults):
 ```powershell
 python scripts/aila.py test --suite python
 python scripts/aila.py test --suite cmake-scripts
+python scripts/aila.py test --suite webui
+python scripts/aila.py test --suite webui-browser
 python scripts/aila.py test --suite portable --server-dir build-refactor-server --build-dir build-refactor
 python scripts/aila.py test --suite all --build-dir build-refactor --server-dir build-refactor-server
 ```

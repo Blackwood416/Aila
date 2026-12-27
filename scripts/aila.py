@@ -9,6 +9,7 @@ and worktrees do not need to memorize per-OS flags or directory names.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import platform
 import shutil
@@ -149,6 +150,10 @@ WEBUI_TEST_SUITES: tuple[str, ...] = (
     "tests/server/webui_pollers_test.js",
 )
 
+WEBUI_BROWSER_TEST_SUITES: tuple[str, ...] = (
+    "tests/server/webui_delete_a11y_test.py",
+)
+
 SOCKET_FAKE_SUITES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("socket", "tests/server/socket_tests.py", ("--mode", "fake")),
     ("config-models", "tests/server/config_models_socket_tests.py", ()),
@@ -158,6 +163,12 @@ SOCKET_FAKE_SUITES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("memory", "tests/server/memory_socket_tests.py", ()),
     ("pd", "tests/server/pd_socket_tests.py", ()),
 )
+
+
+def has_playwright() -> bool:
+    if importlib.util.find_spec("playwright") is None:
+        return False
+    return importlib.util.find_spec("playwright.sync_api") is not None
 
 
 def cmd_test(args: argparse.Namespace) -> int:
@@ -203,6 +214,35 @@ def cmd_test(args: argparse.Namespace) -> int:
         for script in WEBUI_TEST_SUITES:
             step = f"webui:{script}"
             rc = run([node, str(REPO_ROOT / script)])
+            if rc != 0:
+                return fail(step, rc)
+            ran_steps.append(step)
+
+    if args.suite == "webui-browser":
+        if not has_playwright():
+            print(
+                "[aila.py] Error: Python package 'playwright' is not installed.\n"
+                "Install Playwright and Chromium before running --suite webui-browser:\n"
+                f"  {sys.executable} -m pip install playwright\n"
+                f"  {sys.executable} -m playwright install chromium",
+                file=sys.stderr,
+                flush=True,
+            )
+            return fail("webui-browser", 2)
+        for script in WEBUI_BROWSER_TEST_SUITES:
+            script_path = REPO_ROOT / script
+            step = f"webui-browser:{script}"
+            rc = run([
+                sys.executable,
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                str(script_path.parent),
+                "-p",
+                script_path.name,
+                "-v",
+            ])
             if rc != 0:
                 return fail(step, rc)
             ran_steps.append(step)
@@ -272,10 +312,24 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--targets", nargs="*", help="Specific CMake targets to build")
     pb.set_defaults(func=cmd_build)
 
-    pt = sub.add_parser("test", help="Run Python, CMake script, WebUI, CTest, and fake-worker socket test suites")
+    pt = sub.add_parser(
+        "test",
+        help="Run Python, CMake script, WebUI, WebUI browser, CTest, and fake-worker socket test suites",
+    )
     pt.add_argument(
         "--suite",
-        choices=["python", "cmake-scripts", "webui", "portable", "cpu", "server", "socket-fake", "qwen4exp", "all"],
+        choices=[
+            "python",
+            "cmake-scripts",
+            "webui",
+            "webui-browser",
+            "portable",
+            "cpu",
+            "server",
+            "socket-fake",
+            "qwen4exp",
+            "all",
+        ],
         default="all",
     )
     pt.add_argument("--profile", choices=["dev", "dev-aot", "release"], default="dev-aot")
