@@ -7,7 +7,10 @@
 #include <array>
 #include <cassert>
 #include <cctype>
+#include <climits>
+#include <cstdint>
 #include <cstring>
+#include <queue>
 
 // ============================================================
 // GPT-2 style byte-to-unicode mapping
@@ -143,6 +146,10 @@ bool is_ascii_case_insensitive_match(std::string_view text,
     return true;
 }
 
+uint64_t pack_pair(uint32_t left, uint32_t right) noexcept {
+    return (static_cast<uint64_t>(left) << 32) | static_cast<uint64_t>(right);
+}
+
 } // namespace
 
 std::unordered_map<uint8_t, std::string> Tokenizer::byte_to_unicode() {
@@ -211,8 +218,13 @@ bool Tokenizer::load(const std::string& model_dir) {
 
     token_to_id_.clear();
     id_to_token_.clear();
-    merges_.clear();
-    merge_rank_.clear();
+    piece_to_sym_.clear();
+    pair_merges_.clear();
+    sym_to_token_id_.clear();
+    non_vocab_sym_pieces_.clear();
+    byte_to_sym_.fill(kUnknownSymbol);
+    ascii_to_sym_.fill(kUnknownSymbol);
+    byte_fallback_ids_.fill(-1);
     special_tokens_.clear();
     special_token_order_.clear();
     special_first_byte_.fill(false);
@@ -476,6 +488,11 @@ bool Tokenizer::load(const std::string& model_dir) {
     };
 
     bool loaded_base_tokenizer = false;
+    auto intern_symbol = [&](const std::string& piece) -> uint32_t {
+        const auto next_id = static_cast<uint32_t>(piece_to_sym_.size());
+        auto [it, inserted] = piece_to_sym_.emplace(piece, next_id);
+        return it->second;
+    };
 
     try {
         std::ifstream vf(vocab_path, std::ios::binary);
@@ -506,6 +523,7 @@ bool Tokenizer::load(const std::string& model_dir) {
                 int64_t id = field.value().get_int64();
                 std::string token_str(key);
                 token_to_id_[token_str] = static_cast<int>(id);
+                intern_symbol(token_str);
                 if (id >= 0 && id < static_cast<int64_t>(id_to_token_.size())) {
                     id_to_token_[static_cast<int>(id)] = token_str;
                 }
@@ -514,7 +532,7 @@ bool Tokenizer::load(const std::string& model_dir) {
                           token_to_id_.size(), max_id);
 
             std::string line;
-            int rank = 0;
+            int32_t rank = 0;
             while (std::getline(mf, line)) {
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 if (line.empty()) continue;
@@ -524,18 +542,18 @@ bool Tokenizer::load(const std::string& model_dir) {
                 auto space_pos = line.find(' ');
                 if (space_pos == std::string::npos) continue;
 
-                MergeRule rule;
-                rule.a = line.substr(0, space_pos);
-                rule.b = line.substr(space_pos + 1);
-                rule.merged = rule.a + rule.b;
-
-                merges_.push_back(rule);
-                merge_rank_[rule.a + " " + rule.b] = rank;
+                const std::string a = line.substr(0, space_pos);
+                const std::string b = line.substr(space_pos + 1);
+                const uint32_t sym_a = intern_symbol(a);
+                const uint32_t sym_b = intern_symbol(b);
+                const uint32_t sym_merged = intern_symbol(a + b);
+                // Preserve last-write-wins precedence if a merge file repeats a pair.
+                pair_merges_[pack_pair(sym_a, sym_b)] = PairMerge{rank, sym_merged};
                 rank++;
             }
             mf.close();
 
-            AILA_LOG_INFO("[Tokenizer] Loaded %zu merge rules", merges_.size());
+            AILA_LOG_INFO("[Tokenizer] Loaded %zu merge rules", pair_merges_.size());
             loaded_base_tokenizer = true;
         }
     } catch (const std::exception& e) {
@@ -575,12 +593,13 @@ bool Tokenizer::load(const std::string& model_dir) {
             id_to_token_.resize(max_id + 1);
             for (const auto& [token, id] : vocab_entries) {
                 token_to_id_[token] = id;
+                intern_symbol(token);
                 if (id >= 0 && id < static_cast<int>(id_to_token_.size())) {
                     id_to_token_[id] = token;
                 }
             }
 
-            int rank = 0;
+            int32_t rank = 0;
             for (auto merge_entry : model["merges"].get_array()) {
                 std::string first;
                 std::string second;
@@ -598,18 +617,16 @@ bool Tokenizer::load(const std::string& model_dir) {
                     continue;
                 }
 
-                MergeRule rule;
-                rule.a = std::move(first);
-                rule.b = std::move(second);
-                rule.merged = rule.a + rule.b;
-                merges_.push_back(rule);
-                merge_rank_[rule.a + " " + rule.b] = rank;
+                const uint32_t sym_a = intern_symbol(first);
+                const uint32_t sym_b = intern_symbol(second);
+                const uint32_t sym_merged = intern_symbol(first + second);
+                pair_merges_[pack_pair(sym_a, sym_b)] = PairMerge{rank, sym_merged};
                 rank++;
             }
 
             AILA_LOG_INFO("[Tokenizer] Loaded vocab from tokenizer.json: %zu tokens (max_id=%d)",
                           token_to_id_.size(), max_id);
-            AILA_LOG_INFO("[Tokenizer] Loaded %zu merge rules from tokenizer.json", merges_.size());
+            AILA_LOG_INFO("[Tokenizer] Loaded %zu merge rules from tokenizer.json", pair_merges_.size());
         } catch (const std::exception& e) {
             AILA_LOG_ERROR("[Tokenizer] Failed to load tokenizer.json model: %s", e.what());
             return false;
@@ -618,6 +635,53 @@ bool Tokenizer::load(const std::string& model_dir) {
 
     load_special_tokens_from_tokenizer_json();
     load_added_tokens_from_tokenizer_config_json();
+
+    // Finalize symbol -> token ID mappings and fast byte/ASCII lookup tables
+    // after added tokens and normalizer metadata have been loaded.
+    for (const auto& [tok, _] : token_to_id_) {
+        intern_symbol(tok);
+    }
+    sym_to_token_id_.assign(piece_to_sym_.size(), -1);
+    non_vocab_sym_pieces_.clear();
+    for (const auto& [piece, sym] : piece_to_sym_) {
+        auto it = token_to_id_.find(piece);
+        if (it != token_to_id_.end()) {
+            sym_to_token_id_[sym] = it->second;
+        } else if (sentencepiece_bpe_) {
+            non_vocab_sym_pieces_.emplace(sym, piece);
+        }
+    }
+
+    const auto b2u = byte_to_unicode();
+    for (int b = 0; b < 256; ++b) {
+        auto b2u_it = b2u.find(static_cast<uint8_t>(b));
+        const std::string key = (b2u_it != b2u.end())
+                                    ? b2u_it->second
+                                    : std::string(1, static_cast<char>(b));
+        auto sym_it = piece_to_sym_.find(key);
+        if (sym_it != piece_to_sym_.end()) {
+            byte_to_sym_[static_cast<size_t>(b)] = sym_it->second;
+        }
+    }
+    for (int c = 0; c < 128; ++c) {
+        std::string key(1, static_cast<char>(c));
+        auto sym_it = piece_to_sym_.find(key);
+        if (sym_it != piece_to_sym_.end()) {
+            ascii_to_sym_[static_cast<size_t>(c)] = sym_it->second;
+        }
+    }
+    if (sentencepiece_bpe_) {
+        static constexpr char hex[] = "0123456789ABCDEF";
+        for (int b = 0; b < 256; ++b) {
+            std::string fallback = "<0x00>";
+            fallback[3] = hex[(b >> 4) & 0xF];
+            fallback[4] = hex[b & 0xF];
+            auto byte_it = token_to_id_.find(fallback);
+            if (byte_it != token_to_id_.end()) {
+                byte_fallback_ids_[static_cast<size_t>(b)] = byte_it->second;
+            }
+        }
+    }
 
     rebuild_special_token_index();
 
@@ -912,71 +976,172 @@ std::vector<std::string> Tokenizer::pretokenize_sentencepiece(
 }
 
 // ============================================================
-// Split word to byte-level chars
+// BPE encode: O(L log L) integer-indexed linked list + min-heap
 // ============================================================
 
-std::vector<std::string> Tokenizer::split_to_chars(const std::string& word) const {
+void Tokenizer::bpe_encode(std::string_view word, std::vector<int>& out_ids) const {
+    if (word.empty()) return;
+
+    struct BpeNode {
+        int32_t prev = -1;
+        int32_t next = -1;
+        uint32_t sym = kUnknownSymbol;
+        uint32_t version = 0;
+        size_t byte_offset = 0;
+        uint32_t byte_len = 0;
+        bool alive = true;
+    };
+
+    std::vector<BpeNode> nodes;
+    nodes.reserve(word.size());
+
     if (sentencepiece_bpe_) {
-        std::vector<std::string> chars;
+        std::string utf8_key;
         size_t i = 0;
         while (i < word.size()) {
             const Utf8Char cp = decode_utf8_char(word, i);
-            chars.push_back(word.substr(i, cp.bytes));
+            uint32_t sym = kUnknownSymbol;
+            if (cp.bytes == 1 && static_cast<unsigned char>(word[i]) < 0x80) {
+                sym = ascii_to_sym_[static_cast<unsigned char>(word[i])];
+            } else {
+                utf8_key.assign(word.data() + i, cp.bytes);
+                auto it = piece_to_sym_.find(utf8_key);
+                if (it != piece_to_sym_.end()) {
+                    sym = it->second;
+                }
+            }
+            const int32_t idx = static_cast<int32_t>(nodes.size());
+            nodes.push_back(BpeNode{
+                idx - 1,
+                -1,
+                sym,
+                0,
+                i,
+                static_cast<uint32_t>(cp.bytes),
+                true,
+            });
+            if (idx > 0) {
+                nodes[static_cast<size_t>(idx - 1)].next = idx;
+            }
             i += cp.bytes;
         }
-        return chars;
-    }
-
-    static auto b2u = byte_to_unicode();
-    std::vector<std::string> chars;
-    for (unsigned char c : word) {
-        auto it = b2u.find(c);
-        if (it != b2u.end()) {
-            chars.push_back(it->second);
-        } else {
-            chars.push_back(std::string(1, static_cast<char>(c)));
-        }
-    }
-    return chars;
-}
-
-// ============================================================
-// BPE encode: apply merge rules
-// ============================================================
-
-std::vector<std::string> Tokenizer::bpe_encode(const std::vector<std::string>& tokens) const {
-    if (tokens.size() <= 1) return tokens;
-    std::vector<std::string> word(tokens);
-
-    while (word.size() > 1) {
-        int best_rank = INT_MAX;
-        int best_idx = -1;
-
-        for (size_t i = 0; i + 1 < word.size(); i++) {
-            std::string pair_key = word[i] + " " + word[i + 1];
-            auto it = merge_rank_.find(pair_key);
-            if (it != merge_rank_.end() && it->second < best_rank) {
-                best_rank = it->second;
-                best_idx = static_cast<int>(i);
+    } else {
+        for (size_t i = 0; i < word.size(); ++i) {
+            const uint32_t sym = byte_to_sym_[static_cast<unsigned char>(word[i])];
+            const int32_t idx = static_cast<int32_t>(nodes.size());
+            nodes.push_back(BpeNode{
+                idx - 1,
+                -1,
+                sym,
+                0,
+                i,
+                1,
+                true,
+            });
+            if (idx > 0) {
+                nodes[static_cast<size_t>(idx - 1)].next = idx;
             }
         }
-
-        if (best_idx < 0) break;
-
-        std::vector<std::string> new_word;
-        for (size_t i = 0; i < word.size(); ) {
-            if (static_cast<int>(i) == best_idx) {
-                new_word.push_back(word[i] + word[i + 1]);
-                i += 2;
-            } else {
-                new_word.push_back(word[i]);
-                i += 1;
-            }
-        }
-        word = new_word;
     }
 
-    return word;
+    if (nodes.empty()) return;
+
+    if (nodes.size() > 1 && !pair_merges_.empty()) {
+        struct HeapEntry {
+            int32_t rank;
+            int32_t left;
+            int32_t right;
+            uint32_t left_version;
+            uint32_t right_version;
+            uint32_t merged_sym;
+        };
+        struct HeapEntryGreater {
+            bool operator()(const HeapEntry& a, const HeapEntry& b) const noexcept {
+                if (a.rank != b.rank) return a.rank > b.rank;
+                return a.left > b.left;
+            }
+        };
+
+        std::vector<HeapEntry> heap_storage;
+        heap_storage.reserve(nodes.size());
+        std::priority_queue<HeapEntry, std::vector<HeapEntry>, HeapEntryGreater> heap(
+            HeapEntryGreater{}, std::move(heap_storage));
+
+        auto push_pair = [&](int32_t left_idx, int32_t right_idx) {
+            if (left_idx < 0 || right_idx < 0) return;
+            const BpeNode& left = nodes[static_cast<size_t>(left_idx)];
+            const BpeNode& right = nodes[static_cast<size_t>(right_idx)];
+            if (left.sym == kUnknownSymbol || right.sym == kUnknownSymbol) return;
+            auto it = pair_merges_.find(pack_pair(left.sym, right.sym));
+            if (it == pair_merges_.end()) return;
+            heap.push(HeapEntry{
+                it->second.rank,
+                left_idx,
+                right_idx,
+                left.version,
+                right.version,
+                it->second.merged_sym,
+            });
+        };
+
+        for (size_t i = 0; i + 1 < nodes.size(); ++i) {
+            push_pair(static_cast<int32_t>(i), static_cast<int32_t>(i + 1));
+        }
+
+        while (!heap.empty()) {
+            const HeapEntry top = heap.top();
+            heap.pop();
+
+            BpeNode& left = nodes[static_cast<size_t>(top.left)];
+            BpeNode& right = nodes[static_cast<size_t>(top.right)];
+            if (!left.alive || !right.alive) continue;
+            if (left.next != top.right) continue;
+            if (left.version != top.left_version || right.version != top.right_version) continue;
+
+            left.sym = top.merged_sym;
+            left.version++;
+            right.alive = false;
+
+            const int32_t next_idx = right.next;
+            left.next = next_idx;
+            if (next_idx >= 0) {
+                nodes[static_cast<size_t>(next_idx)].prev = top.left;
+            }
+
+            if (left.prev >= 0) {
+                push_pair(left.prev, top.left);
+            }
+            if (next_idx >= 0) {
+                push_pair(top.left, next_idx);
+            }
+        }
+    }
+
+    auto emit_byte_fallback = [&](std::string_view bytes) {
+        for (const char ch : bytes) {
+            const int fb_id = byte_fallback_ids_[static_cast<unsigned char>(ch)];
+            if (fb_id >= 0) {
+                out_ids.push_back(fb_id);
+            }
+        }
+    };
+
+    for (int32_t idx = 0; idx >= 0; idx = nodes[static_cast<size_t>(idx)].next) {
+        const BpeNode& node = nodes[static_cast<size_t>(idx)];
+        if (node.sym != kUnknownSymbol) {
+            const int tok_id = sym_to_token_id_[node.sym];
+            if (tok_id >= 0) {
+                out_ids.push_back(tok_id);
+            } else if (sentencepiece_bpe_) {
+                auto piece_it = non_vocab_sym_pieces_.find(node.sym);
+                if (piece_it != non_vocab_sym_pieces_.end()) {
+                    emit_byte_fallback(piece_it->second);
+                }
+            }
+        } else if (sentencepiece_bpe_) {
+            emit_byte_fallback(word.substr(node.byte_offset, node.byte_len));
+        }
+    }
 }
 
 // ============================================================
@@ -994,28 +1159,7 @@ std::vector<int> Tokenizer::encode(const std::string& text) const {
             continue;
         }
 
-        auto chars = split_to_chars(word);
-        auto bpe_tokens = bpe_encode(chars);
-
-        for (const auto& tok : bpe_tokens) {
-            auto it = token_to_id_.find(tok);
-            if (it != token_to_id_.end()) {
-                ids.push_back(it->second);
-            } else if (sentencepiece_bpe_) {
-                // tokenizer.json model.byte_fallback: unknown Unicode pieces
-                // are represented by one <0xXX> token per UTF-8 byte.
-                static constexpr char hex[] = "0123456789ABCDEF";
-                for (const unsigned char byte : tok) {
-                    std::string fallback = "<0x00>";
-                    fallback[3] = hex[(byte >> 4) & 0xF];
-                    fallback[4] = hex[byte & 0xF];
-                    auto byte_it = token_to_id_.find(fallback);
-                    if (byte_it != token_to_id_.end()) {
-                        ids.push_back(byte_it->second);
-                    }
-                }
-            }
-        }
+        bpe_encode(word, ids);
     }
 
     return ids;

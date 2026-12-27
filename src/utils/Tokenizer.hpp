@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -79,15 +80,22 @@ private:
     std::unordered_map<std::string, int> token_to_id_;
     std::vector<std::string> id_to_token_;
 
-    // BPE 合并规则: (token_a, token_b) -> merged_token, 按优先级排序
-    struct MergeRule {
-        std::string a;
-        std::string b;
-        std::string merged;
+    // Integer-indexed BPE merge tables:
+    // Each vocabulary piece and merge-only intermediate piece is mapped to a
+    // dense uint32_t symbol ID; packed pairs (left_sym << 32 | right_sym) map
+    // to their merge rank and merged symbol ID.
+    static constexpr uint32_t kUnknownSymbol = ~uint32_t{0};
+    struct PairMerge {
+        int32_t rank = 0;
+        uint32_t merged_sym = 0;
     };
-    std::vector<MergeRule> merges_;
-    // 快速查找合并优先级
-    std::unordered_map<std::string, int> merge_rank_;  // "a b" -> rank
+    std::unordered_map<std::string, uint32_t> piece_to_sym_;
+    std::unordered_map<uint64_t, PairMerge> pair_merges_;
+    std::vector<int> sym_to_token_id_;
+    std::unordered_map<uint32_t, std::string> non_vocab_sym_pieces_;
+    std::array<uint32_t, 256> byte_to_sym_{};
+    std::array<uint32_t, 128> ascii_to_sym_{};
+    std::array<int, 256> byte_fallback_ids_{};
 
     // 特殊 token ID
     int im_start_id_ = 151644;
@@ -124,15 +132,12 @@ private:
                   });
     }
 
-    // BPE 编码核心: 将 byte 序列进行 BPE 合并
-    std::vector<std::string> bpe_encode(const std::vector<std::string>& tokens) const;
+    // BPE 编码核心: 将单个 word 进行 O(L log L) 整数索引 BPE 合并并输出 token IDs
+    void bpe_encode(std::string_view word, std::vector<int>& out_ids) const;
 
     // 将 UTF-8 文本拆分为初始 token (byte-level BPE 的初始化)
     std::vector<std::string> pretokenize(const std::string& text) const;
     void pretokenize_plain_segment(std::string_view text, std::vector<std::string>& result) const;
-
-    // 将单个 word 拆分为字符级别 token
-    std::vector<std::string> split_to_chars(const std::string& word) const;
 
     std::vector<std::string> pretokenize_sentencepiece(const std::string& text) const;
 
