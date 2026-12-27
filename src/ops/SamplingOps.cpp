@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <functional>
 #include <thread>
+#include <type_traits>
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
@@ -47,6 +48,40 @@ struct HostSamplingWorkspace {
         bf16_logits = replacement;
         bf16_capacity = count;
         return bf16_logits;
+    }
+};
+
+constexpr int kInlineBannedMaskCapacity = 32;
+
+struct InlineBannedTokenIds {
+    int ids[kInlineBannedMaskCapacity];
+};
+static_assert(std::is_trivially_copyable_v<InlineBannedTokenIds>,
+              "InlineBannedTokenIds must be trivially copyable for SYCL kernel capture");
+
+struct BannedMaskWorkspace {
+    explicit BannedMaskWorkspace(Context& owner) : owner(owner) {}
+    Context& owner;
+    int* d_ids = nullptr;
+    size_t capacity = 0;
+    std::vector<int> cached_ids;
+    std::vector<int> scratch_ids;
+
+    ~BannedMaskWorkspace() {
+        owner.free_device(d_ids);
+    }
+
+    int* ensure_device_ids(Context& ctx, size_t count) {
+        if (count <= capacity) {
+            return d_ids;
+        }
+        ctx.synchronize();
+        auto* replacement = static_cast<int*>(ctx.alloc_device(count * sizeof(int)));
+        owner.free_device(d_ids);
+        d_ids = replacement;
+        capacity = count;
+        cached_ids.clear();
+        return d_ids;
     }
 };
 
@@ -225,16 +260,88 @@ void mask_banned_logits_bf16(Context& ctx, Tensor& logits, int rows,
     }
     ctx.clear_precomputed_argmax();
     ctx.clear_cached_device_token();
+
+    InlineBannedTokenIds inline_ids{};
+    int inline_count = 0;
+    BannedMaskWorkspace* overflow_ws = nullptr;
+
+    for (int id : banned_ids) {
+        if (id < 0 || id >= vocab_size) {
+            continue;
+        }
+        if (overflow_ws == nullptr) {
+            bool duplicate = false;
+            for (int i = 0; i < inline_count; ++i) {
+                if (inline_ids.ids[i] == id) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                continue;
+            }
+            if (inline_count < kInlineBannedMaskCapacity) {
+                inline_ids.ids[inline_count++] = id;
+                continue;
+            }
+            overflow_ws = &ctx.workspace<BannedMaskWorkspace>();
+            overflow_ws->scratch_ids.clear();
+            overflow_ws->scratch_ids.reserve(banned_ids.size());
+            overflow_ws->scratch_ids.insert(
+                overflow_ws->scratch_ids.end(),
+                inline_ids.ids,
+                inline_ids.ids + inline_count);
+        }
+        overflow_ws->scratch_ids.push_back(id);
+    }
+
+    if (inline_count == 0 && overflow_ws == nullptr) {
+        return;
+    }
+
     bf16* base = logits.data_as<bf16>();
     const bf16 mask_val(-1.0e30f);
-    for (int r = 0; r < rows; ++r) {
-        bf16* row_ptr = base + static_cast<size_t>(r) * static_cast<size_t>(vocab_size);
-        for (int id : banned_ids) {
-            if (id >= 0 && id < vocab_size) {
-                ctx.queue().fill<bf16>(row_ptr + id, mask_val, 1);
-            }
-        }
+    const size_t vocab_stride = static_cast<size_t>(vocab_size);
+
+    if (overflow_ws == nullptr) {
+        const size_t count = static_cast<size_t>(inline_count);
+        const size_t total = static_cast<size_t>(rows) * count;
+        ctx.queue().parallel_for(
+            sycl::range<1>(total),
+            [base, vocab_stride, count, inline_ids, mask_val](sycl::id<1> idx) {
+                const size_t linear = idx[0];
+                const size_t row = linear / count;
+                const size_t col = linear % count;
+                const int token_id = inline_ids.ids[col];
+                base[row * vocab_stride + static_cast<size_t>(token_id)] = mask_val;
+            });
+        return;
     }
+
+    auto& valid_ids = overflow_ws->scratch_ids;
+    std::sort(valid_ids.begin(), valid_ids.end());
+    valid_ids.erase(std::unique(valid_ids.begin(), valid_ids.end()),
+                    valid_ids.end());
+
+    const size_t count = valid_ids.size();
+    int* d_ids = overflow_ws->ensure_device_ids(ctx, count);
+    if (overflow_ws->cached_ids != valid_ids) {
+        overflow_ws->cached_ids.clear();
+        ctx.memcpy_h2d(d_ids, valid_ids.data(), count * sizeof(int));
+        overflow_ws->cached_ids = valid_ids;
+    }
+
+    const size_t total = static_cast<size_t>(rows) * count;
+    const int* banned_ptr = d_ids;
+    ctx.queue().parallel_for(
+        sycl::range<1>(total),
+        [base, vocab_stride, count, banned_ptr, mask_val](sycl::id<1> idx) {
+            const size_t linear = idx[0];
+            const size_t row = linear / count;
+            const size_t col = linear % count;
+            const int token_id = banned_ptr[col];
+            base[row * vocab_stride + static_cast<size_t>(token_id)] = mask_val;
+        });
 }
 
 bool can_use_device_sampling(int vocab_size, const GenerationConfig& gen_config) {
