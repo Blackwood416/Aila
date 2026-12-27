@@ -147,7 +147,6 @@ def main():
 
     port = free_port()
     cfg_path = out_dir / "pd_cfg.json"
-    log_path = out_dir / "pd_server.log"
     cmd = [
         str(args.server),
         "--worker", str(args.worker),
@@ -164,7 +163,6 @@ def main():
         "--context", "2048",
         "--reuse-sessions", "1",
         "--config", str(cfg_path),
-        "--log-file", str(log_path),
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:

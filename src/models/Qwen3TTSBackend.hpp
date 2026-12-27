@@ -102,6 +102,16 @@ public:
     bool decode_mimi_flush(Context& ctx, MimiStreamState& state,
                            std::vector<float>& out_samples);
 
+    struct DecodeLoopMetrics {
+        size_t alloc_count_before = 0;
+        size_t alloc_count_after = 0;
+        size_t alloc_bytes_before = 0;
+        size_t alloc_bytes_after = 0;
+        int frames_generated = 0;
+    };
+
+    const DecodeLoopMetrics& last_decode_metrics() const { return last_decode_metrics_; }
+
 private:
     // Conv stages of Mimi decoder (shared by full and incremental paths).
     // Takes pre-transformer output [n_frames, 1024], produces float PCM audio.
@@ -195,6 +205,17 @@ private:
         Tensor scores;
         Tensor incr_scores;
         Tensor decode_attn_partials;
+
+        // Persistent decode-loop scratch tensors (allocated once in load())
+        Tensor past_hidden_talker;   // [1, H_talker]
+        Tensor pred_input;           // [2, H_talker]
+        Tensor first_code_dev;       // [1] s32
+        Tensor last_id_hidden;       // [1, H_talker]
+        Tensor sum_emb;              // [1, H_talker]
+        Tensor single_emb;           // [1, H_talker]
+        Tensor frame_tokens_dev;     // [1] s32
+        Tensor step_normed_talker;   // [1, H_talker]
+        Tensor final_normed_talker;  // [1, H_talker]
     } t_buf_;
 
     struct PredictorBuffers {
@@ -213,7 +234,17 @@ private:
         Tensor decode_scores;// [num_heads, 17] for decode
         Tensor decode_attn_partials;
         Tensor pred_input_proj; // [2, 1024] 投影后的输入
+
+        // Persistent decode-loop scratch tensors (allocated once in load())
+        Tensor final_hidden_pred;    // [1, H_pred]
+        Tensor final_normed_pred;    // [1, H_pred]
+        Tensor tok_dev;              // [1] s32
+        Tensor emb_h;                // [1, H_talker]
+        Tensor emb_pred;             // [1, H_pred]
+        Tensor step_normed_pred;     // [1, H_pred]
     } p_buf_;
+
+    DecodeLoopMetrics last_decode_metrics_{};
 
     int talker_runtime_seq_capacity_ = 0;
     int talker_prefill_scores_capacity_ = 0;

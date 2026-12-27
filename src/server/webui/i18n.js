@@ -15,6 +15,7 @@
       toggleParams: 'Toggle generation parameters',
       toggleLang: 'Switch language (EN / 中文)',
       langLabel: '中文',
+      langLabelLang: 'zh-CN',
       viewSingle: 'Single',
       viewConcurrent: 'Concurrent',
       viewToggleTitle: 'Switch between Single Chat and Concurrent Grid mode',
@@ -567,6 +568,15 @@
       monPillGeneratingFmt: 'Generating · {tps} tok/s',
       monPillQueuedFmt: 'Queued · {n}',
       monPillError: 'Error',
+      monPillShortReady: 'Ready',
+      monPillShortReading: 'Read',
+      monPillShortGenerating: 'Gen',
+      monPillShortQueuedFmt: 'Queue {n}',
+      monPillShortError: 'Error',
+      monPillShortInit: 'Init',
+      monPillShortOffline: 'Offline',
+      monPillShortAuth: 'Auth',
+      monPillShortActiveFmt: 'Active {active}',
       monDeckRuntime: 'Runtime',
       monDeckHardware: 'Hardware',
       monDeckAnalysis: 'Inference',
@@ -686,6 +696,7 @@
       monDenseLayersFmt: '{layers} layers',
       monUnavailable: 'Unavailable',
       monFallbackBanner: 'Telemetry endpoint (/api/telemetry) unavailable — showing live /health fallback metrics.',
+      mathBlockLabel: 'Display math formula',
     },
     zh: {
       pageTitle: 'Aila 推理工作台',
@@ -698,6 +709,7 @@
       toggleParams: '展开/收起生成参数',
       toggleLang: '切换语言 (中文 / EN)',
       langLabel: 'EN',
+      langLabelLang: 'en',
       viewSingle: '单聊',
       viewConcurrent: '并发',
       viewToggleTitle: '切换单会话对话与多路并发对比视图',
@@ -1250,6 +1262,15 @@
       monPillGeneratingFmt: '生成中 · {tps} tok/s',
       monPillQueuedFmt: '排队 · {n}',
       monPillError: '异常',
+      monPillShortReady: '就绪',
+      monPillShortReading: '读取',
+      monPillShortGenerating: '生成',
+      monPillShortQueuedFmt: '排队 {n}',
+      monPillShortError: '异常',
+      monPillShortInit: '初始化',
+      monPillShortOffline: '离线',
+      monPillShortAuth: '鉴权',
+      monPillShortActiveFmt: '活跃 {active}',
       monDeckRuntime: '运行状态',
       monDeckHardware: '硬件',
       monDeckAnalysis: '推理指标',
@@ -1369,6 +1390,7 @@
       monDenseLayersFmt: '{layers} 层',
       monUnavailable: '不可用',
       monFallbackBanner: '遥测接口 (/api/telemetry) 暂不可用 — 当前显示 /health 实时回退数据。',
+      mathBlockLabel: '数学公式',
     },
   };
 
@@ -1409,6 +1431,21 @@
     }
     for (const el of document.querySelectorAll('[data-i18n-prompt]')) {
       el.dataset.prompt = t(el.dataset.i18nPrompt);
+    }
+    const table = DICT[currentLang] || DICT.en;
+    for (const el of document.querySelectorAll('[data-i18n-lang]')) {
+      const key = el.dataset.i18nLang;
+      const raw = key
+        ? (Object.prototype.hasOwnProperty.call(table, key)
+          ? table[key]
+          : (Object.prototype.hasOwnProperty.call(DICT.en, key) ? DICT.en[key] : ''))
+        : '';
+      const value = typeof raw === 'string' ? raw.trim() : '';
+      if (value) {
+        el.setAttribute('lang', value);
+      } else {
+        el.removeAttribute('lang');
+      }
     }
   }
 

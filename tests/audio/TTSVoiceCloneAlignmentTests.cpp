@@ -7,6 +7,8 @@
 #include <cmath>
 #include <numeric>
 #include <mutex>
+#include <memory>
+#include <string_view>
 
 namespace fs = std::filesystem;
 
@@ -48,6 +50,40 @@ TestContext g_ctx;
             std::cerr << __FILE__ << ":" << __LINE__ << ": EXPECT_GE failed: " << #a << " (" << (a) << ") < " << #b << " (" << (b) << ")" << std::endl; \
         } \
     } while (0)
+
+struct TraceCounts {
+    size_t copy_h2d_wait = 0;
+    size_t queue_wait = 0;
+    size_t usm_free = 0;
+
+    void reset() {
+        copy_h2d_wait = 0;
+        queue_wait = 0;
+        usm_free = 0;
+    }
+};
+
+class CountingTraceSink final : public aila::diagnostics::ExecutionTraceSink {
+public:
+    explicit CountingTraceSink(std::shared_ptr<TraceCounts> counts)
+        : counts_(std::move(counts)) {}
+
+    void WriteAndFlush(std::string_view record) override {
+        if (!counts_) return;
+        // Count scope-begin events only so each operation is counted once.
+        if (record.find("\"event\":\"begin\"") == std::string_view::npos) return;
+        if (record.find("\"operation\":\"copy_h2d_wait\"") != std::string_view::npos) {
+            counts_->copy_h2d_wait++;
+        } else if (record.find("\"operation\":\"queue_wait\"") != std::string_view::npos) {
+            counts_->queue_wait++;
+        } else if (record.find("\"operation\":\"usm_free\"") != std::string_view::npos) {
+            counts_->usm_free++;
+        }
+    }
+
+private:
+    std::shared_ptr<TraceCounts> counts_;
+};
 
 } // anonymous namespace
 
@@ -164,6 +200,89 @@ void test_blocking_streaming_e2e_parity_and_rms(const std::string& model_dir,
     EXPECT_GE(max_peak, 0.5f);
 }
 
+void test_decode_loop_zero_allocs_and_determinism(const std::string& model_dir) {
+    std::cout << "[Test] TTS Decode Loop zero allocations, trace invariants, and determinism..." << std::endl;
+
+    auto trace_counts = std::make_shared<TraceCounts>();
+    aila::diagnostics::ExecutionTrace trace(
+        std::make_unique<CountingTraceSink>(trace_counts));
+    Context ctx(&trace);
+
+    ModelSpec spec;
+    std::string spec_error;
+    bool spec_ok = aila::modelspec::load_from_dir(model_dir, spec, &spec_error);
+    EXPECT_TRUE(spec_ok);
+    if (!spec_ok) return;
+
+    ModelWeights weights = LoadModelWeightsFromDir(model_dir, ctx);
+    Qwen3TTSBackend backend;
+    std::string load_error;
+    bool load_ok = backend.load(ctx, weights, spec, 4096, &load_error);
+    EXPECT_TRUE(load_ok);
+    if (!load_ok) return;
+
+    // Minimal valid text token sequence (prefix + body)
+    const std::vector<int> text_tokens = {151644, 77091, 198, 108386, 3837, 99489, 1773, 151645};
+
+    GenerationConfig gen_cfg;
+    gen_cfg.do_sample = true;
+    gen_cfg.temperature = 0.7f;
+    gen_cfg.top_k = 15;
+    gen_cfg.top_p = 0.95f;
+    gen_cfg.repetition_penalty = 1.05f;
+    gen_cfg.use_fixed_seed = true;
+    gen_cfg.sampling_seed = 42;
+    gen_cfg.max_new_tokens = 8;
+
+    const size_t allocs_before_run1 = ctx.device_allocation_count();
+    trace_counts->reset();
+    std::vector<int32_t> codes_run1;
+    int frames_run1 = 0;
+    bool ok1 = backend.synthesize_codes(ctx, text_tokens, {}, 0, {}, 0, gen_cfg, codes_run1, frames_run1);
+    const size_t allocs_after_run1 = ctx.device_allocation_count();
+    const TraceCounts counts_run1 = *trace_counts;
+    const auto metrics_run1 = backend.last_decode_metrics();
+
+    EXPECT_TRUE(ok1);
+    EXPECT_GE(frames_run1, 1);
+    EXPECT_EQ(metrics_run1.alloc_count_before, metrics_run1.alloc_count_after);
+    EXPECT_EQ(metrics_run1.alloc_bytes_before, metrics_run1.alloc_bytes_after);
+    EXPECT_EQ(allocs_before_run1, allocs_after_run1);
+    // Only the 2 prefill H2D uploads (text_ids_dev, codec_ids_dev) and 1 post-loop synchronize().
+    EXPECT_EQ(counts_run1.copy_h2d_wait, static_cast<size_t>(2));
+    EXPECT_EQ(counts_run1.queue_wait, static_cast<size_t>(1));
+
+    // Second consecutive run with identical fixed seed must produce bit-identical codes
+    // and must not leak or reallocate persistent scratch tensors across reset().
+    trace_counts->reset();
+    std::vector<int32_t> codes_run2;
+    int frames_run2 = 0;
+    bool ok2 = backend.synthesize_codes(ctx, text_tokens, {}, 0, {}, 0, gen_cfg, codes_run2, frames_run2);
+    const size_t allocs_after_run2 = ctx.device_allocation_count();
+    const auto metrics_run2 = backend.last_decode_metrics();
+
+    EXPECT_TRUE(ok2);
+    EXPECT_EQ(frames_run1, frames_run2);
+    EXPECT_EQ(codes_run1, codes_run2);
+    EXPECT_EQ(metrics_run2.alloc_count_before, metrics_run2.alloc_count_after);
+    EXPECT_EQ(metrics_run2.alloc_bytes_before, metrics_run2.alloc_bytes_after);
+    EXPECT_EQ(allocs_after_run1, allocs_after_run2);
+
+    // Run with a different max_new_tokens (4 vs 8) and confirm usm_free and copy_h2d_wait
+    // counts do not scale with generated frame count (zero per-frame allocs/frees/waits).
+    gen_cfg.max_new_tokens = 4;
+    trace_counts->reset();
+    std::vector<int32_t> codes_short;
+    int frames_short = 0;
+    bool ok_short = backend.synthesize_codes(ctx, text_tokens, {}, 0, {}, 0, gen_cfg, codes_short, frames_short);
+    const TraceCounts counts_short = *trace_counts;
+
+    EXPECT_TRUE(ok_short);
+    EXPECT_EQ(counts_short.copy_h2d_wait, counts_run1.copy_h2d_wait);
+    EXPECT_EQ(counts_short.queue_wait, counts_run1.queue_wait);
+    EXPECT_EQ(counts_short.usm_free, counts_run1.usm_free);
+}
+
 int main(int argc, char** argv) {
     std::string cli_model_dir;
     std::string cli_ref_wav;
@@ -197,6 +316,7 @@ int main(int argc, char** argv) {
     std::cout << "========================================" << std::endl;
 
     test_tokenization_helper(model_dir);
+    test_decode_loop_zero_allocs_and_determinism(model_dir);
     test_blocking_streaming_e2e_parity_and_rms(model_dir, ref_wav_path);
 
     std::cout << "========================================" << std::endl;

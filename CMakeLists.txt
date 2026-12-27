@@ -1581,6 +1581,17 @@ add_test(NAME AilaProjectionTests COMMAND AilaProjectionTests)
 set_tests_properties(AilaProjectionTests PROPERTIES
     LABELS "gpu;ops" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
+add_executable(AilaMaskBannedLogitsTests tests/ops/MaskBannedLogitsTests.cpp)
+target_compile_definitions(AilaMaskBannedLogitsTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaMaskBannedLogitsTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaMaskBannedLogitsTests PRIVATE AilaCoreOps)
+add_test(NAME AilaMaskBannedLogitsTests COMMAND AilaMaskBannedLogitsTests)
+set_tests_properties(AilaMaskBannedLogitsTests PROPERTIES
+    LABELS "gpu;ops" RESOURCE_LOCK aila_gpu TIMEOUT 120)
+
 add_executable(AilaEnvUtilsTests tests/utils/EnvUtilsTests.cpp)
 target_compile_definitions(AilaEnvUtilsTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaEnvUtilsTests PRIVATE
@@ -1627,6 +1638,18 @@ target_include_directories(AilaTokenizerRegressionTests PRIVATE
 target_link_libraries(AilaTokenizerRegressionTests PRIVATE AilaCore)
 add_test(NAME AilaTokenizerRegressionTests COMMAND AilaTokenizerRegressionTests)
 set_tests_properties(AilaTokenizerRegressionTests PROPERTIES LABELS "cpu;tokenizer" TIMEOUT 30)
+
+add_executable(AilaAudioPreprocessorTests tests/audio/AudioPreprocessorTests.cpp)
+target_compile_definitions(AilaAudioPreprocessorTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_compile_options(AilaAudioPreprocessorTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_link_options(AilaAudioPreprocessorTests PRIVATE -fno-sycl)
+target_include_directories(AilaAudioPreprocessorTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaAudioPreprocessorTests PRIVATE AilaCore)
+add_test(NAME AilaAudioPreprocessorTests COMMAND AilaAudioPreprocessorTests)
+set_tests_properties(AilaAudioPreprocessorTests PROPERTIES LABELS "cpu;audio" TIMEOUT 60)
 
 add_executable(AilaMimiEncoderTests tests/audio/MimiEncoderTests.cpp)
 target_compile_definitions(AilaMimiEncoderTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)

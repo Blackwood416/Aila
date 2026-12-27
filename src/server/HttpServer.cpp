@@ -1584,16 +1584,23 @@ public:
         return {};
     }
 
-    Json::Value BuildPpDeviceLuidsLocked(const std::vector<std::string>& ppDevices) const {
-        Json::Value arr(Json::arrayValue);
+    std::vector<std::string> BuildPpDeviceLuidStringsLocked(const std::vector<std::string>& ppDevices) const {
+        std::vector<std::string> out;
+        out.reserve(ppDevices.size());
         for (size_t s = 0; s < ppDevices.size(); ++s) {
-            std::string luid;
             const auto it = engineTelemetry.ppStageLuids.find(static_cast<int>(s));
             if (it != engineTelemetry.ppStageLuids.end()) {
-                luid = it->second;
+                out.push_back(it->second);
             } else {
-                luid = ResolveLuidForSelectorLocked(ppDevices[s]);
+                out.push_back(ResolveLuidForSelectorLocked(ppDevices[s]));
             }
+        }
+        return out;
+    }
+
+    Json::Value BuildPpDeviceLuidsLocked(const std::vector<std::string>& ppDevices) const {
+        Json::Value arr(Json::arrayValue);
+        for (const auto& luid : BuildPpDeviceLuidStringsLocked(ppDevices)) {
             arr.append(luid);
         }
         return arr;
@@ -1726,13 +1733,14 @@ public:
                 std::optional<wire::RuntimeMemoryInfo> aggSample;
                 const char* aggError = nullptr;
                 bool anyBusy = false;
+                bool anyUninitialized = false;
                 bool anyUsage = false;
                 wire::RuntimeMemoryInfo combined{};
-                combined.state = wire::RuntimeMemoryState::Ready;
                 wire::RuntimeMemoryUsage sumUsage{};
                 for (const auto& s : perWorker) {
                     if (s.info) {
                         if (s.info->state == wire::RuntimeMemoryState::Busy) anyBusy = true;
+                        else if (s.info->state == wire::RuntimeMemoryState::Uninitialized) anyUninitialized = true;
                         if (s.info->usage) {
                             anyUsage = true;
                             sumUsage.deviceBytes += s.info->usage->deviceBytes;
@@ -1748,9 +1756,15 @@ public:
                         aggError = s.error;
                     }
                 }
-                if (anyUsage || (!aggError && !perWorker.empty())) {
-                    combined.state = anyBusy ? wire::RuntimeMemoryState::Busy : wire::RuntimeMemoryState::Ready;
-                    if (anyUsage) combined.usage = sumUsage;
+                if (anyBusy && !aggError) {
+                    combined.state = wire::RuntimeMemoryState::Busy;
+                    aggSample = combined;
+                } else if (anyUsage) {
+                    combined.state = wire::RuntimeMemoryState::Ready;
+                    combined.usage = sumUsage;
+                    aggSample = combined;
+                } else if (anyUninitialized && !aggError) {
+                    combined.state = wire::RuntimeMemoryState::Uninitialized;
                     aggSample = combined;
                 }
 
@@ -2251,12 +2265,41 @@ public:
         value["dflash2"]["block_size"] = engineTelemetry.dflash2BlockSize;
         value["dflash2"]["greedy_only"] = false;
         value["dflash2"]["sampling_max_top_k"] = 64;
+        const auto healthNow = Clock::now();
         uint64_t healthLockedSessions = 0;
+        bool healthAnyReading = false;
+        bool healthAnyGenerating = false;
+        double healthDecodeTokPerS = 0.0;
         for (const auto& entry : active) {
-            if (entry.second.record.status == "running" && entry.second.record.sessionLocked) {
-                ++healthLockedSessions;
+            const auto& rec = entry.second.record;
+            const auto& run = entry.second.run;
+            if (rec.status != "running") continue;
+            if (rec.sessionLocked) ++healthLockedSessions;
+            if (rec.hasFirstToken) {
+                healthAnyGenerating = true;
+                if (run) {
+                    const int64_t lastNs = run->LastTokenAtNs();
+                    if (lastNs > 0 && (healthNow - Clock::time_point(Clock::duration(lastNs))) < 2500ms) {
+                        healthDecodeTokPerS += run->LiveDecodeTokPerS();
+                    }
+                }
+            } else {
+                healthAnyReading = true;
             }
         }
+        std::string healthModelState = "idle";
+        if (initFailed) {
+            healthModelState = "error";
+        } else if (!isReady) {
+            healthModelState = "initializing";
+        } else if (healthAnyGenerating) {
+            healthModelState = "generating";
+        } else if (healthAnyReading) {
+            healthModelState = "reading";
+        }
+        value["model_state"] = healthModelState;
+        value["queued_requests"] = Json::UInt64(0);
+        value["decode_tok_per_s"] = healthDecodeTokPerS;
         size_t totalIdleSessions = 0;
         for (const auto& w : workers) {
             totalIdleSessions += w.cachedSessions.size();
@@ -2388,65 +2431,319 @@ public:
         return value;
     }
 
-    Json::Value TelemetryReport() const {
-        const bool isReady = ready.load();
-        const auto latestLog = DefaultServerLog().LatestEntry();
-        const auto snapClients = SnapshotLlmClients();
-        std::vector<host::InferenceClientSnapshot> workerIpcSnaps(snapClients.size());
-        for (size_t i = 0; i < snapClients.size(); ++i) {
-            if (snapClients[i]) workerIpcSnaps[i] = snapClients[i]->Snapshot();
-            else workerIpcSnaps[i].status = wire::DomainStatus::Closed;
-        }
+    struct TelemetryActiveSnap {
+        std::optional<size_t> workerIndex;
+        bool hasFirstToken = false;
+        std::string requestId;
+        uint64_t sessionId = 0;
+        bool sessionLocked = false;
+        uint64_t liveTokens = 0;
+        uint64_t maxNewTokens = 0;
+        uint64_t promptTokens = 0;
+        uint64_t cachedPromptTokens = 0;
+        double liveDecodeTps = 0.0;
+        double prefillTokPerS = 0.0;
+        double ttftMs = 0.0;
+        int64_t elapsedMs = 0;
+    };
+
+    struct TelemetryCachedSlotSnap {
+        size_t workerIndex = 0;
+        uint64_t sessionId = 0;
+        bool locked = false;
+        uint64_t ctxUsed = 0;
+    };
+
+    struct TelemetryWorkerSnap {
+        size_t index = 0;
+        WorkerRole role = WorkerRole::Unified;
+        std::string deviceSelector;
+        std::string deviceLuid;
+        std::string status;
+        uint64_t activeRequests = 0;
+        uint32_t maxSessions = 0;
+        uint64_t cachedSessions = 0;
+        uint64_t prefixHits = 0;
+        uint64_t reusedTokens = 0;
+        uint64_t totalServed = 0;
+        uint64_t totalFailed = 0;
+        double liveDecodeTokPerS = 0.0;
+        uint64_t usmDeviceBytes = 0;
+    };
+
+    struct TelemetrySnapshot {
+        bool isReady = false;
+        bool initFailed = false;
+        std::string initStage;
+        std::string initDetail;
+        int64_t timestampMs = 0;
+        int64_t uptimeS = 0;
+
+        std::string modelId;
+        std::string backend;
+        std::string kvType;
+        uint32_t maxContextTokens = 0;
+        uint32_t maxNewTokens = 0;
+        uint32_t totalMaxSessions = 0;
+        uint32_t perWorkerSessions = 0;
+        uint32_t totalSlotCap = 0;
+        uint64_t dpSize = 0;
+        bool ppEnabled = false;
+        std::vector<std::string> ppDevices;
+        std::vector<std::string> ppDeviceLuids;
+        std::string ppStageLayers;
+        bool pdMode = false;
+        uint64_t prefillWorkers = 0;
+        uint64_t decodeWorkers = 0;
+        uint64_t healthyPrefillWorkers = 0;
+        uint64_t healthyDecodeWorkers = 0;
+        uint64_t pdMinPrefillTokens = 0;
+        uint64_t pdRouted = 0;
+        uint64_t pdBypassed = 0;
+        uint64_t pdFallback = 0;
+        uint64_t pdLastTransferBytes = 0;
+        double pdLastTransferMs = 0.0;
+        uint32_t maxDecodeBatchSize = 1;
+        uint32_t prefillChunkSize = 0;
+        std::string host;
+        uint16_t port = 0;
+        bool reuseSessions = false;
+
+        double lastDecodeSnap = 0.0;
+        double lastPrefillTokPerS = 0.0;
+        double lastTtftMs = 0.0;
+        uint64_t lastPromptTokens = 0;
+        uint64_t lastCachedTokens = 0;
+        uint64_t totalRequestsServed = 0;
+        uint64_t totalTokensGenerated = 0;
+        uint64_t prefixHits = 0;
+        uint64_t cachedPromptTokens = 0;
+        size_t totalIdleCached = 0;
+        size_t workerCount = 0;
+
+        HardwareSnapshot latestHardware;
+        std::vector<std::string> effectiveL0LuidOrder;
+        bool hasUserTelemetryGpuOverride = false;
+        uint64_t usmDevice = 0;
+        int configuredCpuThreads = 0;
+        EngineTelemetryState engineTelemetry;
+
+        std::vector<TelemetryActiveSnap> activeSlots;
+        std::vector<TelemetryCachedSlotSnap> cachedSlots;
+        std::vector<TelemetryWorkerSnap> workers;
+        std::vector<TelemetryHistoryPoint> history;
+        std::vector<Record> recentReversed;
+        std::optional<ServerLogEntry> latestLog;
+    };
+
+    TelemetrySnapshot CaptureTelemetrySnapshot(
+        bool isReady,
+        std::optional<ServerLogEntry> latestLog,
+        const std::vector<host::InferenceClientSnapshot>& workerIpcSnaps) const {
+        TelemetrySnapshot snap;
+        snap.isReady = isReady;
+        snap.latestLog = std::move(latestLog);
+        snap.lastDecodeSnap = lastDecodeTokPerS.load(std::memory_order_relaxed);
+        snap.totalTokensGenerated = totalTokensGenerated.load(std::memory_order_relaxed);
+        snap.pdRouted = pdRoutedRequests.load();
+        snap.pdBypassed = pdBypassedRequests.load();
+        snap.pdFallback = pdFallbackRequests.load();
+        snap.pdLastTransferBytes = pdLastTransferBytes.load();
+        snap.pdLastTransferMs = static_cast<double>(pdLastTransferUs.load()) / 1000.0;
+
+        // Hold service->mutex strictly while copying plain C++ state; all JSON
+        // construction happens after the lock is released.
         std::lock_guard<std::mutex> lock(mutex);
         const auto now = Clock::now();
-        Json::Value root(Json::objectValue);
-        root["timestamp_ms"] = Json::Int64(NowUnixMs());
-        root["uptime_s"] = Json::Int64(
-            std::chrono::duration_cast<std::chrono::seconds>(now - serviceStartedAt).count());
+        snap.timestampMs = NowUnixMs();
+        snap.uptimeS = std::chrono::duration_cast<std::chrono::seconds>(now - serviceStartedAt).count();
+        snap.initFailed = initFailed;
+        snap.initStage = initStage;
+        snap.initDetail = initDetail;
 
-        auto& mdl = root["model"];
-        mdl["id"] = options.modelId;
-        mdl["backend"] = options.backend;
-        mdl["kv_type"] = options.kvType;
-        mdl["context_tokens"] = chat.maxContextTokens;
-        mdl["max_sessions"] = options.TotalMaxSessions();
-        mdl["per_worker_sessions"] = options.maxSessions;
+        snap.modelId = options.modelId;
+        snap.backend = options.backend;
+        snap.kvType = options.kvType;
+        snap.maxContextTokens = chat.maxContextTokens;
+        snap.maxNewTokens = chat.maxNewTokens;
+        snap.totalMaxSessions = options.TotalMaxSessions();
+        snap.perWorkerSessions = options.maxSessions;
+        snap.totalSlotCap = options.TotalSessionCapacity();
+        snap.workerCount = workers.size();
+        snap.dpSize = workers.empty() ? options.WorkerCount() : workers.size();
         const auto ppInfo = detail::ReadPpTopologyEnv(options.env);
-        mdl["dp_size"] = Json::UInt64(workers.empty() ? options.WorkerCount() : workers.size());
-        mdl["pp_mode"] = ppInfo.Enabled();
-        if (ppInfo.Enabled()) {
-            mdl["pp_stages"] = Json::UInt64(ppInfo.devices.size());
-            Json::Value ppArr(Json::arrayValue);
-            for (const auto& dev : ppInfo.devices) ppArr.append(dev);
-            mdl["pp_devices"] = std::move(ppArr);
-            mdl["pp_device_luids"] = BuildPpDeviceLuidsLocked(ppInfo.devices);
-            if (!ppInfo.stageLayers.empty()) mdl["pp_stage_layers"] = ppInfo.stageLayers;
+        snap.ppEnabled = ppInfo.Enabled();
+        if (snap.ppEnabled) {
+            snap.ppDevices = ppInfo.devices;
+            snap.ppDeviceLuids = BuildPpDeviceLuidStringsLocked(ppInfo.devices);
+            snap.ppStageLayers = ppInfo.stageLayers;
         }
-        mdl["pd_mode"] = options.IsPdMode();
-        if (options.IsPdMode()) {
-            size_t healthyPrefill = 0;
-            size_t healthyDecode = 0;
+        snap.pdMode = options.IsPdMode();
+        if (snap.pdMode) {
+            snap.prefillWorkers = options.pdPrefillDeviceSelectors.size();
+            snap.decodeWorkers = options.pdDecodeDeviceSelectors.size();
+            snap.pdMinPrefillTokens = options.pdMinPrefillTokens;
             for (size_t wi = 0; wi < workers.size(); ++wi) {
                 if (wi < workerIpcSnaps.size() && workerIpcSnaps[wi].status == wire::DomainStatus::Ready) {
-                    if (workers[wi].role == WorkerRole::Prefill) ++healthyPrefill;
-                    if (workers[wi].role == WorkerRole::Decode) ++healthyDecode;
+                    if (workers[wi].role == WorkerRole::Prefill) ++snap.healthyPrefillWorkers;
+                    if (workers[wi].role == WorkerRole::Decode) ++snap.healthyDecodeWorkers;
                 }
             }
-            mdl["prefill_workers"] = Json::UInt64(options.pdPrefillDeviceSelectors.size());
-            mdl["decode_workers"] = Json::UInt64(options.pdDecodeDeviceSelectors.size());
-            mdl["healthy_prefill_workers"] = Json::UInt64(healthyPrefill);
-            mdl["healthy_decode_workers"] = Json::UInt64(healthyDecode);
-            mdl["pd_min_prefill_tokens"] = Json::UInt64(options.pdMinPrefillTokens);
-            mdl["pd_routed_requests"] = Json::UInt64(pdRoutedRequests.load());
-            mdl["pd_bypassed_requests"] = Json::UInt64(pdBypassedRequests.load());
-            mdl["pd_fallback_requests"] = Json::UInt64(pdFallbackRequests.load());
-            mdl["pd_last_transfer_bytes"] = Json::UInt64(pdLastTransferBytes.load());
-            mdl["pd_last_transfer_ms"] = static_cast<double>(pdLastTransferUs.load()) / 1000.0;
         }
-        mdl["max_decode_batch_size"] = options.maxDecodeBatchSize;
-        mdl["prefill_chunk_size"] = chat.prefillChunkSize;
-        mdl["host"] = options.host;
-        mdl["port"] = Json::UInt(options.port);
+        snap.maxDecodeBatchSize = options.maxDecodeBatchSize;
+        snap.prefillChunkSize = chat.prefillChunkSize;
+        snap.host = options.host;
+        snap.port = options.port;
+        snap.reuseSessions = options.reuseSessions;
+
+        snap.lastPrefillTokPerS = lastPrefillTokPerS;
+        snap.lastTtftMs = lastTtftMs;
+        snap.lastPromptTokens = lastPromptTokens;
+        snap.lastCachedTokens = lastCachedTokens;
+        snap.totalRequestsServed = completed + failed;
+        snap.prefixHits = prefixHits;
+        snap.cachedPromptTokens = cachedPromptTokens;
+
+        snap.activeSlots.reserve(active.size());
+        for (const auto& entry : active) {
+            const auto& rec = entry.second.record;
+            const auto& run = entry.second.run;
+            if (rec.status != "running") continue;
+            TelemetryActiveSnap a;
+            a.workerIndex = rec.workerIndex;
+            a.hasFirstToken = rec.hasFirstToken;
+            a.requestId = rec.id;
+            a.sessionId = rec.sessionId;
+            a.sessionLocked = rec.sessionLocked;
+            a.liveTokens = run ? std::max(rec.liveTokens, run->LiveTokens()) : rec.liveTokens;
+            a.maxNewTokens = rec.maxNewTokens;
+            a.promptTokens = rec.promptTokens;
+            a.cachedPromptTokens = rec.cachedPromptTokens;
+            if (rec.hasFirstToken && run) {
+                const int64_t lastNs = run->LastTokenAtNs();
+                if (lastNs > 0 && (now - Clock::time_point(Clock::duration(lastNs))) < 2500ms) {
+                    a.liveDecodeTps = run->LiveDecodeTokPerS();
+                }
+            }
+            a.prefillTokPerS = rec.prefillTokPerS;
+            a.ttftMs = rec.ttftMs;
+            a.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - rec.startedAt).count();
+            snap.activeSlots.push_back(std::move(a));
+        }
+
+        snap.workers.reserve(workers.size());
+        for (size_t wi = 0; wi < workers.size(); ++wi) {
+            const auto& w = workers[wi];
+            snap.totalIdleCached += w.cachedSessions.size();
+            for (const auto& cs : w.cachedSessions) {
+                TelemetryCachedSlotSnap c;
+                c.workerIndex = wi;
+                c.sessionId = cs.session ? EncodePublicSessionIdLocked(wi, cs.session->Info().sessionId) : 0;
+                c.locked = cs.locked;
+                c.ctxUsed = static_cast<uint64_t>(cs.tokens.size());
+                snap.cachedSlots.push_back(c);
+            }
+            double wLiveTps = 0.0;
+            for (const auto& a : snap.activeSlots) {
+                if (a.workerIndex && *a.workerIndex == wi && a.hasFirstToken) {
+                    wLiveTps += a.liveDecodeTps;
+                }
+            }
+            uint64_t wUsmBytes = 0;
+            if (w.memoryInfo && w.memoryInfo->usage) {
+                wUsmBytes = w.memoryInfo->usage->deviceBytes;
+            } else if (w.model && w.model->Info().memory) {
+                wUsmBytes = w.model->Info().memory->residentDeviceBytes;
+            }
+            TelemetryWorkerSnap ws;
+            ws.index = wi;
+            ws.role = w.role;
+            ws.deviceSelector = w.deviceSelector;
+            const auto wLuidIt = engineTelemetry.workerSourceToLuid.find(w.logSource);
+            if (wLuidIt != engineTelemetry.workerSourceToLuid.end()) {
+                ws.deviceLuid = wLuidIt->second;
+            } else {
+                ws.deviceLuid = ResolveLuidForSelectorLocked(w.deviceSelector);
+            }
+            ws.status = wi < workerIpcSnaps.size()
+                ? std::string(wire::to_string(workerIpcSnaps[wi].status))
+                : std::string("unknown");
+            ws.activeRequests = w.activeSlots;
+            ws.maxSessions = w.maxSessions;
+            ws.cachedSessions = w.cachedSessions.size();
+            ws.prefixHits = w.prefixHits;
+            ws.reusedTokens = w.cachedPromptTokens;
+            ws.totalServed = w.totalServed;
+            ws.totalFailed = w.totalFailed;
+            ws.liveDecodeTokPerS = wLiveTps;
+            ws.usmDeviceBytes = wUsmBytes;
+            snap.workers.push_back(std::move(ws));
+        }
+
+        snap.latestHardware = latestHardware;
+        snap.effectiveL0LuidOrder = BuildEffectiveL0LuidOrderLocked();
+        snap.hasUserTelemetryGpuOverride = HasUserTelemetryGpuOverride();
+        if (memoryInfo && memoryInfo->usage) {
+            snap.usmDevice = memoryInfo->usage->deviceBytes;
+        } else {
+            for (const auto& w : workers) {
+                if (w.model && w.model->Info().memory) {
+                    snap.usmDevice += w.model->Info().memory->residentDeviceBytes;
+                }
+            }
+        }
+        snap.configuredCpuThreads = configuredCpuThreads;
+        snap.engineTelemetry = engineTelemetry;
+
+        snap.history.assign(telemetryHistory.begin(), telemetryHistory.end());
+        snap.recentReversed.reserve(recent.size());
+        for (auto it = recent.rbegin(); it != recent.rend(); ++it) {
+            snap.recentReversed.push_back(*it);
+        }
+        return snap;
+    }
+
+    static Json::Value SerializeTelemetrySnapshot(const TelemetrySnapshot& snap) {
+        Json::Value root(Json::objectValue);
+        root["timestamp_ms"] = Json::Int64(snap.timestampMs);
+        root["uptime_s"] = Json::Int64(snap.uptimeS);
+
+        auto& mdl = root["model"];
+        mdl["id"] = snap.modelId;
+        mdl["backend"] = snap.backend;
+        mdl["kv_type"] = snap.kvType;
+        mdl["context_tokens"] = snap.maxContextTokens;
+        mdl["max_sessions"] = snap.totalMaxSessions;
+        mdl["per_worker_sessions"] = snap.perWorkerSessions;
+        mdl["dp_size"] = Json::UInt64(snap.dpSize);
+        mdl["pp_mode"] = snap.ppEnabled;
+        if (snap.ppEnabled) {
+            mdl["pp_stages"] = Json::UInt64(snap.ppDevices.size());
+            Json::Value ppArr(Json::arrayValue);
+            for (const auto& dev : snap.ppDevices) ppArr.append(dev);
+            mdl["pp_devices"] = std::move(ppArr);
+            Json::Value ppLuidArr(Json::arrayValue);
+            for (const auto& luid : snap.ppDeviceLuids) ppLuidArr.append(luid);
+            mdl["pp_device_luids"] = std::move(ppLuidArr);
+            if (!snap.ppStageLayers.empty()) mdl["pp_stage_layers"] = snap.ppStageLayers;
+        }
+        mdl["pd_mode"] = snap.pdMode;
+        if (snap.pdMode) {
+            mdl["prefill_workers"] = Json::UInt64(snap.prefillWorkers);
+            mdl["decode_workers"] = Json::UInt64(snap.decodeWorkers);
+            mdl["healthy_prefill_workers"] = Json::UInt64(snap.healthyPrefillWorkers);
+            mdl["healthy_decode_workers"] = Json::UInt64(snap.healthyDecodeWorkers);
+            mdl["pd_min_prefill_tokens"] = Json::UInt64(snap.pdMinPrefillTokens);
+            mdl["pd_routed_requests"] = Json::UInt64(snap.pdRouted);
+            mdl["pd_bypassed_requests"] = Json::UInt64(snap.pdBypassed);
+            mdl["pd_fallback_requests"] = Json::UInt64(snap.pdFallback);
+            mdl["pd_last_transfer_bytes"] = Json::UInt64(snap.pdLastTransferBytes);
+            mdl["pd_last_transfer_ms"] = snap.pdLastTransferMs;
+        }
+        mdl["max_decode_batch_size"] = snap.maxDecodeBatchSize;
+        mdl["prefill_chunk_size"] = snap.prefillChunkSize;
+        mdl["host"] = snap.host;
+        mdl["port"] = Json::UInt(snap.port);
 
         uint64_t activeRunning = 0;
         uint64_t activeTokens = 0;
@@ -2460,94 +2757,74 @@ public:
         uint64_t maxContextUsed = 0;
         uint64_t lockedSessions = 0;
 
-        const double lastDecodeSnap = lastDecodeTokPerS.load(std::memory_order_relaxed);
         Json::Value slotsArr(Json::arrayValue);
         uint32_t slotNum = 1;
-        for (const auto& entry : active) {
-            const auto& rec = entry.second.record;
-            const auto& run = entry.second.run;
-            if (rec.status != "running") continue;
+        for (const auto& a : snap.activeSlots) {
             ++activeRunning;
-            const bool isGen = rec.hasFirstToken;
-            if (isGen) anyGenerating = true;
+            if (a.hasFirstToken) anyGenerating = true;
             else anyReading = true;
-            const uint64_t liveTokens = run ? std::max(rec.liveTokens, run->LiveTokens()) : rec.liveTokens;
-            activeTokens += liveTokens;
-            activePrompt += rec.promptTokens;
-            activeCached += rec.cachedPromptTokens;
-            activeMaxNew += rec.maxNewTokens;
-            double slotLiveTps = 0.0;
-            if (isGen && run) {
-                const int64_t lastNs = run->LastTokenAtNs();
-                if (lastNs > 0 && (now - Clock::time_point(Clock::duration(lastNs))) < 2500ms) {
-                    slotLiveTps = run->LiveDecodeTokPerS();
-                    liveDecodeTps += slotLiveTps;
-                }
-            }
-            if (rec.prefillTokPerS > 0.0) activePrefillTps = rec.prefillTokPerS;
-            const uint64_t ctxUsed = rec.promptTokens + liveTokens;
+            activeTokens += a.liveTokens;
+            activePrompt += a.promptTokens;
+            activeCached += a.cachedPromptTokens;
+            activeMaxNew += a.maxNewTokens;
+            liveDecodeTps += a.liveDecodeTps;
+            if (a.prefillTokPerS > 0.0) activePrefillTps = a.prefillTokPerS;
+            const uint64_t ctxUsed = a.promptTokens + a.liveTokens;
             maxContextUsed = std::max(maxContextUsed, ctxUsed);
 
             Json::Value s(Json::objectValue);
-            if (rec.sessionLocked) ++lockedSessions;
+            if (a.sessionLocked) ++lockedSessions;
             s["slot"] = Json::UInt(slotNum++);
-            if (rec.workerIndex) s["worker_index"] = Json::UInt64(*rec.workerIndex);
-            s["state"] = isGen ? "generating" : "reading";
-            s["request_id"] = rec.id;
-            s["session_id"] = Json::UInt64(rec.sessionId);
-            s["locked"] = rec.sessionLocked;
+            if (a.workerIndex) s["worker_index"] = Json::UInt64(*a.workerIndex);
+            s["state"] = a.hasFirstToken ? "generating" : "reading";
+            s["request_id"] = a.requestId;
+            s["session_id"] = Json::UInt64(a.sessionId);
+            s["locked"] = a.sessionLocked;
             s["mode"] = "chat";
-            s["live_tok_per_s"] = slotLiveTps;
-            s["last_tok_per_s"] = isGen ? slotLiveTps : lastDecodeSnap;
-            s["output_tokens"] = Json::UInt64(liveTokens);
-            s["max_new_tokens"] = Json::UInt64(rec.maxNewTokens);
-            s["prompt_tokens"] = Json::UInt64(rec.promptTokens);
-            s["cached_tokens"] = Json::UInt64(rec.cachedPromptTokens);
+            s["live_tok_per_s"] = a.liveDecodeTps;
+            s["last_tok_per_s"] = a.hasFirstToken ? a.liveDecodeTps : snap.lastDecodeSnap;
+            s["output_tokens"] = Json::UInt64(a.liveTokens);
+            s["max_new_tokens"] = Json::UInt64(a.maxNewTokens);
+            s["prompt_tokens"] = Json::UInt64(a.promptTokens);
+            s["cached_tokens"] = Json::UInt64(a.cachedPromptTokens);
             s["context_used"] = Json::UInt64(ctxUsed);
-            s["context_capacity"] = chat.maxContextTokens;
-            s["cache_hit_pct"] = rec.promptTokens > 0
-                ? (100.0 * static_cast<double>(rec.cachedPromptTokens) / static_cast<double>(rec.promptTokens))
+            s["context_capacity"] = snap.maxContextTokens;
+            s["cache_hit_pct"] = a.promptTokens > 0
+                ? (100.0 * static_cast<double>(a.cachedPromptTokens) / static_cast<double>(a.promptTokens))
                 : 0.0;
-            s["prefill_tok_per_s"] = rec.prefillTokPerS;
-            s["ttft_ms"] = rec.ttftMs;
-            s["elapsed_ms"] = Json::Int64(
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - rec.startedAt).count());
+            s["prefill_tok_per_s"] = a.prefillTokPerS;
+            s["ttft_ms"] = a.ttftMs;
+            s["elapsed_ms"] = Json::Int64(a.elapsedMs);
             slotsArr.append(std::move(s));
         }
 
-        size_t totalIdleCached = 0;
-        const uint32_t totalSlotCap = options.TotalSessionCapacity();
-        for (size_t wi = 0; wi < workers.size(); ++wi) {
-            totalIdleCached += workers[wi].cachedSessions.size();
-            for (const auto& cs : workers[wi].cachedSessions) {
-                if (slotNum > totalSlotCap) break;
-                const uint64_t ctxUsed = static_cast<uint64_t>(cs.tokens.size());
-                maxContextUsed = std::max(maxContextUsed, ctxUsed);
-                Json::Value s(Json::objectValue);
-                if (cs.locked) ++lockedSessions;
-                s["slot"] = Json::UInt(slotNum++);
-                if (workers.size() > 1) s["worker_index"] = Json::UInt64(wi);
-                s["state"] = "idle";
-                s["request_id"] = "";
-                s["session_id"] = Json::UInt64(cs.session ? EncodePublicSessionIdLocked(wi, cs.session->Info().sessionId) : 0);
-                s["locked"] = cs.locked;
-                s["mode"] = "cached";
-                s["live_tok_per_s"] = 0.0;
-                s["last_tok_per_s"] = lastDecodeSnap;
-                s["output_tokens"] = Json::UInt64(0);
-                s["max_new_tokens"] = Json::UInt64(chat.maxNewTokens);
-                s["prompt_tokens"] = Json::UInt64(ctxUsed);
-                s["cached_tokens"] = Json::UInt64(ctxUsed);
-                s["context_used"] = Json::UInt64(ctxUsed);
-                s["context_capacity"] = chat.maxContextTokens;
-                s["cache_hit_pct"] = ctxUsed > 0 ? 100.0 : 0.0;
-                s["prefill_tok_per_s"] = lastPrefillTokPerS;
-                s["ttft_ms"] = lastTtftMs;
-                s["elapsed_ms"] = Json::Int64(0);
-                slotsArr.append(std::move(s));
-            }
+        for (const auto& cs : snap.cachedSlots) {
+            if (slotNum > snap.totalSlotCap) break;
+            maxContextUsed = std::max(maxContextUsed, cs.ctxUsed);
+            Json::Value s(Json::objectValue);
+            if (cs.locked) ++lockedSessions;
+            s["slot"] = Json::UInt(slotNum++);
+            if (snap.workerCount > 1) s["worker_index"] = Json::UInt64(cs.workerIndex);
+            s["state"] = "idle";
+            s["request_id"] = "";
+            s["session_id"] = Json::UInt64(cs.sessionId);
+            s["locked"] = cs.locked;
+            s["mode"] = "cached";
+            s["live_tok_per_s"] = 0.0;
+            s["last_tok_per_s"] = snap.lastDecodeSnap;
+            s["output_tokens"] = Json::UInt64(0);
+            s["max_new_tokens"] = Json::UInt64(snap.maxNewTokens);
+            s["prompt_tokens"] = Json::UInt64(cs.ctxUsed);
+            s["cached_tokens"] = Json::UInt64(cs.ctxUsed);
+            s["context_used"] = Json::UInt64(cs.ctxUsed);
+            s["context_capacity"] = snap.maxContextTokens;
+            s["cache_hit_pct"] = cs.ctxUsed > 0 ? 100.0 : 0.0;
+            s["prefill_tok_per_s"] = snap.lastPrefillTokPerS;
+            s["ttft_ms"] = snap.lastTtftMs;
+            s["elapsed_ms"] = Json::Int64(0);
+            slotsArr.append(std::move(s));
         }
-        while (slotNum <= totalSlotCap) {
+        while (slotNum <= snap.totalSlotCap) {
             Json::Value s(Json::objectValue);
             s["slot"] = Json::UInt(slotNum++);
             s["state"] = "idle";
@@ -2558,11 +2835,11 @@ public:
             s["live_tok_per_s"] = 0.0;
             s["last_tok_per_s"] = 0.0;
             s["output_tokens"] = Json::UInt64(0);
-            s["max_new_tokens"] = Json::UInt64(chat.maxNewTokens);
+            s["max_new_tokens"] = Json::UInt64(snap.maxNewTokens);
             s["prompt_tokens"] = Json::UInt64(0);
             s["cached_tokens"] = Json::UInt64(0);
             s["context_used"] = Json::UInt64(0);
-            s["context_capacity"] = chat.maxContextTokens;
+            s["context_capacity"] = snap.maxContextTokens;
             s["cache_hit_pct"] = 0.0;
             s["prefill_tok_per_s"] = 0.0;
             s["ttft_ms"] = 0.0;
@@ -2572,11 +2849,11 @@ public:
 
         std::string modelState = "idle";
         std::string phase = "idle";
-        if (initFailed) {
+        if (snap.initFailed) {
             modelState = "error";
-        } else if (!isReady) {
+        } else if (!snap.isReady) {
             modelState = "initializing";
-            phase = initStage;
+            phase = snap.initStage;
         } else if (anyGenerating) {
             modelState = "generating";
             phase = "generating";
@@ -2597,41 +2874,31 @@ public:
         st["active_progress_pct"] = (activeMaxNew > 0 && activeTokens > 0)
             ? std::min(100.0, 100.0 * static_cast<double>(activeTokens) / static_cast<double>(activeMaxNew))
             : 0.0;
-        st["error_message"] = initFailed ? initDetail : "";
+        st["error_message"] = snap.initFailed ? snap.initDetail : "";
 
         auto& spd = root["speed"];
         spd["decode_tok_per_s"] = liveDecodeTps;
-        spd["last_decode_tok_per_s"] = lastDecodeSnap;
-        spd["prefill_tok_per_s"] = (activePrefillTps > 0.0) ? activePrefillTps : lastPrefillTokPerS;
-        spd["last_ttft_ms"] = lastTtftMs;
-        spd["last_prompt_tokens"] = Json::UInt64(lastPromptTokens);
-        spd["last_cached_tokens"] = Json::UInt64(lastCachedTokens);
-        spd["total_requests_served"] = Json::UInt64(completed + failed);
-        spd["total_tokens_generated"] = Json::UInt64(totalTokensGenerated.load(std::memory_order_relaxed));
+        spd["last_decode_tok_per_s"] = snap.lastDecodeSnap;
+        spd["prefill_tok_per_s"] = (activePrefillTps > 0.0) ? activePrefillTps : snap.lastPrefillTokPerS;
+        spd["last_ttft_ms"] = snap.lastTtftMs;
+        spd["last_prompt_tokens"] = Json::UInt64(snap.lastPromptTokens);
+        spd["last_cached_tokens"] = Json::UInt64(snap.lastCachedTokens);
+        spd["total_requests_served"] = Json::UInt64(snap.totalRequestsServed);
+        spd["total_tokens_generated"] = Json::UInt64(snap.totalTokensGenerated);
 
         const HardwareSnapshot effectiveHardware = FilterAndOrderHardwareGpus(
-            latestHardware, BuildEffectiveL0LuidOrderLocked(), HasUserTelemetryGpuOverride());
+            snap.latestHardware, snap.effectiveL0LuidOrder, snap.hasUserTelemetryGpuOverride);
         auto& hw = root["hardware"];
         hw["gpu_name"] = effectiveHardware.gpuName;
         hw["gpu_load_pct"] = effectiveHardware.gpuLoadPct ? Json::Value(*effectiveHardware.gpuLoadPct) : Json::Value();
-        uint64_t usmDevice = 0;
-        if (memoryInfo && memoryInfo->usage) {
-            usmDevice = memoryInfo->usage->deviceBytes;
-        } else {
-            for (const auto& w : workers) {
-                if (w.model && w.model->Info().memory) {
-                    usmDevice += w.model->Info().memory->residentDeviceBytes;
-                }
-            }
-        }
-        hw["vram_used_bytes"] = Json::UInt64(effectiveHardware.vramUsedBytes > 0 ? effectiveHardware.vramUsedBytes : usmDevice);
+        hw["vram_used_bytes"] = Json::UInt64(effectiveHardware.vramUsedBytes > 0 ? effectiveHardware.vramUsedBytes : snap.usmDevice);
         hw["vram_budget_bytes"] = Json::UInt64(effectiveHardware.vramBudgetBytes);
         hw["vram_total_bytes"] = Json::UInt64(effectiveHardware.vramTotalBytes);
-        hw["usm_device_bytes"] = Json::UInt64(usmDevice);
+        hw["usm_device_bytes"] = Json::UInt64(snap.usmDevice);
         hw["cpu_pct"] = effectiveHardware.cpuPct;
         hw["cpu_physical_cores"] = effectiveHardware.cpuPhysicalCores;
         hw["cpu_logical_cores"] = effectiveHardware.cpuLogicalCores;
-        hw["cpu_configured_threads"] = configuredCpuThreads;
+        hw["cpu_configured_threads"] = snap.configuredCpuThreads;
         hw["ram_used_bytes"] = Json::UInt64(effectiveHardware.ramUsedBytes);
         hw["ram_total_bytes"] = Json::UInt64(effectiveHardware.ramTotalBytes);
         hw["ram_avail_bytes"] = Json::UInt64(effectiveHardware.ramAvailBytes);
@@ -2653,83 +2920,55 @@ public:
         hw["gpus"] = std::move(gpusArr);
 
         auto& eng = root["engine"];
-        eng["is_moe"] = engineTelemetry.isMoe;
-        eng["experts_vram"] = Json::Int64(engineTelemetry.expertsVram);
-        eng["experts_ram"] = Json::Int64(engineTelemetry.expertsRam);
-        eng["experts_total"] = Json::Int64(engineTelemetry.expertsTotal);
-        eng["experts_ram_gib"] = engineTelemetry.expertsRamGib;
-        eng["vram_hit_rate"] = engineTelemetry.vramHitRate ? Json::Value(*engineTelemetry.vramHitRate) : Json::Value();
-        eng["ple_host_ram"] = engineTelemetry.pleHostRam;
-        eng["ple_ram_gib"] = engineTelemetry.pleRamGib;
-        eng["mtp_enabled"] = engineTelemetry.mtpEnabled;
-        eng["mtp_width"] = engineTelemetry.mtpWidth;
-        eng["mtp_draft_slots"] = engineTelemetry.mtpDraftSlots;
-        eng["mtp_accept_rate"] = engineTelemetry.mtpAcceptRate ? Json::Value(*engineTelemetry.mtpAcceptRate) : Json::Value();
-        eng["mtp_avg_window"] = engineTelemetry.mtpAvgWindow ? Json::Value(*engineTelemetry.mtpAvgWindow) : Json::Value();
-        eng["dflash2_enabled"] = engineTelemetry.dflash2Enabled;
-        eng["dflash2_quant"] = engineTelemetry.dflash2Quant;
-        eng["dflash2_block_size"] = engineTelemetry.dflash2BlockSize;
-        eng["dflash2_codebooks_on_host"] = engineTelemetry.dflash2CodebooksOnHost;
-        eng["dflash2_draft_vram_mb"] = engineTelemetry.dflash2DraftVramMb;
-        eng["dflash2_session_kv_mb"] = engineTelemetry.dflash2SessionKvMb;
-        eng["layers"] = engineTelemetry.layers;
-        eng["linear_layers"] = engineTelemetry.linearLayers;
-        eng["prefix_cache_enabled"] = options.reuseSessions;
-        eng["prefix_cache_capacity"] = options.reuseSessions ? options.TotalSessionCapacity() : 0u;
-        eng["prefix_cache_hits"] = Json::UInt64(prefixHits);
-        eng["prefix_cache_reused_tokens"] = Json::UInt64(cachedPromptTokens);
-        eng["prefix_cache_idle_sessions"] = Json::UInt64(totalIdleCached);
+        eng["is_moe"] = snap.engineTelemetry.isMoe;
+        eng["experts_vram"] = Json::Int64(snap.engineTelemetry.expertsVram);
+        eng["experts_ram"] = Json::Int64(snap.engineTelemetry.expertsRam);
+        eng["experts_total"] = Json::Int64(snap.engineTelemetry.expertsTotal);
+        eng["experts_ram_gib"] = snap.engineTelemetry.expertsRamGib;
+        eng["vram_hit_rate"] = snap.engineTelemetry.vramHitRate ? Json::Value(*snap.engineTelemetry.vramHitRate) : Json::Value();
+        eng["ple_host_ram"] = snap.engineTelemetry.pleHostRam;
+        eng["ple_ram_gib"] = snap.engineTelemetry.pleRamGib;
+        eng["mtp_enabled"] = snap.engineTelemetry.mtpEnabled;
+        eng["mtp_width"] = snap.engineTelemetry.mtpWidth;
+        eng["mtp_draft_slots"] = snap.engineTelemetry.mtpDraftSlots;
+        eng["mtp_accept_rate"] = snap.engineTelemetry.mtpAcceptRate ? Json::Value(*snap.engineTelemetry.mtpAcceptRate) : Json::Value();
+        eng["mtp_avg_window"] = snap.engineTelemetry.mtpAvgWindow ? Json::Value(*snap.engineTelemetry.mtpAvgWindow) : Json::Value();
+        eng["dflash2_enabled"] = snap.engineTelemetry.dflash2Enabled;
+        eng["dflash2_quant"] = snap.engineTelemetry.dflash2Quant;
+        eng["dflash2_block_size"] = snap.engineTelemetry.dflash2BlockSize;
+        eng["dflash2_codebooks_on_host"] = snap.engineTelemetry.dflash2CodebooksOnHost;
+        eng["dflash2_draft_vram_mb"] = snap.engineTelemetry.dflash2DraftVramMb;
+        eng["dflash2_session_kv_mb"] = snap.engineTelemetry.dflash2SessionKvMb;
+        eng["layers"] = snap.engineTelemetry.layers;
+        eng["linear_layers"] = snap.engineTelemetry.linearLayers;
+        eng["prefix_cache_enabled"] = snap.reuseSessions;
+        eng["prefix_cache_capacity"] = snap.reuseSessions ? snap.totalSlotCap : 0u;
+        eng["prefix_cache_hits"] = Json::UInt64(snap.prefixHits);
+        eng["prefix_cache_reused_tokens"] = Json::UInt64(snap.cachedPromptTokens);
+        eng["prefix_cache_idle_sessions"] = Json::UInt64(snap.totalIdleCached);
         eng["prefix_cache_locked_sessions"] = Json::UInt64(lockedSessions);
         eng["context_used_tokens"] = Json::UInt64(maxContextUsed);
-        eng["context_capacity_tokens"] = chat.maxContextTokens;
+        eng["context_capacity_tokens"] = snap.maxContextTokens;
 
         root["slots"] = std::move(slotsArr);
 
         Json::Value workersArr(Json::arrayValue);
-        for (size_t wi = 0; wi < workers.size(); ++wi) {
-            const auto& w = workers[wi];
-            double wLiveTps = 0.0;
-            for (const auto& entry : active) {
-                const auto& rec = entry.second.record;
-                const auto& run = entry.second.run;
-                if (rec.status == "running" && rec.workerIndex && *rec.workerIndex == wi &&
-                    rec.hasFirstToken && run) {
-                    const int64_t lastNs = run->LastTokenAtNs();
-                    if (lastNs > 0 && (now - Clock::time_point(Clock::duration(lastNs))) < 2500ms) {
-                        wLiveTps += run->LiveDecodeTokPerS();
-                    }
-                }
-            }
-            uint64_t wUsmBytes = 0;
-            if (w.memoryInfo && w.memoryInfo->usage) {
-                wUsmBytes = w.memoryInfo->usage->deviceBytes;
-            } else if (w.model && w.model->Info().memory) {
-                wUsmBytes = w.model->Info().memory->residentDeviceBytes;
-            }
+        for (const auto& ws : snap.workers) {
             Json::Value wj(Json::objectValue);
-            wj["index"] = Json::UInt64(wi);
-            wj["role"] = WorkerRoleName(w.role);
-            wj["device_selector"] = w.deviceSelector;
-            std::string wLuid;
-            const auto wLuidIt = engineTelemetry.workerSourceToLuid.find(w.logSource);
-            if (wLuidIt != engineTelemetry.workerSourceToLuid.end()) {
-                wLuid = wLuidIt->second;
-            } else {
-                wLuid = ResolveLuidForSelectorLocked(w.deviceSelector);
-            }
-            if (!wLuid.empty()) wj["device_luid"] = wLuid;
-            wj["status"] = wi < workerIpcSnaps.size()
-                ? std::string(wire::to_string(workerIpcSnaps[wi].status))
-                : std::string("unknown");
-            wj["active_requests"] = Json::UInt64(w.activeSlots);
-            wj["max_sessions"] = w.maxSessions;
-            wj["cached_sessions"] = Json::UInt64(w.cachedSessions.size());
-            wj["prefix_hits"] = Json::UInt64(w.prefixHits);
-            wj["reused_tokens"] = Json::UInt64(w.cachedPromptTokens);
-            wj["total_served"] = Json::UInt64(w.totalServed);
-            wj["total_failed"] = Json::UInt64(w.totalFailed);
-            wj["live_decode_tok_per_s"] = wLiveTps;
-            wj["usm_device_bytes"] = Json::UInt64(wUsmBytes);
+            wj["index"] = Json::UInt64(ws.index);
+            wj["role"] = WorkerRoleName(ws.role);
+            wj["device_selector"] = ws.deviceSelector;
+            if (!ws.deviceLuid.empty()) wj["device_luid"] = ws.deviceLuid;
+            wj["status"] = ws.status;
+            wj["active_requests"] = Json::UInt64(ws.activeRequests);
+            wj["max_sessions"] = ws.maxSessions;
+            wj["cached_sessions"] = Json::UInt64(ws.cachedSessions);
+            wj["prefix_hits"] = Json::UInt64(ws.prefixHits);
+            wj["reused_tokens"] = Json::UInt64(ws.reusedTokens);
+            wj["total_served"] = Json::UInt64(ws.totalServed);
+            wj["total_failed"] = Json::UInt64(ws.totalFailed);
+            wj["live_decode_tok_per_s"] = ws.liveDecodeTokPerS;
+            wj["usm_device_bytes"] = Json::UInt64(ws.usmDeviceBytes);
             workersArr.append(std::move(wj));
         }
         root["workers"] = std::move(workersArr);
@@ -2739,7 +2978,7 @@ public:
         Json::Value hDecode(Json::arrayValue), hPrefill(Json::arrayValue), hGpu(Json::arrayValue);
         Json::Value hVram(Json::arrayValue), hCpu(Json::arrayValue), hRam(Json::arrayValue);
         Json::Value hDiskR(Json::arrayValue), hDiskW(Json::arrayValue);
-        for (const auto& pt : telemetryHistory) {
+        for (const auto& pt : snap.history) {
             hDecode.append(pt.decodeTps);
             hPrefill.append(pt.prefillTps);
             hGpu.append(pt.gpuLoadPct ? Json::Value(*pt.gpuLoadPct) : Json::Value());
@@ -2759,22 +2998,35 @@ public:
         hist["disk_write_mbs"] = std::move(hDiskW);
 
         Json::Value recArr(Json::arrayValue);
-        for (auto it = recent.rbegin(); it != recent.rend(); ++it) {
-            recArr.append(it->ToJson());
+        for (const auto& rec : snap.recentReversed) {
+            recArr.append(rec.ToJson());
         }
         root["recent_requests"] = std::move(recArr);
 
-        if (latestLog) {
+        if (snap.latestLog) {
             auto& lg = root["latest_log"];
-            lg["seq"] = Json::UInt64(latestLog->seq);
-            lg["timestamp"] = latestLog->timestamp;
-            lg["level"] = latestLog->level;
-            lg["source"] = latestLog->source;
-            lg["message"] = latestLog->message;
+            lg["seq"] = Json::UInt64(snap.latestLog->seq);
+            lg["timestamp"] = snap.latestLog->timestamp;
+            lg["level"] = snap.latestLog->level;
+            lg["source"] = snap.latestLog->source;
+            lg["message"] = snap.latestLog->message;
         } else {
             root["latest_log"] = Json::Value();
         }
         return root;
+    }
+
+    Json::Value TelemetryReport() const {
+        const bool isReady = ready.load();
+        auto latestLog = DefaultServerLog().LatestEntry();
+        const auto snapClients = SnapshotLlmClients();
+        std::vector<host::InferenceClientSnapshot> workerIpcSnaps(snapClients.size());
+        for (size_t i = 0; i < snapClients.size(); ++i) {
+            if (snapClients[i]) workerIpcSnaps[i] = snapClients[i]->Snapshot();
+            else workerIpcSnaps[i].status = wire::DomainStatus::Closed;
+        }
+        const TelemetrySnapshot snap = CaptureTelemetrySnapshot(isReady, std::move(latestLog), workerIpcSnaps);
+        return SerializeTelemetrySnapshot(snap);
     }
 
     struct ModelListState {
@@ -4657,11 +4909,12 @@ int RunHttpServer(const ServerOptions& options,
         const auto& path = request->path();
         if (request->method() == drogon::Options) {
             const std::string origin = request->getHeader("origin");
+            const std::string hostHeader = request->getHeader("host");
             const bool isAdminPath = IsStateChangingApiPath(path) ||
                 (path.size() >= 5 && path.substr(0, 5) == "/api/");
             if (!origin.empty() &&
                 !IsAllowedOriginHeader(origin, service->options.host, service->options.port,
-                                       service->options.corsOrigin, isAdminPath)) {
+                                       service->options.corsOrigin, isAdminPath, hostHeader)) {
                 reply(JsonResponse(ApiError(403, "forbidden_origin", "Cross-origin preflight denied").ToJson(), 403));
                 return;
             }
@@ -4683,17 +4936,17 @@ int RunHttpServer(const ServerOptions& options,
             !allowMediaPath && !allowWebUiAsset && !allowWebUiApi) {
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404)); return;
         }
+        const std::string hostHeader = request->getHeader("host");
+        if (!IsHostHeaderAllowedForPath(path, hostHeader, service->options.host, service->options.port)) {
+            reply(JsonResponse(ApiError(403, "invalid_host", "Host header does not match server listener").ToJson(), 403));
+            return;
+        }
         if (request->method() == drogon::Post && IsStateChangingApiPath(path)) {
-            const std::string hostHeader = request->getHeader("host");
-            if (!IsAllowedHostHeader(hostHeader, service->options.host, service->options.port)) {
-                reply(JsonResponse(ApiError(403, "invalid_host", "Host header does not match server listener").ToJson(), 403));
-                return;
-            }
             const std::string originHeader = request->getHeader("origin");
             bool originExplicitlyAllowed = false;
             if (!originHeader.empty()) {
                 if (!IsAllowedOriginHeader(originHeader, service->options.host, service->options.port,
-                                           service->options.corsOrigin, /*isAdminEndpoint=*/true)) {
+                                           service->options.corsOrigin, /*isAdminEndpoint=*/true, hostHeader)) {
                     reply(JsonResponse(ApiError(403, "forbidden_origin", "Origin header is not allowed for administrative API").ToJson(), 403));
                     return;
                 }
@@ -4732,8 +4985,9 @@ int RunHttpServer(const ServerOptions& options,
         response->addHeader("Connection", "close");
         const std::string path = request ? request->path() : std::string{};
         const std::string reqOrigin = request ? request->getHeader("origin") : std::string{};
+        const std::string reqHost = request ? request->getHeader("host") : std::string{};
         if (ShouldAttachCorsHeaders(path, service->options.corsOrigin, reqOrigin,
-                                    service->options.host, service->options.port)) {
+                                    service->options.host, service->options.port, reqHost)) {
             response->addHeader("Access-Control-Allow-Origin", service->options.corsOrigin);
             if (service->options.corsOrigin != "*") {
                 response->addHeader("Vary", "Origin");
@@ -5088,7 +5342,7 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_initializing", "Models are still loading; please wait");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                if (ContentTypeBase(contentType) != "application/json") {
                     throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 simdjson::dom::parser parser;
@@ -5178,7 +5432,7 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_initializing", "Models are still loading; please wait");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                if (ContentTypeBase(contentType) != "application/json") {
                     throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 reply(JsonResponse(JsonText(service->UpdateConfig(request->body()))));
@@ -5199,7 +5453,7 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_stopping", "Server is stopping");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                if (ContentTypeBase(contentType) != "application/json") {
                     throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 const Json::Value out = service->RequestRestart(request->body());
