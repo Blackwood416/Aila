@@ -14,10 +14,20 @@ sys.path.insert(0, str(ROOT / "tests/server"))
 import socket_tests as st
 
 
-def main():
+def _resolve_repo_path(path: Path) -> Path:
+    return path if path.is_absolute() else (ROOT / path)
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--build-dir", type=Path, default=None,
+                        help="build directory containing AilaServer and AilaWorker (defaults to build-aot on Windows, build-dg2 on Linux)")
+    parser.add_argument("--server", type=Path, default=None,
+                        help="path to AilaServer executable (overrides --build-dir)")
+    parser.add_argument("--worker", type=Path, default=None,
+                        help="path to AilaWorker executable (overrides --build-dir)")
     parser.add_argument("--context", type=int, default=16384)
     parser.add_argument("--prompt-tokens", type=int, nargs="*", default=[6000, 14000],
                         help="context targets; pass without values for cancellation-only validation")
@@ -31,7 +41,21 @@ def main():
     parser.add_argument("--cancel-prefill", action="store_true", help="after timing, cancel a long prefill before output and verify recovery")
     parser.add_argument("--fixture", type=Path, help="frozen natural inputs and fixed PI workspace")
     parser.add_argument("--production-timing", action="store_true", help="clear diagnostics before starting Worker")
-    cli = parser.parse_args()
+    return parser
+
+
+def resolve_binary_paths(cli, *, is_windows=None):
+    use_windows = (os.name == "nt") if is_windows is None else bool(is_windows)
+    suffix = ".exe" if use_windows else ""
+    default_build_dir = Path("build-aot" if use_windows else "build-dg2")
+    build_dir = _resolve_repo_path(cli.build_dir if cli.build_dir is not None else default_build_dir)
+    server = _resolve_repo_path(cli.server) if cli.server is not None else (build_dir / f"AilaServer{suffix}")
+    worker = _resolve_repo_path(cli.worker) if cli.worker is not None else (build_dir / f"AilaWorker{suffix}")
+    return server, worker
+
+
+def main():
+    cli = build_parser().parse_args()
     from tokenizers import Tokenizer
     tokenizer = Tokenizer.from_file(str(cli.model / "tokenizer.json"))
     fixture = None
@@ -48,8 +72,9 @@ def main():
                     "AILA_SERVER_WORKER_LOG", "DNNL_VERBOSE", "ONEDNN_VERBOSE", "SYCL_PI_TRACE", "UR_LOG_LEVEL"):
                 cleared.append(key)
                 os.environ.pop(key)
-    args = SimpleNamespace(server=ROOT / "build-refactor-server/AilaServer.exe",
-        worker=ROOT / "build-refactor/AilaWorker.exe", backend="qwen4exp_nf4", model_id="qwen4exp",
+    server_path, worker_path = resolve_binary_paths(cli)
+    args = SimpleNamespace(server=server_path,
+        worker=worker_path, backend="qwen4exp_nf4", model_id="qwen4exp",
         model=cli.model, mode="gpu", context=cli.context, sessions=1,
         max_body_bytes=4 * 1024 * 1024, request_timeout_ms=600000,
         prefill_chunk_size=cli.chunk, reuse_sessions=cli.reuse,

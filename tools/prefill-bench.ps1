@@ -28,12 +28,35 @@ param(
     # and therefore the admitted resident expert pool, so it is part of the
     # measurement identity and must stay fixed across arms.
     [int]$MaxSeq = 12288,
-    [string]$Model = 'D:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2',
-    [string]$Exe = 'build-refactor/Aila.exe'
+    [string]$Model = '',
+    [string]$Exe = 'build-aot/Aila.exe'
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
+
+function Resolve-RepoPath {
+    param([string]$Path)
+    if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
+    return (Join-Path $repo $Path)
+}
+
+if ([string]::IsNullOrWhiteSpace($Model)) {
+    $Model = $env:AILA_QWEN4EXP_MODEL_DIR
+}
+if ([string]::IsNullOrWhiteSpace($Model)) {
+    throw 'Model directory not specified. Pass -Model <path> or set AILA_QWEN4EXP_MODEL_DIR.'
+}
+$Model = Resolve-RepoPath $Model
+if (-not (Test-Path -LiteralPath $Model -PathType Container)) {
+    throw "Model directory not found: $Model"
+}
+
+$Exe = Resolve-RepoPath $Exe
+if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+    throw "Executable not found: $Exe (pass -Exe to override)"
+}
+
 $work = Join-Path $repo 'tmp/prefill-bench'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 

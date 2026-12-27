@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$ModelDir,
-    [string]$BuildDir = 'build-refactor',
+    [string]$BuildDir = 'build-aot',
     [string]$OutputDir = 'tmp/refactor/q3-scheduler-bench',
     [string]$OneApiStack = 'oneapi-2026.2',
     [hashtable]$EnvOverrides = @{},
@@ -52,7 +52,7 @@ foreach ($key in $runEnvironment.Keys) { $effectiveEnvironment[$key] = $runEnvir
 if ($LASTEXITCODE -ne 0) { throw 'Unable to record the tracked source diff' }
 $sourcePaths = @(
     'CMakeLists.txt',
-    'src/models/Qwen3Bnb4Backend.hpp', 'src/models/Qwen3Bnb4Backend.cpp',
+    'src/models/Qwen3Backend.hpp', 'src/models/Qwen3Backend.cpp',
     'tests/inference/Qwen3SchedulerTests.cpp', 'perf/shared-session-bench.ps1'
 )
 $sourcePaths += @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src/inference') -File |
