@@ -4,7 +4,7 @@
 #include <aurex/ops_llm_ext.hpp>
 #include <sycl/ext/intel/math.hpp>
 #include <type_traits>
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 
 namespace ops {
 

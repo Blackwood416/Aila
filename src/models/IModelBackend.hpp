@@ -4,35 +4,12 @@
 #include "../core/Tensor.hpp"
 #include "../utils/SafeTensors.hpp"
 #include "../lora/LoraLoader.hpp"
-#include "engine/Types.hpp"
+#include "types/Types.hpp"
 #include <string>
 #include <vector>
 #include <sycl/sycl.hpp>
 
-struct ForwardOptions {
-    SnapshotPolicy snapshot_policy = SnapshotPolicy::ReusablePrefix;
-    bool need_logits = true;
-    bool capture_snapshot = false; // Force a checkpoint at an explicit prefix boundary.
-    int checkpoint_after = 0; // Tokens within this forward; zero disables the interior checkpoint.
-    int prefill_remaining = -1; // Known prompt tokens after this slice; -1 for decode/unspecified.
-    bool defer_decode_trim = false; // Caller will invoke TrimDecodeRuntimeBuffers after reading scratch buffers.
-    bool decode_verification = false; // Explicit multi-token decode, not a new prompt slice.
-    // Borrowed through Forward only. Pure input preparation may copy one known
-    // future prompt chunk without advancing any session state.
-    const int* next_prefill_tokens = nullptr;
-    int next_prefill_count = 0;
-    // Borrowed through Forward only. Set when the caller already holds the
-    // input ids on the host, so a backend that gathers embedding rows from a
-    // host mmap never has to read them back from the device.
-    const int* host_token_ids = nullptr;
-    // In Pipeline Parallelism L0 greedy decode, tail stage already publishes
-    // host argmax IDs via last_l0_argmax_; callers that consume L0 argmax
-    // directly can skip copying 496 KB..2 MB of tail logits back to Stage 0.
-    bool skip_logits_d2d_if_l0_argmax = false;
-    // When speculative decoding (MTP / DFlash2) runs on the PP tail stage,
-    // keep verification logits on the tail GPU and skip copying them back to Stage 0.
-    bool keep_logits_on_tail_stage = false;
-};
+// ForwardOptions is defined in include/types/Types.hpp.
 
 class IModelBackend {
 public:

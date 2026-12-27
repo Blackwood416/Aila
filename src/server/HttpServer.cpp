@@ -27,10 +27,10 @@ inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(::getpid()); }
 #include "server/ServerLog.hpp"
 #include "server/SystemTelemetry.hpp"
 #include "WebUiAssets.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include "runtime/InferenceClient.hpp"
 #include "utils/Tokenizer.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 
 #include <drogon/drogon.h>
 #include <drogon/MultiPart.h>

@@ -1,8 +1,8 @@
 #include "Device.hpp"
-#include "Profiling.hpp"
+#include "base/Profiling.hpp"
 #ifdef __linux__
-#include "../utils/DxgiMemory.hpp"
-#include "../utils/EnvUtils.hpp"
+#include "base/DxgiMemory.hpp"
+#include "base/EnvUtils.hpp"
 #endif
 #include <string>
 

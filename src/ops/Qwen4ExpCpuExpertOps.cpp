@@ -1,6 +1,6 @@
 #include "Qwen4ExpCpuExpertOps.hpp"
-#include "profile/Profiling.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/Profiling.hpp"
+#include "base/EnvUtils.hpp"
 #include "ops/CpuTilePool.hpp"
 
 #include <algorithm>

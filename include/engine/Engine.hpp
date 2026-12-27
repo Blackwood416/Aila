@@ -1,61 +1,32 @@
 #pragma once
 
-#include "../src/core/Context.hpp"
-#include "../src/models/IModelBackend.hpp"
-#include "../src/models/Qwen3Backend.hpp"
-#include "../src/models/Qwen35HybridBackend.hpp"
-#include "../src/models/DiffusionGemmaBnb4Backend.hpp"
-#include "../src/models/Qwen4ExpBnb4Backend.hpp"
-#include "../src/models/Qwen4ExpMtpRuntime.hpp"
-#include "../src/models/DFlash2Runtime.hpp"
-#include "../src/generation/DiffusionGemmaGenerator.hpp"
-#include "../src/models/Qwen3ASRBackend.hpp"
-#include "../src/models/Qwen3TTSBackend.hpp"
-#include "../src/models/Qwen3ForceAlignerBackend.hpp"
-#include "../src/models/VoxCPM2Engine.hpp"
-#include "../src/vision/IVisionEncoder.hpp"
-#include "../src/vision/Qwen35VisionEncoder.hpp"
-#include "../src/vision/Gemma4VisionEncoder.hpp"
-#include "../src/vision/Yolo26Detector.hpp"
-#include "../src/audio/Qwen3ASRAudioEncoder.hpp"
-#include "../src/audio/AudioPreprocessor.hpp"
-#include "../src/audio/SpeakerEncoder.hpp"
-#include "../src/audio/MimiEncoder.hpp"
-#include "../src/utils/ForceAlignerPostProcess.hpp"
-#include "../src/audio/GpuSpeakerEncoder.hpp"
-#include "../src/lora/LoraLoader.hpp"
-#include "../src/lora/LoraConfig.hpp"
-#include "../src/utils/Tokenizer.hpp"
-#include "../src/utils/ModelConfig.hpp"
-#include "../src/utils/ModelSpec.hpp"
-#include "../src/utils/SafeTensors.hpp"
-#include "../src/chat/AssistantOutputParser.hpp"
-#include "../src/chat/ChatFormatter.hpp"
-#include "../src/chat/ChatJson.hpp"
-#include "../src/chat/ChatSessionState.hpp"
-#include "../src/chat/ChatStreamJson.hpp"
-#include "../src/chat/StructuredStreamParser.hpp"
-#include "../src/chat/ThinkingBudgetController.hpp"
-#include "../src/chat/ToolPolicy.hpp"
-#include "../src/profile/Profiling.hpp"
-#include "../src/utils/EnvUtils.hpp"
-#include "../src/utils/JsonParser.hpp"
-#include "Types.hpp"
-#include <string>
-#include <functional>
-#include <thread>
-#include <chrono>
-#include <algorithm>
-#include <random>
-#include <vector>
-#include <cctype>
-#include <fstream>
-#include <filesystem>
-#include <cstdint>
-#include <cstddef>
-#include <utility>
+#include "types/AsrText.hpp"
+#include "types/Types.hpp"
 
-#include "engine/AsrText.hpp"
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+class Tensor;
+struct ModelSpec;
+class Tokenizer;
+struct EngineTestAccess;
+
+namespace aila {
+struct AlignedWord;
+namespace chat {
+struct AssistantChatResult;
+struct ChatFormatInput;
+struct ChatRequest;
+struct StructuredStreamEvent;
+enum class ToolPolicyMode;
+} // namespace chat
+} // namespace aila
 
 // ============================================================
 // Inference Engine: orchestrates loading, tokenization, inference
@@ -64,7 +35,12 @@ class InferenceEngine {
 public:
     using ChatStreamCallback = std::function<bool(const aila::chat::StructuredStreamEvent&)>;
 
-    InferenceEngine() = default;
+    InferenceEngine();
+    ~InferenceEngine();
+    InferenceEngine(InferenceEngine&&) noexcept;
+    InferenceEngine& operator=(InferenceEngine&&) noexcept;
+    InferenceEngine(const InferenceEngine&) = delete;
+    InferenceEngine& operator=(const InferenceEngine&) = delete;
 
     // Initialize: load model + tokenizer from model directory
     bool init(const std::string& model_dir, int max_seq_len = 4096,
@@ -74,14 +50,14 @@ public:
     // Context management
     // ============================================================
 
-    void set_system_prompt(const std::string& prompt) { system_prompt_ = prompt; }
-    const std::string& system_prompt() const { return system_prompt_; }
+    void set_system_prompt(const std::string& prompt);
+    const std::string& system_prompt() const;
 
     void reset_context();
 
-    int context_length() const { return static_cast<int>(cached_ids_.size()); }
+    int context_length() const;
     int max_context_length() const;
-    const ChatHistory& history() const { return history_; }
+    const ChatHistory& history() const;
     size_t active_history_message_count() const;
     size_t active_history_turn_count() const;
     int conversation_context_length() const;
@@ -323,46 +299,31 @@ public:
     double last_detect_postprocess_ms() const;
     size_t last_detect_peak_device_bytes() const;
 
-    Qwen3Config& config() { return config_; }
-    const Qwen3Config& config() const { return config_; }
-    const ModelSpec& model_spec() const { return model_spec_; }
-    Tokenizer& tokenizer() { return tokenizer_; }
-    const Tokenizer& tokenizer() const { return tokenizer_; }
-    bool vision_enabled() const { return vision_backend_enabled_; }
-    int tts_sample_rate() const {
-        return model_spec_.family == ModelFamily::VoxCPM2 ? 48000 : 24000;
-    }
-    void clear_error() {
-        last_error_code_ = EngineErrorCode::Ok;
-        last_error_message_.clear();
-    }
+    Qwen3Config& config();
+    const Qwen3Config& config() const;
+    const ModelSpec& model_spec() const;
+    Tokenizer& tokenizer();
+    const Tokenizer& tokenizer() const;
+    bool vision_enabled() const;
+    int tts_sample_rate() const;
+    void clear_error();
+    bool reject_yolo_capability(const char* operation);
+    void set_error(EngineErrorCode code, const std::string& message);
 
-    bool reject_yolo_capability(const char* operation) {
-        if (model_spec_.family != ModelFamily::Yolo26) return false;
-        set_error(EngineErrorCode::ModelCapability,
-                  std::string(operation) + " is not supported by a YOLO26 detection model");
-        return true;
-    }
-
-    void set_error(EngineErrorCode code, const std::string& message) {
-        last_error_code_ = code;
-        last_error_message_ = message;
-    }
-
-    EngineErrorCode last_error_code() const { return last_error_code_; }
-    const std::string& last_error_message() const { return last_error_message_; }
-    int last_generation_prompt_tokens() const { return last_generation_prompt_tokens_; }
-    int last_generation_generated_tokens() const { return last_generation_generated_tokens_; }
-    const std::string& last_generation_finish_reason() const { return last_generation_finish_reason_; }
-    double last_transcribe_duration_s() const { return last_transcribe_duration_s_; }
-    double last_transcribe_latency_ms() const { return last_transcribe_latency_ms_; }
-    int last_transcribe_tokens() const { return last_transcribe_tokens_; }
-    const std::string& model_dir() const { return model_dir_; }
+    EngineErrorCode last_error_code() const;
+    const std::string& last_error_message() const;
+    int last_generation_prompt_tokens() const;
+    int last_generation_generated_tokens() const;
+    const std::string& last_generation_finish_reason() const;
+    double last_transcribe_duration_s() const;
+    double last_transcribe_latency_ms() const;
+    int last_transcribe_tokens() const;
+    const std::string& model_dir() const;
 
     // Speaker embedding cache: avoid re-extracting the same reference audio.
     // Set via AILA_REF_CACHE_DIR env var or --ref-cache-dir CLI argument.
-    void setRefCacheDir(const std::string& dir) { ref_cache_dir_ = dir; }
-    const std::string& refCacheDir() const { return ref_cache_dir_; }
+    void setRefCacheDir(const std::string& dir);
+    const std::string& refCacheDir() const;
 
     // Look up speaker token ID from spk_id map (CustomVoice).
     // Returns 0 if name is empty or not found.
@@ -373,7 +334,7 @@ public:
     int getLanguageId(const std::string& lang) const;
 
     // Clear the in-memory speaker embedding cache.
-    void clearRefCache() { ref_cache_.clear(); }
+    void clearRefCache();
 
     // Build a cache key that includes the embedding dim so different models
     // (e.g. 0.6B=1024-dim vs 1.7B=2048-dim) don't share incompatible cache files.
@@ -384,17 +345,17 @@ public:
 
     // Convenience: try common embedding dimensions (1024 for 0.6B, 2048 for 1.7B).
     bool lookupRefCache(const std::string& audio_path,
-                            std::vector<float>& embedding);
+                        std::vector<float>& embedding);
 
     // Check if a speaker embedding is cached for a specific embedding dimension.
     // The 'dim_hint' is used to construct the cache key; pass the expected
     // embedding dimension (1024 for 0.6B, 2048 for 1.7B).
     bool lookupRefCache(const std::string& audio_path, int dim_hint,
-                            std::vector<float>& embedding);
+                        std::vector<float>& embedding);
 
     // Cache an externally-extracted speaker embedding (in-memory + disk).
     void cacheRefEmbedding(const std::string& audio_path,
-                               const std::vector<float>& embedding);
+                           const std::vector<float>& embedding);
 
     std::string canonicalAudioHash(const std::string& audio_path) const;
 
@@ -418,58 +379,7 @@ public:
     void cacheRefCodes(const std::string& audio_path, const TTSReferenceCodes& codes);
 
 private:
-    // In-memory speaker embedding cache (keyed by audio file path).
-    std::unordered_map<std::string, std::vector<float>> ref_cache_;
-    // In-memory reference codes cache (keyed by audio file path).
-    std::unordered_map<std::string, CachedRefCodes> ref_codes_cache_;
-    // Optional persistent cache directory for speaker embeddings.
-    std::string ref_cache_dir_;
-
-    std::string model_dir_;
-    std::string lora_dir_;
-    std::string system_prompt_ = "You are a helpful assistant.";
-    Qwen3Config config_;
-    ModelSpec model_spec_;
-    std::unique_ptr<Context> ctx_;
-    std::unique_ptr<ModelWeights> weights_;
-    std::unique_ptr<IModelBackend> backend_;
-    std::unique_ptr<voxcpm2::Engine> voxcpm2_engine_;
-    std::unique_ptr<Qwen4ExpMtpRuntime> mtp_;
-    std::unique_ptr<Qwen4ExpMtpRuntime::State> mtp_state_;
-    std::unique_ptr<aila::DFlash2Runtime> dflash2_;
-    std::unique_ptr<aila::DFlash2DraftModel::State> dflash2_state_;
-    bool dflash2_fallback_logged_ = false;
-    Tensor token_input_staging_;
-    friend struct Qwen4ExpGenerationTestAccess;
-    std::unique_ptr<aila::vision::Yolo26Detector> detector_;
-    std::unique_ptr<aila::vision::IVisionEncoder> vision_encoder_;
-    std::unique_ptr<aila::audio::Qwen3ASRAudioEncoder> audio_encoder_;
-    std::unique_ptr<aila::audio::MimiEncoder> mimi_encoder_;
-    aila::chat::ChatFormatter chat_formatter_;
-    Tokenizer tokenizer_;
-    bool vision_backend_enabled_ = false;
-
-    // Multi-turn conversation state
-    ChatHistory history_;
-    std::vector<Message> mm_history_;
-    aila::chat::ChatSessionState chat_session_;
-    // Exact token IDs currently stored in the KV cache.
-    // This is the ground truth for incremental prefill.
-    std::vector<int> cached_ids_;
-
-    // Benchmark decode seed (token after prefill argmax)
-    int benchmark_seed_token_ = -1;
-    bool benchmark_seed_ready_ = false;
-    EngineErrorCode last_error_code_ = EngineErrorCode::Ok;
-    std::string last_error_message_;
-    std::string last_generation_finish_reason_ = "stop";
-    int last_generation_prompt_tokens_ = 0;
-    int last_generation_generated_tokens_ = 0;
-    std::string last_generation_template_name_;
-    bool last_generation_forced_think_close_ = false;
-    bool last_generation_think_close_truncated_ = false;
-    bool generation_abort_requested_ = false;
-    double last_transcribe_duration_s_ = 0.0;
-    double last_transcribe_latency_ms_ = 0.0;
-    int last_transcribe_tokens_ = 0;
+    struct Impl;
+    friend struct EngineTestAccess;
+    std::unique_ptr<Impl> impl_;
 };

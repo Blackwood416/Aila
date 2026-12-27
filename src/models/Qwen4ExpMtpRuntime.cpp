@@ -1,8 +1,8 @@
 #include "Qwen4ExpMtpRuntime.hpp"
 #include "memory/SessionMemory.hpp"
 #include "ops/QsaKvStreamOps.hpp"
-#include "utils/EnvUtils.hpp"
-#include "profile/Profiling.hpp"
+#include "base/EnvUtils.hpp"
+#include "base/Profiling.hpp"
 #include <aurex/aurex.hpp>
 #include <algorithm>
 #include <chrono>

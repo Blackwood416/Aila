@@ -1,6 +1,6 @@
 #include "models/Qwen4ExpHostArena.hpp"
-#include "utils/EnvUtils.hpp"
-#include "memory/LargePages.hpp"
+#include "base/EnvUtils.hpp"
+#include "base/LargePages.hpp"
 #include <cstring>
 #include <iostream>
 #include <stdexcept>

@@ -3,7 +3,7 @@
 #include "jinja/parser.h"
 #include "jinja/runtime.h"
 #include "jinja/value.h"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include <cctype>
 
 namespace aila {

@@ -5,8 +5,8 @@
 #include "chat/ChatFormatter.hpp"
 #include "chat/ChatJson.hpp"
 #include "chat/StructuredStreamParser.hpp"
-#include "profile/Profiling.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/Profiling.hpp"
+#include "base/EnvUtils.hpp"
 #include "utils/Tokenizer.hpp"
 
 #include <json/json.h>

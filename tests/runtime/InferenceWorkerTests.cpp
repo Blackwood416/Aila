@@ -1,5 +1,5 @@
 #include "worker/InferenceWorker.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include "ipc/InferenceProtocol.hpp"
 
 #include <atomic>

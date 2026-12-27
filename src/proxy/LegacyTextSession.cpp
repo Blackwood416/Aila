@@ -5,7 +5,7 @@
 #include "chat/ChatStreamJson.hpp"
 #include "chat/ThinkingBudgetController.hpp"
 #include "chat/ToolPolicy.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include "utils/ModelSpec.hpp"
 
 #include <windows.h>

@@ -192,7 +192,7 @@ target_link_libraries(AilaServerClient PUBLIC AilaServerProtocol Threads::Thread
 add_library(AilaServerChat STATIC
     "${AILA_REPO_ROOT}/src/server/ChatCodec.cpp"
     "${AILA_REPO_ROOT}/src/utils/Tokenizer.cpp"
-    "${AILA_REPO_ROOT}/src/profile/Profiling.cpp"
+    "${AILA_REPO_ROOT}/src/base/Profiling.cpp"
     "${AILA_REPO_ROOT}/src/chat/AssistantOutputParser.cpp"
     "${AILA_REPO_ROOT}/src/chat/BuiltinTemplates.cpp"
     "${AILA_REPO_ROOT}/src/chat/ChatFormatter.cpp"

@@ -1,6 +1,6 @@
 #include "Qwen3ASRBackend.hpp"
-#include "profile/Profiling.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/Profiling.hpp"
+#include "base/EnvUtils.hpp"
 #include <aurex/aurex.hpp>
 #include <string>
 #include <cassert>

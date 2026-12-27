@@ -12,7 +12,7 @@
 
 #include "worker/InferenceWorkerMain.hpp"
 #include "core/ExecutionTrace.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 
 #include <algorithm>
 #include <cerrno>

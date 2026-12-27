@@ -1,6 +1,6 @@
 #pragma once
 
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 
 #include <cstddef>
 #include <cstdint>

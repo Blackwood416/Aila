@@ -5,7 +5,7 @@
 #include <sycl/ext/intel/math.hpp>
 #include <cstddef>
 #include <type_traits>
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 
 static_assert(sizeof(ops::MoeExpertSlotDev) == sizeof(aurex::MoeNf4NestedSlotDesc),
               "MoeExpertSlotDev must remain binary-compatible with aurex::MoeNf4NestedSlotDesc");

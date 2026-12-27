@@ -1,5 +1,5 @@
 #include "SafeTensors.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include "utils/DeviceException.hpp"
 #include <stdexcept>
 #include <algorithm>

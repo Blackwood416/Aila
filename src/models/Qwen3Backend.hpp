@@ -6,7 +6,7 @@
 #include "../ops/Ops.hpp"
 #include "../core/Tensor.hpp"
 #include "../memory/KVCache.hpp"
-#include "engine/Types.hpp"
+#include "types/Types.hpp"
 #include <aurex/graph.hpp>
 #include <aurex/memory.hpp>
 #include <cstddef>

@@ -1,5 +1,9 @@
 #include "../TestCommon.hpp"
 #include "engine/Engine.hpp"
+#include "core/Context.hpp"
+#include "models/Qwen3TTSBackend.hpp"
+#include "utils/ModelSpec.hpp"
+#include "audio/AudioPreprocessor.hpp"
 #include <filesystem>
 #include <iostream>
 #include <vector>

@@ -1,7 +1,7 @@
 #include "DFlash2DraftModel.hpp"
 #include "../ops/DFlash2L0Ops.hpp"
 #include "../ops/DFlash2Ops.hpp"
-#include "../utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include <aurex/aurex.hpp>
 #include <aurex/ops.hpp>
 #include <aurex/ops_gemm_ext.hpp>
@@ -10,7 +10,7 @@
 #include <aurex/ops_moe_quant.hpp>
 #include <level_zero/ze_api.h>
 #include <thread>
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include "simdjson.h"
 #include <algorithm>
 #include <atomic>

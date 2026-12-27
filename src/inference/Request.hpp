@@ -1,8 +1,8 @@
 #pragma once
 
 #include "inference/Session.hpp"
-#include "generation/ThinkingBudget.hpp"
-#include "generation/ToolCallGuard.hpp"
+#include "base/ThinkingBudget.hpp"
+#include "base/ToolCallGuard.hpp"
 
 #include <array>
 #include <optional>

@@ -3,7 +3,7 @@
 #include "server/EnvCatalog.hpp"
 #include "server/ServerLog.hpp"
 #include "runtime/InferenceClient.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 
 #include <algorithm>
 #include <atomic>

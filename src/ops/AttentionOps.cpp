@@ -1,8 +1,8 @@
 #include "Ops.hpp"
 #include "AttentionOps.hpp"
 #include "core/AurexBridge.hpp"
-#include "profile/Profiling.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/Profiling.hpp"
+#include "base/EnvUtils.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>

@@ -1,5 +1,5 @@
-#include "utils/EnvUtils.hpp"
-#include "utils/DxgiMemory.hpp"
+#include "base/EnvUtils.hpp"
+#include "base/DxgiMemory.hpp"
 #include "memory/KVCache.hpp"
 
 #include <cstdlib>

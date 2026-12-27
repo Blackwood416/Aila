@@ -2,8 +2,8 @@
 
 #include "Qwen35VisionWeights.hpp"
 #include "core/Context.hpp"
-#include "profile/Profiling.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/Profiling.hpp"
+#include "base/EnvUtils.hpp"
 #include "vision/ImageDecode.hpp"
 #include "simdjson.h"
 #include <aurex/aurex.hpp>

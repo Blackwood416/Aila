@@ -1,7 +1,7 @@
 #include "Ops.hpp"
 #include "core/AurexBridge.hpp"
 #include "core/ExecutionPolicy.hpp"
-#include "../profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include <sycl/sycl.hpp>
 #include <cstdint>
 #include <stdexcept>

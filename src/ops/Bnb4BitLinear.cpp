@@ -2,7 +2,7 @@
 #include "Ops.hpp"
 #include "core/AurexBridge.hpp"
 #include "../utils/DeviceException.hpp"
-#include "../utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include <sycl/ext/intel/math.hpp>
 #include <algorithm>
 #include <chrono>

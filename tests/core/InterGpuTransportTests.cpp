@@ -1,6 +1,6 @@
 #include "core/Context.hpp"
 #include "core/InterGpuTransport.hpp"
-#include "utils/DxgiMemory.hpp"
+#include "base/DxgiMemory.hpp"
 
 #include <atomic>
 #include <chrono>

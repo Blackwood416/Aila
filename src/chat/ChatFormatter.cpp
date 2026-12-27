@@ -1,7 +1,7 @@
 #include "chat/ChatFormatter.hpp"
 
 #include "chat/BuiltinTemplates.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 
 #include <algorithm>
 #include <cctype>

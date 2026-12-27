@@ -3,8 +3,8 @@
 #include "Qwen4ExpBackendInternal.hpp"
 #include "../ops/CpuTilePool.hpp"
 #include "../ops/QsaIndexerOps.hpp"
-#include "../utils/EnvUtils.hpp"
-#include "../profile/Profiling.hpp"
+#include "base/EnvUtils.hpp"
+#include "base/Profiling.hpp"
 
 #include <aurex/aurex.hpp>
 #include <level_zero/ze_api.h>

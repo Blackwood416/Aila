@@ -3,7 +3,7 @@
 #include "HybridLayerExecution.hpp"
 #include "ops/Ops.hpp"
 #include "ops/DFlash2Ops.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 
 #include <algorithm>
 #include <cmath>

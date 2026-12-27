@@ -1,4 +1,4 @@
-#include "engine/Engine.hpp"
+#include "engine/EngineImpl.hpp"
 #include "utils/Sha256.hpp"
 
 int InferenceEngine::getSpeakerId(const std::string& name) const {
@@ -6,8 +6,8 @@ int InferenceEngine::getSpeakerId(const std::string& name) const {
         std::string lower = name;
         std::transform(lower.begin(), lower.end(), lower.begin(),
             [](unsigned char c) { return std::tolower(c); });
-        auto it = model_spec_.qwen3.spk_id.find(lower);
-        if (it != model_spec_.qwen3.spk_id.end()) {
+        auto it = impl_->model_spec_.qwen3.spk_id.find(lower);
+        if (it != impl_->model_spec_.qwen3.spk_id.end()) {
             return it->second;
         }
         return 0;
@@ -18,8 +18,8 @@ int InferenceEngine::getLanguageId(const std::string& lang) const {
         std::string lower = lang;
         std::transform(lower.begin(), lower.end(), lower.begin(),
             [](unsigned char c) { return std::tolower(c); });
-        auto it = model_spec_.qwen3.codec_language_id.find(lower);
-        if (it != model_spec_.qwen3.codec_language_id.end()) {
+        auto it = impl_->model_spec_.qwen3.codec_language_id.find(lower);
+        if (it != impl_->model_spec_.qwen3.codec_language_id.end()) {
             return it->second;
         }
         return 0;
@@ -36,10 +36,10 @@ std::string InferenceEngine::refCacheKey(const std::string& audio_path, int dim)
 
 std::string InferenceEngine::refDiskCachePath(const std::string& audio_path, int dim) const {
         std::string suffix = ".dim" + std::to_string(dim) + ".ref.bin";
-        if (!ref_cache_dir_.empty()) {
+        if (!impl_->ref_cache_dir_.empty()) {
             size_t sep = audio_path.find_last_of("/\\");
             std::string base = (sep != std::string::npos) ? audio_path.substr(sep + 1) : audio_path;
-            return ref_cache_dir_ + "/" + base + suffix;
+            return impl_->ref_cache_dir_ + "/" + base + suffix;
         }
         return audio_path + suffix;
     }
@@ -54,8 +54,8 @@ bool InferenceEngine::lookupRefCache(const std::string& audio_path, int dim_hint
                             std::vector<float>& embedding) {
         if (dim_hint <= 0) return false;
         std::string key = refCacheKey(audio_path, dim_hint);
-        auto mem_it = ref_cache_.find(key);
-        if (mem_it != ref_cache_.end()) {
+        auto mem_it = impl_->ref_cache_.find(key);
+        if (mem_it != impl_->ref_cache_.end()) {
             embedding = mem_it->second;
             return true;
         }
@@ -75,7 +75,7 @@ bool InferenceEngine::lookupRefCache(const std::string& audio_path, int dim_hint
                     float norm_sq = 0.0f;
                     for (float v : embedding) norm_sq += v * v;
                     if (norm_sq > 1.0f) {
-                        ref_cache_[key] = embedding;
+                        impl_->ref_cache_[key] = embedding;
                         return true;
                     }
                     embedding.clear();
@@ -90,10 +90,10 @@ void InferenceEngine::cacheRefEmbedding(const std::string& audio_path,
         if (embedding.empty()) return;
         int dim = static_cast<int>(embedding.size());
         std::string key = refCacheKey(audio_path, dim);
-        ref_cache_[key] = embedding;
+        impl_->ref_cache_[key] = embedding;
         // Host-side metadata is tiny, but still keep it bounded. The LRU/TTL
         // device cache is the separately budgeted copy that matters for VRAM.
-        while (ref_cache_.size() > 16) ref_cache_.erase(ref_cache_.begin());
+        while (impl_->ref_cache_.size() > 16) impl_->ref_cache_.erase(impl_->ref_cache_.begin());
         std::string disk_path = refDiskCachePath(audio_path, dim);
         std::error_code ec;
         std::filesystem::create_directories(
@@ -135,11 +135,11 @@ bool InferenceEngine::getAudioFileMeta(const std::string& path, uint64_t& out_si
 
 std::string InferenceEngine::refCodesDiskCachePath(const std::string& audio_path) const {
         std::string suffix = ".qwen3tts12hz.codes.bin";
-        if (!ref_cache_dir_.empty()) {
+        if (!impl_->ref_cache_dir_.empty()) {
             std::string hash_str = canonicalAudioHash(audio_path);
             size_t sep = audio_path.find_last_of("/\\");
             std::string base = (sep != std::string::npos) ? audio_path.substr(sep + 1) : audio_path;
-            return ref_cache_dir_ + "/" + base + "_" + hash_str + suffix;
+            return impl_->ref_cache_dir_ + "/" + base + "_" + hash_str + suffix;
         }
         return audio_path + suffix;
     }
@@ -151,7 +151,7 @@ bool InferenceEngine::lookupRefCodesCache(const std::string& audio_path, TTSRefe
 
         uint64_t curr_tok_size = 0;
         int64_t curr_tok_mtime = 0;
-        std::string tok_path = model_dir_ + "/speech_tokenizer/model.safetensors";
+        std::string tok_path = impl_->model_dir_ + "/speech_tokenizer/model.safetensors";
         bool has_tok_meta = getFileMeta(tok_path, curr_tok_size, curr_tok_mtime);
 
         // 1. Check in-memory cache by content, not by temporary file path.
@@ -160,8 +160,8 @@ bool InferenceEngine::lookupRefCodesCache(const std::string& audio_path, TTSRefe
         const std::string mem_key = hash_ok && !digest.empty()
             ? "sha256:" + digest
             : audio_path;
-        auto mem_it = ref_codes_cache_.find(mem_key);
-        if (mem_it != ref_codes_cache_.end()) {
+        auto mem_it = impl_->ref_codes_cache_.find(mem_key);
+        if (mem_it != impl_->ref_codes_cache_.end()) {
             const auto& item = mem_it->second;
             bool valid = true;
             // Content-addressed entries stay valid when the same bytes arrive
@@ -178,7 +178,7 @@ bool InferenceEngine::lookupRefCodesCache(const std::string& audio_path, TTSRefe
                 outCodes = item.codes;
                 return true;
             } else {
-                ref_codes_cache_.erase(mem_it);
+                impl_->ref_codes_cache_.erase(mem_it);
             }
         }
 
@@ -225,7 +225,7 @@ bool InferenceEngine::lookupRefCodesCache(const std::string& audio_path, TTSRefe
                             item.source_mtime = curr_audio_mtime;
                             item.tokenizer_size = curr_tok_size;
                             item.tokenizer_mtime = curr_tok_mtime;
-                            ref_codes_cache_[mem_key] = std::move(item);
+                            impl_->ref_codes_cache_[mem_key] = std::move(item);
                             return true;
                         }
                     }
@@ -244,7 +244,7 @@ void InferenceEngine::cacheRefCodes(const std::string& audio_path, const TTSRefe
 
         uint64_t curr_tok_size = 0;
         int64_t curr_tok_mtime = 0;
-        std::string tok_path = model_dir_ + "/speech_tokenizer/model.safetensors";
+        std::string tok_path = impl_->model_dir_ + "/speech_tokenizer/model.safetensors";
         getFileMeta(tok_path, curr_tok_size, curr_tok_mtime);
 
         CachedRefCodes item;
@@ -258,8 +258,8 @@ void InferenceEngine::cacheRefCodes(const std::string& audio_path, const TTSRefe
         const std::string mem_key = hash_ok && !digest.empty()
             ? "sha256:" + digest
             : audio_path;
-        ref_codes_cache_[mem_key] = item;
-        while (ref_codes_cache_.size() > 16) ref_codes_cache_.erase(ref_codes_cache_.begin());
+        impl_->ref_codes_cache_[mem_key] = item;
+        while (impl_->ref_codes_cache_.size() > 16) impl_->ref_codes_cache_.erase(impl_->ref_codes_cache_.begin());
 
         std::string disk_path = refCodesDiskCachePath(audio_path);
         std::error_code ec;

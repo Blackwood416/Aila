@@ -1,6 +1,6 @@
 #include "models/Qwen4ExpAdaptiveCache.hpp"
 #include "models/Qwen4ExpExpertExecutor.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 
 #include <algorithm>
 #include <chrono>

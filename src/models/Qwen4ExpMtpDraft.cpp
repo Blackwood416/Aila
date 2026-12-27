@@ -3,7 +3,7 @@
 #include "../memory/SessionMemory.hpp"
 #include "../ops/QsaIndexerOps.hpp"
 #include "../ops/QsaKvStreamOps.hpp"
-#include "../utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include <aurex/aurex.hpp>
 #include <level_zero/ze_api.h>
 

@@ -2,7 +2,7 @@
 
 #include "../core/Context.hpp"
 #include "../core/Tensor.hpp"
-#include "engine/Types.hpp"
+#include "types/Types.hpp"
 #include "GraphControl.hpp"
 #include "HostSampling.hpp"
 #include "QsaKvStreamOps.hpp"

@@ -1,5 +1,5 @@
 #include "../TestEnvUtils.hpp"
-#include "engine/Engine.hpp"
+#include "engine/EngineTestAccess.hpp"
 #include <sycl/ext/oneapi/experimental/graph.hpp>
 #include <sycl/ext/oneapi/dot_product.hpp>
 #include <sycl/ext/intel/math.hpp>
@@ -65,7 +65,7 @@ struct Qwen4ExpGenerationTestAccess {
         return Backend(e).ForwardImpl(Ctx(e),Session(e),ids,count,true,{SnapshotPolicy::None,true});
     }
     static Tensor& Logits(Qwen4ExpBnb4Backend& b) { return b.buf_.logits; }
-    static ModelWeights& Weights(InferenceEngine& e) { return *e.weights_; }
+    static ModelWeights& Weights(InferenceEngine& e) { return *EngineTestAccess::impl(e).weights_; }
     static Tensor& VerifyRows(InferenceEngine& e, const int* ids, int count) {
         auto& b = Backend(e);
         ForwardOptions options{SnapshotPolicy::None, true};
@@ -126,12 +126,12 @@ struct Qwen4ExpGenerationTestAccess {
         ops::router_softmax_topk_device(ctx,b.buf_.router_scores.data_as<bf16>(),nullptr,
             b.router_host_ids_,b.router_host_weights_,1,b.cfg_.num_experts,b.cfg_.num_experts_per_tok,true);
     }
-    static Context& Ctx(InferenceEngine& engine) { return *engine.ctx_; }
+    static Context& Ctx(InferenceEngine& engine) { return *EngineTestAccess::impl(engine).ctx_; }
     static Qwen4ExpBnb4Backend& Backend(InferenceEngine& engine) {
-        return dynamic_cast<Qwen4ExpBnb4Backend&>(*engine.backend_);
+        return dynamic_cast<Qwen4ExpBnb4Backend&>(*EngineTestAccess::impl(engine).backend_);
     }
     static Qwen4ExpBnb4Backend::Session& Session(InferenceEngine& engine) {
-        return Backend(engine).DefaultSession(*engine.ctx_);
+        return Backend(engine).DefaultSession(*EngineTestAccess::impl(engine).ctx_);
     }
     static void Grouped(Qwen4ExpBnb4Backend& b, int minRows) { b.grouped_xmx_min_rows_override_ = minRows; }
     static void Histogram(Qwen4ExpBnb4Backend& b) { b.expert_histogram_enabled_ = true; b.expert_histogram_ = {}; }

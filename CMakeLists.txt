@@ -258,7 +258,7 @@ set(CORE_CPU_SOURCES
     ${CHAT_SOURCES}
     ${JINJA_SOURCES}
     src/engine/AsrText.cpp
-    src/memory/LargePages.cpp
+    src/base/LargePages.cpp
     src/core/ExecutionTrace.cpp
     src/utils/Tokenizer.cpp
     src/utils/ModelConfig.cpp
@@ -270,7 +270,7 @@ set(CORE_CPU_SOURCES
     src/utils/Sha256.cpp
     src/vision/DetectionRenderer.cpp
     src/audio/AudioPreprocessor.cpp
-    src/profile/Profiling.cpp
+    src/base/Profiling.cpp
 )
 
 # Core SYCL/Aurex operator sources (no model backends)
@@ -712,7 +712,7 @@ if(WIN32)
         src/proxy/LegacyInferenceBridge.cpp
         src/utils/Tokenizer.cpp
         src/utils/ModelSpec.cpp
-        src/profile/Profiling.cpp
+        src/base/Profiling.cpp
         ${CHAT_SOURCES}
         ${JINJA_SOURCES}
         src/runtime/RuntimeDirectory.cpp
@@ -785,7 +785,7 @@ add_executable(AilaRequestStateTests
     tests/inference/RequestStateTests.cpp
     src/inference/Session.cpp
     src/inference/Request.cpp
-    src/profile/Profiling.cpp
+    src/base/Profiling.cpp
 )
 target_include_directories(AilaRequestStateTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -819,7 +819,7 @@ add_executable(AilaSchedulerTests
     src/inference/Session.cpp
     src/inference/Request.cpp
     src/inference/Scheduler.cpp
-    src/profile/Profiling.cpp
+    src/base/Profiling.cpp
 )
 target_include_directories(AilaSchedulerTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -840,7 +840,7 @@ add_executable(AilaSessionBatchTests
     tests/inference/SessionBatchTests.cpp
     src/inference/Session.cpp
     src/inference/Request.cpp
-    src/profile/Profiling.cpp)
+    src/base/Profiling.cpp)
 target_include_directories(AilaSessionBatchTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(AilaSessionBatchTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -1000,7 +1000,7 @@ target_link_libraries(AilaQwen35GroupedBf16Tests PRIVATE AilaModelQwen35)
 
 add_executable(AilaDeferredLoggingTests
     tests/inference/DeferredLoggingTests.cpp
-    src/profile/Profiling.cpp)
+    src/base/Profiling.cpp)
 target_include_directories(AilaDeferredLoggingTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(AilaDeferredLoggingTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AilaDeferredLoggingTests PRIVATE -fno-sycl)
@@ -1033,7 +1033,7 @@ add_executable(AilaBnb4BitLinearKernelTests
     tests/ops/Bnb4BitLinearKernelTests.cpp
     src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
-    src/memory/LargePages.cpp)
+    src/base/LargePages.cpp)
 target_compile_definitions(AilaBnb4BitLinearKernelTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaBnb4BitLinearKernelTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1053,9 +1053,9 @@ set_tests_properties(AilaBnb4BitLinearKernelRealFixtureTests PROPERTIES
 add_executable(AilaQsaAttentionProbe
     tests/ops/QsaAttentionProbe.cpp
     src/core/ContextAurex.cpp
-    src/profile/Profiling.cpp
+    src/base/Profiling.cpp
     src/core/ExecutionTrace.cpp
-    src/memory/LargePages.cpp)
+    src/base/LargePages.cpp)
 target_compile_definitions(AilaQsaAttentionProbe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaQsaAttentionProbe PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1068,9 +1068,9 @@ if(AILA_LEVEL_ZERO_INCLUDE_DIR AND AILA_LEVEL_ZERO_LOADER_LIBRARY)
     add_executable(AilaH2DBandwidthProbe
         tests/ops/H2DBandwidthProbe.cpp
         src/core/ContextAurex.cpp
-        src/profile/Profiling.cpp
+        src/base/Profiling.cpp
         src/core/ExecutionTrace.cpp
-        src/memory/LargePages.cpp)
+        src/base/LargePages.cpp)
     target_compile_definitions(AilaH2DBandwidthProbe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_include_directories(AilaH2DBandwidthProbe PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1102,8 +1102,8 @@ add_executable(AilaInterGpuTransportTests
     src/core/InterGpuTransport.cpp
     src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
-    src/memory/LargePages.cpp
-    src/profile/Profiling.cpp)
+    src/base/LargePages.cpp
+    src/base/Profiling.cpp)
 target_compile_definitions(AilaInterGpuTransportTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaInterGpuTransportTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1122,8 +1122,8 @@ add_executable(AilaKernelSubmitProbe
     tests/ops/KernelSubmitProbe.cpp
     src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
-    src/memory/LargePages.cpp
-    src/profile/Profiling.cpp)
+    src/base/LargePages.cpp
+    src/base/Profiling.cpp)
 target_compile_definitions(AilaKernelSubmitProbe PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaKernelSubmitProbe PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1136,7 +1136,7 @@ add_executable(AilaConvOpsKernelTests
     tests/ops/ConvOpsKernelTests.cpp
     src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
-    src/memory/LargePages.cpp)
+    src/base/LargePages.cpp)
 target_compile_definitions(AilaConvOpsKernelTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaConvOpsKernelTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1161,7 +1161,7 @@ add_executable(AilaDiffusionGemmaNf4InferRefAdapter
     tests/inferref/DiffusionGemmaNf4InferRefAdapter.cpp
     src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
-    src/memory/LargePages.cpp)
+    src/base/LargePages.cpp)
 target_compile_definitions(AilaDiffusionGemmaNf4InferRefAdapter PRIVATE
     NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaDiffusionGemmaNf4InferRefAdapter PRIVATE
@@ -1176,7 +1176,7 @@ add_executable(AilaQwen4ExpInferRefAdapter
     tests/inferref/Qwen4ExpInferRefAdapter.cpp
     src/core/ContextAurex.cpp
     src/core/ExecutionTrace.cpp
-    src/memory/LargePages.cpp)
+    src/base/LargePages.cpp)
 target_compile_definitions(AilaQwen4ExpInferRefAdapter PRIVATE
     NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(AilaQwen4ExpInferRefAdapter PRIVATE
@@ -1811,7 +1811,7 @@ add_executable(AilaInferenceWorkerTests
     src/inference/Session.cpp
     src/inference/Request.cpp
     src/inference/Scheduler.cpp
-    src/profile/Profiling.cpp)
+    src/base/Profiling.cpp)
 target_compile_definitions(AilaInferenceWorkerTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AilaInferenceWorkerTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
 target_link_options(AilaInferenceWorkerTests PRIVATE -fno-sycl)
@@ -1958,7 +1958,7 @@ if(WIN32)
         src/inference/Session.cpp
         src/inference/Request.cpp
         src/inference/Scheduler.cpp
-        src/profile/Profiling.cpp)
+        src/base/Profiling.cpp)
     target_compile_definitions(AilaFakeInferenceWorker PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(AilaFakeInferenceWorker PRIVATE -fno-sycl -Wno-unused-command-line-argument)
     target_link_options(AilaFakeInferenceWorker PRIVATE -fno-sycl)
@@ -2005,7 +2005,7 @@ if(WIN32)
         src/proxy/ProxyLogging.cpp
         src/utils/Tokenizer.cpp
         src/utils/ModelSpec.cpp
-        src/profile/Profiling.cpp
+        src/base/Profiling.cpp
         ${CHAT_SOURCES} ${JINJA_SOURCES})
     target_compile_definitions(AilaLegacyTextSessionTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
     target_compile_options(AilaLegacyTextSessionTests PRIVATE -fno-sycl -Wno-unused-command-line-argument /fp:precise)

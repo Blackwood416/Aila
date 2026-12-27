@@ -9,8 +9,8 @@
 #include <utility>
 #include <vector>
 
-#include "utils/EnvUtils.hpp"
-#include "profile/Profiling.hpp"
+#include "base/EnvUtils.hpp"
+#include "base/Profiling.hpp"
 
 namespace ops {
 namespace {

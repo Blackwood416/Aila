@@ -2,15 +2,15 @@
 #include "HybridDecodeBatchExecutor.hpp"
 #include "HybridLayerExecutor.hpp"
 #include "core/AurexBridge.hpp"
-#include "memory/AllocationBudget.hpp"
+#include "base/AllocationBudget.hpp"
 #include "memory/SessionMemory.hpp"
 #include "ops/GatedDeltaNetOps.hpp"
 #if defined(AILA_HAS_LEVEL_ZERO)
 #include <level_zero/ze_api.h>
 #endif
-#include "profile/Profiling.hpp"
-#include "utils/DxgiMemory.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/Profiling.hpp"
+#include "base/DxgiMemory.hpp"
+#include "base/EnvUtils.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>

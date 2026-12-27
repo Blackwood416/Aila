@@ -1,8 +1,8 @@
 #include "DiffusionGemmaGenerator.hpp"
 
 #include "../ops/Ops.hpp"
-#include "../utils/EnvUtils.hpp"
-#include "profile/Profiling.hpp"
+#include "base/EnvUtils.hpp"
+#include "base/Profiling.hpp"
 
 #include <aurex/aurex.hpp>
 #include <algorithm>

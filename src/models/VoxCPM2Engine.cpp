@@ -2,7 +2,7 @@
 
 #include "audio/AudioPreprocessor.hpp"
 #include "ops/Ops.hpp"
-#include "utils/EnvUtils.hpp"
+#include "base/EnvUtils.hpp"
 #include "utils/Sha256.hpp"
 
 #include <algorithm>

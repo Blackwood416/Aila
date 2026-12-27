@@ -2,7 +2,7 @@
 #include "core/AurexBridge.hpp"
 #include "core/Tensor.hpp"
 #include "inference/Model.hpp"
-#include "memory/AllocationBudget.hpp"
+#include "base/AllocationBudget.hpp"
 #include "ops/Ops.hpp"
 
 #include <algorithm>
