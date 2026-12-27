@@ -37,7 +37,7 @@
 - **Cause**: Dual-booting Windows and Linux can shift the hardware clock by local timezone offset until NTP syncs, leaving files with future mtimes.
 - **Fix**: Wait for NTP sync (`timedatectl status`) and clamp future timestamps before building:
   ```bash
-  NOW=$(mktemp) && find ~/src/Aurex ~/src/Aila -newer "$NOW" -exec touch -r "$NOW" {} + && rm -f "$NOW"
+  NOW=$(mktemp) && find ../Aurex . -newer "$NOW" -exec touch -r "$NOW" {} + && rm -f "$NOW"
   ```
 
 ### Level Zero device not visible or wrong GPU selected

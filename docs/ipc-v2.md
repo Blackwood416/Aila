@@ -1,6 +1,6 @@
 # Shared-Inference IPC v2 Protocol & Implementation
 
-IPC v2 connects host processes (`AilaServer`, `AilaShared.dll`, `AilaInference.dll`) to an isolated `AilaWorker` process over three inherited pipes (Windows named pipes or Linux POSIX pipes), providing multi-session multiplexing, bounded flow control, cancellation, and device-domain fault isolation.
+IPC v2 connects host processes (`AilaServer`, `AilaShared.dll`, `AilaInference.dll`) to an isolated `AilaWorker` process over three inherited pipes (Windows anonymous inherited pipes via `CreatePipe()` or Linux POSIX pipes), providing multi-session multiplexing, bounded flow control, cancellation, and device-domain fault isolation.
 
 ## 1. Architecture & Code Boundaries
 

@@ -1,6 +1,6 @@
 # Native Multimodal HTTP/SSE Server (`AilaServer`)
 
-`AilaServer` is a cross-platform C++17 HTTP/SSE server (Windows x64 MSVC and Linux x64, see [Linux-A770.md](Linux-A770.md)) powered by Drogon. It launches isolated `AilaWorker` processes over [IPC v2](ipc-v2.md) (Windows named pipes or Linux POSIX pipes) so `AilaServer` itself links no SYCL or Level Zero libraries.
+`AilaServer` is a cross-platform C++17 HTTP/SSE server (Windows x64 MSVC and Linux x64, see [Linux-A770.md](Linux-A770.md)) powered by Drogon. It launches isolated `AilaWorker` processes over [IPC v2](ipc-v2.md) (Windows anonymous inherited pipes via `CreatePipe()` or Linux POSIX pipes) so `AilaServer` itself links no SYCL or Level Zero libraries.
 
 The server binds `127.0.0.1` by default (`--host 0.0.0.0` for controlled LAN access), disables cross-origin CORS by default (`--cors-origin none`), supports optional API key authentication via `Authorization: Bearer` or `X-API-Key` (`--api-key` / `AILA_SERVER_API_KEY`), and serves the zero-build offline **Unified Console WebUI** at `/` plus the **Obsidian Monochrome TUI** (`--tui` / `AilaServer top`).
 
@@ -12,32 +12,32 @@ pwsh -NoProfile -File build.ps1 -BuildDir build-dg2 -Profile Release
 pwsh -NoProfile -File tools/server/build.ps1 -WorkerBuildDir build-dg2 -SkipDependencies
 
 # Qwen4-35B-A3B (262K context, auto INT8 KV + streaming, MTP, PLE in host RAM)
-.\build-server\AilaServer.exe --worker .\build-dg2\AilaWorker.exe `
-  --model D:\models\Qwen4-35B-A3B-BNB-NF4 --model-id aila-qwen4 `
+.\build-refactor-server\AilaServer.exe --worker .\build-dg2\AilaWorker.exe `
+  --model .\models\Qwen4-35B-A3B-BNB-NF4 --model-id aila-qwen4 `
   --context 262144 --kv-type auto --ple-host-ram --mtp --port 8080
 
 # With DFlash 2 block-parallel speculative decoding + Obsidian TUI
-.\build-server\AilaServer.exe --worker .\build-dg2\AilaWorker.exe `
-  --model D:\models\Qwen4-35B-A3B-BNB-NF4 --dflash2-model D:\models\Qwen4-35B-A3B-Dflash2 `
+.\build-refactor-server\AilaServer.exe --worker .\build-dg2\AilaWorker.exe `
+  --model .\models\Qwen4-35B-A3B-BNB-NF4 --dflash2-model .\models\Qwen4-35B-A3B-Dflash2 `
   --context 262144 --kv-type int8 --ple-host-ram --tui --port 8080
 ```
 
 For `Qwen3.8-Flash-Next`, pass `--backend qwen4exp_nf4 --sessions 1 --decode-batch-size 1` (helper script: `tools/server/start-qwen38.ps1`; confirm `tokenizer_config.json` contains a valid `chat_template`).
 
-On startup readiness, `stdout` emits a JSON line containing `event=ready`, port, `model_id`, `backend`, `kv_type`, `context_tokens`, `max_new_tokens`, `modalities`, `reasoning_effort_*`, and worker epoch (matching `GET /health`).
+On startup readiness, `stdout` emits a JSON line containing `event=ready`, port, `model`, `backend`, `kv_type`, `context_tokens`, `max_new_tokens`, `modalities`, `reasoning_effort_*`, and worker epoch (matching `GET /health`).
 
 ### Key CLI Flags
 
-Precedence: `CLI > Config JSON (--config) > Env`. Multi-GPU flags are documented in [multi-gpu.md](multi-gpu.md).
+Precedence: `CLI > Config JSON (--config) > Env` (exception: `restart_required.env` uses `CLI (--env) > OS Env > Config JSON`). Multi-GPU flags are documented in [multi-gpu.md](multi-gpu.md).
 
 | Flag | Default | Description |
 |---|---|---|
 | `--config` | `<exe_dir>/aila-server.json` | Optional persistent JSON config (CLI flags always override) |
 | `--host` / `--port` | `127.0.0.1` / `8080` | Bind address and port |
-| `--model` / `--model-id` / `--backend` | — | Model directory, OpenAI model ID, and backend (`qwen3*`, `qwen35*`, `qwen4exp_nf4`, `diffusion_gemma_nf4`) |
+| `--model` / `--model-id` / `--backend` | — | Model directory, OpenAI model ID, and backend (`auto`, `qwen3*`, `qwen35*`, `qwen4exp_nf4`, `diffusion_gemma_nf4`, `qwen3_asr`, `qwen3_forced_aligner`, `qwen3_tts`, `voxcpm2`, `yolo26`) |
 | `--worker` | `<exe_dir>/AilaWorker[.exe]` | Path to matching `AilaWorker` binary (verified by build identity) |
-| `--context` / `--max-new-tokens` | model / default | Context window and default completion cap |
-| `--sessions` / `--decode-batch-size` | `4` / `4` | Per-worker concurrent slots (`1..8`) and decode batch width (`1..4`, `<= --sessions`) |
+| `--context` / `--max-new-tokens` | `4096` / default | Context window and default completion cap |
+| `--sessions` / `--decode-batch-size` | `4` / `4` | Per-worker concurrent slots (CLI `1..8`; `POST /api/config` `restart_required.sessions` capped at `1..4`) and decode batch width (`1..4`, `<= --sessions`) |
 | `--reuse-sessions` | `1` | Enable LCP prefix caching and snapshot preservation across turns/cancels |
 | `--kv-type` | `auto` | `auto`, `bf16`, or `int8` (`qwen4exp_nf4` auto-selects INT8 + streaming past 64K) |
 | `--mtp` / `--no-mtp` / `--mtp-max-context` | `auto` / `262144` | Built-in speculative MTP (`on`/`off`/`auto`) |
@@ -113,7 +113,7 @@ If you run `AilaServer` behind a reverse proxy that forwards to a loopback-bound
 
 ### Terminal Monitor (`--tui` / `AilaServer top`)
 
-Interactive keyboard shortcuts: switch views (`Overview` / `Logs` / `Config`), `j`/`k`/`PageUp`/`PageDown` scroll logs, `Enter`/`+`/`-` hot-edit immediate settings, double-press `r` to restart, `b` compact header, `s` seam glyph (`block` / `smooth` / `tri`), `Space`/`p` pause refresh, `f`/`a` filter/follow logs, `q`/`Ctrl-C`/`Esc` exit.
+Interactive keyboard shortcuts: switch views (`Overview` / `Requests` / `Logs` / `Config`), `j`/`k`/`PageUp`/`PageDown` scroll logs, `Enter`/`+`/`-` hot-edit immediate settings, double-press `r` to restart, `b` compact header, `s` seam glyph (`block` / `smooth` / `tri`), `Space`/`p` pause refresh, `f`/`a` filter/follow logs, `q`/`Ctrl-C`/`Esc` exit.
 
 ---
 
@@ -133,15 +133,15 @@ Run CPU fake-worker suites first, then GPU suites serially:
 
 ```powershell
 # Core HTTP/SSE, streaming backpressure, and failure isolation
-python tests/server/socket_tests.py --server .\build-server\AilaServer.exe --worker .\build-dg2\AilaFakeInferenceWorker.exe --mode fake --output .\tmp\server-sockets-fake
-python tests/server/socket_tests.py --server .\build-server\AilaServer.exe --worker .\build-dg2\AilaWorker.exe --model <MODEL_DIR> --mode gpu --output .\tmp\server-sockets-gpu
+python tests/server/socket_tests.py --server .\build-refactor-server\AilaServer.exe --worker .\build-dg2\AilaFakeInferenceWorker.exe --mode fake --output .\tmp\server-sockets-fake
+python tests/server/socket_tests.py --server .\build-refactor-server\AilaServer.exe --worker .\build-dg2\AilaWorker.exe --model <MODEL_DIR> --mode gpu --output .\tmp\server-sockets-gpu
 
 # Tool-calling validation
-python tests/server/tool_socket_tests.py --server .\build-server\AilaServer.exe --worker .\build-dg2\AilaFakeInferenceWorker.exe --mode fake --output .\tmp\server-tool-fake
+python tests/server/tool_socket_tests.py --server .\build-refactor-server\AilaServer.exe --worker .\build-dg2\AilaFakeInferenceWorker.exe --mode fake --output .\tmp\server-tool-fake
 
 # Multi-GPU DP and PD contract tests (CPU FakeWorker)
-python tests/server/dp_socket_tests.py --server .\build-server\AilaServer.exe --worker .\build-dg2\AilaFakeInferenceWorker.exe --output .\tmp\server-dp-fake
-python tests/server/pd_socket_tests.py --server .\build-server\AilaServer.exe --worker .\build-dg2\AilaFakeInferenceWorker.exe --output .\tmp\server-pd-fake
+python tests/server/dp_socket_tests.py --server .\build-refactor-server\AilaServer.exe --worker .\build-dg2\AilaFakeInferenceWorker.exe --output .\tmp\server-dp-fake
+python tests/server/pd_socket_tests.py --server .\build-refactor-server\AilaServer.exe --worker .\build-dg2\AilaFakeInferenceWorker.exe --output .\tmp\server-pd-fake
 ```
 
 On Linux, use forward-slash paths without `.exe` (for example, `./build-server/AilaServer` and `./build-server/AilaFakeInferenceWorker` or `./build-dg2/AilaWorker`).
