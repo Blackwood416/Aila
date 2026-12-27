@@ -4,18 +4,22 @@ Aila runs exported Ultralytics YOLO26 `n`, `s`, `m`, `l`, and `x` detection weig
 
 ## Prepare Assets
 
-Install conversion dependencies into an isolated environment under `models/yolo26/.venv` and convert checkpoints to Aila's format (`weights.safetensors`, `model_manifest.json`, and `config.json` per scale under `models/yolo26/aila/<scale>`):
+Install conversion dependencies into an isolated environment under `models/yolo26/.venv`, download `.pt` checkpoints into `models/yolo26/source` with `tools/prepare_yolo26.py`, and convert each checkpoint to Aila's format (`model.safetensors`, `config.json`, and `manifest.json` per scale under `models/yolo26/aila/<scale>`) with `tools/export_yolo26.py`:
 
 ```powershell
 python -m venv models/yolo26/.venv
 models/yolo26/.venv/Scripts/pip install ultralytics torch safetensors pillow numpy
 models/yolo26/.venv/Scripts/python tools/prepare_yolo26.py --scales n,s,m,l,x
+foreach ($scale in @("n", "s", "m", "l", "x")) {
+  models/yolo26/.venv/Scripts/python tools/export_yolo26.py `
+    "models/yolo26/source/yolo26$scale.pt" "models/yolo26/aila/$scale"
+}
 ```
 
 Optional COCO val2017 download for full accuracy validation:
 
 ```powershell
-models/yolo26/.venv/Scripts/python tools/download_coco_val2017.py
+models/yolo26/.venv/Scripts/python tools/prepare_yolo26.py --with-coco
 ```
 
 ## Run Detection
@@ -30,7 +34,7 @@ The C++ API exposes `detect_file`, `detect_encoded`, and `detect_pixels`; see [C
 
 ## InferRef Correctness Workflow
 
-Use a fresh output directory for each adapter run. Currently `tests/inferref/Yolo26InferRefAdapter.cpp` accepts FP16 NCHW convolution inputs and validates Aurex `Conv+SiLU` (`yolo26_conv_silu`). Full-model accuracy gating uses `tools/validate_yolo26_coco.py`.
+Use a fresh output directory for each adapter run. Currently `tests/inferref/Yolo26InferRefAdapter.cpp` accepts FP16 NCHW convolution inputs and validates Aurex `Conv+SiLU` (`yolo26_conv_silu`). Full-model accuracy gating uses `tools/validate_yolo26_coco.py`. Note that `models/yolo26/trace_yolo26n.py` below is a local, user-provided trace script placed under the gitignored `models/yolo26/` directory rather than a committed repository file.
 
 ```powershell
 inferref doctor --device xpu --verify-plugins
@@ -55,7 +59,7 @@ models/yolo26/.venv/Scripts/python tools/compare_yolo26_image.py `
   --aila .\$BuildDir\Aila.exe --image models/yolo26/bus.jpg
 ```
 
-Full COCO val2017 gate (max `0.5` absolute box mAP50-95 loss vs Ultralytics FP32, fixed `640x640`, batch 1):
+Full COCO val2017 gate (max `0.005` absolute box mAP50-95 loss, i.e. 0.5 AP on a 0..100 scale, via `--max-ap-loss 0.005` vs Ultralytics FP32, fixed `640x640`, batch 1):
 
 ```powershell
 models/yolo26/.venv/Scripts/pip install pycocotools
