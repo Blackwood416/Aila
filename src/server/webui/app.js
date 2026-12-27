@@ -61,6 +61,9 @@
       defaultReasoningEffort: '',
       dflash2Enabled: false,
       dflash2BlockSize: 0,
+      modelState: '',
+      queuedRequests: 0,
+      decodeTokPerS: 0,
     },
     apiKey: '',
     authPromptDismissed: false,
@@ -76,6 +79,7 @@
     sendKeyMode: 'enter', // 'enter' | 'ctrl-enter'
     paneSessionIds: [],
     healthTimer: null,
+    healthInFlight: false,
     lastHealth: null,
     lastTelemetry: null,
     healthReachable: false,
@@ -1449,6 +1453,7 @@
     if (window.AilaMonitor && typeof window.AilaMonitor.setActive === 'function') {
       window.AilaMonitor.setActive(next === 'monitor');
     }
+    updateHealthPillDisplay();
   }
 
   function renderAll() {
@@ -1705,7 +1710,9 @@
     if (window.AilaMonitor && typeof window.AilaMonitor.onStreamingChange === 'function') {
       window.AilaMonitor.onStreamingChange();
     }
-    setTimeout(() => refreshHealth(), 150);
+    setTimeout(() => {
+      if (!document.hidden) refreshHealth();
+    }, 150);
 
     streamCtx.liveTimer = setInterval(() => {
       updateThinkingLabels(session.id, assistantMsg);
@@ -1867,8 +1874,11 @@
       renderSessions();
       renderComposerState();
       updateModelUi();
-      scheduleHealthPoll();
-      refreshHealth();
+      if (!document.hidden) {
+        refreshHealth();
+      } else {
+        scheduleHealthPoll();
+      }
       if (window.AilaMonitor && typeof window.AilaMonitor.onStreamingChange === 'function') {
         window.AilaMonitor.onStreamingChange();
       }
@@ -2271,39 +2281,51 @@
     } else if (h.status !== 'ok') {
       pill.classList.add('err');
       textEl.textContent = translateStatus(h.status);
-    } else if (tel && tel.state) {
-      const ms = String(tel.state.model_state || 'idle').toLowerCase();
-      const spd = tel.speed || {};
-      if (ms === 'generating') {
-        pill.classList.add('ok', 'is-generating');
-        const tps = Number(spd.decode_tok_per_s || 0);
-        textEl.textContent = tps > 0
-          ? t('monPillGeneratingFmt', { tps: tps.toFixed(1) })
-          : t('monStateGenerating');
-      } else if (ms === 'reading') {
-        pill.classList.add('is-reading');
-        textEl.textContent = t('monPillReading');
-      } else if (ms === 'queued') {
-        pill.classList.add('is-queued');
-        textEl.textContent = t('monPillQueuedFmt', { n: Number(tel.state.queued_requests) || 1 });
-      } else if (ms === 'error') {
-        pill.classList.add('err');
-        textEl.textContent = t('monPillError');
-      } else {
-        pill.classList.add('ok');
-        textEl.textContent = t('monPillReadyIdle');
-      }
     } else {
-      const ok = h.status === 'ok';
-      pill.classList.toggle('ok', ok);
-      pill.classList.toggle('err', !ok);
-      textEl.textContent = (h.active_requests > 0)
-        ? t('healthActiveFmt', {
-            status: translateStatus(h.status),
-            active: h.active_requests ?? 0,
-            max: state.server.maxSessions,
-          })
-        : t('monPillReadyIdle');
+      const monitorActive = state.workspace === 'monitor';
+      let pillModelState = null;
+      let pillQueued = 0;
+      let pillDecodeTps = 0;
+      if (monitorActive && tel && tel.state) {
+        pillModelState = String(tel.state.model_state || 'idle').toLowerCase();
+        pillQueued = Number(tel.state.queued_requests) || 0;
+        pillDecodeTps = Number((tel.speed || {}).decode_tok_per_s || 0);
+      } else if (typeof h.model_state === 'string' && h.model_state) {
+        pillModelState = h.model_state.toLowerCase();
+        pillQueued = Number(h.queued_requests) || 0;
+        pillDecodeTps = Number(h.decode_tok_per_s || 0);
+      }
+      if (pillModelState !== null) {
+        if (pillModelState === 'generating') {
+          pill.classList.add('ok', 'is-generating');
+          textEl.textContent = pillDecodeTps > 0
+            ? t('monPillGeneratingFmt', { tps: pillDecodeTps.toFixed(1) })
+            : t('monStateGenerating');
+        } else if (pillModelState === 'reading') {
+          pill.classList.add('is-reading');
+          textEl.textContent = t('monPillReading');
+        } else if (pillModelState === 'queued') {
+          pill.classList.add('is-queued');
+          textEl.textContent = t('monPillQueuedFmt', { n: pillQueued || 1 });
+        } else if (pillModelState === 'error') {
+          pill.classList.add('err');
+          textEl.textContent = t('monPillError');
+        } else {
+          pill.classList.add('ok');
+          textEl.textContent = t('monPillReadyIdle');
+        }
+      } else {
+        const ok = h.status === 'ok';
+        pill.classList.toggle('ok', ok);
+        pill.classList.toggle('err', !ok);
+        textEl.textContent = (h.active_requests > 0)
+          ? t('healthActiveFmt', {
+              status: translateStatus(h.status),
+              active: h.active_requests ?? 0,
+              max: state.server.maxSessions,
+            })
+          : t('monPillReadyIdle');
+      }
     }
     const pending = Boolean(state.server.restartPending);
     $('health-restart-tag').classList.toggle('hidden', !pending);
@@ -2412,7 +2434,7 @@
 
   async function pollInitLogs() {
     const box = $('init-logs-box');
-    if (!box || !state.initUi.active || state.initUi.restarting) return;
+    if (!box || !state.initUi.active || state.initUi.restarting || document.hidden) return;
     try {
       const resp = await apiFetch('/api/logs?limit=25', { skipAuthPrompt: true });
       if (!resp.ok) return;
@@ -2495,6 +2517,15 @@
         state.server.dflash2Enabled = Boolean(data.dflash2.enabled);
         state.server.dflash2BlockSize = Number(data.dflash2.block_size) || 0;
       }
+      if (typeof data.model_state === 'string') {
+        state.server.modelState = data.model_state;
+      }
+      if (data.queued_requests !== undefined) {
+        state.server.queuedRequests = Number(data.queued_requests) || 0;
+      }
+      if (data.decode_tok_per_s !== undefined) {
+        state.server.decodeTokPerS = Number(data.decode_tok_per_s) || 0;
+      }
       syncReasoningEffortControl();
       syncDflash2TemperatureHint();
       updateAuthUi();
@@ -2535,7 +2566,31 @@
     }
   }
 
+  function clearHealthPollTimer() {
+    if (state.healthTimer) {
+      clearTimeout(state.healthTimer);
+      state.healthTimer = null;
+    }
+  }
+
+  function shouldPollHealth() {
+    if (state.initUi.restarting) return false;
+    if (document.hidden) return false;
+    return true;
+  }
+
+  function getHealthPollIntervalMs() {
+    const modalEl = $('health-modal');
+    const modalOpen = Boolean(modalEl && !modalEl.classList.contains('hidden'));
+    const streaming = anyStreaming();
+    const initializing = state.initUi.active;
+    return initializing ? 500 : (modalOpen || streaming) ? 1000 : 4000;
+  }
+
   async function refreshHealth() {
+    if (state.healthInFlight) return;
+    state.healthInFlight = true;
+    clearHealthPollTimer();
     try {
       const resp = await apiFetch('/health', { skipAuthPrompt: true });
       if (resp.status === 401) {
@@ -2581,21 +2636,21 @@
       state.server.status = 'offline';
       updateModelUi();
       if (!$('health-modal').classList.contains('hidden')) renderHealthModal(null);
+    } finally {
+      state.healthInFlight = false;
+      scheduleHealthPoll();
     }
   }
 
   function scheduleHealthPoll() {
-    if (state.healthTimer) {
-      clearInterval(state.healthTimer);
+    clearHealthPollTimer();
+    if (!shouldPollHealth() || state.healthInFlight) return;
+    const intervalMs = getHealthPollIntervalMs();
+    state.healthTimer = setTimeout(() => {
       state.healthTimer = null;
-    }
-    if (state.initUi.restarting) return;
-    const modalOpen = !$('health-modal').classList.contains('hidden');
-    const streaming = anyStreaming();
-    const initializing = state.initUi.active;
-    if (document.hidden && !modalOpen && !streaming && !initializing) return;
-    const intervalMs = initializing ? 500 : (modalOpen || streaming) ? 1000 : 4000;
-    state.healthTimer = setInterval(refreshHealth, intervalMs);
+      if (!shouldPollHealth()) return;
+      refreshHealth();
+    }, intervalMs);
   }
 
   async function loadModelInfo(skipAuthPrompt = false) {
@@ -2984,10 +3039,7 @@
 
       openConfigModal(false);
       showInitOverlay(true, { restarting: true, targetUrl });
-      if (state.healthTimer) {
-        clearInterval(state.healthTimer);
-        state.healthTimer = null;
-      }
+      clearHealthPollTimer();
 
       // Allow old server process time to close sockets and unbind port before polling.
       await new Promise((resolve) => setTimeout(resolve, 900));
@@ -4245,11 +4297,14 @@
     });
 
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) refreshHealth();
-      scheduleHealthPoll();
+      if (document.hidden) {
+        clearHealthPollTimer();
+      } else {
+        refreshHealth();
+      }
     });
     window.addEventListener('focus', () => {
-      refreshHealth();
+      if (!document.hidden) refreshHealth();
     });
   }
 

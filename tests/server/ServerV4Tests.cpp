@@ -2515,6 +2515,47 @@ void TestMultiGpuTopologyGuard() {
         std::filesystem::remove_all(tempDir);
     }
 }
+
+void TestTelemetryMutexDecouplingAndHealthFields() {
+    const std::filesystem::path httpServerPath =
+        std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "src" / "server" / "HttpServer.cpp";
+    std::ifstream in(httpServerPath, std::ios::binary);
+    Expect(in.is_open(), "Failed to open src/server/HttpServer.cpp for telemetry lock regression check");
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    // 1. Verify TelemetryReport splits snapshot capture from static JSON serialization.
+    const size_t capPos = src.find("TelemetrySnapshot CaptureTelemetrySnapshot(");
+    const size_t serPos = src.find("static Json::Value SerializeTelemetrySnapshot(const TelemetrySnapshot& snap)");
+    const size_t repPos = src.find("Json::Value TelemetryReport() const {");
+    Expect(capPos != std::string::npos, "CaptureTelemetrySnapshot must exist in HttpServer.cpp");
+    Expect(serPos != std::string::npos && serPos > capPos, "static SerializeTelemetrySnapshot must exist after CaptureTelemetrySnapshot");
+    Expect(repPos != std::string::npos && repPos > serPos, "TelemetryReport must delegate to CaptureTelemetrySnapshot and SerializeTelemetrySnapshot");
+
+    const std::string capBody = src.substr(capPos, serPos - capPos);
+    Expect(capBody.find("std::lock_guard<std::mutex> lock(mutex);") != std::string::npos,
+           "CaptureTelemetrySnapshot must acquire service->mutex to copy state");
+    Expect(capBody.find("Json::Value") == std::string::npos,
+           "CaptureTelemetrySnapshot must not construct Json::Value while holding service->mutex");
+
+    const std::string repBody = src.substr(repPos, 700);
+    Expect(repBody.find("CaptureTelemetrySnapshot(") != std::string::npos,
+           "TelemetryReport must call CaptureTelemetrySnapshot");
+    Expect(repBody.find("SerializeTelemetrySnapshot(") != std::string::npos,
+           "TelemetryReport must call SerializeTelemetrySnapshot outside mutex");
+    Expect(repBody.find("std::lock_guard<std::mutex>") == std::string::npos,
+           "TelemetryReport must not lock service->mutex directly across JSON serialization");
+
+    // 2. Verify /health Report() emits compact topbar status fields.
+    const size_t reportPos = src.find("Json::Value Report() const {");
+    Expect(reportPos != std::string::npos && reportPos < capPos, "Report() must exist in HttpServer.cpp");
+    const std::string reportBody = src.substr(reportPos, capPos - reportPos);
+    Expect(reportBody.find("value[\"model_state\"]") != std::string::npos,
+           "/health Report() must include model_state");
+    Expect(reportBody.find("value[\"queued_requests\"]") != std::string::npos,
+           "/health Report() must include queued_requests");
+    Expect(reportBody.find("value[\"decode_tok_per_s\"]") != std::string::npos,
+           "/health Report() must include decode_tok_per_s");
+}
 } // namespace
 
 int main() {
@@ -2542,6 +2583,7 @@ int main() {
         TestTelemetryDrmFdinfoParsingAndLoad();
         TestIssue48MultiGpuTelemetryAndStageExperts();
         TestMultiGpuTopologyGuard();
+        TestTelemetryMutexDecouplingAndHealthFields();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {
