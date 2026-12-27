@@ -4691,12 +4691,12 @@ int RunHttpServer(const ServerOptions& options,
             !allowMediaPath && !allowWebUiAsset && !allowWebUiApi) {
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404)); return;
         }
+        const std::string hostHeader = request->getHeader("host");
+        if (!IsHostHeaderAllowedForPath(path, hostHeader, service->options.host, service->options.port)) {
+            reply(JsonResponse(ApiError(403, "invalid_host", "Host header does not match server listener").ToJson(), 403));
+            return;
+        }
         if (request->method() == drogon::Post && IsStateChangingApiPath(path)) {
-            const std::string hostHeader = request->getHeader("host");
-            if (!IsAllowedHostHeader(hostHeader, service->options.host, service->options.port)) {
-                reply(JsonResponse(ApiError(403, "invalid_host", "Host header does not match server listener").ToJson(), 403));
-                return;
-            }
             const std::string originHeader = request->getHeader("origin");
             bool originExplicitlyAllowed = false;
             if (!originHeader.empty()) {

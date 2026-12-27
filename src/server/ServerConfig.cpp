@@ -706,6 +706,13 @@ bool IsStateChangingApiPath(std::string_view path) noexcept {
     return path == "/api/config" || path == "/api/restart" || path == "/api/cache/lock";
 }
 
+bool RequiresHostHeaderValidation(std::string_view path) noexcept {
+    // /healthz is a minimal unauthenticated liveness probe exposing only
+    // status/initializing/auth_required; every other matched endpoint requires
+    // Host header validation to prevent DNS rebinding.
+    return path != "/healthz";
+}
+
 namespace {
 
 std::string_view TrimOws(std::string_view s) noexcept {
@@ -850,6 +857,16 @@ bool IsAllowedHostHeader(std::string_view hostHeader,
         return false;
     }
     return HostMatchesBoundHost(parsed.host, boundHost);
+}
+
+bool IsHostHeaderAllowedForPath(std::string_view path,
+                                std::string_view hostHeader,
+                                std::string_view boundHost,
+                                uint16_t boundPort) noexcept {
+    if (!RequiresHostHeaderValidation(path)) {
+        return true;
+    }
+    return IsAllowedHostHeader(hostHeader, boundHost, boundPort);
 }
 
 bool IsAllowedOriginHeader(std::string_view originHeader,
