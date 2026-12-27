@@ -2066,7 +2066,28 @@ void TestScopedPdPrefillEnv() {
         }
     } guard{backup, setEnv};
 
-    // Default (AILA_PD_DRAFT_SYNC unset => true): keep draft model/MTP, force host codebooks.
+    auto applyToPosixEnv = [](const std::vector<aila::runtime::EnvironmentDelta>& deltas) {
+        const auto isolated = aila::runtime::build_isolated_posix_environment(
+            {
+                "AILA_DFLASH2_MODEL=D:/models/dflash2",
+                "AILA_DFLASH2_QUANT=q2",
+                "AILA_DFLASH2_GPU_CODEBOOKS=1",
+                "AILA_Q4E_SERVER_MTP=1",
+                "AILA_Q4E_MTP_DRAFT=1",
+            },
+            deltas);
+        std::map<std::string, std::string> envMap;
+        for (const auto& entry : isolated.entries) {
+            const size_t eq = entry.find('=');
+            if (eq != std::string::npos) {
+                envMap[entry.substr(0, eq)] = entry.substr(eq + 1);
+            }
+        }
+        return envMap;
+    };
+
+    // Default (AILA_PD_DRAFT_SYNC unset => true): keep draft model/MTP, force host codebooks,
+    // without mutating the parent process environment.
     setEnv("AILA_PD_DRAFT_SYNC", nullptr);
     setEnv("AILA_DFLASH2_MODEL", "D:/models/dflash2");
     setEnv("AILA_DFLASH2_QUANT", "q2");
@@ -2074,43 +2095,47 @@ void TestScopedPdPrefillEnv() {
     setEnv("AILA_Q4E_SERVER_MTP", "1");
     setEnv("AILA_Q4E_MTP_DRAFT", "1");
     {
-        aila::server::detail::ScopedPdPrefillEnv scoped;
-        Expect(getEnv("AILA_DFLASH2_MODEL") == std::optional<std::string>("D:/models/dflash2"),
-               "sync=default must preserve AILA_DFLASH2_MODEL");
-        Expect(getEnv("AILA_DFLASH2_QUANT") == std::optional<std::string>("q2"),
-               "sync=default must preserve AILA_DFLASH2_QUANT");
-        Expect(getEnv("AILA_Q4E_SERVER_MTP") == std::optional<std::string>("1"),
-               "sync=default must preserve AILA_Q4E_SERVER_MTP");
-        Expect(getEnv("AILA_Q4E_MTP_DRAFT") == std::optional<std::string>("1"),
-               "sync=default must preserve AILA_Q4E_MTP_DRAFT");
-        Expect(getEnv("AILA_DFLASH2_GPU_CODEBOOKS") == std::optional<std::string>("0"),
-               "sync=default must force AILA_DFLASH2_GPU_CODEBOOKS=0");
+        std::vector<aila::runtime::EnvironmentDelta> deltas;
+        aila::server::detail::AppendPdPrefillDeltas(deltas);
+        const auto childEnv = applyToPosixEnv(deltas);
+        Expect(childEnv.at("AILA_DFLASH2_MODEL") == "D:/models/dflash2",
+               "sync=default must preserve AILA_DFLASH2_MODEL in child env");
+        Expect(childEnv.at("AILA_DFLASH2_QUANT") == "q2",
+               "sync=default must preserve AILA_DFLASH2_QUANT in child env");
+        Expect(childEnv.at("AILA_Q4E_SERVER_MTP") == "1",
+               "sync=default must preserve AILA_Q4E_SERVER_MTP in child env");
+        Expect(childEnv.at("AILA_Q4E_MTP_DRAFT") == "1",
+               "sync=default must preserve AILA_Q4E_MTP_DRAFT in child env");
+        Expect(childEnv.at("AILA_DFLASH2_GPU_CODEBOOKS") == "0",
+               "sync=default must force AILA_DFLASH2_GPU_CODEBOOKS=0 in child env");
+        Expect(getEnv("AILA_DFLASH2_GPU_CODEBOOKS") == std::optional<std::string>("1"),
+               "sync=default must not mutate parent AILA_DFLASH2_GPU_CODEBOOKS");
     }
-    Expect(getEnv("AILA_DFLASH2_GPU_CODEBOOKS") == std::optional<std::string>("1"),
-           "sync=default destructor must restore AILA_DFLASH2_GPU_CODEBOOKS");
 
-    // Disabled (AILA_PD_DRAFT_SYNC=0): scrub all draft settings, restore on exit.
+    // Disabled (AILA_PD_DRAFT_SYNC=0): scrub all draft settings in child env only.
     setEnv("AILA_PD_DRAFT_SYNC", "0");
     {
-        aila::server::detail::ScopedPdPrefillEnv scoped;
-        Expect(!getEnv("AILA_DFLASH2_MODEL").has_value(), "sync=0 must unset AILA_DFLASH2_MODEL");
-        Expect(!getEnv("AILA_DFLASH2_QUANT").has_value(), "sync=0 must unset AILA_DFLASH2_QUANT");
-        Expect(!getEnv("AILA_DFLASH2_GPU_CODEBOOKS").has_value(), "sync=0 must unset AILA_DFLASH2_GPU_CODEBOOKS");
-        Expect(getEnv("AILA_Q4E_SERVER_MTP") == std::optional<std::string>("0"),
-               "sync=0 must set AILA_Q4E_SERVER_MTP=0");
-        Expect(getEnv("AILA_Q4E_MTP_DRAFT") == std::optional<std::string>("0"),
-               "sync=0 must set AILA_Q4E_MTP_DRAFT=0");
+        std::vector<aila::runtime::EnvironmentDelta> deltas;
+        aila::server::detail::AppendPdPrefillDeltas(deltas);
+        const auto childEnv = applyToPosixEnv(deltas);
+        Expect(childEnv.count("AILA_DFLASH2_MODEL") == 0, "sync=0 must unset AILA_DFLASH2_MODEL in child env");
+        Expect(childEnv.count("AILA_DFLASH2_QUANT") == 0, "sync=0 must unset AILA_DFLASH2_QUANT in child env");
+        Expect(childEnv.count("AILA_DFLASH2_GPU_CODEBOOKS") == 0, "sync=0 must unset AILA_DFLASH2_GPU_CODEBOOKS in child env");
+        Expect(childEnv.at("AILA_Q4E_SERVER_MTP") == "0",
+               "sync=0 must set AILA_Q4E_SERVER_MTP=0 in child env");
+        Expect(childEnv.at("AILA_Q4E_MTP_DRAFT") == "0",
+               "sync=0 must set AILA_Q4E_MTP_DRAFT=0 in child env");
+        Expect(getEnv("AILA_DFLASH2_MODEL") == std::optional<std::string>("D:/models/dflash2"),
+               "sync=0 must not mutate parent AILA_DFLASH2_MODEL");
+        Expect(getEnv("AILA_DFLASH2_QUANT") == std::optional<std::string>("q2"),
+               "sync=0 must not mutate parent AILA_DFLASH2_QUANT");
+        Expect(getEnv("AILA_DFLASH2_GPU_CODEBOOKS") == std::optional<std::string>("1"),
+               "sync=0 must not mutate parent AILA_DFLASH2_GPU_CODEBOOKS");
+        Expect(getEnv("AILA_Q4E_SERVER_MTP") == std::optional<std::string>("1"),
+               "sync=0 must not mutate parent AILA_Q4E_SERVER_MTP");
+        Expect(getEnv("AILA_Q4E_MTP_DRAFT") == std::optional<std::string>("1"),
+               "sync=0 must not mutate parent AILA_Q4E_MTP_DRAFT");
     }
-    Expect(getEnv("AILA_DFLASH2_MODEL") == std::optional<std::string>("D:/models/dflash2"),
-           "sync=0 destructor must restore AILA_DFLASH2_MODEL");
-    Expect(getEnv("AILA_DFLASH2_QUANT") == std::optional<std::string>("q2"),
-           "sync=0 destructor must restore AILA_DFLASH2_QUANT");
-    Expect(getEnv("AILA_DFLASH2_GPU_CODEBOOKS") == std::optional<std::string>("1"),
-           "sync=0 destructor must restore AILA_DFLASH2_GPU_CODEBOOKS");
-    Expect(getEnv("AILA_Q4E_SERVER_MTP") == std::optional<std::string>("1"),
-           "sync=0 destructor must restore AILA_Q4E_SERVER_MTP");
-    Expect(getEnv("AILA_Q4E_MTP_DRAFT") == std::optional<std::string>("1"),
-           "sync=0 destructor must restore AILA_Q4E_MTP_DRAFT");
 }
 
 void TestMultiGpuCacheRetentionHelpers() {

@@ -4,7 +4,6 @@
 #include "ipc/Win32Pipe.hpp"
 #include "runtime/ChildEnvironment.hpp"
 #include "runtime/RuntimeDirectory.hpp"
-#include "utils/Win32Utf8.hpp"
 
 #include <Windows.h>
 #include <algorithm>
@@ -354,17 +353,14 @@ private:
 std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
     const fs::path& runtimeDirectory, const fs::path& workerExecutable,
     const std::string& buildId, ExpectedInferenceIdentity& expected,
-    const std::vector<std::pair<std::string, std::string>>& environmentOverrides) {
+    const std::vector<EnvironmentDelta>& environmentDeltas) {
     // RuntimeDirectory supplies the conventional Worker path when requested;
     // validate_paths additionally enforces the v1 handle/path isolation rules.
     const auto selectedWorker = workerExecutable.empty() ? require_worker_executable(runtimeDirectory) : workerExecutable;
     auto validated = validate_paths(runtimeDirectory, selectedWorker);
     const auto systemRoot = system_root_directory();
-    auto inherited_env = current_environment();
-    for (const auto& [name, value] : environmentOverrides) {
-        inherited_env[aila::win32::utf8_to_wide(name, true)] = aila::win32::utf8_to_wide(value, true);
-    }
-    auto environment = build_isolated_environment(inherited_env, validated.runtime, systemRoot);
+    auto environment = build_isolated_environment(
+        current_environment(), validated.runtime, systemRoot, environmentDeltas);
     auto transport = std::make_shared<PipeTransport>();
     Handle commandRead, responseWrite, eventWrite;
     pipe(commandRead, transport->commandWrite);
@@ -441,8 +437,6 @@ std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
 #include <sys/wait.h>
 #include <unistd.h>
 
-extern char** environ;
-
 namespace aila::runtime {
 namespace {
 namespace fs = std::filesystem;
@@ -514,48 +508,6 @@ LaunchPaths validate_paths(const fs::path& runtime, const fs::path& executable) 
         throw std::runtime_error("Worker is not executable: " + result.worker.string());
     if (result.worker.parent_path() != result.runtime)
         throw std::runtime_error("Worker must reside directly in the isolated runtime directory");
-    return result;
-}
-
-// Inherit the host environment (the oneAPI runtime needs LD_LIBRARY_PATH,
-// ONEAPI_DEVICE_SELECTOR and friends) minus GPU instrumentation overrides,
-// mirroring ChildEnvironment's Windows scrub list and passthrough variable.
-std::vector<std::string> isolated_environment(std::string& path) {
-    std::vector<std::string> passthrough;
-    if (const char* configured = std::getenv("AILA_WORKER_ENV_PASSTHROUGH")) {
-        std::string_view value(configured);
-        while (!value.empty()) {
-            const size_t separator = value.find_first_of(";:");
-            std::string_view name = value.substr(0, separator);
-            while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) name.remove_prefix(1);
-            while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.remove_suffix(1);
-            if (!name.empty()) passthrough.emplace_back(name);
-            if (separator == std::string_view::npos) break;
-            value.remove_prefix(separator + 1);
-        }
-    }
-    std::vector<std::string> result;
-    bool hasPath = false;
-    for (char** entry = environ; entry && *entry; ++entry) {
-        const std::string_view item(*entry);
-        const size_t separator = item.find('=');
-        if (separator == std::string_view::npos || separator == 0) continue;
-        const std::string name(item.substr(0, separator));
-        const std::wstring wideName(name.begin(), name.end());
-        if (is_scrubbed_runtime_variable(wideName) &&
-            std::find(passthrough.begin(), passthrough.end(), name) == passthrough.end()) {
-            continue;
-        }
-        if (name == "PATH") {
-            hasPath = true;
-            path = std::string(item.substr(separator + 1));
-        }
-        result.emplace_back(item);
-    }
-    if (!hasPath) {
-        path = "/usr/local/bin:/usr/bin:/bin";
-        result.push_back("PATH=" + path);
-    }
     return result;
 }
 
@@ -760,21 +712,13 @@ public:
 std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
     const fs::path& runtimeDirectory, const fs::path& workerExecutable,
     const std::string& buildId, ExpectedInferenceIdentity& expected,
-    const std::vector<std::pair<std::string, std::string>>& environmentOverrides) {
+    const std::vector<EnvironmentDelta>& environmentDeltas) {
     const auto selectedWorker = workerExecutable.empty() ? require_worker_executable(runtimeDirectory) : workerExecutable;
     const auto validated = validate_paths(runtimeDirectory, selectedWorker);
-    std::string path;
-    std::vector<std::string> environment = isolated_environment(path);
-    for (const auto& [name, value] : environmentOverrides) {
-        const std::string prefix = name + "=";
-        environment.erase(std::remove_if(environment.begin(), environment.end(),
-            [&](const std::string& entry) { return entry.compare(0, prefix.size(), prefix) == 0; }),
-            environment.end());
-        environment.push_back(prefix + value);
-    }
+    PosixIsolatedEnvironment isolated = build_isolated_posix_environment(environmentDeltas);
     std::vector<char*> envp;
-    envp.reserve(environment.size() + 1);
-    for (const auto& entry : environment) envp.push_back(const_cast<char*>(entry.c_str()));
+    envp.reserve(isolated.entries.size() + 1);
+    for (const auto& entry : isolated.entries) envp.push_back(const_cast<char*>(entry.c_str()));
     envp.push_back(nullptr);
 
     auto transport = std::make_shared<PipeTransport>();
@@ -835,7 +779,7 @@ std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
     expected.buildId = buildId;
     expected.executable = worker;
     expected.runtimeDirectory = expected.currentDirectory = validated.runtime.string();
-    expected.path = path;
+    expected.path = isolated.path;
     return transport;
 }
 } // namespace aila::runtime

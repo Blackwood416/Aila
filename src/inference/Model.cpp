@@ -1,5 +1,6 @@
 #include "inference/Model.hpp"
 #include "inference/RuntimeFault.hpp"
+#include "lifecycle/ModelLifecycle.hpp"
 
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
@@ -2560,23 +2561,15 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
     const bool requestedMtp = aila::env::read_flag("AILA_Q4E_SERVER_MTP", false) ||
                               aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false);
     bool enableMtp = qwen4exp && requestedMtp && !enableDFlash2;
-    if (qwen4exp && options.allowQuantizedKv) {
-#ifdef _WIN32
-        _putenv_s("AILA_KV_QUANT", "1");
-        _putenv_s("AILA_KV_QUANT_FORMAT", "int8");
-#else
-        setenv("AILA_KV_QUANT", "1", 1);
-        setenv("AILA_KV_QUANT_FORMAT", "int8", 1);
-#endif
-    }
-    const bool quantizedCache = hybrid
-        ? aila::env::read_scoped_kv_quant("AILA_VLM_KV_QUANT")
-        : aila::env::read_flag("AILA_KV_QUANT", false);
-    if (quantizedCache && !(qwen4exp && options.allowQuantizedKv)) {
-        throw Error(ErrorCode::InvalidArgument,
-                    hybrid ? "Qwen3.5 shared sessions require BF16 KV; set AILA_VLM_KV_QUANT=0"
-                           : qwen4exp ? "Qwen4Exp shared sessions require BF16 KV; set AILA_KV_QUANT=0"
-                           : "Qwen3 shared sessions require BF16 KV; set AILA_KV_QUANT=0");
+    aila::lifecycle::KvQuantPolicyConfig kvPolicyCfg;
+    kvPolicyCfg.family = family;
+    kvPolicyCfg.max_sequence_length = options.maxSequenceLength;
+    kvPolicyCfg.shared_session_mode = true;
+    kvPolicyCfg.allow_quantized_kv = options.allowQuantizedKv;
+    const auto kvPolicy = aila::lifecycle::ResolveKvQuantPolicy(
+        kvPolicyCfg, aila::lifecycle::KvQuantEnvSnapshot::ReadFromEnv());
+    if (!kvPolicy.ok) {
+        throw Error(ErrorCode::InvalidArgument, kvPolicy.error_message);
     }
     auto loaded = std::make_shared<detail::LoadedModelState>();
     loaded->device = runtime->state;
@@ -2630,8 +2623,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             // The session builder allocates 1-byte K/V plus two F32 per-token
             // scales when int8 KV is opted in; the reservation must mirror the
             // same layout or the worker rejects the session at creation.
-            const size_t kvElementBytes =
-                (quantizedCache && aila::env::kv_quant_format_is_int8()) ? 1 : 2;
+            const size_t kvElementBytes = kvPolicy.kv_element_bytes();
             reservation = aila::memory::qwen4exp_session_memory(
                 config, options.maxSequenceLength, options.maxRecurrentSnapshots,
                 kvElementBytes);
@@ -2675,7 +2667,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         mtpCapacity <= options.maxSequenceLength;
     if (enableMtp) {
         reservation.deviceBytes = aila::memory::checked_memory_sum(reservation.deviceBytes,
-            Qwen4ExpMtpRuntime::SessionBytes(mtpCapacity));
+            Qwen4ExpMtpRuntime::SessionBytes(mtpCapacity, kvPolicy.use_int8_kv));
     }
     loaded->sessionReservationBytes = reservation.deviceBytes;
     loaded->sessionHostReservationBytes = reservation.hostBytes;
@@ -2700,34 +2692,12 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         // static NF4 weights (~230 MB) are included in current_allocated_bytes()
         // when Qwen4ExpLoader computes the expert cache budget.
         if (qwen4exp && spec.vision.enabled && !skipQ4eVision) {
-            auto visionEnc = std::make_unique<aila::vision::Qwen35VisionEncoder>();
-            std::string visionErr;
-            try {
-                if (visionEnc->load(context, *loaded->weights, spec, modelDirectory, &visionErr) &&
-                    visionEnc->ready() && spec.vision.image_token_id >= 0) {
-                    loaded->visionEncoder = std::move(visionEnc);
-                    loaded->visionEnabled = true;
-                    loaded->visionImageTokenId = spec.vision.image_token_id;
-                    AILA_LOG_INFO("[LoadedModel] Qwen4Exp vision encoder ready (out_hidden=%d image_token_id=%d)",
-                                  loaded->visionEncoder->out_hidden_size(), loaded->visionImageTokenId);
-                } else {
-                    AILA_LOG_WARN("[LoadedModel] Qwen4Exp vision encoder unavailable, continuing text-only: %s",
-                                  visionErr.empty() ? "invalid vision config" : visionErr.c_str());
-                    context.synchronize();
-                    loaded->weights->erase_with_prefix("model.visual.");
-                    loaded->weights->erase_with_prefix("visual.");
-                }
-            } catch (const sycl::exception&) {
-                throw;
-            } catch (const aurex::AurexException&) {
-                throw;
-            } catch (const std::exception& visionEx) {
-                AILA_LOG_WARN("[LoadedModel] Qwen4Exp vision encoder load failed, continuing text-only: %s",
-                              visionEx.what());
-                context.synchronize();
-                loaded->weights->erase_with_prefix("model.visual.");
-                loaded->weights->erase_with_prefix("visual.");
-            }
+            auto visionRes = aila::lifecycle::LoadQwen35VisionEncoderWithFallback(
+                context, *loaded->weights, spec, modelDirectory,
+                "[LoadedModel]", "Qwen4Exp", true);
+            loaded->visionEncoder = std::move(visionRes.encoder);
+            loaded->visionEnabled = visionRes.enabled;
+            loaded->visionImageTokenId = visionRes.image_token_id;
         } else if (qwen4exp && skipQ4eVision) {
             AILA_LOG_INFO("[LoadedModel] Qwen4Exp vision encoder skipped via AILA_Q4E_SKIP_VISION=1");
         }
@@ -2755,6 +2725,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             q4eBackend->SetRequestedResidentSessions(
                 aila::memory::qwen4exp_default_requested_resident_sessions(
                     options.maxSessions, twoChatCache));
+            q4eBackend->SetKvQuantInt8(kvPolicy.use_int8_kv);
             loaded->backend = std::move(q4eBackend);
         }
         else if (museGlimmer) loaded->backend = std::make_unique<MuseGlimmerBackend>();
@@ -2774,52 +2745,21 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 aila::env::read_flag("AILA_Q4E_IDLE_SESSION_OFFLOAD", options.maxSequenceLength >= 4096);
         }
         if (hybrid && spec.vision.enabled && !skipQ35Vision) {
-            auto visionEnc = std::make_unique<aila::vision::Qwen35VisionEncoder>();
-            std::string visionErr;
-            try {
-                if (visionEnc->load(context, *loaded->weights, spec, modelDirectory, &visionErr) &&
-                    visionEnc->ready() && spec.vision.image_token_id >= 0) {
-                    loaded->visionEncoder = std::move(visionEnc);
-                    loaded->visionEnabled = true;
-                    loaded->visionImageTokenId = spec.vision.image_token_id;
-                    AILA_LOG_INFO("[LoadedModel] Qwen3.5 vision encoder ready (out_hidden=%d image_token_id=%d)",
-                                  loaded->visionEncoder->out_hidden_size(), loaded->visionImageTokenId);
-                } else {
-                    AILA_LOG_WARN("[LoadedModel] Qwen3.5 vision encoder unavailable, continuing text-only: %s",
-                                  visionErr.empty() ? "invalid vision config" : visionErr.c_str());
-                    context.synchronize();
-                    loaded->weights->erase_with_prefix("model.visual.");
-                    loaded->weights->erase_with_prefix("visual.");
-                }
-            } catch (const sycl::exception&) {
-                throw;
-            } catch (const aurex::AurexException&) {
-                throw;
-            } catch (const std::exception& visionEx) {
-                AILA_LOG_WARN("[LoadedModel] Qwen3.5 vision encoder load failed, continuing text-only: %s",
-                              visionEx.what());
-                context.synchronize();
-                loaded->weights->erase_with_prefix("model.visual.");
-                loaded->weights->erase_with_prefix("visual.");
-            }
+            auto visionRes = aila::lifecycle::LoadQwen35VisionEncoderWithFallback(
+                context, *loaded->weights, spec, modelDirectory,
+                "[LoadedModel]", "Qwen3.5", true);
+            loaded->visionEncoder = std::move(visionRes.encoder);
+            loaded->visionEnabled = visionRes.enabled;
+            loaded->visionImageTokenId = visionRes.image_token_id;
         } else if (hybrid && skipQ35Vision) {
             AILA_LOG_INFO("[LoadedModel] Qwen3.5 vision encoder skipped via AILA_Q35_SKIP_VISION=1");
         }
         if (hybrid && loaded->weights) {
             const auto& q35 = static_cast<const Qwen35HybridBackend&>(*loaded->backend);
-            std::vector<std::string> keep_prefixes;
-            if (q35.HasHostEmbedding()) {
-                keep_prefixes.emplace_back("model.language_model.embed_tokens.weight");
-            }
-            const size_t released_shards = loaded->weights->release_unused_shards(keep_prefixes);
-            if (released_shards > 0) {
-                AILA_LOG_INFO("[Qwen3.5] Released %zu unused safetensors shard mapping(s)",
-                              released_shards);
-            }
+            (void)aila::lifecycle::ReleaseUnusedQwen35Shards(*loaded->weights, q35);
         }
         if (qwen4exp) {
-            const size_t kvElementBytes =
-                (quantizedCache && aila::env::kv_quant_format_is_int8()) ? 1 : 2;
+            const size_t kvElementBytes = kvPolicy.kv_element_bytes();
             const int resolvedKvResident =
                 static_cast<const Qwen4ExpBnb4Backend&>(*loaded->backend).ResolvedKvResidentTokens();
             auto updatedRes = aila::memory::qwen4exp_session_memory(
@@ -2827,7 +2767,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 kvElementBytes, resolvedKvResident);
             if (enableMtp) {
                 updatedRes.deviceBytes = aila::memory::checked_memory_sum(
-                    updatedRes.deviceBytes, Qwen4ExpMtpRuntime::SessionBytes(mtpCapacity));
+                    updatedRes.deviceBytes,
+                    Qwen4ExpMtpRuntime::SessionBytes(mtpCapacity, kvPolicy.use_int8_kv));
             }
             loaded->sessionReservationBytes = updatedRes.deviceBytes;
             loaded->sessionHostReservationBytes = updatedRes.hostBytes;
@@ -2836,66 +2777,23 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             loaded->q4eIdleOffloadEnabled =
                 aila::env::read_flag("AILA_Q4E_IDLE_SESSION_OFFLOAD", options.maxSequenceLength >= 4096);
         }
-        if (enableMtp) loaded->mtp = std::make_unique<Qwen4ExpMtpRuntime>(context,
-            static_cast<Qwen4ExpBnb4Backend&>(*loaded->backend), *loaded->weights, mtpCapacity);
+        if (enableMtp) {
+            auto mtpRes = aila::lifecycle::SetupQwen4ExpMtpRuntime(
+                context, static_cast<Qwen4ExpBnb4Backend&>(*loaded->backend),
+                *loaded->weights, options.maxSequenceLength, enableDFlash2, false);
+            loaded->mtp = std::move(mtpRes.runtime);
+        }
         if (enableDFlash2) {
-            aila::DFlash2LoadOptions dfOpts;
-            dfOpts.codebooks_on_host = !aila::env::read_flag("AILA_DFLASH2_GPU_CODEBOOKS", false);
-            dfOpts.quant_mode = aila::ParseDFlash2QuantMode(
-                aila::env::read_string("AILA_DFLASH2_QUANT", "nf4"));
-            dfOpts.nf4_bf16_scales = true;
-            std::string dfErr;
-            auto dfRt = std::make_unique<aila::DFlash2Runtime>();
-            bool dfOk = false;
-            if (qwen4exp) {
-                dfOk = dfRt->InitQwen4Exp(
-                    context, static_cast<Qwen4ExpBnb4Backend&>(*loaded->backend),
-                    dflash2Dir, dfOpts, &dfErr);
-            } else if (hybrid) {
-                dfOk = dfRt->InitQwen35(
-                    context, static_cast<Qwen35HybridBackend&>(*loaded->backend),
-                    dflash2Dir, dfOpts, &dfErr);
-            } else if (museGlimmer) {
-                dfOk = dfRt->InitMuseGlimmer(
-                    context, static_cast<MuseGlimmerBackend&>(*loaded->backend),
-                    dflash2Dir, dfOpts, &dfErr);
-            }
-            if (!dfOk) {
-                throw std::runtime_error("Failed to initialize DFlash 2 drafter: " + dfErr);
-            }
-            const auto& dfCfg = dfRt->Config();
-            const int dfKvCap = (dfCfg.sliding_window > 0)
-                ? std::min(std::max(options.maxSequenceLength, dfCfg.block_size),
-                           dfCfg.sliding_window + dfCfg.block_size)
-                : std::max(options.maxSequenceLength, dfCfg.block_size);
-            const size_t dfSessionBytes = static_cast<size_t>(dfCfg.num_hidden_layers) * 2u *
-                static_cast<size_t>(dfKvCap) * static_cast<size_t>(dfCfg.num_key_value_heads) *
-                static_cast<size_t>(dfCfg.head_dim) * sizeof(sycl::ext::oneapi::bfloat16);
+            auto dfRes = aila::lifecycle::SetupDFlash2Runtime(
+                context, *loaded->backend, dflash2Dir, options.maxSequenceLength, "Server");
             loaded->sessionReservationBytes = aila::memory::checked_memory_sum(
-                loaded->sessionReservationBytes, dfSessionBytes);
-            AILA_LOG_INFO("[DFlash2] Server drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d, session_kv=%.1fMB)",
-                          dflash2Dir.c_str(), aila::DFlash2QuantModeName(dfOpts.quant_mode),
-                          dfOpts.codebooks_on_host ? 1 : 0, dfCfg.block_size,
-                          static_cast<double>(dfSessionBytes) / (1024.0 * 1024.0));
-            loaded->dflash2 = std::move(dfRt);
+                loaded->sessionReservationBytes, dfRes.session_kv_bytes);
+            loaded->dflash2 = std::move(dfRes.runtime);
         }
         if (qwen4exp && loaded->weights) {
             const auto& q4e = static_cast<const Qwen4ExpBnb4Backend&>(*loaded->backend);
-            const std::string& w_prefix = q4e.WeightPrefix();
-            std::vector<std::string> keep_prefixes;
-            if (!q4e.HasResidentPleShards()) {
-                keep_prefixes.emplace_back(
-                    w_prefix + "layers.1.ple.ple_embedding.ngram_embedding.");
-            }
-            if (enableMtp) keep_prefixes.emplace_back("mtp.layers.0.mlp.experts.");
-            if (!q4e.HasResidentEmbedding()) {
-                keep_prefixes.emplace_back(w_prefix + "embed_tokens.");
-            }
-            const size_t released_shards = loaded->weights->release_unused_shards(keep_prefixes);
-            if (released_shards > 0) {
-                AILA_LOG_INFO("[Qwen4Exp] Released %zu unused safetensors shard mapping(s)",
-                              released_shards);
-            }
+            (void)aila::lifecycle::ReleaseUnusedQwen4ExpShards(
+                *loaded->weights, q4e, loaded->mtp != nullptr);
         }
         loaded->workspace = std::make_unique<detail::ExecutionWorkspace>();
         if (qwen4exp) {
@@ -2940,11 +2838,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                     // Varied ids: a constant dummy id leaves the PLE gather (and
                     // part of routing) for the first real request, which costs
                     // ~20 s on this model.
-                    const int warmup_vocab = std::max(1, warmup_state->vocabSize);
-                    std::vector<int> warmup_ids(static_cast<size_t>(warmup_rows));
-                    for (int row = 0; row < warmup_rows; ++row) {
-                        warmup_ids[static_cast<size_t>(row)] = (row * 4099 + 12345) % warmup_vocab;
-                    }
+                    std::vector<int> warmup_ids = aila::lifecycle::BuildVariedWarmupTokenIds(
+                        warmup_rows, warmup_state->vocabSize);
                     (void)session->ForwardLogits(warmup_ids);
                     backend->WarmupPrefillKernels(warmup_state->device->context);
                     const auto prefill_end = std::chrono::steady_clock::now();
@@ -3002,12 +2897,9 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             double decode_ms = 0.0;
             std::string failure;
             try {
-                const int warmup_vocab = std::max(1, warmup_state->vocabSize);
                 const int warmup_rows = std::min(2, warmup_state->options.maxSequenceLength);
-                std::vector<int> warmup_ids(static_cast<size_t>(warmup_rows));
-                for (int row = 0; row < warmup_rows; ++row) {
-                    warmup_ids[static_cast<size_t>(row)] = (row * 4099 + 12345) % warmup_vocab;
-                }
+                std::vector<int> warmup_ids = aila::lifecycle::BuildVariedWarmupTokenIds(
+                    warmup_rows, warmup_state->vocabSize);
                 if (mistralLarge5) {
                     static_cast<MistralLarge5Backend*>(warmup_state->backend.get())->SetAdaptiveEnabled(false);
                 }

@@ -29,160 +29,67 @@
 
 namespace aila::server::detail {
 
-// Serializes the temporary process-environment mutations made while launching
-// worker processes (the Scoped* guards below). Recursive because the media
-// launch nests the selector guard and the DFlash2 scrub guard.
-inline std::recursive_mutex& WorkerLaunchEnvMutex() {
-    static std::recursive_mutex mutex;
-    return mutex;
+// Builds per-child environment deltas for worker launches without mutating the
+// server's own process environment.
+
+inline void AppendDeviceSelectorDelta(
+    std::vector<runtime::EnvironmentDelta>& deltas,
+    std::string_view selector) {
+    if (!selector.empty()) {
+        deltas.push_back(runtime::EnvironmentDelta::Set("ONEAPI_DEVICE_SELECTOR", std::string(selector)));
+    }
 }
 
-// Temporarily applies a per-role ONEAPI_DEVICE_SELECTOR while a worker
-// process is being launched. WorkerProcess / InferencePipeTransport snapshot
-// the current process environment when building the child environment, so the
-// selector only affects the child started inside this scope.
-class ScopedDeviceSelector {
-public:
-    explicit ScopedDeviceSelector(std::string_view selector)
-        : lock_(WorkerLaunchEnvMutex()) {
-        saved_ = ReadProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR");
-        if (!selector.empty()) {
-            SetProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR", std::string(selector));
-        }
+inline void AppendProcessEnvDelta(
+    std::vector<runtime::EnvironmentDelta>& deltas,
+    std::string name,
+    std::string_view value) {
+    if (!value.empty()) {
+        deltas.push_back(runtime::EnvironmentDelta::Set(std::move(name), std::string(value)));
+    } else {
+        deltas.push_back(runtime::EnvironmentDelta::Unset(std::move(name)));
     }
-    ScopedDeviceSelector(const ScopedDeviceSelector&) = delete;
-    ScopedDeviceSelector& operator=(const ScopedDeviceSelector&) = delete;
-    ~ScopedDeviceSelector() {
-        if (saved_.has_value()) {
-            SetProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR", *saved_);
-        } else {
-            UnsetProcessEnvUtf8("ONEAPI_DEVICE_SELECTOR");
-        }
-    }
-
-private:
-    std::unique_lock<std::recursive_mutex> lock_;
-    std::optional<std::string> saved_;
-};
-
-// Temporarily sets a single environment variable while launching a worker process.
-class ScopedProcessEnv {
-public:
-    ScopedProcessEnv(std::string name, std::string_view value)
-        : lock_(WorkerLaunchEnvMutex()), name_(std::move(name)) {
-        saved_ = ReadProcessEnvUtf8(name_.c_str());
-        if (!value.empty()) {
-            SetProcessEnvUtf8(name_.c_str(), std::string(value));
-        } else {
-            UnsetProcessEnvUtf8(name_.c_str());
-        }
-    }
-    ScopedProcessEnv(const ScopedProcessEnv&) = delete;
-    ScopedProcessEnv& operator=(const ScopedProcessEnv&) = delete;
-    ~ScopedProcessEnv() {
-        if (saved_.has_value()) {
-            SetProcessEnvUtf8(name_.c_str(), *saved_);
-        } else {
-            UnsetProcessEnvUtf8(name_.c_str());
-        }
-    }
-
-private:
-    std::unique_lock<std::recursive_mutex> lock_;
-    std::string name_;
-    std::optional<std::string> saved_;
-};
+}
 
 // The server publishes AILA_DFLASH2_MODEL (and its QUANT/GPU_CODEBOOKS
 // companions) into its own process environment for the LLM worker. Media
 // workers (ASR/align/TTS/YOLO) inherit that environment, and the legacy
 // engine init path treats a non-empty AILA_DFLASH2_MODEL as a request to
 // initialize the DFlash2 drafter, which only Qwen4Exp/Qwen35Hybrid targets
-// support - ASR init then fails outright. Scrub the three variables while a
-// media worker process is being launched; the LLM worker is unaffected.
-class ScopedDFlash2EnvScrub {
-public:
-    ScopedDFlash2EnvScrub()
-        : lock_(WorkerLaunchEnvMutex()) {
-        static constexpr std::string_view kKeys[] = {
-            "AILA_DFLASH2_MODEL",
-            "AILA_DFLASH2_QUANT",
-            "AILA_DFLASH2_GPU_CODEBOOKS",
-        };
-        for (const std::string_view key : kKeys) {
-            saved_.emplace_back(std::string(key), ReadProcessEnvUtf8(key));
-            UnsetProcessEnvUtf8(key);
-        }
+// support - ASR init then fails outright. Scrub the three variables in the
+// media child environment delta; the server and LLM worker are unaffected.
+inline void AppendDFlash2ScrubDeltas(std::vector<runtime::EnvironmentDelta>& deltas) {
+    static constexpr std::string_view kKeys[] = {
+        "AILA_DFLASH2_MODEL",
+        "AILA_DFLASH2_QUANT",
+        "AILA_DFLASH2_GPU_CODEBOOKS",
+    };
+    for (const std::string_view key : kKeys) {
+        deltas.push_back(runtime::EnvironmentDelta::Unset(std::string(key)));
     }
-    ScopedDFlash2EnvScrub(const ScopedDFlash2EnvScrub&) = delete;
-    ScopedDFlash2EnvScrub& operator=(const ScopedDFlash2EnvScrub&) = delete;
-    ~ScopedDFlash2EnvScrub() {
-        for (const auto& [key, value] : saved_) {
-            if (value.has_value()) {
-                SetProcessEnvUtf8(key, *value);
-            } else {
-                UnsetProcessEnvUtf8(key);
-            }
-        }
-    }
-
-private:
-    std::unique_lock<std::recursive_mutex> lock_;
-    std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
-};
-
+}
 
 // PD Prefill workers only run prefill-only forward passes and state export;
-// disable MTP / DFlash2 draft model loading on P-workers so maximum VRAM goes
-// to the expert cache and prefill scratch without affecting D-workers.
-class ScopedPdPrefillEnv {
-public:
-    ScopedPdPrefillEnv()
-        : lock_(WorkerLaunchEnvMutex()) {
-        const bool syncDraft = aila::env::read_flag("AILA_PD_DRAFT_SYNC", true);
-        if (syncDraft) {
-            // Keep MTP / DFlash2 enabled on P-workers so draft KV state can be
-            // exported across cards alongside target KV. Force DFlash2 selector
-            // codebooks onto host RAM because P-workers never run candidate selection.
-            static constexpr std::string_view key = "AILA_DFLASH2_GPU_CODEBOOKS";
-            saved_.emplace_back(std::string(key), ReadProcessEnvUtf8(key));
-            SetProcessEnvUtf8(key, "0");
-            return;
-        }
-        static constexpr std::string_view kUnsetKeys[] = {
-            "AILA_DFLASH2_MODEL",
-            "AILA_DFLASH2_QUANT",
-            "AILA_DFLASH2_GPU_CODEBOOKS",
-        };
-        for (const std::string_view key : kUnsetKeys) {
-            saved_.emplace_back(std::string(key), ReadProcessEnvUtf8(key));
-            UnsetProcessEnvUtf8(key);
-        }
-        static constexpr std::pair<std::string_view, std::string_view> kSetKeys[] = {
-            {"AILA_Q4E_SERVER_MTP", "0"},
-            {"AILA_Q4E_MTP_DRAFT", "0"},
-        };
-        for (const auto& [key, val] : kSetKeys) {
-            saved_.emplace_back(std::string(key), ReadProcessEnvUtf8(key));
-            SetProcessEnvUtf8(key, val);
-        }
+// when draft sync is enabled, keep MTP / DFlash2 enabled on P-workers so draft
+// KV state can be exported across cards alongside target KV while forcing
+// DFlash2 selector codebooks onto host RAM. When draft sync is disabled, scrub
+// DFlash2 / MTP settings on P-workers so maximum VRAM goes to the expert cache
+// and prefill scratch without affecting D-workers or the parent process.
+inline void AppendPdPrefillDeltas(
+    std::vector<runtime::EnvironmentDelta>& deltas,
+    bool syncDraft) {
+    if (syncDraft) {
+        deltas.push_back(runtime::EnvironmentDelta::Set("AILA_DFLASH2_GPU_CODEBOOKS", "0"));
+        return;
     }
-    ScopedPdPrefillEnv(const ScopedPdPrefillEnv&) = delete;
-    ScopedPdPrefillEnv& operator=(const ScopedPdPrefillEnv&) = delete;
-    ~ScopedPdPrefillEnv() {
-        for (const auto& [key, value] : saved_) {
-            if (value.has_value()) {
-                SetProcessEnvUtf8(key, *value);
-            } else {
-                UnsetProcessEnvUtf8(key);
-            }
-        }
-    }
+    AppendDFlash2ScrubDeltas(deltas);
+    deltas.push_back(runtime::EnvironmentDelta::Set("AILA_Q4E_SERVER_MTP", "0"));
+    deltas.push_back(runtime::EnvironmentDelta::Set("AILA_Q4E_MTP_DRAFT", "0"));
+}
 
-private:
-    std::unique_lock<std::recursive_mutex> lock_;
-    std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
-};
+inline void AppendPdPrefillDeltas(std::vector<runtime::EnvironmentDelta>& deltas) {
+    AppendPdPrefillDeltas(deltas, aila::env::read_flag("AILA_PD_DRAFT_SYNC", true));
+}
 
 
 inline bool ShouldOffloadToPdPrefill(size_t promptTokens,

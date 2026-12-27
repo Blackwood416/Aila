@@ -3,6 +3,7 @@
 
 #include "aila_api.h"
 #include "runtime/RuntimeDirectory.hpp"
+#include "runtime/V1MediaRpc.hpp"
 #include "simdjson.h"
 
 #include <windows.h>
@@ -37,31 +38,42 @@ HMODULE this_proxy_module() {
     return module;
 }
 
-std::string json_string(std::string_view value) {
-    constexpr char hex[] = "0123456789abcdef";
-    std::string result = "\"";
-    for (const unsigned char character : value) {
-        switch (character) {
-            case '"': result += "\\\""; break;
-            case '\\': result += "\\\\"; break;
-            case '\b': result += "\\b"; break;
-            case '\f': result += "\\f"; break;
-            case '\n': result += "\\n"; break;
-            case '\r': result += "\\r"; break;
-            case '\t': result += "\\t"; break;
-            default:
-                if (character < 0x20) {
-                    result += "\\u00";
-                    result += hex[character >> 4];
-                    result += hex[character & 0x0f];
-                } else {
-                    result += static_cast<char>(character);
-                }
-                break;
-        }
+std::optional<runtime::v1media::LegacyGenConfig> to_legacy_gen_config(const AilaGenConfig* config) {
+    if (!config) {
+        return std::nullopt;
     }
-    result += '"';
-    return result;
+    runtime::v1media::LegacyGenConfig out;
+    out.max_new_tokens = config->max_new_tokens;
+    out.temperature = config->temperature;
+    out.top_k = config->top_k;
+    out.top_p = config->top_p;
+    out.repetition_penalty = config->repetition_penalty;
+    out.presence_penalty = config->presence_penalty;
+    out.frequency_penalty = config->frequency_penalty;
+    out.do_sample = config->do_sample;
+    out.decode_chunk_size = config->decode_chunk_size;
+    out.stream_chunk_size = config->stream_chunk_size;
+    return out;
+}
+
+std::optional<std::string> optional_c_string(const char* value) {
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    return std::string(value);
+}
+
+runtime::v1media::VisionDetectConfig to_vision_detect_config(const AilaDetectionConfig* config) {
+    runtime::v1media::VisionDetectConfig out;
+    if (config != nullptr) {
+        out.confidence_threshold = config->confidence_threshold;
+        out.max_detections = config->max_detections;
+    }
+    return out;
+}
+
+std::string json_string(std::string_view value) {
+    return runtime::v1media::json_string(value);
 }
 
 std::runtime_error malformed_response(std::string_view detail) {
@@ -76,27 +88,11 @@ std::string attachment_text(
 }
 
 std::string json_float(float value) {
-    std::ostringstream stream;
-    stream.imbue(std::locale::classic());
-    stream << std::setprecision((std::numeric_limits<float>::max_digits10)) << value;
-    return stream.str();
+    return runtime::v1media::json_float(value);
 }
 
 std::string legacy_config_json(const AilaGenConfig* config) {
-    if (!config) {
-        return "null";
-    }
-    return std::string("{") +
-        "\"max_new_tokens\":" + std::to_string(config->max_new_tokens) + "," +
-        "\"temperature\":" + json_float(config->temperature) + "," +
-        "\"top_k\":" + std::to_string(config->top_k) + "," +
-        "\"top_p\":" + json_float(config->top_p) + "," +
-        "\"repetition_penalty\":" + json_float(config->repetition_penalty) + "," +
-        "\"presence_penalty\":" + json_float(config->presence_penalty) + "," +
-        "\"frequency_penalty\":" + json_float(config->frequency_penalty) + "," +
-        "\"do_sample\":" + std::to_string(config->do_sample) + "," +
-        "\"decode_chunk_size\":" + std::to_string(config->decode_chunk_size) + "," +
-        "\"stream_chunk_size\":" + std::to_string(config->stream_chunk_size) + "}";
+    return runtime::v1media::serialize_legacy_gen_config(to_legacy_gen_config(config));
 }
 
 std::string nullable_c_string_json(const char* value) {
@@ -104,35 +100,23 @@ std::string nullable_c_string_json(const char* value) {
 }
 
 bool valid_optional_c_string(const char* value) {
-    return value == nullptr || simdjson::validate_utf8(std::string_view(value));
+    return value == nullptr || runtime::v1media::is_valid_utf8_no_nul(value);
 }
 
-__declspec(noinline) bool finite_float_bits(const volatile float& value) {
-    const volatile unsigned char* bytes =
-        reinterpret_cast<const volatile unsigned char*>(&value);
-    const uint32_t bits = static_cast<uint32_t>(bytes[0]) |
-        (static_cast<uint32_t>(bytes[1]) << 8) |
-        (static_cast<uint32_t>(bytes[2]) << 16) |
-        (static_cast<uint32_t>(bytes[3]) << 24);
-    return (bits & 0x7f800000u) != 0x7f800000u;
+bool finite_float_bits(float value) {
+    return runtime::v1media::is_finite_float(value);
 }
 
 bool valid_asr_legacy_config(const AilaGenConfig* config) {
     return config == nullptr ||
-        (finite_float_bits(config->temperature) &&
-         finite_float_bits(config->top_p) &&
-         finite_float_bits(config->repetition_penalty) &&
-         finite_float_bits(config->presence_penalty) &&
-         finite_float_bits(config->frequency_penalty));
+        runtime::v1media::validate_legacy_gen_config(*to_legacy_gen_config(config));
 }
 
 bool valid_detection_config(const AilaDetectionConfig* config) {
     return config == nullptr ||
         (config->struct_size >= offsetof(AilaDetectionConfig, max_detections) +
                                 sizeof(config->max_detections) &&
-         finite_float_bits(config->confidence_threshold) &&
-         config->confidence_threshold >= 0.0f && config->confidence_threshold <= 1.0f &&
-         config->max_detections >= 1 && config->max_detections <= 300);
+         runtime::v1media::validate_vision_detect_config(to_vision_detect_config(config)));
 }
 
 std::string detection_config_json_fields(const AilaDetectionConfig* config) {
@@ -692,59 +676,27 @@ bool ProxyEngine::transcribe(
         }
         request.header.kind = "request";
         request.header.method = "asr.transcribe";
-        request.header.payload_json =
-            std::string("{\"wavPath\":") + json_string(wav_path) +
-            ",\"config\":" + legacy_config_json(config) +
-            ",\"forcedLanguage\":" + nullable_c_string_json(forced_language) +
-            ",\"systemPrompt\":" + nullable_c_string_json(system_prompt) +
-            ",\"segmentSec\":" + json_float(segment_sec) +
-            ",\"pastTextConditioning\":" + std::to_string(past_text_conditioning) + "}";
+        runtime::v1media::AsrTranscribeRequest rpc_req;
+        rpc_req.wav_path = std::string(wav_path);
+        rpc_req.config = to_legacy_gen_config(config);
+        rpc_req.forced_language = optional_c_string(forced_language);
+        rpc_req.system_prompt = optional_c_string(system_prompt);
+        rpc_req.segment_sec = segment_sec;
+        rpc_req.past_text_conditioning = past_text_conditioning;
+        request.header.payload_json = runtime::v1media::build_asr_transcribe_payload(rpc_req);
         bool terminal_seen = false;
         const ipc::Frame response = worker_.request_stream(
             request,
             [&](const ipc::Frame& event) {
-                if (event.header.protocol != ipc::kProtocolVersion ||
-                    event.header.abi != ipc::kPublicAbiVersion ||
-                    event.header.kind != "event" || event.header.method != "asr.transcribe" ||
-                    event.header.request_id != request.header.request_id || terminal_seen) {
-                    throw malformed_response("ASR token event identity was invalid");
-                }
-                simdjson::dom::parser parser;
-                simdjson::dom::element root;
-                simdjson::dom::object object;
-                std::string_view kind;
-                if (!simdjson::validate_utf8(event.header.payload_json) ||
-                    parser.parse(event.header.payload_json).get(root) != simdjson::SUCCESS ||
-                    root.get_object().get(object) != simdjson::SUCCESS ||
-                    object["event"].get_string().get(kind) != simdjson::SUCCESS) {
-                    throw malformed_response("ASR token event schema was invalid");
-                }
-                size_t fields = 0;
-                for (auto field : object) { (void)field; ++fields; }
-                if (kind == "end") {
-                    uint64_t count = 0;
-                    if (fields != 2 || !event.attachment.empty() ||
-                        object["eventCount"].get_uint64().get(count) != simdjson::SUCCESS ||
-                        count == 0 || count > ipc::kMaxStreamEventCount) {
-                        throw malformed_response("ASR terminal event schema was invalid");
-                    }
+                const auto parsed = runtime::v1media::parse_asr_stream_event(
+                    event, request.header.request_id, terminal_seen);
+                if (parsed.kind == runtime::v1media::AsrStreamEvent::Kind::End) {
                     terminal_seen = true;
                     return runtime::WorkerProcess::StreamEventAction::End;
                 }
-                uint64_t bytes = 0;
-                if (kind != "token" || fields != 2 ||
-                    object["byteCount"].get_uint64().get(bytes) != simdjson::SUCCESS ||
-                    bytes != event.attachment.size()) {
-                    throw malformed_response("ASR token event attachment was invalid");
-                }
-                const std::string token = attachment_text(
-                    event.attachment, 0, event.attachment.size());
-                if (token.find('\0') != std::string::npos || !simdjson::validate_utf8(token)) {
-                    throw malformed_response("ASR token event was not valid UTF-8");
-                }
                 if (callback) {
                     lock.unlock();
-                    try { (void)callback(token.c_str(), user_data); }
+                    try { (void)callback(parsed.token.c_str(), user_data); }
                     catch (...) { lock.lock(); throw; }
                     lock.lock();
                 }
@@ -757,32 +709,9 @@ bool ProxyEngine::transcribe(
             accept_stream_error_response_locked(response, "asr.transcribe", "ASR transcription failed");
             return false;
         }
-        simdjson::dom::parser parser;
-        simdjson::dom::element root;
-        simdjson::dom::object object;
-        uint64_t transcript_bytes = 0, language_bytes = 0, event_count = 0;
-        if (response.header.kind != "result" || response.header.method != "asr.transcribe" ||
-            parser.parse(response.header.payload_json).get(root) != simdjson::SUCCESS ||
-            root.get_object().get(object) != simdjson::SUCCESS ||
-            object["transcriptBytes"].get_uint64().get(transcript_bytes) != simdjson::SUCCESS ||
-            object["languageBytes"].get_uint64().get(language_bytes) != simdjson::SUCCESS ||
-            object["eventCount"].get_uint64().get(event_count) != simdjson::SUCCESS ||
-            transcript_bytes > response.attachment.size() ||
-            language_bytes != response.attachment.size() - transcript_bytes || !terminal_seen) {
-            throw malformed_response("ASR result lengths were invalid");
-        }
-        size_t fields = 0;
-        for (auto field : object) { (void)field; ++fields; }
-        if (fields != 3) throw malformed_response("ASR result contained unexpected fields");
-        transcript = attachment_text(
-            response.attachment, 0, static_cast<size_t>(transcript_bytes));
-        language = attachment_text(
-            response.attachment, static_cast<size_t>(transcript_bytes),
-            static_cast<size_t>(language_bytes));
-        if (transcript.find('\0') != std::string::npos || language.find('\0') != std::string::npos ||
-            !simdjson::validate_utf8(transcript) || !simdjson::validate_utf8(language)) {
-            throw malformed_response("ASR result strings were invalid");
-        }
+        const auto parsed = runtime::v1media::parse_asr_transcribe_result(response, terminal_seen);
+        transcript = parsed.transcript;
+        language = parsed.language;
         clear_error_locked();
         return true;
     } catch (const std::exception& exception) {
@@ -992,145 +921,28 @@ namespace {
 
 void parse_float_result(
     const ipc::Frame& response, std::string_view method, std::vector<float>& output) {
-    if (response.header.kind != "result" || response.header.method != method) {
-        throw malformed_response("audio result identity did not match request");
-    }
-    simdjson::dom::parser parser;
-    simdjson::dom::element root;
-    simdjson::dom::object object;
-    uint64_t count = 0, element_size = 0, bytes = 0;
-    if (parser.parse(response.header.payload_json).get(root) != simdjson::SUCCESS ||
-        root.get_object().get(object) != simdjson::SUCCESS ||
-        object["sampleCount"].get_uint64().get(count) != simdjson::SUCCESS ||
-        object["elementSize"].get_uint64().get(element_size) != simdjson::SUCCESS ||
-        object["byteCount"].get_uint64().get(bytes) != simdjson::SUCCESS ||
-        count > (std::numeric_limits<int>::max)() || element_size != sizeof(float) ||
-        count > (std::numeric_limits<size_t>::max)() / sizeof(float) ||
-        bytes != count * sizeof(float) || bytes != response.attachment.size()) {
-        throw malformed_response("audio result shape did not match float32 attachment");
-    }
-    size_t fields = 0;
-    for (auto field : object) { (void)field; ++fields; }
-    if (fields != 3) throw malformed_response("audio result contained unexpected fields");
-    output.resize(static_cast<size_t>(count));
-    if (!output.empty()) std::memcpy(output.data(), response.attachment.data(), response.attachment.size());
-    for (const float& value : output) {
-        if (!finite_float_bits(value)) throw malformed_response("audio result contained non-finite samples");
-    }
+    output = runtime::v1media::parse_float32_audio_result(response, method);
 }
 
 void parse_alignment_result(
     const ipc::Frame& response,
     std::string_view method,
     std::vector<AlignmentWord>& output) {
-    if (response.header.kind != "result" || response.header.method != method) {
-        throw malformed_response("alignment result identity did not match request");
-    }
-    simdjson::dom::parser parser;
-    simdjson::dom::element root;
-    simdjson::dom::object object;
-    simdjson::dom::array entries;
-    uint64_t count = 0, text_bytes = 0;
-    if (!simdjson::validate_utf8(response.header.payload_json) ||
-        parser.parse(response.header.payload_json).get(root) != simdjson::SUCCESS ||
-        root.get_object().get(object) != simdjson::SUCCESS ||
-        object["wordCount"].get_uint64().get(count) != simdjson::SUCCESS ||
-        object["textByteCount"].get_uint64().get(text_bytes) != simdjson::SUCCESS ||
-        object["words"].get_array().get(entries) != simdjson::SUCCESS ||
-        count > (std::numeric_limits<int>::max)() ||
-        text_bytes != response.attachment.size()) {
-        throw malformed_response("alignment result shape was invalid");
-    }
-    size_t root_fields = 0;
-    for (auto field : object) { (void)field; ++root_fields; }
-    if (root_fields != 3) {
-        throw malformed_response("alignment result contained unexpected fields");
-    }
+    const auto parsed = runtime::v1media::parse_alignment_result(response, method);
     output.clear();
-    output.reserve(static_cast<size_t>(count));
-    size_t expected_offset = 0;
-    for (simdjson::dom::element entry_element : entries) {
-        simdjson::dom::object entry;
-        uint64_t offset = 0, bytes = 0;
-        int64_t start = 0, end = 0;
-        if (entry_element.get_object().get(entry) != simdjson::SUCCESS ||
-            entry["textOffset"].get_uint64().get(offset) != simdjson::SUCCESS ||
-            entry["textBytes"].get_uint64().get(bytes) != simdjson::SUCCESS ||
-            entry["startMs"].get_int64().get(start) != simdjson::SUCCESS ||
-            entry["endMs"].get_int64().get(end) != simdjson::SUCCESS ||
-            output.size() >= count || offset != expected_offset ||
-            bytes > response.attachment.size() - expected_offset ||
-            start < (std::numeric_limits<int>::min)() ||
-            start > (std::numeric_limits<int>::max)() ||
-            end < (std::numeric_limits<int>::min)() ||
-            end > (std::numeric_limits<int>::max)()) {
-            throw malformed_response("alignment word metadata was invalid");
-        }
-        size_t entry_fields = 0;
-        for (auto field : entry) { (void)field; ++entry_fields; }
-        if (entry_fields != 4) {
-            throw malformed_response("alignment word metadata contained unexpected fields");
-        }
-        const std::string text = attachment_text(
-            response.attachment, expected_offset, static_cast<size_t>(bytes));
-        if (text.find('\0') != std::string::npos || !simdjson::validate_utf8(text)) {
-            throw malformed_response("alignment word text was not C-string-safe UTF-8");
-        }
-        output.push_back({text, static_cast<int>(start), static_cast<int>(end)});
-        expected_offset += static_cast<size_t>(bytes);
-    }
-    if (output.size() != count || expected_offset != response.attachment.size()) {
-        throw malformed_response("alignment result count or text bytes did not match");
+    output.reserve(parsed.size());
+    for (const auto& item : parsed) {
+        output.push_back({item.text, item.start_ms, item.end_ms});
     }
 }
 
 void parse_detection_result(const ipc::Frame& response, std::string_view method,
                             std::vector<DetectionResult>& output) {
-    if (response.header.kind != "result" || response.header.method != method ||
-        !response.attachment.empty() || !simdjson::validate_utf8(response.header.payload_json)) {
-        throw malformed_response("detection result identity or encoding was invalid");
-    }
-    simdjson::dom::parser parser;
-    simdjson::dom::element root;
-    simdjson::dom::object object;
-    simdjson::dom::array entries;
-    if (parser.parse(response.header.payload_json).get(root) != simdjson::SUCCESS ||
-        root.get_object().get(object) != simdjson::SUCCESS ||
-        object["detections"].get_array().get(entries) != simdjson::SUCCESS) {
-        throw malformed_response("detection result shape was invalid");
-    }
-    size_t root_fields = 0;
-    for (auto field : object) { (void)field; ++root_fields; }
-    if (root_fields != 1) throw malformed_response("detection result contained extra fields");
+    const auto parsed = runtime::v1media::parse_vision_detection_result(response, method);
     output.clear();
-    for (simdjson::dom::element element : entries) {
-        if (output.size() >= 300) throw malformed_response("detection result exceeded limit");
-        simdjson::dom::object entry;
-        double x1 = 0, y1 = 0, x2 = 0, y2 = 0, confidence = 0;
-        int64_t class_id = 0;
-        std::string_view class_name;
-        if (element.get_object().get(entry) != simdjson::SUCCESS ||
-            entry["x1"].get_double().get(x1) != simdjson::SUCCESS ||
-            entry["y1"].get_double().get(y1) != simdjson::SUCCESS ||
-            entry["x2"].get_double().get(x2) != simdjson::SUCCESS ||
-            entry["y2"].get_double().get(y2) != simdjson::SUCCESS ||
-            entry["confidence"].get_double().get(confidence) != simdjson::SUCCESS ||
-            entry["classId"].get_int64().get(class_id) != simdjson::SUCCESS ||
-            entry["className"].get_string().get(class_name) != simdjson::SUCCESS ||
-            !std::isfinite(x1) || !std::isfinite(y1) || !std::isfinite(x2) ||
-            !std::isfinite(y2) || !std::isfinite(confidence) ||
-            confidence < 0.0 || confidence > 1.0 || class_id < 0 ||
-            class_id > (std::numeric_limits<int>::max)() ||
-            class_name.find('\0') != std::string_view::npos) {
-            throw malformed_response("detection entry was invalid");
-        }
-        size_t fields = 0;
-        for (auto field : entry) { (void)field; ++fields; }
-        if (fields != 7) throw malformed_response("detection entry contained extra fields");
-        output.push_back({static_cast<float>(x1), static_cast<float>(y1),
-                          static_cast<float>(x2), static_cast<float>(y2),
-                          static_cast<float>(confidence), static_cast<int>(class_id),
-                          std::string(class_name)});
+    output.reserve(parsed.size());
+    for (const auto& det : parsed) {
+        output.push_back({det.x1, det.y1, det.x2, det.y2, det.confidence, det.class_id, det.class_name});
     }
 }
 
@@ -1197,25 +1009,27 @@ int ProxyEngine::synthesize_text_to_wav(
         return AILA_ERR_INVALID_ARGUMENT;
     }
     try {
-        const int normalized_embedding_len =
-            speaker_embedding != nullptr && speaker_embedding_len > 0 ? speaker_embedding_len : 0;
-        const size_t bytes = static_cast<size_t>(normalized_embedding_len) * sizeof(float);
-        if (bytes > ipc::kMaxAttachmentBytes) {
-            set_error_locked(AILA_ERR_INVALID_ARGUMENT, "speaker embedding is too large");
-            return AILA_ERR_INVALID_ARGUMENT;
-        }
-        const std::string payload = std::string("{\"text\":") + json_string(text) +
-            ",\"embeddingCount\":" + std::to_string(normalized_embedding_len) +
-            ",\"elementSize\":4,\"byteCount\":" + std::to_string(bytes) +
-            ",\"config\":" + legacy_config_json(config) + "}";
+        auto [payload, attachment] = runtime::v1media::build_tts_text_to_wav_request(
+            runtime::v1media::TtsTextToWavRequest{
+                std::string(text),
+                speaker_embedding,
+                speaker_embedding_len,
+                to_legacy_gen_config(config),
+            });
         const ipc::Frame response = request_locked(
-            "tts.synthesize_text_to_wav", payload, bytes_from(speaker_embedding, bytes));
+            "tts.synthesize_text_to_wav", std::move(payload), std::move(attachment));
         if (response.header.kind == "error") {
             accept_error_response_locked(response, "tts.synthesize_text_to_wav", "TTS synthesis failed");
             return error_code_;
         }
         parse_float_result(response, "tts.synthesize_text_to_wav", samples);
         clear_error_locked(); return AILA_OK;
+    } catch (const runtime::v1media::RpcError& exception) {
+        if (exception.kind() == runtime::v1media::ErrorKind::InvalidArgument) {
+            set_error_locked(AILA_ERR_INVALID_ARGUMENT, exception.what());
+            return AILA_ERR_INVALID_ARGUMENT;
+        }
+        shutdown_locked(); set_error_locked(AILA_ERR_RUNTIME, exception.what()); return AILA_ERR_RUNTIME;
     } catch (const std::exception& exception) {
         shutdown_locked(); set_error_locked(AILA_ERR_RUNTIME, exception.what()); return AILA_ERR_RUNTIME;
     }
@@ -1227,9 +1041,8 @@ int ProxyEngine::synthesize_file(
     std::string_view output_wav_path,
     const AilaTTSOptions* options) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (stream_active_ || !initialized_ || text.find('\0') != std::string_view::npos ||
-        output_wav_path.find('\0') != std::string_view::npos ||
-        !simdjson::validate_utf8(text) || !simdjson::validate_utf8(output_wav_path) ||
+    if (stream_active_ || !initialized_ || !runtime::v1media::is_valid_utf8_no_nul(text) ||
+        !runtime::v1media::is_valid_utf8_no_nul(output_wav_path) ||
         !valid_optional_c_string(reference_audio_path) || !valid_optional_c_string(speaker_name) ||
         !valid_optional_c_string(instruct_text) || !valid_optional_c_string(language) ||
         !valid_asr_legacy_config(config)) {
@@ -1237,31 +1050,30 @@ int ProxyEngine::synthesize_file(
         return AILA_ERR_INVALID_ARGUMENT;
     }
     try {
-        const std::string payload = std::string("{\"text\":") + json_string(text) +
-            ",\"referenceAudioPath\":" + nullable_c_string_json(reference_audio_path) +
-            ",\"speakerName\":" + nullable_c_string_json(speaker_name) +
-            ",\"instructText\":" + nullable_c_string_json(instruct_text) +
-            ",\"language\":" + nullable_c_string_json(language) +
-            ",\"config\":" + legacy_config_json(config) +
-            ",\"outputWavPath\":" + json_string(output_wav_path) +
-            ",\"referenceText\":" + nullable_c_string_json(options ? options->reference_text : nullptr) +
-            ",\"voiceCloneMode\":" + std::to_string(options ? static_cast<int>(options->voice_clone_mode) : 0) +
-            (options && options->use_fixed_seed != 0
-                ? ",\"seed\":" + std::to_string(options->sampling_seed)
-                : std::string()) +
-            (options && options->inference_timesteps != 0
-                ? ",\"inferenceTimesteps\":" + std::to_string(options->inference_timesteps)
-                : std::string()) +
-            (options && options->cfg_value != 0.0f
-                ? ",\"cfgValue\":" + std::to_string(options->cfg_value)
-                : std::string()) +
-            (options && options->max_patches != 0
-                ? ",\"maxPatches\":" + std::to_string(options->max_patches)
-                : std::string()) +
-            "}";
+        runtime::v1media::TtsSynthesizeRequest rpc_req;
+        rpc_req.text = std::string(text);
+        rpc_req.reference_audio_path = optional_c_string(reference_audio_path);
+        rpc_req.speaker_name = optional_c_string(speaker_name);
+        rpc_req.instruct_text = optional_c_string(instruct_text);
+        rpc_req.language = optional_c_string(language);
+        rpc_req.config = to_legacy_gen_config(config);
+        rpc_req.output_wav_path = std::string(output_wav_path);
+        rpc_req.reference_text = optional_c_string(options ? options->reference_text : nullptr);
+        rpc_req.voice_clone_mode = options ? static_cast<int>(options->voice_clone_mode) : 0;
+        if (options && options->use_fixed_seed != 0) rpc_req.seed = options->sampling_seed;
+        if (options && options->inference_timesteps != 0) rpc_req.inference_timesteps = options->inference_timesteps;
+        if (options && options->cfg_value != 0.0f) rpc_req.cfg_value = static_cast<double>(options->cfg_value);
+        if (options && options->max_patches != 0) rpc_req.max_patches = options->max_patches;
+        const std::string payload = runtime::v1media::build_tts_synthesize_payload(rpc_req);
         const ipc::Frame response = request_locked("tts.synthesize", payload);
         if (!accept_lifecycle_response_locked(response, "tts.synthesize")) return error_code_;
         clear_error_locked(); return AILA_OK;
+    } catch (const runtime::v1media::RpcError& exception) {
+        if (exception.kind() == runtime::v1media::ErrorKind::InvalidArgument) {
+            set_error_locked(AILA_ERR_INVALID_ARGUMENT, exception.what());
+            return AILA_ERR_INVALID_ARGUMENT;
+        }
+        shutdown_locked(); set_error_locked(AILA_ERR_RUNTIME, exception.what()); return AILA_ERR_RUNTIME;
     } catch (const std::exception& exception) {
         shutdown_locked(); set_error_locked(AILA_ERR_RUNTIME, exception.what()); return AILA_ERR_RUNTIME;
     }
@@ -1378,51 +1190,15 @@ int ProxyEngine::align_words(
         set_stream_busy_error_locked();
         return AILA_ERR_INVALID_ARGUMENT;
     }
-    if (!initialized_ || !samples || sample_count <= 0 ||
-        input_words.empty() || input_words.size() > static_cast<size_t>((std::numeric_limits<int>::max)()) ||
-        static_cast<size_t>(sample_count) > ipc::kMaxAttachmentBytes / sizeof(float)) {
+    if (!initialized_) {
         set_error_locked(AILA_ERR_INVALID_ARGUMENT, "pre-tokenized alignment arguments are invalid");
         return AILA_ERR_INVALID_ARGUMENT;
     }
-    const size_t audio_bytes = static_cast<size_t>(sample_count) * sizeof(float);
-    size_t total_bytes = audio_bytes;
-    for (const std::string& word : input_words) {
-        if (word.find('\0') != std::string::npos || !simdjson::validate_utf8(word) ||
-            word.size() > ipc::kMaxAttachmentBytes - total_bytes) {
-            set_error_locked(AILA_ERR_INVALID_ARGUMENT, "pre-tokenized alignment words are invalid or too large");
-            return AILA_ERR_INVALID_ARGUMENT;
-        }
-        total_bytes += word.size();
-    }
     try {
-        std::string lengths = "[";
-        for (size_t index = 0; index < input_words.size(); ++index) {
-            const std::string& word = input_words[index];
-            if (index != 0) lengths += ',';
-            lengths += std::to_string(word.size());
-        }
-        lengths += ']';
-        const std::string payload = std::string("{\"sampleCount\":") +
-            std::to_string(sample_count) + ",\"sampleRate\":" +
-            std::to_string(sample_rate) + ",\"elementSize\":" +
-            std::to_string(sizeof(float)) + ",\"audioByteCount\":" +
-            std::to_string(audio_bytes) + ",\"wordCount\":" +
-            std::to_string(input_words.size()) + ",\"wordByteLengths\":" + lengths +
-            ",\"byteCount\":" + std::to_string(total_bytes) + "}";
-        if (!encoded_request_header_fits("align.words", payload, next_request_id_)) {
-            set_error_locked(AILA_ERR_INVALID_ARGUMENT, "pre-tokenized alignment metadata is too large");
-            return AILA_ERR_INVALID_ARGUMENT;
-        }
-        std::vector<std::byte> attachment(total_bytes);
-        std::memcpy(attachment.data(), samples, audio_bytes);
-        size_t offset = audio_bytes;
-        for (const std::string& word : input_words) {
-            if (!word.empty()) {
-                std::memcpy(attachment.data() + offset, word.data(), word.size());
-                offset += word.size();
-            }
-        }
-        const ipc::Frame response = request_locked("align.words", payload, std::move(attachment));
+        auto [payload, attachment] = runtime::v1media::build_align_words_request(
+            runtime::v1media::AlignWordsRequest{samples, sample_count, sample_rate, &input_words},
+            next_request_id_);
+        const ipc::Frame response = request_locked("align.words", std::move(payload), std::move(attachment));
         if (response.header.kind == "error") {
             accept_error_response_locked(response, "align.words", "pre-tokenized alignment failed");
             return error_code_;
@@ -1430,6 +1206,15 @@ int ProxyEngine::align_words(
         parse_alignment_result(response, "align.words", words);
         clear_error_locked();
         return AILA_OK;
+    } catch (const runtime::v1media::RpcError& exception) {
+        words.clear();
+        if (exception.kind() == runtime::v1media::ErrorKind::InvalidArgument) {
+            set_error_locked(AILA_ERR_INVALID_ARGUMENT, exception.what());
+            return AILA_ERR_INVALID_ARGUMENT;
+        }
+        shutdown_locked();
+        set_error_locked(AILA_ERR_RUNTIME, exception.what());
+        return AILA_ERR_RUNTIME;
     } catch (const std::exception& exception) {
         words.clear();
         shutdown_locked();
@@ -1447,15 +1232,13 @@ int ProxyEngine::detect_file(std::string_view path, const AilaDetectionConfig* c
                              std::vector<DetectionResult>& detections) {
     std::lock_guard<std::mutex> lock(mutex_);
     detections.clear();
-    if (stream_active_ || !initialized_ || path.empty() ||
-        path.find('\0') != std::string_view::npos || !simdjson::validate_utf8(path) ||
-        !valid_detection_config(config)) {
+    if (stream_active_ || !initialized_ || !valid_detection_config(config)) {
         set_error_locked(AILA_ERR_INVALID_ARGUMENT, "detection file arguments are invalid");
         return AILA_ERR_INVALID_ARGUMENT;
     }
     try {
-        const std::string payload = "{" + detection_config_json_fields(config) +
-            ",\"path\":" + json_string(path) + "}";
+        const std::string payload = runtime::v1media::build_vision_detect_file_payload(
+            path, to_vision_detect_config(config));
         const ipc::Frame response = request_locked("vision.detect_file", payload);
         if (response.header.kind == "error") {
             accept_error_response_locked(response, "vision.detect_file", "object detection failed");
@@ -1463,6 +1246,14 @@ int ProxyEngine::detect_file(std::string_view path, const AilaDetectionConfig* c
         }
         parse_detection_result(response, "vision.detect_file", detections);
         clear_error_locked(); return AILA_OK;
+    } catch (const runtime::v1media::RpcError& error) {
+        detections.clear();
+        if (error.kind() == runtime::v1media::ErrorKind::InvalidArgument) {
+            set_error_locked(AILA_ERR_INVALID_ARGUMENT, error.what());
+            return AILA_ERR_INVALID_ARGUMENT;
+        }
+        shutdown_locked(); set_error_locked(AILA_ERR_RUNTIME, error.what());
+        return AILA_ERR_RUNTIME;
     } catch (const std::exception& error) {
         detections.clear(); shutdown_locked(); set_error_locked(AILA_ERR_RUNTIME, error.what());
         return AILA_ERR_RUNTIME;
@@ -1474,22 +1265,29 @@ int ProxyEngine::detect_encoded(const void* bytes, size_t size,
                                 std::vector<DetectionResult>& detections) {
     std::lock_guard<std::mutex> lock(mutex_);
     detections.clear();
-    if (stream_active_ || !initialized_ || !bytes || size == 0 ||
-        size > ipc::kMaxAttachmentBytes || !valid_detection_config(config)) {
+    if (stream_active_ || !initialized_ || !valid_detection_config(config)) {
         set_error_locked(AILA_ERR_INVALID_ARGUMENT, "encoded detection arguments are invalid");
         return AILA_ERR_INVALID_ARGUMENT;
     }
     try {
-        const std::string payload = "{" + detection_config_json_fields(config) +
-            ",\"byteCount\":" + std::to_string(size) + "}";
+        auto [payload, attachment] = runtime::v1media::build_vision_detect_encoded_request(
+            bytes, size, to_vision_detect_config(config));
         const ipc::Frame response = request_locked(
-            "vision.detect_encoded", payload, bytes_from(bytes, size));
+            "vision.detect_encoded", std::move(payload), std::move(attachment));
         if (response.header.kind == "error") {
             accept_error_response_locked(response, "vision.detect_encoded", "object detection failed");
             return error_code_;
         }
         parse_detection_result(response, "vision.detect_encoded", detections);
         clear_error_locked(); return AILA_OK;
+    } catch (const runtime::v1media::RpcError& error) {
+        detections.clear();
+        if (error.kind() == runtime::v1media::ErrorKind::InvalidArgument) {
+            set_error_locked(AILA_ERR_INVALID_ARGUMENT, error.what());
+            return AILA_ERR_INVALID_ARGUMENT;
+        }
+        shutdown_locked(); set_error_locked(AILA_ERR_RUNTIME, error.what());
+        return AILA_ERR_RUNTIME;
     } catch (const std::exception& error) {
         detections.clear(); shutdown_locked(); set_error_locked(AILA_ERR_RUNTIME, error.what());
         return AILA_ERR_RUNTIME;

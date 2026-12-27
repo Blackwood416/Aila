@@ -5639,9 +5639,10 @@ int RunHttpServer(const ServerOptions& options,
                         "diffusion_gemma", options.workerExecutable, options.modelDirectory,
                         options.expectedBuildId, static_cast<int>(dgMaxSeq), DefaultServerLog());
                     {
-                        ScopedDeviceSelector selectorGuard(options.llmDeviceSelector);
-                        ScopedDFlash2EnvScrub dflash2ScrubGuard;
-                        loadedDiffusion->Start(mediaLogLevel);
+                        std::vector<aila::runtime::EnvironmentDelta> launchDeltas;
+                        AppendDeviceSelectorDelta(launchDeltas, options.llmDeviceSelector);
+                        AppendDFlash2ScrubDeltas(launchDeltas);
+                        loadedDiffusion->Start(mediaLogLevel, launchDeltas);
                     }
                     const auto loadMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - loadStart).count();
                     const auto releaseEnv = ReadProcessEnvUtf8("AILA_DG_RELEASE_VISION");
@@ -5867,16 +5868,14 @@ int RunHttpServer(const ServerOptions& options,
                                 " prefill_chunk=" + std::to_string(pw.prefillChunkSize));
                             std::shared_ptr<host::InferenceClient> wClient;
                             {
-                                ScopedDeviceSelector selectorGuard(pw.selector);
-                                std::optional<ScopedProcessEnv> mgModeGuard;
+                                AppendDeviceSelectorDelta(wClientOpts.environmentDeltas, pw.selector);
                                 if (options.IsPdMode()) {
-                                    mgModeGuard.emplace("AILA_MULTIGPU_MODE", "pd");
+                                    AppendProcessEnvDelta(wClientOpts.environmentDeltas, "AILA_MULTIGPU_MODE", "pd");
                                 } else if (!options.dpDeviceSelectors.empty()) {
-                                    mgModeGuard.emplace("AILA_MULTIGPU_MODE", "dp");
+                                    AppendProcessEnvDelta(wClientOpts.environmentDeltas, "AILA_MULTIGPU_MODE", "dp");
                                 }
-                                std::optional<ScopedPdPrefillEnv> pdPrefillGuard;
                                 if (pw.role == Service::WorkerRole::Prefill) {
-                                    pdPrefillGuard.emplace();
+                                    AppendPdPrefillDeltas(wClientOpts.environmentDeltas);
                                 }
                                 wClient = host::InferenceClient::Start(
                                     options.workerExecutable.parent_path(), options.workerExecutable,
@@ -6038,9 +6037,10 @@ int RunHttpServer(const ServerOptions& options,
                         modality, options.workerExecutable, modelDir, options.expectedBuildId,
                         maxSeq, DefaultServerLog());
                     {
-                        ScopedDeviceSelector selectorGuard(options.mediaDeviceSelector);
-                        ScopedDFlash2EnvScrub dflash2ScrubGuard;
-                        holder->Start(mediaLogLevel);
+                        std::vector<aila::runtime::EnvironmentDelta> launchDeltas;
+                        AppendDeviceSelectorDelta(launchDeltas, options.mediaDeviceSelector);
+                        AppendDFlash2ScrubDeltas(launchDeltas);
+                        holder->Start(mediaLogLevel, launchDeltas);
                     }
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
                     DefaultServerLog().Info("worker:" + modality,

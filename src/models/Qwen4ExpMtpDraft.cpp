@@ -786,15 +786,17 @@ void Qwen4ExpMtpDraft::RecordSlotReaders(const int* slots, int count, const sycl
     }
 }
 
-size_t Qwen4ExpMtpDraft::StateDeviceBytes(int capacity) {
+size_t Qwen4ExpMtpDraft::StateDeviceBytes(int capacity, std::optional<bool> int8KvOverride) {
     if (capacity <= 0) return 0;
     if (!ShouldStreamKv(capacity)) {
         return aila::memory::checked_memory_sum(
             aila::memory::checked_memory_product(static_cast<size_t>(capacity), size_t{2304}),
             static_cast<size_t>(std::max(1, capacity / 4)) * size_t{256});
     }
-    const bool int8_kv = aila::env::read_flag("AILA_KV_QUANT", false) &&
-                         aila::env::kv_quant_format_is_int8();
+    const bool int8_kv = int8KvOverride.has_value()
+        ? *int8KvOverride
+        : (aila::env::read_flag("AILA_KV_QUANT", false) &&
+           aila::env::kv_quant_format_is_int8());
     const size_t elem_bytes = int8_kv ? size_t{1} : sizeof(bf16);
     const size_t slot_tokens = static_cast<size_t>(kMtpStreamResidentTokens);
     const int n_slots = kMtpStreamResidentTokens / 4;
@@ -820,8 +822,7 @@ std::unique_ptr<Qwen4ExpMtpDraft::State> Qwen4ExpMtpDraft::CreateState(int capac
     state->capacity = capacity;
     auto& cache = state->cache;
     if (ShouldStreamKv(capacity)) {
-        const bool int8_kv = aila::env::read_flag("AILA_KV_QUANT", false) &&
-                             aila::env::kv_quant_format_is_int8();
+        const bool int8_kv = target_.KvQuantInt8();
         const auto kv_dtype = int8_kv ? aila::DType::s8 : aila::DType::bf16;
         const int slot_tokens = kMtpStreamResidentTokens;
         cache.kv_stream_enabled = true;

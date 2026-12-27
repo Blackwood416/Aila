@@ -49,7 +49,7 @@ public:
     static bool ShouldStreamKv(int capacity) noexcept {
         return capacity > kMtpStreamResidentTokens;
     }
-    static size_t StateDeviceBytes(int capacity);
+    static size_t StateDeviceBytes(int capacity, std::optional<bool> int8KvOverride = std::nullopt);
 
     Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, ModelWeights& weights);
     ~Qwen4ExpMtpDraft();

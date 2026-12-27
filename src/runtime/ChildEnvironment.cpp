@@ -24,6 +24,8 @@ namespace fs = std::filesystem;
 constexpr size_t kMaximumEnvironmentBlockCharacters = 32767;
 
 constexpr wchar_t kPassthroughVariable[] = L"AILA_WORKER_ENV_PASSTHROUGH";
+constexpr std::string_view kPassthroughVariableNarrow = "AILA_WORKER_ENV_PASSTHROUGH";
+constexpr std::string_view kDefaultPosixPath = "/usr/local/bin:/usr/bin:/bin";
 
 // GPU hosts (torch.xpu, IPEX, profilers) install these instrumentation and
 // loader-override variables for their own runtime. Inherited by the worker,
@@ -68,18 +70,52 @@ bool starts_with_case_insensitively(const std::wstring& value, std::wstring_view
 #endif
 }
 
-std::set<std::wstring, CaseInsensitiveLess> parse_passthrough_names(
-    const EnvironmentMap& inherited) {
-    std::set<std::wstring, CaseInsensitiveLess> names;
-    const auto configured = inherited.find(kPassthroughVariable);
-    if (configured == inherited.end()) {
-        return names;
+std::wstring utf8_to_wide_env(std::string_view text) {
+    if (text.empty()) {
+        return {};
     }
-    const std::wstring& value = configured->second;
+    if (text.find('\0') != std::string_view::npos) {
+        throw std::runtime_error("child environment delta contains an embedded NUL");
+    }
+#ifdef _WIN32
+    if (text.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+        throw std::runtime_error("child environment delta string is too long");
+    }
+    const int needed = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (needed <= 0) {
+        throw std::runtime_error("child environment delta is not valid UTF-8");
+    }
+    std::wstring result(static_cast<size_t>(needed), L'\0');
+    if (MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
+            result.data(), needed) != needed) {
+        throw std::runtime_error("child environment delta UTF-8 conversion failed");
+    }
+    return result;
+#else
+    return fs::u8path(text.begin(), text.end()).wstring();
+#endif
+}
+
+std::wstring ascii_to_wide(std::string_view text) {
+    std::wstring result;
+    result.reserve(text.size());
+    for (const unsigned char ch : text) {
+        result.push_back(static_cast<wchar_t>(ch));
+    }
+    return result;
+}
+
+// Canonical AILA_WORKER_ENV_PASSTHROUGH tokenizer shared by Windows and POSIX:
+// splits on both ';' and ':', trims ASCII spaces and tabs, and matches names
+// case-insensitively.
+std::set<std::wstring, CaseInsensitiveLess> tokenize_passthrough_names(std::wstring_view value) {
+    std::set<std::wstring, CaseInsensitiveLess> names;
     size_t offset = 0;
     while (offset <= value.size()) {
-        size_t separator = value.find(L';', offset);
-        if (separator == std::wstring::npos) {
+        size_t separator = value.find_first_of(L";:", offset);
+        if (separator == std::wstring_view::npos) {
             separator = value.size();
         }
         size_t begin = offset;
@@ -93,9 +129,39 @@ std::set<std::wstring, CaseInsensitiveLess> parse_passthrough_names(
         if (end > begin) {
             names.emplace(value.substr(begin, end - begin));
         }
+        if (separator == value.size()) {
+            break;
+        }
         offset = separator + 1;
     }
     return names;
+}
+
+std::set<std::wstring, CaseInsensitiveLess> parse_passthrough_names(
+    const EnvironmentMap& inherited) {
+    const auto configured = inherited.find(kPassthroughVariable);
+    if (configured == inherited.end()) {
+        return {};
+    }
+    return tokenize_passthrough_names(configured->second);
+}
+
+void validate_narrow_delta_name(std::string_view name) {
+    if (name.empty()) {
+        throw std::runtime_error("child environment delta contains an empty variable name");
+    }
+    if (name.find('\0') != std::string_view::npos) {
+        throw std::runtime_error("child environment delta name contains an embedded NUL");
+    }
+    if (name.find('=') != std::string_view::npos) {
+        throw std::runtime_error("child environment delta name contains '='");
+    }
+}
+
+void validate_narrow_delta_value(std::string_view value) {
+    if (value.find('\0') != std::string_view::npos) {
+        throw std::runtime_error("child environment delta value contains an embedded NUL");
+    }
 }
 
 #ifdef _WIN32
@@ -290,23 +356,68 @@ bool is_scrubbed_runtime_variable(const std::wstring& name) noexcept {
     return false;
 }
 
+bool is_scrubbed_runtime_variable(std::string_view name) noexcept {
+    const std::wstring wide = ascii_to_wide(name);
+    return is_scrubbed_runtime_variable(wide);
+}
+
 std::vector<wchar_t> build_isolated_environment(
     const EnvironmentMap& inherited,
     const fs::path& runtime_directory,
-    const fs::path& system_root) {
+    const fs::path& system_root,
+    const std::vector<EnvironmentDelta>& deltas) {
     EnvironmentMap isolated = inherited;
     for (const auto& [name, value] : isolated) {
         validate_entry(name, value);
     }
 
+    // Check if an explicit delta overrides AILA_WORKER_ENV_PASSTHROUGH so
+    // scrubbing honors the child's effective passthrough policy.
+    std::optional<std::wstring> passthrough_override;
+    bool passthrough_unset = false;
+    for (const auto& delta : deltas) {
+        validate_narrow_delta_name(delta.name);
+        if (delta.value.has_value()) {
+            validate_narrow_delta_value(*delta.value);
+        }
+        const std::wstring wide_name = utf8_to_wide_env(delta.name);
+        if (!CaseInsensitiveLess{}(wide_name, kPassthroughVariable) &&
+            !CaseInsensitiveLess{}(kPassthroughVariable, wide_name)) {
+            if (delta.value.has_value()) {
+                passthrough_override = utf8_to_wide_env(*delta.value);
+                passthrough_unset = false;
+            } else {
+                passthrough_override.reset();
+                passthrough_unset = true;
+            }
+        }
+    }
+
     const std::set<std::wstring, CaseInsensitiveLess> passthrough =
-        parse_passthrough_names(isolated);
+        passthrough_unset
+            ? std::set<std::wstring, CaseInsensitiveLess>{}
+            : (passthrough_override.has_value()
+                   ? tokenize_passthrough_names(*passthrough_override)
+                   : parse_passthrough_names(isolated));
+
     for (auto entry = isolated.begin(); entry != isolated.end();) {
         if (is_scrubbed_runtime_variable(entry->first) &&
             passthrough.find(entry->first) == passthrough.end()) {
             entry = isolated.erase(entry);
         } else {
             ++entry;
+        }
+    }
+
+    for (const auto& delta : deltas) {
+        const std::wstring wide_name = utf8_to_wide_env(delta.name);
+        if (delta.value.has_value()) {
+            const std::wstring wide_value = utf8_to_wide_env(*delta.value);
+            validate_entry(wide_name, wide_value);
+            isolated.erase(wide_name);
+            isolated.emplace(wide_name, wide_value);
+        } else {
+            isolated.erase(wide_name);
         }
     }
 
@@ -342,6 +453,98 @@ std::vector<wchar_t> build_isolated_environment(
         block.push_back(L'\0');
     }
     return block;
+}
+
+PosixIsolatedEnvironment build_isolated_posix_environment(
+    const std::vector<std::string>& inherited_entries,
+    const std::vector<EnvironmentDelta>& deltas) {
+    // Validate all deltas up front and determine effective passthrough policy.
+    std::optional<std::string> passthrough_value;
+    bool passthrough_unset = false;
+    for (const std::string& item : inherited_entries) {
+        const size_t sep = item.find('=');
+        if (sep == std::string::npos || sep == 0) {
+            continue;
+        }
+        if (std::string_view(item.data(), sep) == kPassthroughVariableNarrow) {
+            passthrough_value = item.substr(sep + 1);
+        }
+    }
+    for (const auto& delta : deltas) {
+        validate_narrow_delta_name(delta.name);
+        if (delta.value.has_value()) {
+            validate_narrow_delta_value(*delta.value);
+        }
+        if (delta.name == kPassthroughVariableNarrow) {
+            if (delta.value.has_value()) {
+                passthrough_value = *delta.value;
+                passthrough_unset = false;
+            } else {
+                passthrough_value.reset();
+                passthrough_unset = true;
+            }
+        }
+    }
+
+    const std::set<std::wstring, CaseInsensitiveLess> passthrough =
+        (!passthrough_unset && passthrough_value.has_value())
+            ? tokenize_passthrough_names(ascii_to_wide(*passthrough_value))
+            : std::set<std::wstring, CaseInsensitiveLess>{};
+
+    PosixIsolatedEnvironment result;
+    result.entries.reserve(inherited_entries.size() + deltas.size() + 1);
+    for (const std::string& item : inherited_entries) {
+        const size_t sep = item.find('=');
+        if (sep == std::string::npos || sep == 0) {
+            continue;
+        }
+        const std::string_view name(item.data(), sep);
+        const std::wstring wide_name = ascii_to_wide(name);
+        if (is_scrubbed_runtime_variable(wide_name) &&
+            passthrough.find(wide_name) == passthrough.end()) {
+            continue;
+        }
+        result.entries.push_back(item);
+    }
+
+    for (const auto& delta : deltas) {
+        const std::string prefix = delta.name + "=";
+        result.entries.erase(
+            std::remove_if(
+                result.entries.begin(),
+                result.entries.end(),
+                [&](const std::string& entry) {
+                    return entry.compare(0, prefix.size(), prefix) == 0;
+                }),
+            result.entries.end());
+        if (delta.value.has_value()) {
+            result.entries.push_back(prefix + *delta.value);
+        }
+    }
+
+    bool has_path = false;
+    for (const std::string& entry : result.entries) {
+        if (entry.compare(0, 5, "PATH=") == 0) {
+            has_path = true;
+            result.path = entry.substr(5);
+        }
+    }
+    if (!has_path) {
+        result.path = std::string(kDefaultPosixPath);
+        result.entries.push_back("PATH=" + result.path);
+    }
+    return result;
+}
+
+PosixIsolatedEnvironment build_isolated_posix_environment(
+    const std::vector<EnvironmentDelta>& deltas) {
+    std::vector<std::string> inherited;
+#ifndef _WIN32
+    for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
+        inherited.emplace_back(*entry);
+    }
+#endif
+    return build_isolated_posix_environment(inherited, deltas);
 }
 
 } // namespace aila::runtime

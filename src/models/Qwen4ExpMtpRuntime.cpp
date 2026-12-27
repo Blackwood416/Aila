@@ -385,9 +385,9 @@ void Qwen4ExpMtpRuntime::InvalidateSession(uint64_t session_id, const State* sta
     }
 }
 
-size_t Qwen4ExpMtpRuntime::SessionBytes(int cap) {
+size_t Qwen4ExpMtpRuntime::SessionBytes(int cap, std::optional<bool> int8KvOverride) {
     return aila::memory::checked_memory_sum(
-        Qwen4ExpMtpDraft::StateDeviceBytes(cap),
+        Qwen4ExpMtpDraft::StateDeviceBytes(cap, int8KvOverride),
         size_t{10240} * sizeof(bf16));
 }
 

@@ -920,7 +920,8 @@ void WorkerProcess::start(
     const fs::path& runtime_directory,
     const fs::path& worker_executable,
     const ExpectedHandshake& expected,
-    std::chrono::milliseconds handshake_timeout) {
+    std::chrono::milliseconds handshake_timeout,
+    const std::vector<EnvironmentDelta>& environment_deltas) {
     std::lock_guard<std::mutex> operation_lock(impl_->operation_mutex);
     {
         std::lock_guard<std::mutex> state_lock(impl_->state_mutex);
@@ -945,7 +946,8 @@ void WorkerProcess::start(
         std::vector<wchar_t> environment = build_isolated_environment(
             current_environment(),
             normalized_runtime,
-            system_root);
+            system_root,
+            environment_deltas);
 
         UniqueHandle command_read;
         UniqueHandle command_write;
@@ -1483,7 +1485,8 @@ namespace {
 WorkerProcess::WorkerProcess() : impl_(std::make_unique<Impl>()) {}
 WorkerProcess::~WorkerProcess() noexcept = default;
 void WorkerProcess::start(const std::filesystem::path&, const std::filesystem::path&,
-                          const ExpectedHandshake&, std::chrono::milliseconds) { unsupported(); }
+                          const ExpectedHandshake&, std::chrono::milliseconds,
+                          const std::vector<EnvironmentDelta>&) { unsupported(); }
 ipc::Frame WorkerProcess::request(const ipc::Frame&, std::chrono::milliseconds) { unsupported(); }
 ipc::Frame WorkerProcess::request_stream(const ipc::Frame&, const StreamEventCallback&,
                                          std::chrono::milliseconds, std::function<bool()>,

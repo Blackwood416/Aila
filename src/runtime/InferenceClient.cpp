@@ -1198,12 +1198,12 @@ private:
 };
 }
 
-// Defined in the Win32-only transport translation unit; the client and fake
+// Defined in the pipe transport translation unit; the client and fake
 // tests have no SYCL dependencies or GPU runtime imports.
 std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
     const std::filesystem::path&, const std::filesystem::path&,
     const std::string&, ExpectedInferenceIdentity&,
-    const std::vector<std::pair<std::string, std::string>>& environmentOverrides);
+    const std::vector<EnvironmentDelta>& environmentDeltas);
 
 InferenceClient::InferenceClient(std::shared_ptr<detail::InferenceConnection> connection)
     : connection_(std::move(connection)) { connection_->AddOwner(); }
@@ -1216,8 +1216,13 @@ std::shared_ptr<InferenceClient> InferenceClient::Start(
     if (!wire::validate_decode_batch_size(options.maxDecodeBatchSize, options.limits, error))
         throw InferenceClientError(ClientErrorCode::RemoteError, error.message, wire::ErrorCode::InvalidArgument);
     ExpectedInferenceIdentity expected;
-    auto transport = StartInferencePipeTransport(runtime, executable, buildId, expected,
-                                                 options.environmentOverrides);
+    std::vector<EnvironmentDelta> deltas;
+    deltas.reserve(options.environmentOverrides.size() + options.environmentDeltas.size());
+    for (const auto& [name, value] : options.environmentOverrides) {
+        deltas.push_back(EnvironmentDelta::Set(name, value));
+    }
+    deltas.insert(deltas.end(), options.environmentDeltas.begin(), options.environmentDeltas.end());
+    auto transport = StartInferencePipeTransport(runtime, executable, buildId, expected, deltas);
     return Connect(std::move(transport), std::move(expected), std::move(options));
 }
 

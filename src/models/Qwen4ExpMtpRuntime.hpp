@@ -54,7 +54,7 @@ public:
     };
     Qwen4ExpMtpRuntime(Context&, Qwen4ExpBnb4Backend&, ModelWeights&, int capacity);
     ~Qwen4ExpMtpRuntime();
-    static size_t SessionBytes(int capacity);
+    static size_t SessionBytes(int capacity, std::optional<bool> int8KvOverride = std::nullopt);
     // Load-time policy for the draft window, clamped to the model's sequence
     // budget. AILA_Q4E_MTP_MAX_CONTEXT (default 262144) keeps today's bound;
     // raising it only widens which sessions may draft, never the T1 path.
