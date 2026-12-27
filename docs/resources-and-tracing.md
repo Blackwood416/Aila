@@ -15,7 +15,7 @@ Aila tracks explicit device USM, pinned host, and session host payload allocatio
 
 ## 3. Persistent Execution Tracing
 
-Enabled by `AILA_EXECUTION_TRACE_DIR=<dir>` or server flag `--execution-trace`:
+Enabled by `AILA_EXECUTION_TRACE_DIR=<dir>` (via the process environment, `AilaServer --env AILA_EXECUTION_TRACE_DIR=<dir>`, or `restart_required.env`). Note: `--execution-trace` exists only on `tools/server/service_benchmark.py` in `--mode probe` (which forwards it via `AILA_EXECUTION_TRACE_DIR`), not on `AilaServer`:
 
 - Records persistent stage-level JSONL entries across startup, load, prefill, decode, cancellation, and shutdown (including unclosed scopes on crash or non-zero exit).
 - Trace writes are flushed outside hot GPU locks; flush failures are surfaced cleanly without masking primary inference errors.
