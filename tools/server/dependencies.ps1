@@ -135,35 +135,8 @@ function Install-DependencyPatch {
 }
 
 # Import ordinary MSVC without changing the caller's persistent environment.
-$programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
-$vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio/Installer/vswhere.exe'
-if (-not (Test-Path -LiteralPath $vswhere)) { throw 'Visual Studio vswhere.exe is required' }
-$vsArguments = @('-latest', '-products', '*', '-requires',
-    'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath')
-$vsRoot = (& $vswhere @vsArguments | Select-Object -First 1)
-if (-not $vsRoot) { throw 'A Visual Studio C++ installation is required' }
-$devCommand = '""{0}\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64 && set"' -f $vsRoot
-$environmentStart = [Diagnostics.ProcessStartInfo]::new()
-$environmentStart.FileName = $env:ComSpec
-$environmentStart.Arguments = '/d /s /c ' + $devCommand
-$environmentStart.UseShellExecute = $false
-$environmentStart.CreateNoWindow = $true
-$environmentStart.RedirectStandardOutput = $true
-$environmentStart.RedirectStandardError = $true
-$environmentProcess = [Diagnostics.Process]::Start($environmentStart)
-try {
-    $environmentLines = $environmentProcess.StandardOutput.ReadToEnd() -split '\r?\n'
-    $environmentError = $environmentProcess.StandardError.ReadToEnd()
-    $environmentProcess.WaitForExit()
-    if ($environmentProcess.ExitCode -ne 0) { throw "Unable to import the MSVC environment: $environmentError" }
-}
-finally { $environmentProcess.Dispose() }
-foreach ($line in $environmentLines) {
-    if ($line -match '^([^=]+)=(.*)$') {
-        [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
-    }
-}
-$env:VSLANG = '1033'
+. (Join-Path $repoRoot 'tools/common/ToolchainEnv.ps1')
+$vsRoot = Import-AilaMsvcEnvironment
 $vcpkg = Join-Path $vsRoot 'VC/vcpkg/vcpkg.exe'
 if (-not (Test-Path -LiteralPath $vcpkg)) { throw 'The Visual Studio vcpkg distribution is required' }
 $env:X_VCPKG_REGISTRIES_CACHE = Join-Path $DependencyRoot 'registry-cache'

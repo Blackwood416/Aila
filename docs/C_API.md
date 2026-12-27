@@ -1552,7 +1552,7 @@ if stream:
 lib.aila_engine_destroy(engine)
 ```
 
-See `test_api.py` in the repository root for a complete Python test script.
+See `tests/runtime/test_api.py` for a complete Python test script.
 
 ### C# (P/Invoke)
 

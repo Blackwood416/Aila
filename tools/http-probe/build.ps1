@@ -29,28 +29,8 @@ function Invoke-ProbeCommand {
 }
 
 # Ordinary MSVC environment; no oneAPI compiler or GPU runtime is needed.
-$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-if (-not (Test-Path -LiteralPath $vswhere)) { throw 'Visual Studio vswhere.exe is required' }
-$vsRoot = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
-if (-not $vsRoot) { throw 'A Visual Studio C++ installation is required' }
-$devCommand = '""{0}\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64 && set"' -f $vsRoot
-$environmentStart = [Diagnostics.ProcessStartInfo]::new()
-$environmentStart.FileName = $env:ComSpec
-$environmentStart.Arguments = '/d /s /c ' + $devCommand
-$environmentStart.UseShellExecute = $false
-$environmentStart.CreateNoWindow = $true
-$environmentStart.RedirectStandardOutput = $true
-$environmentStart.RedirectStandardError = $true
-$environmentProcess = [Diagnostics.Process]::Start($environmentStart)
-$environmentLines = $environmentProcess.StandardOutput.ReadToEnd() -split "`r?`n"
-$environmentError = $environmentProcess.StandardError.ReadToEnd()
-$environmentProcess.WaitForExit()
-if ($environmentProcess.ExitCode -ne 0) { throw "Unable to import the MSVC environment: $environmentError" }
-$environmentProcess.Dispose()
-foreach ($line in $environmentLines) {
-    if ($line -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process') }
-}
-$env:VSLANG = '1033'
+. (Join-Path $repoRoot 'tools/common/ToolchainEnv.ps1')
+$vsRoot = Import-AilaMsvcEnvironment
 $vcpkg = Join-Path $vsRoot 'VC/vcpkg/vcpkg.exe'
 if (-not (Test-Path -LiteralPath $vcpkg)) { throw 'The Visual Studio vcpkg distribution is required' }
 $env:X_VCPKG_REGISTRIES_CACHE = Join-Path $BuildRoot 'registry-cache'

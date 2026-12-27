@@ -82,25 +82,10 @@ $stackConfig = Get-AilaOneApiStackConfig -RepoRoot $repoRoot -Path $OneApiStacks
 $stack = Get-AilaOneApiStack -Config $stackConfig -Name $OneApiStack
 Assert-AilaBuildInfoMatchesOneApiStack -BuildDir $buildDirPath -Stack $stack
 Assert-AilaCMakeCacheMatchesOneApiStack -BuildDir $buildDirPath -Stack $stack
-$stackEnv = Get-AilaOneApiStackEnvironment -Stack $stack
-Set-AilaProcessEnvironment -Environment $stackEnv
-$oneApiParent = Split-Path -Parent (Split-Path -Parent $stack.compilerRoot)
-$compilerVerName = Split-Path -Leaf $stack.compilerRoot
-$oclocBinCandidates = @(
-    (Join-Path $oneApiParent "ocloc\$compilerVerName\bin"),
-    (Join-Path $oneApiParent "$compilerVerName\bin"),
-    (Join-Path $oneApiParent 'ocloc\latest\bin')
-)
-$oclocBin = $oclocBinCandidates | Where-Object { Test-Path (Join-Path $_ 'ocloc.exe') } | Select-Object -First 1
-if ($oclocBin) {
-    $env:PATH = "$oclocBin;$env:PATH"
-} elseif ($AotDg2) {
-    throw "DG2 AOT build (-AotDg2) requested, but ocloc.exe was not found under '$oneApiParent'."
-}
+$null = Import-AilaOneApiEnvironment -Stack $stack -RequireOcloc:$AotDg2
 $stackMeta = Get-AilaOneApiStackMetadata -Stack $stack
 $stackCompilerPath = Join-Path $stack.compilerRoot 'bin\icx-cl.exe'
 $stackTbbCMakeDir = Join-Path $stack.tbbRoot 'lib\cmake\tbb'
-$stackLegacyOption = if ($stack.allowLegacyCompiler) { 'ON' } else { 'OFF' }
 $aotDg2Option = if ($AotDg2) { 'ON' } else { 'OFF' }
 $noRdcOption = if ($EnableRdc) { 'OFF' } else { 'ON' }
 
@@ -113,7 +98,6 @@ try {
         "-DCMAKE_BUILD_TYPE=$Config",
         "-DCMAKE_CXX_COMPILER=$stackCompilerPath",
         "-DTBB_DIR=$stackTbbCMakeDir",
-        "-DAILA_ALLOW_LEGACY_ONEAPI_BASELINE=$stackLegacyOption",
         "-DAILA_SYCL_AOT_DG2=$aotDg2Option",
         "-DAILA_SYCL_NO_RDC=$noRdcOption",
         "-DAILA_SYCL_DEVICE_CODE_SPLIT=$DeviceCodeSplit",
