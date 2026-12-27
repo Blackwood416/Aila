@@ -988,7 +988,7 @@
         '<button class="btn btn-ghost btn-xs fork-session-btn" type="button" title="' + esc(t('forkTitle')) + '">' + esc(t('fork')) + '</button>' +
         '<button class="btn btn-ghost btn-xs rename-session-btn" type="button" title="' + esc(t('rename')) + '">' + esc(t('rename')) + '</button>' +
         '<button class="btn btn-ghost btn-xs delete-session-btn" type="button" title="' + esc(t('deleteTitle')) + '" aria-label="' + esc(t('deleteTitle')) + '">' +
-        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg></button>' +
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg></button>' +
         '</span>';
       list.appendChild(item);
     }
@@ -3663,9 +3663,47 @@
       });
     }
 
-    function deleteSessionById(id) {
+    function restoreFocusAfterDelete(source, deletedIndex) {
+      const focusNewChat = () => {
+        const newChatBtn = $('new-chat-btn');
+        if (newChatBtn && !newChatBtn.disabled) newChatBtn.focus();
+      };
+      if (source === 'sidebar') {
+        const list = $('session-list');
+        const items = list ? Array.from(list.querySelectorAll('.session-item')) : [];
+        if (items.length > 0) {
+          const idx = deletedIndex >= 0 ? Math.min(deletedIndex, items.length - 1) : 0;
+          const targetBtn = items[idx] && items[idx].querySelector('.delete-session-btn');
+          if (targetBtn && !targetBtn.disabled) {
+            targetBtn.focus();
+            return;
+          }
+        }
+        focusNewChat();
+        return;
+      }
+      if (source === 'topbar') {
+        const promptInput = $('prompt-input');
+        if (promptInput && !promptInput.disabled && promptInput.getClientRects().length > 0) {
+          promptInput.focus();
+          return;
+        }
+        focusNewChat();
+      }
+    }
+
+    function deleteSessionById(id, options = {}) {
       const targetSession = getSessionById(id);
       if (!targetSession) return;
+      const source = options && options.source ? options.source : null;
+      let deletedIndex = -1;
+      if (source === 'sidebar') {
+        const list = $('session-list');
+        if (list) {
+          deletedIndex = Array.from(list.querySelectorAll('.session-item'))
+            .findIndex((el) => el.dataset.id === id);
+        }
+      }
       const title = isDefaultTitle(targetSession.title) ? t('newChatSessionTitle') : targetSession.title;
       const live = isSessionStreaming(id);
       if (live) {
@@ -3702,6 +3740,7 @@
         saveState();
         renderAll();
       }
+      restoreFocusAfterDelete(source, deletedIndex);
       showToast(t('toastDeletedSession', { title }), 'info');
     }
 
@@ -3709,7 +3748,7 @@
     if (topbarDelBtn) {
       topbarDelBtn.addEventListener('click', () => {
         const cur = getActiveSession();
-        if (cur) deleteSessionById(cur.id);
+        if (cur) deleteSessionById(cur.id, { source: 'topbar' });
       });
     }
 
@@ -3745,7 +3784,7 @@
         return;
       }
       if (e.target.closest('.delete-session-btn')) {
-        deleteSessionById(id);
+        deleteSessionById(id, { source: 'sidebar' });
         return;
       }
       if (e.target.closest('.rename-session-btn')) {
