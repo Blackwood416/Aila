@@ -1,4 +1,5 @@
 #include "engine/EngineImpl.hpp"
+#include "lifecycle/ModelLifecycle.hpp"
 
 bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
               const std::string& lora_dir) {
@@ -492,43 +493,23 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         impl_->vision_backend_enabled_ = false;
         impl_->vision_encoder_.reset();
         if (impl_->model_spec_.family == ModelFamily::Qwen4Exp && impl_->model_spec_.vision.enabled && !skip_q4e_vision) {
-            impl_->vision_encoder_ = std::make_unique<aila::vision::Qwen35VisionEncoder>();
-            std::string vision_error;
-            if (impl_->vision_encoder_->load(*impl_->ctx_, *impl_->weights_, impl_->model_spec_, impl_->model_dir_, &vision_error)) {
-                impl_->vision_backend_enabled_ = true;
-                AILA_LOG_INFO("[Vision] Qwen4Exp vision encoder loaded (out_hidden=%d)",
-                              impl_->vision_encoder_->out_hidden_size());
-            } else {
-                AILA_LOG_WARN("[Vision] Qwen4Exp vision encoder init failed, falling back to text-only: %s",
-                              vision_error.c_str());
-                impl_->vision_encoder_.reset();
-                impl_->vision_backend_enabled_ = false;
-                if (impl_->weights_) {
-                    impl_->ctx_->synchronize();
-                    impl_->weights_->erase_with_prefix("model.visual.");
-                    impl_->weights_->erase_with_prefix("visual.");
-                }
-            }
+            auto vision_res = aila::lifecycle::LoadQwen35VisionEncoderWithFallback(
+                *impl_->ctx_, *impl_->weights_, impl_->model_spec_, impl_->model_dir_,
+                "[Vision]", "Qwen4Exp", false);
+            impl_->vision_encoder_ = std::move(vision_res.encoder);
+            impl_->vision_backend_enabled_ = vision_res.enabled;
         } else if (impl_->model_spec_.family == ModelFamily::Qwen4Exp && skip_q4e_vision) {
             AILA_LOG_INFO("[Vision] Qwen4Exp vision encoder skipped via AILA_Q4E_SKIP_VISION=1");
         }
 
         // 5. Initialize backend
-        if (impl_->model_spec_.family == ModelFamily::Qwen4Exp &&
-            max_seq_len > 65536 &&
-            !aila::env::g_kv_quant_override &&
-            aila::env::read_string("AILA_KV_QUANT", "").empty()) {
-#ifdef _WIN32
-            _putenv_s("AILA_KV_QUANT", "1");
-            if (aila::env::read_string("AILA_KV_QUANT_FORMAT", "").empty()) {
-                _putenv_s("AILA_KV_QUANT_FORMAT", "int8");
-            }
-#else
-            setenv("AILA_KV_QUANT", "1", 1);
-            if (aila::env::read_string("AILA_KV_QUANT_FORMAT", "").empty()) {
-                setenv("AILA_KV_QUANT_FORMAT", "int8", 1);
-            }
-#endif
+        aila::lifecycle::KvQuantPolicyConfig kv_policy_cfg;
+        kv_policy_cfg.family = impl_->model_spec_.family;
+        kv_policy_cfg.max_sequence_length = max_seq_len;
+        kv_policy_cfg.shared_session_mode = false;
+        const auto kv_policy = aila::lifecycle::ResolveKvQuantPolicy(
+            kv_policy_cfg, aila::lifecycle::KvQuantEnvSnapshot::ReadFromEnv());
+        if (kv_policy.auto_selected_int8_for_long_context) {
             AILA_LOG_INFO("[Qwen4Exp] Context %d > 65536: auto-selecting INT8 KV cache", max_seq_len);
         }
         if (impl_->model_spec_.family == ModelFamily::Qwen3TTS) {
@@ -538,7 +519,9 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         } else if (impl_->model_spec_.family == ModelFamily::Qwen3ForceAligner) {
             impl_->backend_ = std::make_unique<Qwen3ForceAlignerBackend>();
         } else if (impl_->model_spec_.family == ModelFamily::Qwen4Exp) {
-            impl_->backend_ = std::make_unique<Qwen4ExpBnb4Backend>();
+            auto q4e_backend = std::make_unique<Qwen4ExpBnb4Backend>();
+            q4e_backend->SetKvQuantInt8(kv_policy.use_int8_kv);
+            impl_->backend_ = std::move(q4e_backend);
         } else if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
             impl_->backend_ = std::make_unique<DiffusionGemmaBnb4Backend>();
         } else if (impl_->model_spec_.family == ModelFamily::MuseGlimmer) {
@@ -604,23 +587,11 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         }
 
         if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid && impl_->model_spec_.vision.enabled && !skip_q35_vision) {
-            impl_->vision_encoder_ = std::make_unique<aila::vision::Qwen35VisionEncoder>();
-            std::string vision_error;
-            if (impl_->vision_encoder_->load(*impl_->ctx_, *impl_->weights_, impl_->model_spec_, impl_->model_dir_, &vision_error)) {
-                impl_->vision_backend_enabled_ = true;
-                AILA_LOG_INFO("[Vision] Qwen3.5 vision encoder loaded (out_hidden=%d)",
-                              impl_->vision_encoder_->out_hidden_size());
-            } else {
-                AILA_LOG_WARN("[Vision] Vision encoder init failed, falling back to text-only: %s",
-                              vision_error.c_str());
-                impl_->vision_encoder_.reset();
-                impl_->vision_backend_enabled_ = false;
-                if (impl_->weights_) {
-                    impl_->ctx_->synchronize();
-                    impl_->weights_->erase_with_prefix("model.visual.");
-                    impl_->weights_->erase_with_prefix("visual.");
-                }
-            }
+            auto vision_res = aila::lifecycle::LoadQwen35VisionEncoderWithFallback(
+                *impl_->ctx_, *impl_->weights_, impl_->model_spec_, impl_->model_dir_,
+                "[Vision]", "Qwen3.5", false);
+            impl_->vision_encoder_ = std::move(vision_res.encoder);
+            impl_->vision_backend_enabled_ = vision_res.enabled;
         } else if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid && skip_q35_vision) {
             AILA_LOG_INFO("[Vision] Qwen3.5 vision encoder skipped via AILA_Q35_SKIP_VISION=1");
         } else if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
@@ -639,15 +610,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         }
 
         if (q35_use_lazy && impl_->weights_) {
-            auto* q35_backend = dynamic_cast<Qwen35HybridBackend*>(impl_->backend_.get());
-            std::vector<std::string> keep_prefixes;
-            if (q35_backend && q35_backend->HasHostEmbedding()) {
-                keep_prefixes.emplace_back("model.language_model.embed_tokens.weight");
-            }
-            const size_t released_shards = impl_->weights_->release_unused_shards(keep_prefixes);
-            if (released_shards > 0) {
-                AILA_LOG_INFO("[Qwen3.5] Released %zu unused safetensors shard mapping(s)",
-                              released_shards);
+            if (auto* q35_backend = dynamic_cast<Qwen35HybridBackend*>(impl_->backend_.get())) {
+                (void)aila::lifecycle::ReleaseUnusedQwen35Shards(*impl_->weights_, *q35_backend);
             }
         }
 
@@ -664,69 +628,25 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         auto* ml5_warmup_backend=dynamic_cast<MistralLarge5Backend*>(impl_->backend_.get());
         if(ml5_warmup_backend)ml5_warmup_backend->SetAdaptiveEnabled(false);
         std::string dflash2_dir = aila::env::read_string("AILA_DFLASH2_MODEL", "");
-        bool requested_engine_mtp = q4e_warmup_backend != nullptr &&
-            (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
-             aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
-        if (requested_engine_mtp && !dflash2_dir.empty()) {
-            AILA_LOG_WARN("[DFlash2] Both --dflash2-model and --mtp were requested; prioritizing DFlash 2 and disabling built-in MTP");
-        }
-        const bool has_mtp_weights = impl_->weights_ && (impl_->weights_->has_host("mtp.fc_embedding.weight") ||
-                                                  impl_->weights_->has_host("mtp.layers.0.self_attn.q_proj.weight"));
-        if (requested_engine_mtp && !has_mtp_weights) {
-            AILA_LOG_WARN("[MTP] Checkpoint does not contain mtp.* weights; disabling built-in MTP");
-        }
-        const bool enable_engine_mtp = requested_engine_mtp && has_mtp_weights && dflash2_dir.empty();
-        if (enable_engine_mtp) {
-            const int mtp_cap = Qwen4ExpMtpRuntime::EffectiveCapacity(impl_->backend_->max_seq_len());
-            if (mtp_cap >= 2 && mtp_cap <= impl_->backend_->max_seq_len()) {
-                impl_->mtp_ = std::make_unique<Qwen4ExpMtpRuntime>(*impl_->ctx_, *q4e_warmup_backend, *impl_->weights_, mtp_cap);
+        if (q4e_warmup_backend != nullptr && impl_->weights_) {
+            auto mtp_res = aila::lifecycle::SetupQwen4ExpMtpRuntime(
+                *impl_->ctx_, *q4e_warmup_backend, *impl_->weights_,
+                impl_->backend_->max_seq_len(), !dflash2_dir.empty(), true);
+            if (mtp_res.enabled && mtp_res.runtime) {
+                impl_->mtp_ = std::move(mtp_res.runtime);
                 impl_->mtp_state_ = impl_->mtp_->CreateState();
             }
         }
         if (!dflash2_dir.empty()) {
-            aila::DFlash2LoadOptions df_opts;
-            df_opts.codebooks_on_host = !aila::env::read_flag("AILA_DFLASH2_GPU_CODEBOOKS", false);
-            df_opts.quant_mode = aila::ParseDFlash2QuantMode(
-                aila::env::read_string("AILA_DFLASH2_QUANT", "nf4"));
-            df_opts.nf4_bf16_scales = true;
-            std::string df_err;
-            auto df_rt = std::make_unique<aila::DFlash2Runtime>();
-            bool df_ok = false;
-            if (q4e_warmup_backend != nullptr) {
-                df_ok = df_rt->InitQwen4Exp(*impl_->ctx_, *q4e_warmup_backend, dflash2_dir, df_opts, &df_err);
-            } else if (auto* q35_b = dynamic_cast<Qwen35HybridBackend*>(impl_->backend_.get())) {
-                df_ok = df_rt->InitQwen35(*impl_->ctx_, *q35_b, dflash2_dir, df_opts, &df_err);
-            } else if (auto* mg_b = dynamic_cast<MuseGlimmerBackend*>(impl_->backend_.get())) {
-                df_ok = df_rt->InitMuseGlimmer(*impl_->ctx_, *mg_b, dflash2_dir, df_opts, &df_err);
-            } else {
-                df_err = "DFlash 2 is only supported for Qwen4Exp, Qwen35Hybrid, and MuseGlimmer target models";
-            }
-            if (!df_ok) {
-                throw std::runtime_error("Failed to initialize DFlash 2 drafter: " + df_err);
-            }
-            impl_->dflash2_state_ = df_rt->CreateState(*impl_->ctx_, impl_->backend_->max_seq_len());
-            impl_->dflash2_ = std::move(df_rt);
-            AILA_LOG_INFO("[DFlash2] Opt-in drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d)",
-                          dflash2_dir.c_str(), aila::DFlash2QuantModeName(impl_->dflash2_->Draft().QuantMode()),
-                          df_opts.codebooks_on_host ? 1 : 0,
-                          impl_->dflash2_->Draft().Config().block_size);
+            auto df_res = aila::lifecycle::SetupDFlash2Runtime(
+                *impl_->ctx_, *impl_->backend_, dflash2_dir,
+                impl_->backend_->max_seq_len(), "Opt-in");
+            impl_->dflash2_state_ = df_res.runtime->CreateState(*impl_->ctx_, impl_->backend_->max_seq_len());
+            impl_->dflash2_ = std::move(df_res.runtime);
         }
         if (q4e_warmup_backend && impl_->weights_) {
-            std::vector<std::string> keep_prefixes;
-            const std::string& w_prefix = q4e_warmup_backend->WeightPrefix();
-            if (!q4e_warmup_backend->HasResidentPleShards()) {
-                keep_prefixes.emplace_back(
-                    w_prefix + "layers.1.ple.ple_embedding.ngram_embedding.");
-            }
-            if (impl_->mtp_) keep_prefixes.emplace_back("mtp.layers.0.mlp.experts.");
-            if (!q4e_warmup_backend->HasResidentEmbedding()) {
-                keep_prefixes.emplace_back(w_prefix + "embed_tokens.");
-            }
-            const size_t released_shards = impl_->weights_->release_unused_shards(keep_prefixes);
-            if (released_shards > 0) {
-                AILA_LOG_INFO("[Qwen4Exp] Released %zu unused safetensors shard mapping(s)",
-                              released_shards);
-            }
+            (void)aila::lifecycle::ReleaseUnusedQwen4ExpShards(
+                *impl_->weights_, *q4e_warmup_backend, impl_->mtp_ != nullptr);
         }
         bool is_exact_q35_0p8b_spec =
             (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid) &&

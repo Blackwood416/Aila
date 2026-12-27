@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ipc/InferenceProtocol.hpp"
+#include "runtime/ChildEnvironment.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -67,6 +68,9 @@ struct InferenceClientOptions {
     std::chrono::milliseconds shutdownTimeout{10000};
     // Per-child environment overrides applied when launching the isolated Worker.
     std::vector<std::pair<std::string, std::string>> environmentOverrides;
+    // Per-child environment deltas (explicit set and unset) applied in order
+    // after environmentOverrides without mutating the parent process environment.
+    std::vector<EnvironmentDelta> environmentDeltas;
 };
 
 struct InferenceModelOptions {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ipc/IpcProtocol.hpp"
+#include "runtime/ChildEnvironment.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -56,7 +57,8 @@ public:
         const std::filesystem::path& runtime_directory,
         const std::filesystem::path& worker_executable,
         const ExpectedHandshake& expected,
-        std::chrono::milliseconds handshake_timeout = std::chrono::seconds(2));
+        std::chrono::milliseconds handshake_timeout = std::chrono::seconds(2),
+        const std::vector<EnvironmentDelta>& environment_deltas = {});
 
     ipc::Frame request(
         const ipc::Frame& frame,

@@ -98,6 +98,8 @@ aila_assert_matches("${host_rt_def}" "src/runtime/ChildEnvironment\\.cpp"
     "AilaHostRuntime must own src/runtime/ChildEnvironment.cpp")
 aila_assert_matches("${host_rt_def}" "src/runtime/WorkerProcess\\.cpp"
     "AilaHostRuntime must own src/runtime/WorkerProcess.cpp")
+aila_assert_matches("${host_rt_def}" "src/runtime/V1MediaRpc\\.cpp"
+    "AilaHostRuntime must own src/runtime/V1MediaRpc.cpp")
 
 aila_extract_target_sources(dflash_draft_def LIBRARY AilaDFlash2Draft)
 aila_assert_matches("${dflash_draft_def}" "src/models/DFlash2DraftModel\\.cpp"
@@ -218,6 +220,7 @@ foreach(owned_src IN ITEMS
     src/runtime/RuntimeDirectory.cpp
     src/runtime/ChildEnvironment.cpp
     src/runtime/WorkerProcess.cpp
+    src/runtime/V1MediaRpc.cpp
     src/models/DFlash2DraftModel.cpp
     src/api/aila_api.cpp)
     string(REPLACE "." "\\." owned_regex "${owned_src}")

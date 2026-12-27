@@ -129,7 +129,8 @@ public:
     MediaWorkerClient(const MediaWorkerClient&) = delete;
     MediaWorkerClient& operator=(const MediaWorkerClient&) = delete;
 
-    void Start(int initialLogLevel);
+    void Start(int initialLogLevel,
+               const std::vector<runtime::EnvironmentDelta>& environmentDeltas = {});
     void Shutdown() noexcept;
     void SetLogLevel(int level);
 

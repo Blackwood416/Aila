@@ -955,8 +955,7 @@ bool Qwen4ExpBnb4Backend::load(
     // Keep the admission accounting on the same KV layout the session builder
     // allocates: bf16, or the opt-in int8 codes plus the two per-token F32
     // scale tensors. A single source lives in SessionMemory.
-    const bool int8_kv = aila::env::read_flag("AILA_KV_QUANT", false) &&
-                         aila::env::kv_quant_format_is_int8();
+    const bool int8_kv = KvQuantInt8();
     const size_t kv_element_bytes = int8_kv ? 1 : sizeof(bf16);
     const int expert_cache_mb = aila::env::read_int("AILA_Q4E_EXPERT_CACHE_MB", 0);
     const bool dflash2_enabled = !aila::env::read_string("AILA_DFLASH2_MODEL", "").empty();
@@ -1044,7 +1043,7 @@ bool Qwen4ExpBnb4Backend::load(
                 const int mtp_hidden_rows_cap = std::min(mtp_cap, 512);
                 const size_t mtp_hidden_rows_bytes =
                     static_cast<size_t>(mtp_hidden_rows_cap) * static_cast<size_t>(hc_hidden) * sizeof(bf16);
-                mtp_session_bytes = Qwen4ExpMtpRuntime::SessionBytes(mtp_cap);
+                mtp_session_bytes = Qwen4ExpMtpRuntime::SessionBytes(mtp_cap, int8_kv);
                 const int default_draft_slots = (cfg_.num_experts <= 256) ? cfg_.num_experts : 64;
                 const int draft_slots = std::clamp(
                     aila::env::read_int("AILA_Q4E_MTP_DRAFT_SLOTS", default_draft_slots),
@@ -1586,6 +1585,9 @@ bool Qwen4ExpBnb4Backend::load(
             cursor += pp_layer_splits[s];
             peer.backend->SetPipelineStageConfig(pcfg);
             peer.backend->SetRequestedResidentSessions(requested_resident_sessions_);
+            if (kv_quant_int8_override_.has_value()) {
+                peer.backend->SetKvQuantInt8(*kv_quant_int8_override_);
+            }
 
             AILA_LOG_INFO("[Qwen4Exp PP] Loading follower Stage %d/%d: layers=[%d,%d) dev=%d (%s) vram_divisor=%d",
                           pcfg.stage_id, pcfg.stage_count, pcfg.layer_begin, pcfg.layer_end,
@@ -1727,8 +1729,7 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
         (alias_prefill_phases ? (moe_router_bytes + moe_h_bytes + moe_sh_gu_bytes + moe_sh_in_bytes + moe_sh_out_bytes) : 0u);
     const int indexer_out_dim = (cfg_.indexer_n_heads + cfg_.indexer_kv_heads) * cfg_.indexer_head_dim;
     const int indexer_q_dim = cfg_.indexer_n_heads * cfg_.indexer_head_dim;
-    const bool int8_kv = aila::env::read_flag("AILA_KV_QUANT", false) &&
-                         aila::env::kv_quant_format_is_int8();
+    const bool int8_kv = KvQuantInt8();
     const size_t kv_elem_bytes = int8_kv ? 1u : sizeof(bf16);
     const auto kv_stream_plan = aila::memory::qwen4exp_kv_stream_plan(max_seq_len_, resolved_kv_resident_tokens_, kv_elem_bytes);
     const size_t kv_stage_k_max = (alias_prefill_phases && kv_stream_plan.enabled)

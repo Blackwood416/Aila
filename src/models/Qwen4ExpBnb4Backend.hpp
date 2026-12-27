@@ -362,7 +362,8 @@ public:
                 int linearValueHeads = 48,
                 int linearConvChannels = 10240,
                 int layerBegin = 0,
-                int layerEnd = -1);
+                int layerEnd = -1,
+                std::optional<bool> kvQuantInt8 = std::nullopt);
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
@@ -489,6 +490,10 @@ public:
     void SetRequestedResidentSessions(size_t count) noexcept {
         requested_resident_sessions_ = count > 1 ? count : 1;
     }
+    void SetKvQuantInt8(bool enabled) noexcept {
+        kv_quant_int8_override_ = enabled;
+    }
+    bool KvQuantInt8() const noexcept;
     size_t ReservedResidentSessions() const noexcept {
         return reserved_resident_sessions_;
     }
@@ -900,6 +905,7 @@ private:
     int cold_mode_ = 0; // 0 dynamic, 1 frozen + GPU cold, 2 frozen + bounded CPU cold
     bool resident_prefill_ = false;
     bool cold_epoch_enabled_ = true; // disabled explicitly during synthetic engine warmup
+    std::optional<bool> kv_quant_int8_override_;
     Tensor resident_down_, resident_weights_, resident_route_ids_, resident_selected_;
     // Opt-in adaptive multi-row verification scratch: device [4*top_k, hidden]
     // rank rows and [4*top_k] routed weights. Allocated only by

@@ -186,6 +186,7 @@ add_library(AilaServerClient STATIC
     "${AILA_REPO_ROOT}/src/runtime/RuntimeDirectory.cpp"
     "${AILA_REPO_ROOT}/src/runtime/ChildEnvironment.cpp"
     "${AILA_REPO_ROOT}/src/runtime/WorkerProcess.cpp"
+    "${AILA_REPO_ROOT}/src/runtime/V1MediaRpc.cpp"
     "${AILA_REPO_ROOT}/src/ipc/Win32Pipe.cpp")
 target_link_libraries(AilaServerClient PUBLIC AilaServerProtocol Threads::Threads)
 

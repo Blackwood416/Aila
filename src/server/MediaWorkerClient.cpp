@@ -1,4 +1,5 @@
 #include "server/MediaWorkerClient.hpp"
+#include "runtime/V1MediaRpc.hpp"
 #include "utils/ModelSpec.hpp"
 
 #ifdef _WIN32
@@ -24,69 +25,43 @@
 namespace aila::server {
 namespace {
 
-std::string JsonString(std::string_view value) {
-    constexpr char kHex[] = "0123456789abcdef";
-    std::string out = "\"";
-    out.reserve(value.size() + 8);
-    for (const unsigned char ch : value) {
-        switch (ch) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (ch < 0x20) {
-                    out += "\\u00";
-                    out += kHex[ch >> 4];
-                    out += kHex[ch & 0x0f];
-                } else {
-                    out += static_cast<char>(ch);
-                }
-                break;
-        }
-    }
-    out += '"';
-    return out;
-}
-
-std::string NullableJsonString(std::string_view value) {
-    if (value.empty()) return "null";
-    return JsonString(value);
-}
-
-std::string JsonFloat(double value) {
-    std::ostringstream os;
-    os.imbue(std::locale::classic());
-    os << std::showpoint << std::setprecision(9) << value;
-    return os.str();
-}
-
-std::string BuildLegacyConfigJson(std::optional<double> temperature,
-                                  std::optional<double> topP,
-                                  std::optional<int> topK,
-                                  std::optional<double> repetitionPenalty,
-                                  std::optional<int> maxTokens) {
+std::optional<runtime::v1media::LegacyGenConfig> MakeLegacyConfig(
+    std::optional<double> temperature,
+    std::optional<double> topP,
+    std::optional<int> topK,
+    std::optional<double> repetitionPenalty,
+    std::optional<int> maxTokens) {
     if (!temperature && !topP && !topK && !repetitionPenalty && !maxTokens) {
-        return "null";
+        return std::nullopt;
     }
     const double temp = temperature.value_or(0.6);
-    const int doSample = temp > 0.0 ? 1 : 0;
-    std::ostringstream os;
-    os.imbue(std::locale::classic());
-    os << "{\"max_new_tokens\":" << maxTokens.value_or(512)
-       << ",\"temperature\":" << JsonFloat(temp)
-       << ",\"top_k\":" << topK.value_or(20)
-       << ",\"top_p\":" << JsonFloat(topP.value_or(0.95))
-       << ",\"repetition_penalty\":" << JsonFloat(repetitionPenalty.value_or(1.0))
-       << ",\"presence_penalty\":0.0"
-       << ",\"frequency_penalty\":0.0"
-       << ",\"do_sample\":" << doSample
-       << ",\"decode_chunk_size\":12"
-       << ",\"stream_chunk_size\":4}";
-    return os.str();
+    runtime::v1media::LegacyGenConfig cfg;
+    cfg.max_new_tokens = maxTokens.value_or(512);
+    cfg.temperature = static_cast<float>(temp);
+    cfg.top_k = topK.value_or(20);
+    cfg.top_p = static_cast<float>(topP.value_or(0.95));
+    cfg.repetition_penalty = static_cast<float>(repetitionPenalty.value_or(1.0));
+    cfg.presence_penalty = 0.0f;
+    cfg.frequency_penalty = 0.0f;
+    cfg.do_sample = temp > 0.0 ? 1 : 0;
+    cfg.decode_chunk_size = 12;
+    cfg.stream_chunk_size = 4;
+    return cfg;
+}
+
+std::optional<std::string> NonEmptyOptional(std::string_view value) {
+    if (value.empty()) {
+        return std::nullopt;
+    }
+    return std::string(value);
+}
+
+[[noreturn]] void ThrowMappedRpcError(const runtime::v1media::RpcError& err,
+                                      const char* invalidCode = "invalid_request") {
+    if (err.kind() == runtime::v1media::ErrorKind::InvalidArgument) {
+        throw MediaWorkerError(400, invalidCode, err.what());
+    }
+    throw MediaWorkerError(500, "worker_protocol_error", err.what());
 }
 
 std::wstring SanitizeExtensionW(std::string_view ext) {
@@ -383,88 +358,32 @@ bool DecodeBase64Strict(std::string_view input, std::string& output) {
 }
 
 std::vector<VisionDetection> ParseDetectionResultJson(std::string_view payloadJson) {
-    simdjson::dom::parser parser;
-    simdjson::dom::element root;
-    simdjson::dom::array arr;
-    if (parser.parse(payloadJson.data(), payloadJson.size()).get(root) != simdjson::SUCCESS ||
-        root["detections"].get_array().get(arr) != simdjson::SUCCESS) {
-        throw MediaWorkerError(500, "worker_protocol_error", "Malformed vision detection payload from worker");
-    }
-    std::vector<VisionDetection> out;
-    for (simdjson::dom::element elem : arr) {
-        simdjson::dom::object obj;
-        double x1 = 0, y1 = 0, x2 = 0, y2 = 0, conf = 0;
-        int64_t classId = 0;
-        std::string_view className;
-        if (elem.get_object().get(obj) != simdjson::SUCCESS ||
-            obj["x1"].get_double().get(x1) != simdjson::SUCCESS ||
-            obj["y1"].get_double().get(y1) != simdjson::SUCCESS ||
-            obj["x2"].get_double().get(x2) != simdjson::SUCCESS ||
-            obj["y2"].get_double().get(y2) != simdjson::SUCCESS ||
-            obj["confidence"].get_double().get(conf) != simdjson::SUCCESS ||
-            obj["classId"].get_int64().get(classId) != simdjson::SUCCESS ||
-            obj["className"].get_string().get(className) != simdjson::SUCCESS) {
-            throw MediaWorkerError(500, "worker_protocol_error", "Malformed detection entry from worker");
+    try {
+        const auto parsed = runtime::v1media::parse_vision_detection_payload(payloadJson);
+        std::vector<VisionDetection> out;
+        out.reserve(parsed.size());
+        for (const auto& det : parsed) {
+            out.push_back({det.x1, det.y1, det.x2, det.y2, det.confidence, det.class_id, det.class_name});
         }
-        VisionDetection det;
-        det.x1 = static_cast<float>(x1);
-        det.y1 = static_cast<float>(y1);
-        det.x2 = static_cast<float>(x2);
-        det.y2 = static_cast<float>(y2);
-        det.confidence = static_cast<float>(conf);
-        det.classId = static_cast<int>(classId);
-        det.className.assign(className.data(), className.size());
-        out.push_back(std::move(det));
+        return out;
+    } catch (const runtime::v1media::RpcError& err) {
+        ThrowMappedRpcError(err);
     }
-    return out;
 }
 
 std::vector<AlignedItem> ParseAlignmentResultPayload(std::string_view payloadJson,
                                                      const std::vector<std::byte>& attachment) {
-    simdjson::dom::parser parser;
-    simdjson::dom::element root;
-    simdjson::dom::object obj;
-    uint64_t wordCount = 0;
-    uint64_t textByteCount = 0;
-    simdjson::dom::array words;
-    if (parser.parse(payloadJson.data(), payloadJson.size()).get(root) != simdjson::SUCCESS ||
-        root.get_object().get(obj) != simdjson::SUCCESS ||
-        obj["wordCount"].get_uint64().get(wordCount) != simdjson::SUCCESS ||
-        obj["textByteCount"].get_uint64().get(textByteCount) != simdjson::SUCCESS ||
-        obj["words"].get_array().get(words) != simdjson::SUCCESS ||
-        textByteCount != attachment.size()) {
-        throw MediaWorkerError(500, "worker_protocol_error", "Malformed alignment result JSON from worker");
-    }
-    std::vector<AlignedItem> out;
-    out.reserve(static_cast<size_t>(wordCount));
-    for (simdjson::dom::element elem : words) {
-        simdjson::dom::object itemObj;
-        uint64_t textOffset = 0;
-        uint64_t textBytes = 0;
-        int64_t startMs = 0;
-        int64_t endMs = 0;
-        if (elem.get_object().get(itemObj) != simdjson::SUCCESS ||
-            itemObj["textOffset"].get_uint64().get(textOffset) != simdjson::SUCCESS ||
-            itemObj["textBytes"].get_uint64().get(textBytes) != simdjson::SUCCESS ||
-            itemObj["startMs"].get_int64().get(startMs) != simdjson::SUCCESS ||
-            itemObj["endMs"].get_int64().get(endMs) != simdjson::SUCCESS ||
-            textOffset > attachment.size() ||
-            textBytes > attachment.size() - textOffset) {
-            throw MediaWorkerError(500, "worker_protocol_error", "Malformed alignment item from worker");
+    try {
+        const auto parsed = runtime::v1media::parse_alignment_payload(payloadJson, attachment);
+        std::vector<AlignedItem> out;
+        out.reserve(parsed.size());
+        for (const auto& item : parsed) {
+            out.push_back({item.text, item.start_ms, item.end_ms});
         }
-        AlignedItem item;
-        if (textBytes > 0) {
-            item.text.assign(reinterpret_cast<const char*>(attachment.data() + textOffset),
-                             static_cast<size_t>(textBytes));
-        }
-        item.startMs = static_cast<int>(startMs);
-        item.endMs = static_cast<int>(endMs);
-        out.push_back(std::move(item));
+        return out;
+    } catch (const runtime::v1media::RpcError& err) {
+        ThrowMappedRpcError(err);
     }
-    if (out.size() != static_cast<size_t>(wordCount)) {
-        throw MediaWorkerError(500, "worker_protocol_error", "Alignment word count mismatch from worker");
-    }
-    return out;
 }
 
 namespace {
@@ -499,7 +418,8 @@ MediaWorkerClient::~MediaWorkerClient() noexcept {
     Shutdown();
 }
 
-void MediaWorkerClient::Start(int initialLogLevel) {
+void MediaWorkerClient::Start(int initialLogLevel,
+                              const std::vector<runtime::EnvironmentDelta>& environmentDeltas) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (ready_.load()) return;
 
@@ -507,41 +427,10 @@ void MediaWorkerClient::Start(int initialLogLevel) {
         logger_.Log(ClampWorkerLogLevel(level), logSource_, message);
     });
 
-#ifndef _WIN32
-    std::optional<std::string> savedWarmup;
+    std::vector<runtime::EnvironmentDelta> deltas = environmentDeltas;
     if (modality_ == "tts") {
-        if (const char* previous = std::getenv("AILA_INIT_WARMUP")) savedWarmup = std::string(previous);
-        ::setenv("AILA_INIT_WARMUP", "0", 1);
+        deltas.push_back(runtime::EnvironmentDelta::Set("AILA_INIT_WARMUP", "0"));
     }
-    struct WarmupRestore {
-        bool active = false;
-        std::optional<std::string> prev;
-        ~WarmupRestore() {
-            if (!active) return;
-            if (prev) ::setenv("AILA_INIT_WARMUP", prev->c_str(), 1);
-            else ::unsetenv("AILA_INIT_WARMUP");
-        }
-    } warmupRestore{modality_ == "tts", std::move(savedWarmup)};
-#else
-    std::optional<std::wstring> savedWarmup;
-    if (modality_ == "tts") {
-        wchar_t buf[64]{};
-        const DWORD n = GetEnvironmentVariableW(L"AILA_INIT_WARMUP", buf, 64);
-        if (n > 0 && n < 64) {
-            savedWarmup = std::wstring(buf, n);
-        }
-        SetEnvironmentVariableW(L"AILA_INIT_WARMUP", L"0");
-    }
-    struct WarmupRestore {
-        bool active = false;
-        std::optional<std::wstring> prev;
-        ~WarmupRestore() {
-            if (!active) return;
-            if (prev) SetEnvironmentVariableW(L"AILA_INIT_WARMUP", prev->c_str());
-            else SetEnvironmentVariableW(L"AILA_INIT_WARMUP", nullptr);
-        }
-    } warmupRestore{modality_ == "tts", std::move(savedWarmup)};
-#endif
 
     const auto runtimeDir = workerExecutable_.parent_path();
     worker_.start(
@@ -552,7 +441,8 @@ void MediaWorkerClient::Start(int initialLogLevel) {
             ipc::kPublicAbiVersion,
             expectedBuildId_,
         },
-        std::chrono::seconds(10));
+        std::chrono::seconds(10),
+        deltas);
 
     const int clampedLevel = std::clamp(initialLogLevel, 0, 3);
     const ipc::Frame logResp = RequestLocked(
@@ -565,7 +455,7 @@ void MediaWorkerClient::Start(int initialLogLevel) {
     }
 
     const std::string initPayload =
-        std::string("{\"model\":") + JsonString(modelDirectory_.u8string()) +
+        std::string("{\"model\":") + runtime::v1media::json_string(modelDirectory_.u8string()) +
         ",\"maxSeqLen\":" + std::to_string(maxSeqLen_) + "}";
     const ipc::Frame initResp = RequestLocked(
         "engine.init",
@@ -670,15 +560,20 @@ AsrResult MediaWorkerClient::Transcribe(std::string_view audioBytes,
     ScopedTempFile tempAudio(filenameExt.empty() ? std::string_view(".wav") : filenameExt);
     tempAudio.WriteAll(audioBytes);
 
-    const std::string configJson = BuildLegacyConfigJson(
-        temperature, std::nullopt, std::nullopt, std::nullopt, std::nullopt);
-    const std::string payload =
-        std::string("{\"wavPath\":") + JsonString(tempAudio.Utf8Path()) +
-        ",\"segmentSec\":" + JsonFloat(std::max(0.0f, segmentSec)) +
-        ",\"pastTextConditioning\":" + std::to_string(pastTextConditioning ? 1 : 0) +
-        ",\"config\":" + configJson +
-        ",\"forcedLanguage\":" + NullableJsonString(forcedLanguage) +
-        ",\"systemPrompt\":" + NullableJsonString(systemPrompt) + "}";
+    runtime::v1media::AsrTranscribeRequest rpcReq;
+    rpcReq.wav_path = tempAudio.Utf8Path();
+    rpcReq.config = MakeLegacyConfig(temperature, std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+    rpcReq.forced_language = NonEmptyOptional(forcedLanguage);
+    rpcReq.system_prompt = NonEmptyOptional(systemPrompt);
+    rpcReq.segment_sec = std::max(0.0f, segmentSec);
+    rpcReq.past_text_conditioning = pastTextConditioning ? 1 : 0;
+
+    std::string payload;
+    try {
+        payload = runtime::v1media::build_asr_transcribe_payload(rpcReq);
+    } catch (const runtime::v1media::RpcError& err) {
+        ThrowMappedRpcError(err);
+    }
 
     ipc::Frame req;
     req.header.protocol = ipc::kProtocolVersion;
@@ -689,59 +584,42 @@ AsrResult MediaWorkerClient::Transcribe(std::string_view audioBytes,
     }
     req.header.kind = "request";
     req.header.method = "asr.transcribe";
-    req.header.payload_json = payload;
+    req.header.payload_json = std::move(payload);
 
     bool terminalSeen = false;
     const ipc::Frame resp = worker_.request_stream(
         req,
         [&](const ipc::Frame& event) {
-            if (event.header.kind != "event" || event.header.method != "asr.transcribe" ||
-                event.header.request_id != req.header.request_id) {
-                throw MediaWorkerError(500, "worker_protocol_error", "Invalid ASR stream event identity");
+            try {
+                const auto parsed = runtime::v1media::parse_asr_stream_event(
+                    event, req.header.request_id, terminalSeen);
+                if (parsed.kind == runtime::v1media::AsrStreamEvent::Kind::End) {
+                    terminalSeen = true;
+                    return runtime::WorkerProcess::StreamEventAction::End;
+                }
+                return runtime::WorkerProcess::StreamEventAction::Continue;
+            } catch (const runtime::v1media::RpcError& err) {
+                ThrowMappedRpcError(err);
             }
-            simdjson::dom::parser parser;
-            simdjson::dom::element root;
-            std::string_view kind;
-            if (parser.parse(event.header.payload_json).get(root) == simdjson::SUCCESS &&
-                root["event"].get_string().get(kind) == simdjson::SUCCESS &&
-                kind == "end") {
-                terminalSeen = true;
-                return runtime::WorkerProcess::StreamEventAction::End;
-            }
-            return runtime::WorkerProcess::StreamEventAction::Continue;
         },
         std::chrono::minutes(10));
 
     if (resp.header.kind == "error") {
-        const int code = ParseWorkerErrorCode(resp);
-        throw MediaWorkerError(HttpStatusForWorkerCode(code), "asr_failed",
-                               ParseWorkerErrorMessage(resp, "ASR transcription failed"));
+        try {
+            const auto err = runtime::v1media::parse_worker_stream_error(
+                resp, "asr.transcribe", "ASR transcription failed");
+            throw MediaWorkerError(HttpStatusForWorkerCode(err.code), "asr_failed", err.message);
+        } catch (const runtime::v1media::RpcError& err) {
+            ThrowMappedRpcError(err);
+        }
     }
 
-    simdjson::dom::parser parser;
-    simdjson::dom::element root;
-    uint64_t transcriptBytes = 0;
-    uint64_t languageBytes = 0;
-    if (resp.header.kind != "result" || resp.header.method != "asr.transcribe" ||
-        !terminalSeen ||
-        parser.parse(resp.header.payload_json).get(root) != simdjson::SUCCESS ||
-        root["transcriptBytes"].get_uint64().get(transcriptBytes) != simdjson::SUCCESS ||
-        root["languageBytes"].get_uint64().get(languageBytes) != simdjson::SUCCESS ||
-        transcriptBytes > resp.attachment.size() ||
-        languageBytes != resp.attachment.size() - transcriptBytes) {
-        throw MediaWorkerError(500, "worker_protocol_error", "Malformed ASR result payload from worker");
+    try {
+        const auto parsed = runtime::v1media::parse_asr_transcribe_result(resp, terminalSeen);
+        return AsrResult{parsed.transcript, parsed.language};
+    } catch (const runtime::v1media::RpcError& err) {
+        ThrowMappedRpcError(err);
     }
-
-    AsrResult out;
-    if (transcriptBytes > 0) {
-        out.text.assign(reinterpret_cast<const char*>(resp.attachment.data()),
-                        static_cast<size_t>(transcriptBytes));
-    }
-    if (languageBytes > 0) {
-        out.language.assign(reinterpret_cast<const char*>(resp.attachment.data() + transcriptBytes),
-                            static_cast<size_t>(languageBytes));
-    }
-    return out;
 }
 
 AlignResult MediaWorkerClient::Align(std::string_view audioBytes,
@@ -764,25 +642,37 @@ AlignResult MediaWorkerClient::Align(std::string_view audioBytes,
     tempAudio.WriteAll(audioBytes);
 
     const std::string effectiveLang = language.empty() ? std::string("Chinese") : std::string(language);
-    const std::string payload =
-        std::string("{\"wavPath\":") + JsonString(tempAudio.Utf8Path()) +
-        ",\"text\":" + JsonString(text) +
-        ",\"language\":" + JsonString(effectiveLang) + "}";
-
-    const ipc::Frame resp = RequestLocked("align.file", payload, {}, std::chrono::minutes(10));
-    if (resp.header.kind == "error") {
-        const int code = ParseWorkerErrorCode(resp);
-        throw MediaWorkerError(HttpStatusForWorkerCode(code), "align_failed",
-                               ParseWorkerErrorMessage(resp, "Forced alignment failed"));
+    std::string payload;
+    try {
+        payload = runtime::v1media::build_align_file_payload(
+            runtime::v1media::AlignFileRequest{tempAudio.Utf8Path(), std::string(text), effectiveLang});
+    } catch (const runtime::v1media::RpcError& err) {
+        ThrowMappedRpcError(err);
     }
-    if (resp.header.kind != "result" || resp.header.method != "align.file") {
-        throw MediaWorkerError(500, "worker_protocol_error", "Malformed alignment response from worker");
+
+    const ipc::Frame resp = RequestLocked("align.file", std::move(payload), {}, std::chrono::minutes(10));
+    if (resp.header.kind == "error") {
+        try {
+            const auto err = runtime::v1media::parse_worker_error(
+                resp, "align.file", "Forced alignment failed");
+            throw MediaWorkerError(HttpStatusForWorkerCode(err.code), "align_failed", err.message);
+        } catch (const runtime::v1media::RpcError& err) {
+            ThrowMappedRpcError(err);
+        }
     }
 
     AlignResult result;
     result.text.assign(text);
     result.language = effectiveLang;
-    result.items = ParseAlignmentResultPayload(resp.header.payload_json, resp.attachment);
+    try {
+        const auto parsed = runtime::v1media::parse_alignment_result(resp, "align.file");
+        result.items.reserve(parsed.size());
+        for (const auto& item : parsed) {
+            result.items.push_back({item.text, item.start_ms, item.end_ms});
+        }
+    } catch (const runtime::v1media::RpcError& err) {
+        ThrowMappedRpcError(err);
+    }
     return result;
 }
 
@@ -806,38 +696,34 @@ TtsResult MediaWorkerClient::Synthesize(const TtsRequestParams& params) {
         !params.useFixedSeed && !params.inferenceTimesteps &&
         !params.cfgValue && !params.maxPatches;
 
-    const std::string configJson = BuildLegacyConfigJson(
+    const auto legacyConfig = MakeLegacyConfig(
         params.temperature, params.topP, params.topK, params.repetitionPenalty, params.maxTokens);
 
     if (useSimpleInMemory) {
-        const std::string payload =
-            std::string("{\"text\":") + JsonString(params.text) +
-            ",\"embeddingCount\":0,\"elementSize\":4,\"byteCount\":0" +
-            ",\"config\":" + configJson + "}";
-        const ipc::Frame resp = RequestLocked("tts.synthesize_text_to_wav", payload, {}, std::chrono::minutes(10));
+        std::string payload;
+        std::vector<std::byte> attachment;
+        try {
+            std::tie(payload, attachment) = runtime::v1media::build_tts_text_to_wav_request(
+                runtime::v1media::TtsTextToWavRequest{params.text, nullptr, 0, legacyConfig});
+        } catch (const runtime::v1media::RpcError& err) {
+            ThrowMappedRpcError(err);
+        }
+        const ipc::Frame resp = RequestLocked(
+            "tts.synthesize_text_to_wav", std::move(payload), std::move(attachment), std::chrono::minutes(10));
         if (resp.header.kind == "error") {
-            const int code = ParseWorkerErrorCode(resp);
-            throw MediaWorkerError(HttpStatusForWorkerCode(code), "tts_failed",
-                                   ParseWorkerErrorMessage(resp, "TTS synthesis failed"));
+            try {
+                const auto err = runtime::v1media::parse_worker_error(
+                    resp, "tts.synthesize_text_to_wav", "TTS synthesis failed");
+                throw MediaWorkerError(HttpStatusForWorkerCode(err.code), "tts_failed", err.message);
+            } catch (const runtime::v1media::RpcError& err) {
+                ThrowMappedRpcError(err);
+            }
         }
-        simdjson::dom::parser parser;
-        simdjson::dom::element root;
-        uint64_t sampleCount = 0;
-        uint64_t elementSize = 0;
-        uint64_t byteCount = 0;
-        if (resp.header.kind != "result" || resp.header.method != "tts.synthesize_text_to_wav" ||
-            parser.parse(resp.header.payload_json).get(root) != simdjson::SUCCESS ||
-            root["sampleCount"].get_uint64().get(sampleCount) != simdjson::SUCCESS ||
-            root["elementSize"].get_uint64().get(elementSize) != simdjson::SUCCESS ||
-            root["byteCount"].get_uint64().get(byteCount) != simdjson::SUCCESS ||
-            elementSize != sizeof(float) ||
-            byteCount != sampleCount * sizeof(float) ||
-            byteCount != resp.attachment.size()) {
-            throw MediaWorkerError(500, "worker_protocol_error", "Malformed TTS float32 result from worker");
-        }
-        std::vector<float> samples(static_cast<size_t>(sampleCount));
-        if (!samples.empty()) {
-            std::memcpy(samples.data(), resp.attachment.data(), resp.attachment.size());
+        std::vector<float> samples;
+        try {
+            samples = runtime::v1media::parse_float32_audio_result(resp, "tts.synthesize_text_to_wav");
+        } catch (const runtime::v1media::RpcError& err) {
+            ThrowMappedRpcError(err);
         }
         TtsResult out;
         if (rawPcm) {
@@ -860,29 +746,39 @@ TtsResult MediaWorkerClient::Synthesize(const TtsRequestParams& params) {
     }
 
     ScopedTempFile outWav(".wav");
-    const std::string payload =
-        std::string("{\"text\":") + JsonString(params.text) +
-        ",\"referenceAudioPath\":" + NullableJsonString(refPath) +
-        ",\"speakerName\":" + NullableJsonString(params.voice) +
-        ",\"instructText\":" + NullableJsonString(params.instruct) +
-        ",\"language\":" + NullableJsonString(params.language) +
-        ",\"config\":" + configJson +
-        ",\"outputWavPath\":" + JsonString(outWav.Utf8Path()) +
-        ",\"referenceText\":" + NullableJsonString(params.referenceText) +
-        ",\"voiceCloneMode\":" + std::to_string(params.voiceCloneMode) +
-        (params.useFixedSeed ? ",\"seed\":" + std::to_string(params.samplingSeed) : std::string()) +
-        (params.inferenceTimesteps ? ",\"inferenceTimesteps\":" + std::to_string(*params.inferenceTimesteps) : std::string()) +
-        (params.cfgValue ? ",\"cfgValue\":" + JsonFloat(*params.cfgValue) : std::string()) +
-        (params.maxPatches ? ",\"maxPatches\":" + std::to_string(*params.maxPatches) : std::string()) +
-        "}";
+    runtime::v1media::TtsSynthesizeRequest ttsReq;
+    ttsReq.text = params.text;
+    ttsReq.reference_audio_path = NonEmptyOptional(refPath);
+    ttsReq.speaker_name = NonEmptyOptional(params.voice);
+    ttsReq.instruct_text = NonEmptyOptional(params.instruct);
+    ttsReq.language = NonEmptyOptional(params.language);
+    ttsReq.config = legacyConfig;
+    ttsReq.output_wav_path = outWav.Utf8Path();
+    ttsReq.reference_text = NonEmptyOptional(params.referenceText);
+    ttsReq.voice_clone_mode = params.voiceCloneMode;
+    if (params.useFixedSeed) ttsReq.seed = params.samplingSeed;
+    ttsReq.inference_timesteps = params.inferenceTimesteps;
+    ttsReq.cfg_value = params.cfgValue;
+    ttsReq.max_patches = params.maxPatches;
 
-    const ipc::Frame resp = RequestLocked("tts.synthesize", payload, {}, std::chrono::minutes(10));
-    if (resp.header.kind == "error") {
-        const int code = ParseWorkerErrorCode(resp);
-        throw MediaWorkerError(HttpStatusForWorkerCode(code), "tts_failed",
-                               ParseWorkerErrorMessage(resp, "TTS synthesis failed"));
+    std::string payload;
+    try {
+        payload = runtime::v1media::build_tts_synthesize_payload(ttsReq);
+    } catch (const runtime::v1media::RpcError& err) {
+        ThrowMappedRpcError(err);
     }
-    if (resp.header.kind != "result" || resp.header.method != "tts.synthesize") {
+
+    const ipc::Frame resp = RequestLocked("tts.synthesize", std::move(payload), {}, std::chrono::minutes(10));
+    if (resp.header.kind == "error") {
+        try {
+            const auto err = runtime::v1media::parse_worker_error(
+                resp, "tts.synthesize", "TTS synthesis failed");
+            throw MediaWorkerError(HttpStatusForWorkerCode(err.code), "tts_failed", err.message);
+        } catch (const runtime::v1media::RpcError& err) {
+            ThrowMappedRpcError(err);
+        }
+    }
+    if (resp.header.kind != "result" || resp.header.method != "tts.synthesize" || !resp.attachment.empty()) {
         throw MediaWorkerError(500, "worker_protocol_error", "Malformed TTS file result from worker");
     }
 
@@ -899,7 +795,8 @@ std::vector<VisionDetection> MediaWorkerClient::DetectEncoded(std::string_view i
     if (imageBytes.empty()) {
         throw MediaWorkerError(400, "invalid_request", "Image bytes must not be empty");
     }
-    if (!std::isfinite(confidenceThreshold) || confidenceThreshold < 0.0f || confidenceThreshold > 1.0f) {
+    if (!runtime::v1media::is_finite_float(confidenceThreshold) ||
+        confidenceThreshold < 0.0f || confidenceThreshold > 1.0f) {
         throw MediaWorkerError(400, "invalid_parameter", "confidence must be in [0, 1]");
     }
     if (maxDetections < 1 || maxDetections > 300) {
@@ -912,25 +809,39 @@ std::vector<VisionDetection> MediaWorkerClient::DetectEncoded(std::string_view i
     }
     ApplyPendingLogLevelLocked();
 
-    std::vector<std::byte> attachment(imageBytes.size());
-    std::memcpy(attachment.data(), imageBytes.data(), imageBytes.size());
-
-    const std::string payload =
-        std::string("{\"confidenceThreshold\":") + JsonFloat(confidenceThreshold) +
-        ",\"maxDetections\":" + std::to_string(maxDetections) +
-        ",\"byteCount\":" + std::to_string(attachment.size()) + "}";
+    std::string payload;
+    std::vector<std::byte> attachment;
+    try {
+        std::tie(payload, attachment) = runtime::v1media::build_vision_detect_encoded_request(
+            imageBytes.data(),
+            imageBytes.size(),
+            runtime::v1media::VisionDetectConfig{confidenceThreshold, maxDetections});
+    } catch (const runtime::v1media::RpcError& err) {
+        ThrowMappedRpcError(err, "invalid_parameter");
+    }
 
     const ipc::Frame resp = RequestLocked(
-        "vision.detect_encoded", payload, std::move(attachment), std::chrono::minutes(5));
+        "vision.detect_encoded", std::move(payload), std::move(attachment), std::chrono::minutes(5));
     if (resp.header.kind == "error") {
-        const int code = ParseWorkerErrorCode(resp);
-        throw MediaWorkerError(HttpStatusForWorkerCode(code), "vision_failed",
-                               ParseWorkerErrorMessage(resp, "Vision detection failed"));
+        try {
+            const auto err = runtime::v1media::parse_worker_error(
+                resp, "vision.detect_encoded", "Vision detection failed");
+            throw MediaWorkerError(HttpStatusForWorkerCode(err.code), "vision_failed", err.message);
+        } catch (const runtime::v1media::RpcError& err) {
+            ThrowMappedRpcError(err);
+        }
     }
-    if (resp.header.kind != "result" || resp.header.method != "vision.detect_encoded") {
-        throw MediaWorkerError(500, "worker_protocol_error", "Malformed vision detection response from worker");
+    try {
+        const auto parsed = runtime::v1media::parse_vision_detection_result(resp, "vision.detect_encoded");
+        std::vector<VisionDetection> out;
+        out.reserve(parsed.size());
+        for (const auto& det : parsed) {
+            out.push_back({det.x1, det.y1, det.x2, det.y2, det.confidence, det.class_id, det.class_name});
+        }
+        return out;
+    } catch (const runtime::v1media::RpcError& err) {
+        ThrowMappedRpcError(err);
     }
-    return ParseDetectionResultJson(resp.header.payload_json);
 }
 
 DiffusionChatResult MediaWorkerClient::GenerateMessagesStream(
@@ -959,12 +870,12 @@ DiffusionChatResult MediaWorkerClient::GenerateMessagesStream(
     std::ostringstream cfg;
     cfg.imbue(std::locale::classic());
     cfg << "{\"max_new_tokens\":" << params.maxNewTokens
-        << ",\"temperature\":" << JsonFloat(params.temperature)
+        << ",\"temperature\":" << runtime::v1media::json_double(params.temperature)
         << ",\"top_k\":" << params.topK
-        << ",\"top_p\":" << JsonFloat(params.topP)
-        << ",\"repetition_penalty\":" << JsonFloat(params.repetitionPenalty)
-        << ",\"presence_penalty\":" << JsonFloat(params.presencePenalty)
-        << ",\"frequency_penalty\":" << JsonFloat(params.frequencyPenalty)
+        << ",\"top_p\":" << runtime::v1media::json_double(params.topP)
+        << ",\"repetition_penalty\":" << runtime::v1media::json_double(params.repetitionPenalty)
+        << ",\"presence_penalty\":" << runtime::v1media::json_double(params.presencePenalty)
+        << ",\"frequency_penalty\":" << runtime::v1media::json_double(params.frequencyPenalty)
         << ",\"do_sample\":" << (params.doSample ? 1 : 0)
         << ",\"decode_chunk_size\":12"
         << ",\"stream_chunk_size\":4"
@@ -980,7 +891,7 @@ DiffusionChatResult MediaWorkerClient::GenerateMessagesStream(
     }
     req.header.kind = "request";
     req.header.method = "generate.messages_stream";
-    req.header.payload_json = std::string("{\"input\":") + JsonString(messagesJson) +
+    req.header.payload_json = std::string("{\"input\":") + runtime::v1media::json_string(messagesJson) +
                               ",\"config\":" + cfg.str() + "}";
 
     DiffusionChatResult result;

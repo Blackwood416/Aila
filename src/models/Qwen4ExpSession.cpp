@@ -38,6 +38,14 @@ using bf16 = sycl::ext::oneapi::bfloat16;
 // Session
 // ============================================================================
 
+bool Qwen4ExpBnb4Backend::KvQuantInt8() const noexcept {
+    if (kv_quant_int8_override_.has_value()) {
+        return *kv_quant_int8_override_;
+    }
+    return aila::env::read_flag("AILA_KV_QUANT", false) &&
+           aila::env::kv_quant_format_is_int8();
+}
+
 Qwen4ExpBnb4Backend::Session::Session(
     Context& ctx, int capacity,
     std::shared_ptr<const SessionOwner> owner,
@@ -47,7 +55,8 @@ Qwen4ExpBnb4Backend::Session::Session(
     int linearValueHeads,
     int linearConvChannels,
     int layerBegin,
-    int layerEnd)
+    int layerEnd,
+    std::optional<bool> kvQuantInt8)
     : context_(&ctx), owner_(std::move(owner)),
       session_instance_id_(instanceId),
       capacity_(capacity),
@@ -55,13 +64,16 @@ Qwen4ExpBnb4Backend::Session::Session(
       linear_value_heads_(linearValueHeads),
       linear_conv_channels_(linearConvChannels),
       snapshots_(maxSnapshots) {
-    // INT8 KV is opt-in and default-off; both switches must be present.
-    const bool int8_kv = aila::env::read_flag("AILA_KV_QUANT", false) &&
-                         aila::env::kv_quant_format_is_int8();
+    // INT8 KV is opt-in and default-off; explicit backend config takes precedence over env.
+    const bool int8_kv = kvQuantInt8.has_value()
+        ? *kvQuantInt8
+        : (aila::env::read_flag("AILA_KV_QUANT", false) &&
+           aila::env::kv_quant_format_is_int8());
     kv_host_int8_ = int8_kv;
-    if (aila::env::read_flag("AILA_KV_QUANT", false)) {
-        AILA_LOG_INFO("[Q4E KV] AILA_KV_QUANT=1 format=%s",
-                      int8_kv ? "int8" : "fp8(ignored: Qwen4Exp keeps bf16 KV)");
+    if (int8_kv) {
+        AILA_LOG_INFO("[Q4E KV] INT8 KV cache enabled");
+    } else if (!kvQuantInt8.has_value() && aila::env::read_flag("AILA_KV_QUANT", false)) {
+        AILA_LOG_INFO("[Q4E KV] AILA_KV_QUANT=1 format=fp8(ignored: Qwen4Exp keeps bf16 KV)");
     }
     graph_gdn_state_enabled_ = aila::env::read_flag(
         "AILA_Q4E_GRAPH_GDN_STATE", false);
@@ -1980,7 +1992,7 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
         new Session(ctx, max_seq_len_, sessionOwner_, maxSnapshots, instanceId,
                     resolved_kv_resident_tokens_,
                     cfg_.num_hidden_layers, linear_kv_heads_, linear_qkv_dim_,
-                    stage_layer_begin(), stage_layer_end()));
+                    stage_layer_begin(), stage_layer_end(), KvQuantInt8()));
     if (stage_cfg_.is_first_stage()) {
         ple_.init_state(ctx, session->ple_state_);
     }

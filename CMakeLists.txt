@@ -367,6 +367,7 @@ set(MODEL_DIFFUSION_SOURCES
 # Engine orchestration sources (Session/Request/Scheduler live in AilaInferenceCore;
 # public C API wrapper src/api/aila_api.cpp lives in AilaApiObjects).
 set(ENGINE_SOURCES
+    src/lifecycle/ModelLifecycle.cpp
     src/engine/EngineLoad.cpp
     src/engine/EngineContext.cpp
     src/engine/EngineGeneration.cpp
@@ -801,6 +802,7 @@ if(WIN32)
         src/runtime/RuntimeDirectory.cpp
         src/runtime/ChildEnvironment.cpp
         src/runtime/WorkerProcess.cpp
+        src/runtime/V1MediaRpc.cpp
         src/ipc/IpcProtocol.cpp
         src/ipc/Win32Pipe.cpp
     )
@@ -1853,6 +1855,7 @@ add_library(AilaHostRuntime STATIC
     src/runtime/RuntimeDirectory.cpp
     src/runtime/ChildEnvironment.cpp
     src/runtime/WorkerProcess.cpp
+    src/runtime/V1MediaRpc.cpp
 )
 target_compile_definitions(AilaHostRuntime PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(AilaHostRuntime PRIVATE -fno-sycl -Wno-unused-command-line-argument)
@@ -1874,6 +1877,40 @@ target_include_directories(AilaIpcProtocolTests PRIVATE
 target_link_libraries(AilaIpcProtocolTests PRIVATE AilaIpcTransport)
 add_test(NAME AilaIpcProtocolTests COMMAND AilaIpcProtocolTests)
 set_tests_properties(AilaIpcProtocolTests PROPERTIES LABELS "cpu;ipc" TIMEOUT 30)
+
+add_executable(AilaChildEnvironmentTests
+    tests/runtime/ChildEnvironmentTests.cpp
+)
+target_compile_definitions(AilaChildEnvironmentTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(AilaChildEnvironmentTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_link_options(AilaChildEnvironmentTests PRIVATE -fno-sycl)
+target_include_directories(AilaChildEnvironmentTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(AilaChildEnvironmentTests PRIVATE AilaHostRuntime)
+add_test(NAME AilaChildEnvironmentTests COMMAND AilaChildEnvironmentTests)
+set_tests_properties(AilaChildEnvironmentTests PROPERTIES LABELS "cpu;ipc" TIMEOUT 30)
+
+add_executable(AilaV1MediaRpcTests
+    tests/runtime/V1MediaRpcTests.cpp
+)
+target_compile_definitions(AilaV1MediaRpcTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(AilaV1MediaRpcTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_link_options(AilaV1MediaRpcTests PRIVATE -fno-sycl)
+target_include_directories(AilaV1MediaRpcTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(AilaV1MediaRpcTests PRIVATE AilaHostRuntime)
+add_test(NAME AilaV1MediaRpcTests COMMAND AilaV1MediaRpcTests)
+set_tests_properties(AilaV1MediaRpcTests PROPERTIES LABELS "cpu;ipc" TIMEOUT 30)
+
+add_executable(AilaKvQuantPolicyTests
+    tests/lifecycle/KvQuantPolicyTests.cpp
+)
+target_compile_definitions(AilaKvQuantPolicyTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(AilaKvQuantPolicyTests PRIVATE -fno-sycl -Wno-unused-command-line-argument)
+target_link_options(AilaKvQuantPolicyTests PRIVATE -fno-sycl)
+target_include_directories(AilaKvQuantPolicyTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_test(NAME AilaKvQuantPolicyTests COMMAND AilaKvQuantPolicyTests)
+set_tests_properties(AilaKvQuantPolicyTests PROPERTIES LABELS "cpu" TIMEOUT 30)
 
 # IPC v2 is an internal ordinary-C++ API, independent of the legacy ABI and
 # its whole-request WorkerProcess. None of these libraries loads a SYCL runtime.
