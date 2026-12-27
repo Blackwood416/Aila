@@ -177,6 +177,7 @@ textarea::placeholder {
 .sidebar-search-empty { padding: 16px 12px; text-align: center; font-size: 12.5px; }
 .session-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 3px; }
 .session-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -190,9 +191,19 @@ textarea::placeholder {
 .session-item.active { background: var(--surface-alt); border-color: var(--border-strong); }
 .session-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .session-live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--sem-ok); flex-shrink: 0; animation: pulse 1.2s infinite ease-in-out; }
-.session-actions { display: none; align-items: center; gap: 4px; flex-shrink: 0; }
+.session-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .session-actions .btn-xs { padding: 1px 5px; font-size: 10.5px; min-width: var(--target-min); min-height: var(--target-min); }
-.session-item:hover .session-actions, .session-item.active .session-actions { display: flex; }
+.session-item:not(:hover):not(.active):not(:focus-within) .session-actions {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
 .sidebar-footer { padding: 8px 10px 10px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
 .sidebar-footer-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
 .sidebar-footer-row .btn-sm { padding: 4px 6px; font-size: 11.5px; }
@@ -2638,10 +2649,10 @@ textarea::placeholder {
   flex-shrink: 0;
   color: var(--text-muted);
 }
-.topbar-del-session-btn:hover,
-.session-actions .delete-session-btn:hover {
-  color: var(--sem-err);
-  border-color: var(--sem-err);
+.topbar-del-session-btn:hover:not(:disabled),
+.session-actions .delete-session-btn:hover:not(:disabled) {
+  color: var(--sem-error);
+  border-color: var(--sem-error);
 }
 .session-actions .delete-session-btn {
   display: inline-flex;
