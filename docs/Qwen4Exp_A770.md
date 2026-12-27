@@ -30,6 +30,73 @@ Model geometry (`qwen4_exp`):
 
 ---
 
+### Windows 10 checkpoint loading
+
+On one Windows 10 Pro 22H2 system (build 19045.3570, Arc A770 16 GB, driver
+32.0.101.9175), Aila v0.4.1 reported
+`parse bitsandbytes quant_state failed: UTF8_ERROR` while loading
+`Qwen4-35B-A3B-OU-BNB-NF4`. All 641 quantization JSON tensors parsed when
+read directly from the original shards. The following combination allowed the
+stock worker to load and generate on that machine. The underlying fault and
+the contribution of each setting remain unisolated. If loading works normally,
+keep the original files and defaults.
+
+1. From the Aila source tree, use Python 3.10+ to make a separate inference
+   copy. Allow about 34 GB of additional disk space for this checkpoint.
+   Choose a destination that does not exist. No GPU or Python packages are
+   required for this step.
+
+```powershell
+$source = 'D:\Models\Qwen4-35B-A3B-OU-BNB-NF4'
+$copy = 'D:\Models\Win10\Qwen4-35B-A3B-OU-BNB-NF4'
+python .\tools\align_safetensors.py $source $copy
+if ($LASTEXITCODE -ne 0) { throw 'Checkpoint conversion failed' }
+```
+
+The tool accepts `model.safetensors` or a `model.safetensors.index.json`
+with local shard filenames. It aligns each original tensor’s file offset to
+4096 bytes using header spaces and explicit zero-filled U8 tensors named
+`__win10_pad_*`. It verifies the payloads against the source before publishing
+the directory. The original index still lists only model weights. The copy
+includes common Qwen tokenizer and configuration files, including
+`tokenizer-compat`, and omits model Python scripts. Use this layout locally
+with Aila. Other loaders may reject the extra tensors.
+
+2. In the same fresh PowerShell window, change to the extracted Aila release
+   directory. Pass the runtime settings through the server’s worker environment
+   filter. These changes last only for this shell and its children.
+
+```powershell
+$runtime = @{
+    SYCL_UR_USE_LEVEL_ZERO_V2 = '0'
+    UR_LOADER_USE_LEVEL_ZERO_V2 = '0'
+    UR_L0_USE_IMMEDIATE_COMMANDLISTS = '0'
+    SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS = '0'
+    UR_L0_USE_COPY_ENGINE = '0'
+    SYCL_PI_LEVEL_ZERO_USE_COPY_ENGINE = '0'
+    UR_L0_BATCH_SIZE = '64'
+    SYCL_PI_LEVEL_ZERO_BATCH_SIZE = '64'
+}
+foreach ($name in $runtime.Keys) { Set-Item "Env:$name" $runtime[$name] }
+$forward = @($env:AILA_WORKER_ENV_PASSTHROUGH -split ';') + @($runtime.Keys)
+$env:AILA_WORKER_ENV_PASSTHROUGH = ($forward | Where-Object { $_ } | Sort-Object -Unique) -join ';'
+$env:AILA_Q4E_HOST_ARENA_PINNED = '1'
+$serverArgs = @(
+    '--model', $copy, '--backend', 'qwen4exp_nf4', '--host', '127.0.0.1',
+    '--port', '8080', '--context', '32768', '--kv-type', 'auto', '--ple-host-ram',
+    '--sessions', '1', '--decode-batch-size', '1', '--prefill-chunk-size', '512',
+    '--cpu-threads', '8', '--mtp', '--mtp-max-context', '32768'
+)
+& .\AilaServer.exe @serverArgs
+```
+
+3. Wait for `LLM model ready`, check `Invoke-RestMethod http://127.0.0.1:8080/health`
+   in another shell and send a short prompt in the web UI. This is a loading
+   check. For throughput tests, tune the prefill chunk separately.
+   To revert, stop the server, close the shell and launch normally with the
+   original model directory. The generated copy can then be removed.
+
+
 ## 2. Memory & Expert Residency Architecture
 
 Because 48 layers × 512 experts × 2.5344 MB = **62.28 GB** of expert weights cannot fit in 16 GB VRAM, `Qwen4ExpBnb4Backend` partitions all 24,576 experts across two complementary tiers with zero checkpoint mmap fallback at runtime:
