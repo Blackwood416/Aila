@@ -2258,60 +2258,107 @@
   function updateHealthPillDisplay() {
     const pill = $('health-pill');
     const textEl = $('health-pill-text');
+    const shortEl = $('health-pill-short');
     const h = state.lastHealth;
     const tel = state.lastTelemetry;
     pill.classList.remove('ok', 'err', 'is-generating', 'is-reading', 'is-queued');
 
+    let healthState = 'initializing';
+    let fullText = '';
+    let shortText = '';
+
     if (state.server.status === 'auth_required') {
       pill.classList.add('err');
-      textEl.textContent = t('healthAuthRequired');
+      healthState = 'err';
+      fullText = t('healthAuthRequired');
+      shortText = t('monPillShortAuth');
     } else if (!state.healthReachable || !h) {
-      pill.classList.add('err');
-      textEl.textContent = state.lastHealth === null && state.server.status === 'connecting'
-        ? t('healthConnecting')
-        : t('healthOffline');
+      if (state.lastHealth === null && state.server.status === 'connecting') {
+        healthState = 'initializing';
+        fullText = t('healthConnecting');
+        shortText = t('monPillShortInit');
+      } else {
+        pill.classList.add('err');
+        healthState = 'err';
+        fullText = t('healthOffline');
+        shortText = t('monPillShortOffline');
+      }
     } else if (h.status === 'initializing' || h.initializing === true) {
-      textEl.textContent = translateStatus('initializing');
+      healthState = 'initializing';
+      fullText = translateStatus('initializing');
+      shortText = t('monPillShortInit');
     } else if (h.status !== 'ok') {
       pill.classList.add('err');
-      textEl.textContent = translateStatus(h.status);
+      healthState = 'err';
+      fullText = translateStatus(h.status);
+      shortText = t('monPillShortError');
     } else if (tel && tel.state) {
       const ms = String(tel.state.model_state || 'idle').toLowerCase();
       const spd = tel.speed || {};
       if (ms === 'generating') {
         pill.classList.add('ok', 'is-generating');
+        healthState = 'generating';
         const tps = Number(spd.decode_tok_per_s || 0);
-        textEl.textContent = tps > 0
+        fullText = tps > 0
           ? t('monPillGeneratingFmt', { tps: tps.toFixed(1) })
           : t('monStateGenerating');
+        shortText = t('monPillShortGenerating');
       } else if (ms === 'reading') {
         pill.classList.add('is-reading');
-        textEl.textContent = t('monPillReading');
+        healthState = 'reading';
+        fullText = t('monPillReading');
+        shortText = t('monPillShortReading');
       } else if (ms === 'queued') {
         pill.classList.add('is-queued');
-        textEl.textContent = t('monPillQueuedFmt', { n: Number(tel.state.queued_requests) || 1 });
+        healthState = 'queued';
+        const queuedCount = Number(tel.state.queued_requests) || 1;
+        fullText = t('monPillQueuedFmt', { n: queuedCount });
+        shortText = t('monPillShortQueuedFmt', { n: queuedCount });
       } else if (ms === 'error') {
         pill.classList.add('err');
-        textEl.textContent = t('monPillError');
+        healthState = 'err';
+        fullText = t('monPillError');
+        shortText = t('monPillShortError');
       } else {
         pill.classList.add('ok');
-        textEl.textContent = t('monPillReadyIdle');
+        healthState = 'ok';
+        fullText = t('monPillReadyIdle');
+        shortText = t('monPillShortReady');
       }
     } else {
       const ok = h.status === 'ok';
       pill.classList.toggle('ok', ok);
       pill.classList.toggle('err', !ok);
-      textEl.textContent = (h.active_requests > 0)
-        ? t('healthActiveFmt', {
-            status: translateStatus(h.status),
-            active: h.active_requests ?? 0,
-            max: state.server.maxSessions,
-          })
-        : t('monPillReadyIdle');
+      healthState = ok ? 'ok' : 'err';
+      if (h.active_requests > 0) {
+        fullText = t('healthActiveFmt', {
+          status: translateStatus(h.status),
+          active: h.active_requests ?? 0,
+          max: state.server.maxSessions,
+        });
+        shortText = t('monPillShortActiveFmt', { active: h.active_requests ?? 0 });
+      } else {
+        fullText = t('monPillReadyIdle');
+        shortText = t('monPillShortReady');
+      }
     }
+
+    textEl.textContent = fullText;
+    if (shortEl) {
+      shortEl.textContent = shortText;
+    }
+    pill.dataset.healthState = healthState;
+
     const pending = Boolean(state.server.restartPending);
     $('health-restart-tag').classList.toggle('hidden', !pending);
     $('config-restart-dot').classList.toggle('hidden', !pending);
+
+    const statusSummary = pending
+      ? fullText + ' · ' + t('restartPendingBadge')
+      : fullText;
+    const combinedLabel = statusSummary + ' — ' + t('navMonitorTitle');
+    pill.setAttribute('title', combinedLabel);
+    pill.setAttribute('aria-label', combinedLabel);
   }
 
   function updateModelUi() {
@@ -4121,6 +4168,7 @@
     }
     syncSettingsInputs();
     updateAuthUi();
+    updateHealthPillDisplay();
     renderAll();
     await refreshHealth();
     await loadServerConfig(false, true);
