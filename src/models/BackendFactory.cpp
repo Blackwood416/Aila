@@ -170,7 +170,7 @@ public:
         if (state) state->Reset();
         valid = false;
     }
-    size_t DeviceBytes() const noexcept override { return 0; }
+    size_t DeviceBytes() const noexcept override { return state ? state->device_bytes : 0; }
     void Invalidate() noexcept override { valid = false; }
 };
 
@@ -187,7 +187,7 @@ public:
         if (mtpState) mtpState->valid = false;
     }
     size_t DeviceBytes() const noexcept override {
-        return mtpState ? mtpDeviceBytes : 0;
+        return (mtpState ? mtpDeviceBytes : 0) + (dflash2State ? dflash2State->device_bytes : 0);
     }
     void Invalidate() noexcept override {
         dflash2Valid = false;
@@ -239,8 +239,7 @@ public:
     }
 
     size_t SessionStateBytes(const ISpeculativeSessionState* state) const noexcept override {
-        (void)state;
-        return dflash2_ ? sessionKvBytes_ : 0;
+        return state ? state->DeviceBytes() : 0;
     }
 
     void SyncPendingL0() override {
@@ -517,14 +516,7 @@ public:
     }
 
     size_t SessionStateBytes(const ISpeculativeSessionState* state) const noexcept override {
-        size_t total = 0;
-        if (state) {
-            total += state->DeviceBytes();
-        }
-        if (dflash2_) {
-            total += dflash2SessionKvBytes_;
-        }
-        return total;
+        return state ? state->DeviceBytes() : 0;
     }
 
     void SyncPendingL0() override {
@@ -1378,6 +1370,9 @@ public:
         if (!mtp_) return;
         EnsureLegacyMtpState();
         if (!legacyMtpState_) return;
+        backend_.reset();
+        legacyMtpState_->length = 0;
+        legacyMtpState_->valid = true;
         std::vector<int> seed{warmupIdsHost[0], warmupIdsHost[1]};
         ForwardOptions opts{};
         opts.host_token_ids = warmupIdsHost;
@@ -1387,8 +1382,10 @@ public:
         (void)mtp_->ForwardWindow(sess, *legacyMtpState_, warmupIdsHost[0],
                                   [](int) { return false; }, 2, nullptr);
         for (int w = 2; w <= mtp_->ConfiguredWidth(); ++w) {
-            (void)mtp_->ForwardWindow(sess, *legacyMtpState_, warmupIdsHost[0],
-                                      [](int) { return true; }, w, nullptr);
+            if (sess.CurrentLength() + w <= mtp_->Capacity()) {
+                (void)mtp_->ForwardWindow(sess, *legacyMtpState_, warmupIdsHost[0],
+                                          [](int) { return true; }, w, nullptr);
+            }
         }
         mtp_->ResetStats();
         backend_.reset();

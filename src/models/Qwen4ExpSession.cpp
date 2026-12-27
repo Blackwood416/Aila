@@ -2283,7 +2283,7 @@ void Qwen4ExpBnb4Backend::LogSessionBoundary(
     if (!enabled) {
         return;
     }
-    const auto& q4eSession = static_cast<const Session&>(session);
+    auto& q4eSession = const_cast<Session&>(static_cast<const Session&>(session));
     const int position = q4eSession.CurrentLength();
     const auto digest = aila::q4ediag::DigestSession(ctx, q4eSession);
     uint64_t slots = 0, routeQueries = 0, hits = 0, misses = 0;
@@ -2361,7 +2361,7 @@ void Qwen4ExpBnb4Backend::SuspendIdlePeersForNewSessionLocked() {
     while (residency_resident_count_ >= cap) {
         IResidencySessionHook* victim = nullptr;
         for (auto* candidate : residency_hooks_) {
-            if (!candidate || candidate->IsGpuSuspended() || candidate->IsLeased()) continue;
+            if (!candidate || candidate->IsGpuSuspended() || candidate->IsLeased() || candidate->ContextLength() <= 0) continue;
             if (!victim || candidate->ContextLength() > victim->ContextLength()) {
                 victim = candidate;
             }
@@ -2384,7 +2384,8 @@ void Qwen4ExpBnb4Backend::EnsureResidentAndEvictIdlePeersLocked(
         IResidencySessionHook* victim = nullptr;
         for (auto* candidate : residency_hooks_) {
             if (!candidate || candidate == active ||
-                candidate->IsGpuSuspended() || candidate->IsLeased()) {
+                candidate->IsGpuSuspended() || candidate->IsLeased() ||
+                candidate->ContextLength() <= 0) {
                 continue;
             }
             if (!victim || candidate->ContextLength() > victim->ContextLength()) {

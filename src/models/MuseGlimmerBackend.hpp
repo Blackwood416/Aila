@@ -137,9 +137,9 @@ public:
     }
     bool DefaultInitWarmupEnabled(const ModelSpec& spec) const noexcept override {
         (void)spec;
-        return false;
+        return true;
     }
-    bool ShouldSkipSharedWarmup() const noexcept override { return true; }
+    bool ShouldSkipSharedWarmup() const noexcept override { return false; }
     int DefaultPrefillChunkSize(const ModelSpec& spec) const noexcept override {
         (void)spec;
         return 512;

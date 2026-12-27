@@ -239,7 +239,7 @@ public:
     bool SupportsRecurrentPrefillSplit() const noexcept override { return true; }
 
     // IBatchDecodeCapability
-    bool NeedsDeviceTokenIdsH2D() const noexcept override { return !HasHostEmbedding(); }
+    bool NeedsDeviceTokenIdsH2D() const noexcept override { return true; }
     Tensor& ForwardDecodeBatchSessions(
         Context& ctx, const std::vector<IBackendSession*>& sessions,
         const int* tokenIdsDevice, const int* hostTokenIds,

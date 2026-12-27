@@ -1738,7 +1738,7 @@ target_include_directories(AilaBackendCapabilityTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-target_link_libraries(AilaBackendCapabilityTests PRIVATE AilaCore)
+target_link_libraries(AilaBackendCapabilityTests PRIVATE AilaCore AilaSyclOptions)
 add_test(NAME AilaBackendCapabilityTests COMMAND AilaBackendCapabilityTests)
 set_tests_properties(AilaBackendCapabilityTests PROPERTIES LABELS "cpu;models" TIMEOUT 60)
 

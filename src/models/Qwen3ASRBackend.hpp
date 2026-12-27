@@ -36,7 +36,7 @@ public:
     bool RequiresAudioEncoder() const noexcept override { return true; }
     bool DefaultInitWarmupEnabled(const ModelSpec& spec) const noexcept override {
         (void)spec;
-        return false;
+        return true;
     }
 
     // Multimodal injection for audio features

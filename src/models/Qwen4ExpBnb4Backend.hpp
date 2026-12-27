@@ -665,6 +665,9 @@ public:
     void WarmupPrefillKernels(Context& ctx) override;
     int DefaultWarmupPrefillRows() const noexcept override { return 16; }
     bool UsesExtendedSharedWarmup() const noexcept override { return true; }
+    bool ShouldSkipSharedWarmup() const noexcept override {
+        return !aila::env::read_string("AILA_Q4E_HOTSET_EXPORT", "").empty();
+    }
     int DefaultPrefillChunkSize(const ModelSpec& spec) const noexcept override {
         (void)spec;
         return 8192;

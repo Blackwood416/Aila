@@ -1,5 +1,6 @@
 #include "../TestEnvUtils.hpp"
 #include "engine/EngineTestAccess.hpp"
+#include "models/Qwen4ExpBnb4Backend.hpp"
 #include <sycl/ext/oneapi/experimental/graph.hpp>
 #include <sycl/ext/oneapi/dot_product.hpp>
 #include <sycl/ext/intel/math.hpp>
