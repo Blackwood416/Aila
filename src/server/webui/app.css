@@ -2607,6 +2607,7 @@ textarea::placeholder {
 .md-math-block {
   margin: 10px 0;
   padding: 6px 4px;
+  border-radius: 6px;
   overflow-x: auto;
   overflow-y: hidden;
   text-align: center;
@@ -2615,14 +2616,16 @@ textarea::placeholder {
 }
 .md-math-block .katex-display {
   margin: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
 }
 .md-math-inline {
   color: var(--text);
 }
 .md-math-inline .katex {
   font-size: 1.04em;
+}
+.md-math-block .katex-error,
+.md-math-inline .katex-error {
+  color: var(--sem-error) !important;
 }
 .md-math-fallback {
   font-family: var(--mono);
