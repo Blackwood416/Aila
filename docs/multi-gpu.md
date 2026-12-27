@@ -67,16 +67,19 @@ Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive 
 ## Launch Examples
 
 ```powershell
+# Release layout (AilaServer.exe auto-discovers .\aila_runtime\AilaWorker.exe;
+# for source builds, pass --worker .\build-refactor\AilaWorker.exe)
+
 # 1. PP (single-stream speed & 512K VRAM pooling)
-.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 `
+.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 `
   --pp-devices 0,1 --pp-split 20,20 --kv-type int8 --ple-host-ram --context 262144 --sessions 1 --reuse-sessions 1
 
 # 2. DP (balanced concurrent throughput)
-.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 `
+.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 `
   --dp-devices 0,1 --kv-type int8 --ple-host-ram --context 262144 --sessions 2 --decode-batch-size 2 --reuse-sessions 1
 
 # 3. PD (mixed long prefill + low-latency streaming decode)
-.\AilaServer.exe --worker .\AilaWorker.exe --model D:\models\Qwen4-35B-A3B-BNB-NF4 `
+.\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 `
   --pd-prefill-devices 0 --pd-decode-devices 1 --pd-min-prefill-tokens 256 `
   --kv-type int8 --ple-host-ram --context 262144 --sessions 4 --decode-batch-size 4 --reuse-sessions 1
 ```
@@ -164,7 +167,7 @@ python tools/bench/multigpu_stress_bench.py `
   --mode pd `
   --server build-pp-server/AilaServer.exe `
   --worker build-pp/AilaWorker.exe `
-  --model D:/models/Qwen4-35B-A3B-BNB-NF4 `
+  --model ./models/Qwen4-35B-A3B-BNB-NF4 `
   --devices 0,1 `
   --levels 2048,8192,16384,32768,65536 `
   --idle-sec 65 --concurrency 4 `

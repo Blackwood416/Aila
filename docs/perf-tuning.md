@@ -54,7 +54,7 @@ See [Environment_Variables.md](Environment_Variables.md) for the authoritative r
 | `AILA_Q3_DECODE_GRAPH` | `1` | Native Aurex Level Zero decode graph for `Qwen3Backend` (disabled for quantized KV, window/sink, LoRA, profiling) |
 | `AILA_Q35_DECODE_GRAPH` | `1` | Native Aurex Level Zero decode graph for `Qwen35HybridBackend` (disabled for quantized KV, window/sink, LoRA, multimodal/MRoPE, host-grouped linear) |
 | `AILA_BNB4_FUSED_PREFILL` | `-1` (auto) | NF4 prefill GEMM dispatch (`-1` auto, `1` fused NF4, `0` dequant + Aurex GEMM) |
-| `AILA_Q35_PREFILL_XMX` | auto | Qwen3.5 dense-NF4 XMX prefill (`1` when `hidden_size >= 4096`) |
+| `AILA_Q35_PREFILL_XMX` | `0` (`false`) | Qwen3.5 dense-NF4 XMX prefill (defaults to `false` unless explicitly set; `0` uses dequant + Aurex `gemm_bf16`, `1` forces fused NF4 GEMM) |
 | `AILA_BF16_GEMV` | `1` | Enable Aurex BF16 GEMV for single/multi-row decode |
 | `AILA_ATTN_DECODE_ROWS` | `1` | Multi-row `head_dim=256` batched decode attention (`0` forces per-row) |
 | `AILA_ATTN_DECODE_WG` | `512` | Phase-2 softmax/V work-group size |

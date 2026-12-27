@@ -7,7 +7,7 @@ Aila includes a **native VoxCPM2 TTS engine** for Intel Arc A770 (DG2). Runtime 
 - 28-layer TSLM, 8-layer RALM, 12-layer LocEnc, 12-layer LocDiT (10-step CFM, CFG 2.0 by default), and AudioVAE V2.
 - Zero-shot voice design; reference-only cloning; reference + transcript ultimate cloning; inline style instructions.
 - 48 kHz mono output, optional fixed seed (random when omitted on the server/WebUI), and a content-addressed reference cache.
-- Per-patch streaming output through `VoxCPM2::Engine::SynthesisOptions::on_audio`, `InferenceEngine::synthesizeSpeechStream`, `aila_synthesize_stream_ex`, and `Aila.exe --stream-tts`.
+- Per-patch streaming output through `voxcpm2::Engine::SynthesisOptions::on_audio`, `InferenceEngine::synthesizeSpeechStream`, `aila_synthesize_stream_ex`, and `Aila.exe --stream-tts`.
 - Continuous flow-matching controls: `inference_timesteps` (1..100, default 10), `cfg_value` ((0, 10], default 2.0), and `max_patches` (0 = automatic, cap 2000). The default 10-step/CFG-2.0 path uses a captured SYCL command graph; non-default values use the eager path.
 - AilaServer/WebUI integration: automatic model detection, a VoxCPM2-specific TTS panel, persistent reference-file state, reference audition, and C API/HTTP parameter plumbing.
 
@@ -114,7 +114,7 @@ Build the worker and server, then start a TTS-only server with the VoxCPM2 model
 - `seed`, `inference_timesteps`, `cfg_value`, and `max_patches` are optional. Without a seed the server picks a random seed and logs `[VoxCPM2] random seed=...`; use that value to reproduce a take. `max_patches=0` means automatic from the target token count (capped at 2000).
 - `response_format=wav` returns a 48 kHz mono PCM16 WAV. `response_format=pcm` is raw 48 kHz mono PCM16.
 - C API: `AilaTTSOptions` has added `inference_timesteps`, `cfg_value`, and `max_patches` fields after the existing fields. Zero means the defaults above. `aila_synthesize_stream_ex` and the worker streaming path now accept VoxCPM2 as well; streamed samples are 48 kHz mono float32.
-- The standalone CLI also accepts `--stream-tts`; raw PCM is written to stdout and an optional WAV to `--output-wav`. `Aila.exe --seed` provides reproducibility.
+- `Aila.exe` accepts `--stream-tts` (raw PCM is written to stdout) and an optional WAV path via `--output-wav`, along with `--seed` for reproducibility. The standalone `AilaVoxCPM2Tts.exe` CLI does not accept `--stream-tts` or `--output-wav`; it accepts `--model-dir`, `--text`, `--out`, `--ref`, `--ref-text`, `--control`, `--seed`, and `--repeat`.
 - `temperature`, `top_p`, `top_k`, `repetition_penalty`, and `max_tokens` are Qwen3TTS token-sampling parameters and are not used by the continuous VoxCPM2 model. They remain in the Qwen3TTS UI and API.
 - Streaming is not exposed by `/v1/audio/speech` or the WebUI for either TTS backend; both expose the non-streaming endpoint.
 
@@ -193,6 +193,6 @@ Cold reference encoding was RTF 0.718 for the short clone and 0.630 for the cont
 
 ## Files
 
-- Engine: `src/models/VoxCPM2Engine.*`, `VoxCPM2Layers.*`, `VoxCPM2DiT.*`, `VoxCPM2LocEnc.*`, `VoxCPM2FSQ.*`, `VoxCPM2AudioVAE.*`, `VoxCPM2Ops.*`.
+- Engine: `src/models/VoxCPM2Engine.*`, `src/models/VoxCPM2Layers.*`, `src/models/VoxCPM2DiT.*`, `src/models/VoxCPM2LocEnc.*`, `src/models/VoxCPM2FSQ.*`, `src/audio/VoxCPM2AudioVAE.*`, `src/ops/VoxCPM2Ops.*`.
 - CLI: `tools/voxcpm2/voxcpm2_tts.cpp`; VAE converter: `tools/voxcpm2/convert_vae_weights.py`.
 - Tests: `tests/models/VoxCPM2LayerTests.cpp`, `tests/models/VoxCPM2EngineTests.cpp`.

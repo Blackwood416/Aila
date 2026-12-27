@@ -21,9 +21,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-. (Join-Path $PSScriptRoot 'perf\PerfCommon.ps1')
+. (Join-Path $PSScriptRoot '..\PerfCommon.ps1')
 
-$script:RepoRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
+$script:RepoRoot = Get-AilaRepoRoot
+$script:LegacyDir = [System.IO.Path]::GetFullPath($PSScriptRoot)
 $script:ReportSchemaVersion = 1
 
 function Invoke-CheckedPwsh {
@@ -304,7 +305,7 @@ function Invoke-AilaBenchmarkRun {
     )
 
     $arguments = @(
-        '-File', (Join-Path $script:RepoRoot 'bench.ps1'),
+        '-File', (Join-Path $script:LegacyDir 'bench.ps1'),
         '-BuildDir', $BuildDir,
         '-ModelAlias', [string]$Model.alias,
         '-ModelDir', [string]$Model.path,
@@ -348,11 +349,11 @@ function Invoke-AilaFullComparison {
     if (-not $SkipBuild) {
         Invoke-CheckedPwsh -Arguments @('-File', (Join-Path $script:RepoRoot 'build.ps1'), '-BuildDir', $BaselineBuildDir, '-OneApiStack', $BaselineStack, '-Clean')
     }
-    Invoke-CheckedPwsh -Arguments @('-File', (Join-Path $script:RepoRoot 'verify_oneapi_build.ps1'), '-BuildDir', $BaselineBuildDir, '-OneApiStack', $BaselineStack)
+    Invoke-CheckedPwsh -Arguments @('-File', (Join-Path $script:LegacyDir 'verify_oneapi_build.ps1'), '-BuildDir', $BaselineBuildDir, '-OneApiStack', $BaselineStack)
     if (-not $SkipBuild) {
         Invoke-CheckedPwsh -Arguments @('-File', (Join-Path $script:RepoRoot 'build.ps1'), '-BuildDir', $CandidateBuildDir, '-OneApiStack', $CandidateStack, '-Clean')
     }
-    Invoke-CheckedPwsh -Arguments @('-File', (Join-Path $script:RepoRoot 'verify_oneapi_build.ps1'), '-BuildDir', $CandidateBuildDir, '-OneApiStack', $CandidateStack)
+    Invoke-CheckedPwsh -Arguments @('-File', (Join-Path $script:LegacyDir 'verify_oneapi_build.ps1'), '-BuildDir', $CandidateBuildDir, '-OneApiStack', $CandidateStack)
 
     foreach ($build in @($baselineBuildPath, $candidateBuildPath)) {
         $escapedBuild = $build.Replace("'", "''")
@@ -368,14 +369,14 @@ function Invoke-AilaFullComparison {
             [pscustomobject]@{ build = $CandidateBuildDir; stack = $CandidateStack; output = $candidateAccuracyDir }
         )) {
             $caseLiteral = '@(' + (($AccuracyCases | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ',') + ')'
-            $scriptLiteral = (Join-Path $script:RepoRoot 'regress.ps1').Replace("'", "''")
+            $scriptLiteral = (Join-Path $script:LegacyDir 'regress.ps1').Replace("'", "''")
             $buildLiteral = $run.build.Replace("'", "''")
             $stackLiteral = $run.stack.Replace("'", "''")
             $outputLiteral = $run.output.Replace("'", "''")
             Invoke-CheckedPwsh -Arguments @('-Command', "& '$scriptLiteral' -BuildDir '$buildLiteral' -OneApiStack '$stackLiteral' -CaseNames $caseLiteral -OutputDir '$outputLiteral'")
         }
         Invoke-CheckedPwsh -Arguments @(
-            '-File', (Join-Path $script:RepoRoot 'compare_accuracy.ps1'),
+            '-File', (Join-Path $script:LegacyDir 'compare_accuracy.ps1'),
             '-BaselineDir', $baselineAccuracyDir,
             '-CandidateDir', $candidateAccuracyDir,
             '-OutputPath', $accuracyComparisonPath

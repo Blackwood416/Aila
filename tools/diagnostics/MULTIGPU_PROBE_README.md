@@ -7,7 +7,7 @@
 ## Privacy & Safety
 
 - **Read-only**: Calls standard Level Zero copy and device property APIs; makes no system, registry, or driver changes.
-- **Offline**: Zero network access; outputs are written locally to the current directory.
+- **Offline**: Zero network access; outputs are written locally (`run_multigpu_probe.sh` and `run_multigpu_probe.bat` change directory to the script folder and write reports there, while direct `AilaMultiGpuProbe` execution writes relative to the current directory).
 - **No personal data**: Records GPU models, PCIe/driver metadata, and memory bandwidth/latency only.
 - **Single auditable source**: Implemented in [`MultiGpuProbe.cpp`](./MultiGpuProbe.cpp) with no SYCL / oneAPI or model dependencies.
 
