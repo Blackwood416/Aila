@@ -15,6 +15,7 @@
       toggleParams: 'Toggle generation parameters',
       toggleLang: 'Switch language (EN / 中文)',
       langLabel: '中文',
+      langLabelLang: 'zh-CN',
       viewSingle: 'Single',
       viewConcurrent: 'Concurrent',
       viewToggleTitle: 'Switch between Single Chat and Concurrent Grid mode',
@@ -698,6 +699,7 @@
       toggleParams: '展开/收起生成参数',
       toggleLang: '切换语言 (中文 / EN)',
       langLabel: 'EN',
+      langLabelLang: 'en',
       viewSingle: '单聊',
       viewConcurrent: '并发',
       viewToggleTitle: '切换单会话对话与多路并发对比视图',
@@ -1409,6 +1411,21 @@
     }
     for (const el of document.querySelectorAll('[data-i18n-prompt]')) {
       el.dataset.prompt = t(el.dataset.i18nPrompt);
+    }
+    const table = DICT[currentLang] || DICT.en;
+    for (const el of document.querySelectorAll('[data-i18n-lang]')) {
+      const key = el.dataset.i18nLang;
+      const raw = key
+        ? (Object.prototype.hasOwnProperty.call(table, key)
+          ? table[key]
+          : (Object.prototype.hasOwnProperty.call(DICT.en, key) ? DICT.en[key] : ''))
+        : '';
+      const value = typeof raw === 'string' ? raw.trim() : '';
+      if (value) {
+        el.setAttribute('lang', value);
+      } else {
+        el.removeAttribute('lang');
+      }
     }
   }
 
