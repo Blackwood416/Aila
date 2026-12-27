@@ -492,9 +492,50 @@ void TestCorsAndApiKeyAuth() {
     // Host, Origin, and CORS attachment policy helpers.
     Expect(IsAllowedHostHeader("127.0.0.1:8080", "127.0.0.1", 8080), "Matching IPv4 Host allowed");
     Expect(IsAllowedHostHeader("localhost:8080", "127.0.0.1", 8080), "Loopback alias Host allowed");
+    Expect(IsAllowedHostHeader("[::1]:8080", "127.0.0.1", 8080), "IPv6 loopback alias Host allowed");
+    Expect(IsAllowedHostHeader("127.0.0.1:8080", "::1", 8080), "IPv4 loopback alias allowed on ::1 bind");
+    Expect(IsAllowedHostHeader("lan.example:8080", "0.0.0.0", 8080), "Custom Host allowed on 0.0.0.0 wildcard bind");
+    Expect(IsAllowedHostHeader("lan.example:8080", "::", 8080), "Custom Host allowed on :: wildcard bind");
+    Expect(!IsAllowedHostHeader("lan.example:9999", "0.0.0.0", 8080), "Mismatched port rejected on 0.0.0.0 wildcard bind");
     Expect(!IsAllowedHostHeader("127.0.0.1:9999", "127.0.0.1", 8080), "Mismatched port Host rejected");
     Expect(!IsAllowedHostHeader("evil.example:8080", "127.0.0.1", 8080), "Foreign Host rejected");
+    Expect(!IsAllowedHostHeader("rebind.invalid:8080", "127.0.0.1", 8080), "DNS rebinding Host rejected");
     Expect(!IsAllowedHostHeader("", "127.0.0.1", 8080), "Empty Host rejected");
+
+    // Path-scoped Host header validation (blocks DNS rebinding across read-only admin,
+    // health, /v1/* inference/media, and WebUI routes; keeps /healthz host-agnostic).
+    Expect(!RequiresHostHeaderValidation("/healthz"), "/healthz remains exempt for minimal liveness probes");
+    Expect(IsHostHeaderAllowedForPath("/healthz", "rebind.invalid:8080", "127.0.0.1", 8080),
+           "/healthz allows foreign Host for liveness probes");
+    for (const std::string_view protectedPath : {
+             std::string_view("/api/config"),
+             std::string_view("/api/logs"),
+             std::string_view("/api/telemetry"),
+             std::string_view("/api/restart"),
+             std::string_view("/api/cache/lock"),
+             std::string_view("/health"),
+             std::string_view("/v1/models"),
+             std::string_view("/v1/chat/completions"),
+             std::string_view("/v1/completions"),
+             std::string_view("/v1/audio/transcriptions"),
+             std::string_view("/"),
+             std::string_view("/app.js"),
+         }) {
+        Expect(RequiresHostHeaderValidation(protectedPath),
+               std::string("Host validation required for ") + std::string(protectedPath));
+        Expect(!IsHostHeaderAllowedForPath(protectedPath, "rebind.invalid:8080", "127.0.0.1", 8080),
+               std::string("Foreign Host rejected on ") + std::string(protectedPath));
+        Expect(IsHostHeaderAllowedForPath(protectedPath, "127.0.0.1:8080", "127.0.0.1", 8080),
+               std::string("127.0.0.1 Host allowed on ") + std::string(protectedPath));
+        Expect(IsHostHeaderAllowedForPath(protectedPath, "localhost:8080", "127.0.0.1", 8080),
+               std::string("localhost Host allowed on ") + std::string(protectedPath));
+        Expect(IsHostHeaderAllowedForPath(protectedPath, "[::1]:8080", "127.0.0.1", 8080),
+               std::string("[::1] Host allowed on ") + std::string(protectedPath));
+        Expect(IsHostHeaderAllowedForPath(protectedPath, "lan.example:8080", "0.0.0.0", 8080),
+               std::string("Wildcard 0.0.0.0 allows custom Host on ") + std::string(protectedPath));
+        Expect(IsHostHeaderAllowedForPath(protectedPath, "lan.example:8080", "::", 8080),
+               std::string("Wildcard :: allows custom Host on ") + std::string(protectedPath));
+    }
 
     Expect(IsAllowedOriginHeader("http://127.0.0.1:8080", "127.0.0.1", 8080, "none", true), "Same-origin allowed");
     Expect(!IsAllowedOriginHeader("https://evil.example", "127.0.0.1", 8080, "none", true), "Foreign Origin rejected");
@@ -511,6 +552,34 @@ void TestCorsAndApiKeyAuth() {
            "Wildcard CORS must never attach to /api/restart");
     Expect(ShouldAttachCorsHeaders("/v1/models", "*", "https://client.example", "127.0.0.1", 8080),
            "Wildcard CORS attaches to /v1/models when explicitly enabled");
+
+    // Wildcard bind (0.0.0.0 and ::) must compare Origin against the request Host header.
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "0.0.0.0", 8080, "none", true, "127.0.0.1:8080"),
+           "Wildcard IPv4 bind must reject mismatched Origin vs Host");
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "::", 8080, "none", true, "127.0.0.1:8080"),
+           "Wildcard IPv6 bind must reject mismatched Origin vs Host");
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "0.0.0.0", 8080, "none", true, ""),
+           "Wildcard IPv4 bind must reject empty Host header");
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "::", 8080, "none", true, "bad host"),
+           "Wildcard IPv6 bind must reject malformed Host header");
+    Expect(!IsAllowedOriginHeader("http://untrusted.invalid:8080", "0.0.0.0", 8080, "none", true, "0.0.0.0:8080"),
+           "Wildcard bind must not treat Host 0.0.0.0 as wildcard for foreign Origin");
+    Expect(!IsAllowedOriginHeader("http://192.168.1.50:8080", "0.0.0.0", 8080, "none", true, "192.168.1.50:9090"),
+           "Wildcard bind must reject mismatched Host port");
+    Expect(IsAllowedOriginHeader("http://192.168.1.50:8080", "0.0.0.0", 8080, "none", true, "192.168.1.50:8080"),
+           "Wildcard IPv4 bind allows matching LAN Origin and Host");
+    Expect(IsAllowedOriginHeader("http://192.168.1.50:8080", "::", 8080, "none", true, "192.168.1.50:8080"),
+           "Wildcard IPv6 bind allows matching LAN Origin and Host");
+    Expect(IsAllowedOriginHeader("http://localhost:8080", "0.0.0.0", 8080, "none", true, "127.0.0.1:8080"),
+           "Wildcard bind allows loopback equivalence between Origin and Host");
+    Expect(IsAllowedOriginHeader("http://[::1]:8080", "::", 8080, "none", true, "[::1]:8080"),
+           "Wildcard IPv6 bind allows matching IPv6 loopback Origin and Host");
+    Expect(!ShouldAttachCorsHeaders("/api/config", "http://localhost:5173", "http://untrusted.invalid:8080",
+                                    "0.0.0.0", 8080, "127.0.0.1:8080"),
+           "Wildcard bind omits CORS headers for mismatched Origin vs Host");
+    Expect(ShouldAttachCorsHeaders("/api/config", "http://localhost:5173", "http://localhost:5173",
+                                   "0.0.0.0", 8080, "127.0.0.1:8080"),
+           "Wildcard bind attaches CORS headers for explicitly allowlisted Origin");
 
     // Wildcard cors_origin '*' must be rejected when enable_webui is true, allowed when false.
     {

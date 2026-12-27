@@ -1733,13 +1733,14 @@ public:
                 std::optional<wire::RuntimeMemoryInfo> aggSample;
                 const char* aggError = nullptr;
                 bool anyBusy = false;
+                bool anyUninitialized = false;
                 bool anyUsage = false;
                 wire::RuntimeMemoryInfo combined{};
-                combined.state = wire::RuntimeMemoryState::Ready;
                 wire::RuntimeMemoryUsage sumUsage{};
                 for (const auto& s : perWorker) {
                     if (s.info) {
                         if (s.info->state == wire::RuntimeMemoryState::Busy) anyBusy = true;
+                        else if (s.info->state == wire::RuntimeMemoryState::Uninitialized) anyUninitialized = true;
                         if (s.info->usage) {
                             anyUsage = true;
                             sumUsage.deviceBytes += s.info->usage->deviceBytes;
@@ -1755,9 +1756,15 @@ public:
                         aggError = s.error;
                     }
                 }
-                if (anyUsage || (!aggError && !perWorker.empty())) {
-                    combined.state = anyBusy ? wire::RuntimeMemoryState::Busy : wire::RuntimeMemoryState::Ready;
-                    if (anyUsage) combined.usage = sumUsage;
+                if (anyBusy && !aggError) {
+                    combined.state = wire::RuntimeMemoryState::Busy;
+                    aggSample = combined;
+                } else if (anyUsage) {
+                    combined.state = wire::RuntimeMemoryState::Ready;
+                    combined.usage = sumUsage;
+                    aggSample = combined;
+                } else if (anyUninitialized && !aggError) {
+                    combined.state = wire::RuntimeMemoryState::Uninitialized;
                     aggSample = combined;
                 }
 
@@ -4902,11 +4909,12 @@ int RunHttpServer(const ServerOptions& options,
         const auto& path = request->path();
         if (request->method() == drogon::Options) {
             const std::string origin = request->getHeader("origin");
+            const std::string hostHeader = request->getHeader("host");
             const bool isAdminPath = IsStateChangingApiPath(path) ||
                 (path.size() >= 5 && path.substr(0, 5) == "/api/");
             if (!origin.empty() &&
                 !IsAllowedOriginHeader(origin, service->options.host, service->options.port,
-                                       service->options.corsOrigin, isAdminPath)) {
+                                       service->options.corsOrigin, isAdminPath, hostHeader)) {
                 reply(JsonResponse(ApiError(403, "forbidden_origin", "Cross-origin preflight denied").ToJson(), 403));
                 return;
             }
@@ -4928,17 +4936,17 @@ int RunHttpServer(const ServerOptions& options,
             !allowMediaPath && !allowWebUiAsset && !allowWebUiApi) {
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404)); return;
         }
+        const std::string hostHeader = request->getHeader("host");
+        if (!IsHostHeaderAllowedForPath(path, hostHeader, service->options.host, service->options.port)) {
+            reply(JsonResponse(ApiError(403, "invalid_host", "Host header does not match server listener").ToJson(), 403));
+            return;
+        }
         if (request->method() == drogon::Post && IsStateChangingApiPath(path)) {
-            const std::string hostHeader = request->getHeader("host");
-            if (!IsAllowedHostHeader(hostHeader, service->options.host, service->options.port)) {
-                reply(JsonResponse(ApiError(403, "invalid_host", "Host header does not match server listener").ToJson(), 403));
-                return;
-            }
             const std::string originHeader = request->getHeader("origin");
             bool originExplicitlyAllowed = false;
             if (!originHeader.empty()) {
                 if (!IsAllowedOriginHeader(originHeader, service->options.host, service->options.port,
-                                           service->options.corsOrigin, /*isAdminEndpoint=*/true)) {
+                                           service->options.corsOrigin, /*isAdminEndpoint=*/true, hostHeader)) {
                     reply(JsonResponse(ApiError(403, "forbidden_origin", "Origin header is not allowed for administrative API").ToJson(), 403));
                     return;
                 }
@@ -4977,8 +4985,9 @@ int RunHttpServer(const ServerOptions& options,
         response->addHeader("Connection", "close");
         const std::string path = request ? request->path() : std::string{};
         const std::string reqOrigin = request ? request->getHeader("origin") : std::string{};
+        const std::string reqHost = request ? request->getHeader("host") : std::string{};
         if (ShouldAttachCorsHeaders(path, service->options.corsOrigin, reqOrigin,
-                                    service->options.host, service->options.port)) {
+                                    service->options.host, service->options.port, reqHost)) {
             response->addHeader("Access-Control-Allow-Origin", service->options.corsOrigin);
             if (service->options.corsOrigin != "*") {
                 response->addHeader("Vary", "Origin");
@@ -5333,7 +5342,7 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_initializing", "Models are still loading; please wait");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                if (ContentTypeBase(contentType) != "application/json") {
                     throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 simdjson::dom::parser parser;
@@ -5423,7 +5432,7 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_initializing", "Models are still loading; please wait");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                if (ContentTypeBase(contentType) != "application/json") {
                     throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 reply(JsonResponse(JsonText(service->UpdateConfig(request->body()))));
@@ -5444,7 +5453,7 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_stopping", "Server is stopping");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                if (ContentTypeBase(contentType) != "application/json") {
                     throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 const Json::Value out = service->RequestRestart(request->body());

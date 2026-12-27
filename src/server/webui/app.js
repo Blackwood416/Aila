@@ -992,7 +992,7 @@
         '<button class="btn btn-ghost btn-xs fork-session-btn" type="button" title="' + esc(t('forkTitle')) + '">' + esc(t('fork')) + '</button>' +
         '<button class="btn btn-ghost btn-xs rename-session-btn" type="button" title="' + esc(t('rename')) + '">' + esc(t('rename')) + '</button>' +
         '<button class="btn btn-ghost btn-xs delete-session-btn" type="button" title="' + esc(t('deleteTitle')) + '" aria-label="' + esc(t('deleteTitle')) + '">' +
-        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg></button>' +
+        '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg></button>' +
         '</span>';
       list.appendChild(item);
     }
@@ -1448,9 +1448,8 @@
     if (next === 'chat') {
       if (state.viewMode === 'grid') renderConcurrentGrid();
       else renderSingleMessages(true);
-    } else {
-      $('backdrop').classList.add('hidden');
     }
+    updateBackdrop();
     if (window.AilaMonitor && typeof window.AilaMonitor.setActive === 'function') {
       window.AilaMonitor.setActive(next === 'monitor');
     }
@@ -2253,10 +2252,7 @@
     if (viewBtn) viewBtn.classList.toggle('hidden', mediaOnly);
     if (paramsToggle) paramsToggle.classList.toggle('hidden', mediaOnly);
     if (mediaOnly) {
-      const drawer = $('params-drawer');
-      if (drawer && !drawer.classList.contains('collapsed')) {
-        drawer.classList.add('collapsed');
-      }
+      setDrawerOpen('params', false, { restoreFocus: true });
       if (state.viewMode === 'grid') {
         state.viewMode = 'single';
         renderViewToggle();
@@ -2268,23 +2264,40 @@
   function updateHealthPillDisplay() {
     const pill = $('health-pill');
     const textEl = $('health-pill-text');
+    const shortEl = $('health-pill-short');
     const h = state.lastHealth;
     const tel = state.lastTelemetry;
     pill.classList.remove('ok', 'err', 'is-generating', 'is-reading', 'is-queued');
 
+    let healthState = 'initializing';
+    let fullText = '';
+    let shortText = '';
+
     if (state.server.status === 'auth_required') {
       pill.classList.add('err');
-      textEl.textContent = t('healthAuthRequired');
+      healthState = 'err';
+      fullText = t('healthAuthRequired');
+      shortText = t('monPillShortAuth');
     } else if (!state.healthReachable || !h) {
-      pill.classList.add('err');
-      textEl.textContent = state.lastHealth === null && state.server.status === 'connecting'
-        ? t('healthConnecting')
-        : t('healthOffline');
+      if (state.lastHealth === null && state.server.status === 'connecting') {
+        healthState = 'initializing';
+        fullText = t('healthConnecting');
+        shortText = t('monPillShortInit');
+      } else {
+        pill.classList.add('err');
+        healthState = 'err';
+        fullText = t('healthOffline');
+        shortText = t('monPillShortOffline');
+      }
     } else if (h.status === 'initializing' || h.initializing === true) {
-      textEl.textContent = translateStatus('initializing');
+      healthState = 'initializing';
+      fullText = translateStatus('initializing');
+      shortText = t('monPillShortInit');
     } else if (h.status !== 'ok') {
       pill.classList.add('err');
-      textEl.textContent = translateStatus(h.status);
+      healthState = 'err';
+      fullText = translateStatus(h.status);
+      shortText = t('monPillShortError');
     } else {
       const monitorActive = state.workspace === 'monitor';
       let pillModelState = null;
@@ -2302,38 +2315,68 @@
       if (pillModelState !== null) {
         if (pillModelState === 'generating') {
           pill.classList.add('ok', 'is-generating');
-          textEl.textContent = pillDecodeTps > 0
+          healthState = 'generating';
+          fullText = pillDecodeTps > 0
             ? t('monPillGeneratingFmt', { tps: pillDecodeTps.toFixed(1) })
             : t('monStateGenerating');
+          shortText = t('monPillShortGenerating');
         } else if (pillModelState === 'reading') {
           pill.classList.add('is-reading');
-          textEl.textContent = t('monPillReading');
+          healthState = 'reading';
+          fullText = t('monPillReading');
+          shortText = t('monPillShortReading');
         } else if (pillModelState === 'queued') {
           pill.classList.add('is-queued');
-          textEl.textContent = t('monPillQueuedFmt', { n: pillQueued || 1 });
+          healthState = 'queued';
+          const queuedCount = pillQueued || 1;
+          fullText = t('monPillQueuedFmt', { n: queuedCount });
+          shortText = t('monPillShortQueuedFmt', { n: queuedCount });
         } else if (pillModelState === 'error') {
           pill.classList.add('err');
-          textEl.textContent = t('monPillError');
+          healthState = 'err';
+          fullText = t('monPillError');
+          shortText = t('monPillShortError');
         } else {
           pill.classList.add('ok');
-          textEl.textContent = t('monPillReadyIdle');
+          healthState = 'ok';
+          fullText = t('monPillReadyIdle');
+          shortText = t('monPillShortReady');
         }
       } else {
         const ok = h.status === 'ok';
         pill.classList.toggle('ok', ok);
         pill.classList.toggle('err', !ok);
-        textEl.textContent = (h.active_requests > 0)
-          ? t('healthActiveFmt', {
-              status: translateStatus(h.status),
-              active: h.active_requests ?? 0,
-              max: state.server.maxSessions,
-            })
-          : t('monPillReadyIdle');
+        healthState = ok ? 'ok' : 'err';
+        if (h.active_requests > 0) {
+          fullText = t('healthActiveFmt', {
+            status: translateStatus(h.status),
+            active: h.active_requests ?? 0,
+            max: state.server.maxSessions,
+          });
+          shortText = t('monPillShortActiveFmt', { active: h.active_requests ?? 0 });
+        } else {
+          fullText = t('monPillReadyIdle');
+          shortText = t('monPillShortReady');
+        }
       }
     }
+
+    textEl.textContent = fullText;
+    if (shortEl) {
+      shortEl.textContent = shortText;
+    }
+    pill.dataset.healthState = healthState;
+
     const pending = Boolean(state.server.restartPending);
     $('health-restart-tag').classList.toggle('hidden', !pending);
     $('config-restart-dot').classList.toggle('hidden', !pending);
+
+    const statusSummary = pending
+      ? fullText + ' · ' + t('restartPendingBadge')
+      : fullText;
+    const combinedLabel = statusSummary + ' — ' + t('navMonitorTitle');
+    pill.setAttribute('title', combinedLabel);
+    pill.setAttribute('aria-label', combinedLabel);
   }
 
   function updateModelUi() {
@@ -3516,29 +3559,161 @@
     }
   }
 
-  function bindEvents() {
-    const updateBackdrop = () => {
-      const mobile = window.innerWidth <= 960;
-      const open = mobile && (!$('sidebar').classList.contains('collapsed') || !$('params-drawer').classList.contains('collapsed'));
-      $('backdrop').classList.toggle('hidden', !open);
-    };
+  const narrowDrawerQuery = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 960px)')
+    : null;
+  let wasNarrowViewport = false;
 
-    $('sidebar-toggle').addEventListener('click', () => {
-      $('sidebar').classList.toggle('collapsed');
+  function isNarrowViewport() {
+    return narrowDrawerQuery ? narrowDrawerQuery.matches : window.innerWidth <= 960;
+  }
+
+  function isMonitorMode() {
+    const appEl = $('app');
+    return state.workspace === 'monitor' || Boolean(appEl && appEl.classList.contains('is-monitor-mode'));
+  }
+
+  function isFocusableVisible(el) {
+    if (!el || el.disabled || el.classList.contains('hidden')) return false;
+    if (el.closest && el.closest('.hidden, [inert]')) return false;
+    if (typeof window.getComputedStyle === 'function') {
+      const style = window.getComputedStyle(el);
+      if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    }
+    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+      return false;
+    }
+    return true;
+  }
+
+  function getDrawerElements(which) {
+    if (which === 'params') {
+      return { drawer: $('params-drawer'), toggle: $('params-toggle'), other: 'sidebar' };
+    }
+    return { drawer: $('sidebar'), toggle: $('sidebar-toggle'), other: 'params' };
+  }
+
+  function syncDrawerA11y() {
+    const pairs = [
+      [$('sidebar'), $('sidebar-toggle')],
+      [$('params-drawer'), $('params-toggle')],
+    ];
+    for (const [drawer, toggle] of pairs) {
+      if (!drawer) continue;
+      const isOpen = !drawer.classList.contains('collapsed');
+      drawer.inert = !isOpen;
+      if (toggle) {
+        toggle.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      }
+    }
+  }
+
+  function updateBackdrop() {
+    const backdrop = $('backdrop');
+    if (!backdrop) return;
+    const sidebar = $('sidebar');
+    const paramsDrawer = $('params-drawer');
+    const hasOpenDrawer = Boolean(
+      (sidebar && !sidebar.classList.contains('collapsed')) ||
+      (paramsDrawer && !paramsDrawer.classList.contains('collapsed'))
+    );
+    const showBackdrop = !isMonitorMode() && isNarrowViewport() && hasOpenDrawer;
+    backdrop.classList.toggle('hidden', !showBackdrop);
+  }
+
+  function restoreDrawerFocus(preferredDrawer) {
+    const candidates = preferredDrawer === 'params'
+      ? [$('params-toggle'), $('sidebar-toggle'), $('nav-chat-btn')]
+      : [$('sidebar-toggle'), $('params-toggle'), $('nav-chat-btn')];
+    for (const el of candidates) {
+      if (isFocusableVisible(el) && typeof el.focus === 'function') {
+        el.focus();
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function setDrawerOpen(which, open, { restoreFocus = false } = {}) {
+    const { drawer, other } = getDrawerElements(which);
+    if (!drawer) return;
+    if (open) {
+      if (isNarrowViewport()) {
+        const otherDrawer = getDrawerElements(other).drawer;
+        if (otherDrawer && !otherDrawer.classList.contains('collapsed')) {
+          otherDrawer.classList.add('collapsed');
+        }
+      }
+      drawer.classList.remove('collapsed');
+    } else {
+      if (restoreFocus && document.activeElement && drawer.contains(document.activeElement)) {
+        restoreDrawerFocus(which);
+      }
+      drawer.classList.add('collapsed');
+    }
+    syncDrawerA11y();
+    updateBackdrop();
+  }
+
+  function collapseAllDrawers({ restoreFocus = true, fallbackToOpenDrawer = false } = {}) {
+    const sidebar = $('sidebar');
+    const paramsDrawer = $('params-drawer');
+    const sidebarOpen = Boolean(sidebar && !sidebar.classList.contains('collapsed'));
+    const paramsOpen = Boolean(paramsDrawer && !paramsDrawer.classList.contains('collapsed'));
+
+    if (restoreFocus) {
+      const activeEl = document.activeElement;
+      if (sidebar && activeEl && sidebar.contains(activeEl)) {
+        restoreDrawerFocus('sidebar');
+      } else if (paramsDrawer && activeEl && paramsDrawer.contains(activeEl)) {
+        restoreDrawerFocus('params');
+      } else if (fallbackToOpenDrawer && (sidebarOpen || paramsOpen)) {
+        restoreDrawerFocus(sidebarOpen ? 'sidebar' : 'params');
+      }
+    }
+
+    if (sidebar) sidebar.classList.add('collapsed');
+    if (paramsDrawer) paramsDrawer.classList.add('collapsed');
+    syncDrawerA11y();
+    updateBackdrop();
+  }
+
+  function handleDrawerBreakpointChange() {
+    const isNarrow = isNarrowViewport();
+    if (isNarrow && !wasNarrowViewport) {
+      collapseAllDrawers({ restoreFocus: true });
+    } else {
       updateBackdrop();
+    }
+    wasNarrowViewport = isNarrow;
+  }
+
+  function bindEvents() {
+    $('sidebar-toggle').addEventListener('click', () => {
+      const nextOpen = $('sidebar').classList.contains('collapsed');
+      setDrawerOpen('sidebar', nextOpen, { restoreFocus: false });
     });
     $('params-toggle').addEventListener('click', () => {
-      $('params-drawer').classList.toggle('collapsed');
-      updateBackdrop();
+      const nextOpen = $('params-drawer').classList.contains('collapsed');
+      setDrawerOpen('params', nextOpen, { restoreFocus: false });
     });
     $('backdrop').addEventListener('click', () => {
-      $('sidebar').classList.add('collapsed');
-      $('params-drawer').classList.add('collapsed');
-      updateBackdrop();
+      collapseAllDrawers({ restoreFocus: true, fallbackToOpenDrawer: true });
     });
-    if (window.innerWidth <= 960) {
-      $('sidebar').classList.add('collapsed');
-      $('params-drawer').classList.add('collapsed');
+
+    wasNarrowViewport = isNarrowViewport();
+    if (wasNarrowViewport) {
+      collapseAllDrawers({ restoreFocus: false });
+    } else {
+      syncDrawerA11y();
+      updateBackdrop();
+    }
+    if (narrowDrawerQuery) {
+      if (typeof narrowDrawerQuery.addEventListener === 'function') {
+        narrowDrawerQuery.addEventListener('change', handleDrawerBreakpointChange);
+      } else if (typeof narrowDrawerQuery.addListener === 'function') {
+        narrowDrawerQuery.addListener(handleDrawerBreakpointChange);
+      }
     }
 
     const closeTopbarMoreMenu = () => {
@@ -3571,7 +3746,7 @@
     });
     window.addEventListener('resize', () => {
       closeTopbarMoreMenu();
-      updateBackdrop();
+      handleDrawerBreakpointChange();
     });
 
     $('theme-btn').addEventListener('click', () => {
@@ -3715,9 +3890,47 @@
       });
     }
 
-    function deleteSessionById(id) {
+    function restoreFocusAfterDelete(source, deletedIndex) {
+      const focusNewChat = () => {
+        const newChatBtn = $('new-chat-btn');
+        if (newChatBtn && !newChatBtn.disabled) newChatBtn.focus();
+      };
+      if (source === 'sidebar') {
+        const list = $('session-list');
+        const items = list ? Array.from(list.querySelectorAll('.session-item')) : [];
+        if (items.length > 0) {
+          const idx = deletedIndex >= 0 ? Math.min(deletedIndex, items.length - 1) : 0;
+          const targetBtn = items[idx] && items[idx].querySelector('.delete-session-btn');
+          if (targetBtn && !targetBtn.disabled) {
+            targetBtn.focus();
+            return;
+          }
+        }
+        focusNewChat();
+        return;
+      }
+      if (source === 'topbar') {
+        const promptInput = $('prompt-input');
+        if (promptInput && !promptInput.disabled && promptInput.getClientRects().length > 0) {
+          promptInput.focus();
+          return;
+        }
+        focusNewChat();
+      }
+    }
+
+    function deleteSessionById(id, options = {}) {
       const targetSession = getSessionById(id);
       if (!targetSession) return;
+      const source = options && options.source ? options.source : null;
+      let deletedIndex = -1;
+      if (source === 'sidebar') {
+        const list = $('session-list');
+        if (list) {
+          deletedIndex = Array.from(list.querySelectorAll('.session-item'))
+            .findIndex((el) => el.dataset.id === id);
+        }
+      }
       const title = isDefaultTitle(targetSession.title) ? t('newChatSessionTitle') : targetSession.title;
       const live = isSessionStreaming(id);
       if (live) {
@@ -3754,6 +3967,7 @@
         saveState();
         renderAll();
       }
+      restoreFocusAfterDelete(source, deletedIndex);
       showToast(t('toastDeletedSession', { title }), 'info');
     }
 
@@ -3761,7 +3975,7 @@
     if (topbarDelBtn) {
       topbarDelBtn.addEventListener('click', () => {
         const cur = getActiveSession();
-        if (cur) deleteSessionById(cur.id);
+        if (cur) deleteSessionById(cur.id, { source: 'topbar' });
       });
     }
 
@@ -3797,7 +4011,7 @@
         return;
       }
       if (e.target.closest('.delete-session-btn')) {
-        deleteSessionById(id);
+        deleteSessionById(id, { source: 'sidebar' });
         return;
       }
       if (e.target.closest('.rename-session-btn')) {
@@ -4120,9 +4334,7 @@
       const backdrop = $('backdrop');
       if (backdrop && !backdrop.classList.contains('hidden')) {
         e.preventDefault();
-        $('sidebar').classList.add('collapsed');
-        $('params-drawer').classList.add('collapsed');
-        updateBackdrop();
+        collapseAllDrawers({ restoreFocus: true });
         return;
       }
       if (state.editIndex !== null && document.activeElement === $('prompt-input')) {
@@ -4176,6 +4388,7 @@
     }
     syncSettingsInputs();
     updateAuthUi();
+    updateHealthPillDisplay();
     renderAll();
     await refreshHealth();
     await loadServerConfig(false, true);

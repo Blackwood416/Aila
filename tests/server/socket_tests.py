@@ -704,7 +704,7 @@ class Runner:
             payload["stream_options"] = {"include_usage": include_usage}
         return payload
 
-    def json_call(self, label, path, method="GET", payload=None, expected=200, timeout=None, save=True, content_type="application/json"):
+    def json_call(self, label, path, method="GET", payload=None, expected=200, timeout=None, save=True, content_type="application/json", extra_headers=None):
         started = time.perf_counter()
         connection = new_connection(self.process.port, timeout or self.read_timeout)
         try:
@@ -712,6 +712,8 @@ class Runner:
             headers = {"Connection": "close", "Accept": "application/json"}
             if body is not None:
                 headers["Content-Type"] = content_type
+            if extra_headers:
+                headers.update(extra_headers)
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
             raw = response.read(OUTPUT_LIMIT + 1)
@@ -907,6 +909,30 @@ class Runner:
             check(compat_semantic["finish_reason"] == "stop" and compat_semantic["content"] == ("é中🙂" * 450),
                   f"Stop sequence did not cleanly truncate fake output: {compat_semantic!r}")
         self.idle()
+        # Verify Host header validation against DNS rebinding on read-only admin,
+        # health, inference, and WebUI routes while keeping /healthz host-agnostic
+        # and allowing loopback aliases.
+        rebind_host = {"Host": f"rebind.invalid:{self.process.port}"}
+        for label, method, path, payload in (
+            ("rebind_api_config", "GET", "/api/config", None),
+            ("rebind_api_logs", "GET", "/api/logs", None),
+            ("rebind_api_telemetry", "GET", "/api/telemetry", None),
+            ("rebind_health", "GET", "/health", None),
+            ("rebind_v1_models", "GET", "/v1/models", None),
+            ("rebind_v1_chat", "POST", "/v1/chat/completions", valid),
+            ("rebind_webui_root", "GET", "/", None),
+        ):
+            err_body, _ = self.json_call(label, path, method, payload, expected=403, save=False, extra_headers=rebind_host)
+            check(isinstance(err_body.get("error"), dict) and err_body["error"].get("code") == "invalid_host",
+                  f"{label}: expected invalid_host error, got {err_body!r}")
+        healthz_rebind, _ = self.json_call("rebind_healthz", "/healthz", "GET", expected=200, save=False, extra_headers=rebind_host)
+        check(set(healthz_rebind.keys()) == {"status", "initializing", "auth_required"},
+              f"rebind_healthz returned unexpected fields: {healthz_rebind!r}")
+        for alias in (f"127.0.0.1:{self.process.port}", f"localhost:{self.process.port}", f"[::1]:{self.process.port}"):
+            alias_headers = {"Host": alias}
+            self.json_call("alias_health", "/health", "GET", expected=200, save=False, extra_headers=alias_headers)
+            self.json_call("alias_models", "/v1/models", "GET", expected=200, save=False, extra_headers=alias_headers)
+            self.json_call("alias_config", "/api/config", "GET", expected=200, save=False, extra_headers=alias_headers)
         return {"initial_health": healthy, "models": models, "model_query": timing,
                 "invalid_parameters": invalid_results, "compat": compat_timing}
 
