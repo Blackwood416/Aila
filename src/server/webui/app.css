@@ -355,29 +355,52 @@ textarea::placeholder {
   transition: border-color 0.14s, background 0.14s;
 }
 .health-pill:hover { background: var(--surface-hover); border-color: var(--border-strong); }
-.status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--sem-warn); flex-shrink: 0; }
+.health-pill-short { display: none; }
+.status-dot {
+  width: 10px;
+  height: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--sem-warn);
+  flex-shrink: 0;
+}
+.health-icon {
+  display: none;
+  width: 10px;
+  height: 10px;
+  overflow: visible;
+}
+.health-pill[data-health-state="ok"] .health-icon-ok,
+.health-pill[data-health-state="generating"] .health-icon-generating,
+.health-pill[data-health-state="reading"] .health-icon-reading,
+.health-pill[data-health-state="queued"] .health-icon-queued,
+.health-pill[data-health-state="err"] .health-icon-err,
+.health-pill[data-health-state="initializing"] .health-icon-initializing {
+  display: block;
+}
 .health-pill.ok { border-color: var(--border-strong); }
-.health-pill.ok .status-dot { background: var(--sem-ok); }
+.health-pill.ok .status-dot { color: var(--sem-ok); }
 .health-pill.is-generating { border-color: var(--live-edge); }
-.health-pill.is-generating .status-dot { background: var(--live); }
+.health-pill.is-generating .status-dot { color: var(--live); }
 .health-pill.is-reading {
   border-color: var(--border-strong);
   background: var(--sem-info-soft);
   color: var(--sem-info);
 }
-.health-pill.is-reading .status-dot { background: var(--sem-info); }
+.health-pill.is-reading .status-dot { color: var(--sem-info); }
 .health-pill.is-queued {
   border-color: var(--attention-edge);
   background: var(--sem-warn-soft);
   color: var(--sem-warn);
 }
-.health-pill.is-queued .status-dot { background: var(--sem-warn); }
+.health-pill.is-queued .status-dot { color: var(--sem-warn); }
 .health-pill.err {
   border-color: var(--attention-edge);
   background: var(--sem-error-soft);
   color: var(--sem-error);
 }
-.health-pill.err .status-dot { background: var(--sem-error); border-radius: 0; transform: rotate(45deg); }
+.health-pill.err .status-dot { color: var(--sem-error); }
 
 .pill-tag {
   padding: 1px 6px;
@@ -2218,7 +2241,8 @@ textarea::placeholder {
   .app-shell.is-monitor-mode .topbar-brand .brand-name { display: none; }
   .nav-pill { padding-inline: 6px; }
   #health-pill-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .health-pill { min-height: 26px; }
+  #health-pill-short { display: inline; }
+  .health-pill { min-height: 26px; gap: 5px; }
 }
 @media (max-width: 480px) {
   .empty-brand picture { display: flex; justify-content: flex-start; padding: 8px 14px; }
@@ -2385,6 +2409,7 @@ textarea::placeholder {
 @media (prefers-reduced-motion: reduce) {
   .pulse-dot,
   .session-live-dot,
+  .health-pill .health-icon,
   #mic-btn.is-recording,
   #media-asr-mic-btn.is-recording {
     animation: none;

@@ -133,8 +133,31 @@
               <span class="mod-dot"></span><span>YOLO</span>
             </button>
           </div>
-          <button id="health-pill" class="health-pill" type="button" data-i18n-title="navMonitorTitle">
-            <span class="status-dot"></span>
+          <button id="health-pill" class="health-pill" type="button" data-i18n-title="navMonitorTitle" data-health-state="initializing">
+            <span class="status-dot health-pill-icon" aria-hidden="true">
+              <svg class="health-icon health-icon-ok" viewBox="0 0 12 12" width="10" height="10" focusable="false" aria-hidden="true">
+                <circle cx="6" cy="6" r="4" fill="currentColor"/>
+              </svg>
+              <svg class="health-icon health-icon-generating" viewBox="0 0 12 12" width="10" height="10" focusable="false" aria-hidden="true">
+                <polygon points="3,1.8 10.5,6 3,10.2" fill="currentColor"/>
+              </svg>
+              <svg class="health-icon health-icon-reading" viewBox="0 0 12 12" width="10" height="10" focusable="false" aria-hidden="true">
+                <rect x="1.5" y="2" width="9" height="1.8" rx="0.6" fill="currentColor"/>
+                <rect x="1.5" y="5.1" width="7" height="1.8" rx="0.6" fill="currentColor"/>
+                <rect x="1.5" y="8.2" width="8.5" height="1.8" rx="0.6" fill="currentColor"/>
+              </svg>
+              <svg class="health-icon health-icon-queued" viewBox="0 0 12 12" width="10" height="10" focusable="false" aria-hidden="true">
+                <rect x="2.2" y="2" width="2.6" height="8" rx="0.6" fill="currentColor"/>
+                <rect x="7.2" y="2" width="2.6" height="8" rx="0.6" fill="currentColor"/>
+              </svg>
+              <svg class="health-icon health-icon-err" viewBox="0 0 12 12" width="10" height="10" focusable="false" aria-hidden="true">
+                <polygon points="6,1.2 10.8,6 6,10.8 1.2,6" fill="currentColor"/>
+              </svg>
+              <svg class="health-icon health-icon-initializing" viewBox="0 0 12 12" width="10" height="10" focusable="false" aria-hidden="true">
+                <circle cx="6" cy="6" r="3.8" fill="none" stroke="currentColor" stroke-width="1.8"/>
+              </svg>
+            </span>
+            <span id="health-pill-short" class="health-pill-short mono" aria-hidden="true">Init</span>
             <span id="health-pill-text" class="mono">Connecting</span>
             <span id="health-restart-tag" class="pill-tag hidden" data-i18n="restartPendingShort">Restart</span>
           </button>
