@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "utils/ModelSpec.hpp"
 
 #include <filesystem>
@@ -44,10 +45,9 @@ std::string manifest(const std::string& scale, int nc = 2) {
 } // namespace
 
 int main() {
-    const fs::path root = fs::temp_directory_path() / "aila-yolo26-modelspec-tests";
-    fs::remove_all(root);
-    fs::create_directories(root);
     try {
+        aila::test::ScopedTempDir temp_dir("aila_yolo26_modelspec_tests");
+        const fs::path& root = temp_dir.path();
         for (const std::string scale : {"n", "s", "m", "l", "x"}) {
             write_text(root / "config.json", config(scale));
             write_text(root / "manifest.json", manifest(scale));
@@ -84,11 +84,9 @@ int main() {
         std::string error;
         expect(!aila::modelspec::load_from_dir(root.string(), spec, &error),
                "mismatched manifest was accepted");
-        fs::remove_all(root);
         std::cout << "AilaYolo26ModelSpecTests passed\n";
         return 0;
     } catch (const std::exception& error) {
-        fs::remove_all(root);
         std::cerr << error.what() << '\n';
         return 1;
     }

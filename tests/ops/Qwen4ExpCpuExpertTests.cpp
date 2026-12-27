@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 #include "models/Qwen4ExpHostArena.hpp"
@@ -1436,7 +1437,8 @@ void test_qwen38_hotset_overflow_and_merge() {
     wrong.Init(kLayers, 256);
     expect(!head.MergeFrom(wrong), "MergeFrom rejects mismatched dimensions");
 
-    const auto tmp_path = std::filesystem::temp_directory_path() / "aila_q4e_hotset_merge_test.txt";
+    aila::test::ScopedTempDir temp_dir("aila_q4e_hotset_merge_test");
+    const auto tmp_path = temp_dir.path() / "hotset.txt";
     head.Save(tmp_path.string(), "test-identity");
     std::ifstream in(tmp_path);
     expect(static_cast<bool>(in), "merged hotset export file opens");
@@ -1467,8 +1469,6 @@ void test_qwen38_hotset_overflow_and_merge() {
            saved_decode[24 * kExperts + 1] == 1 && saved_prefill[24 * kExperts + 1] == 2,
            "merged export contains both PP stage counts");
     in.close();
-    std::error_code ec;
-    std::filesystem::remove(tmp_path, ec);
     std::cout << "  => PASSED: Qwen3.8 overflow hotset, PP merge, prefetch bounds.\n";
 }
 

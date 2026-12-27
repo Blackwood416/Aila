@@ -120,18 +120,16 @@ std::string qwen4exp_sample_config() {
 }
 
 void test_synthetic_qwen4exp_modelspec() {
-    fs::path temp_dir = fs::temp_directory_path() / "aila_qwen4exp_modelspec_test";
-    fs::remove_all(temp_dir);
-    fs::create_directories(temp_dir);
+    aila::test::ScopedTempDir temp_dir("aila_qwen4exp_modelspec_test");
 
     {
-        std::ofstream out(temp_dir / "config.json");
+        std::ofstream out(temp_dir.path() / "config.json");
         out << qwen4exp_sample_config();
     }
 
     ModelSpec spec;
     std::string err;
-    bool ok = aila::modelspec::load_from_dir(temp_dir.string(), spec, &err);
+    bool ok = aila::modelspec::load_from_dir(temp_dir.path().string(), spec, &err);
     expect(ok, "failed to load config.json: " + err);
     expect(spec.family == ModelFamily::Qwen4Exp, "model family should be Qwen4Exp");
     expect(spec.model_type == "qwen4_exp", "model_type mismatch");
@@ -203,7 +201,6 @@ void test_synthetic_qwen4exp_modelspec() {
 
     expect(is_exact_qwen4exp_text_spec(cfg), "is_exact_qwen4exp_text_spec should return true");
 
-    fs::remove_all(temp_dir);
     std::cout << "[Qwen4ExpModelSpecTests] Synthetic fixture passed.\n";
 }
 

@@ -1,4 +1,5 @@
 #include "src/ops/Bnb4BitLinear.cpp"
+#include "../TestCommon.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -396,13 +397,20 @@ int run_packed_nf4_gemm_shape_test(int M, int N, int K, bool zero_input = false)
     return 0;
 }
 
-int run_real_scgate_kernel_test() {
+std::filesystem::path resolve_real_fixture_dir(const std::string& cli_override) {
+    const std::string resolved = aila::test::resolve_fixture_path(
+        cli_override,
+        {"AILA_BNB4_FIXTURE_DIR", "AILA_DG_SCGATE_FIXTURE_DIR"},
+        (std::filesystem::temp_directory_path() / "dg_scgate").string());
+    return std::filesystem::path(resolved);
+}
+
+int run_real_scgate_kernel_test(const std::filesystem::path& dir) {
     namespace fs = std::filesystem;
-    const fs::path dir =
-        fs::temp_directory_path() / "dg_scgate";
-    if (!fs::exists(dir / "packed.bin")) {
-        std::cout << "packed_nf4_gemm_bf16 real-scgate skipped (fixture missing)\n";
-        return 0;
+    if (dir.empty() || !fs::exists(dir / "packed.bin")) {
+        std::cout << "packed_nf4_gemm_bf16 real-scgate skipped (fixture missing: "
+                  << (dir / "packed.bin").string() << ")\n";
+        return aila::test::kSkipReturnCode;
     }
     constexpr int M = 256;
     constexpr int N = 2112;
@@ -488,12 +496,12 @@ int run_real_scgate_kernel_test() {
     return 0;
 }
 
-int run_real_qproj_kernel_test() {
+int run_real_qproj_kernel_test(const std::filesystem::path& dir) {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "dg_scgate";
-    if (!fs::exists(dir / "q_packed.bin")) {
-        std::cout << "real-qproj skipped (fixture missing)\n";
-        return 0;
+    if (dir.empty() || !fs::exists(dir / "q_packed.bin")) {
+        std::cout << "real-qproj skipped (fixture missing: "
+                  << (dir / "q_packed.bin").string() << ")\n";
+        return aila::test::kSkipReturnCode;
     }
     constexpr int M = 24;
     constexpr int N = 4096;
@@ -1727,13 +1735,43 @@ int run_scratch_need_input_capacity_regression_test() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string cli_fixture_dir;
+    bool real_only = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if ((arg == "--fixture-dir" || arg == "--model") && i + 1 < argc) {
+            cli_fixture_dir = argv[++i];
+        } else if (arg == "--real-only") {
+            real_only = true;
+        }
+    }
+
     if (aila::env::read_flag("AILA_BNB4_Q4E_BENCH", false)) {
         return bench_q4e_prefill_shapes();
     }
     if (aila::env::read_flag("AILA_BNB4_ROUND_PROBE", false)) {
         return run_device_bf16_round_probe();
     }
+
+    if (real_only) {
+        const std::filesystem::path fixture_dir = resolve_real_fixture_dir(cli_fixture_dir);
+        const int sc_rc = run_real_scgate_kernel_test(fixture_dir);
+        const int qp_rc = run_real_qproj_kernel_test(fixture_dir);
+        const bool sc_failed = (sc_rc != 0 && sc_rc != aila::test::kSkipReturnCode);
+        const bool qp_failed = (qp_rc != 0 && qp_rc != aila::test::kSkipReturnCode);
+        if (sc_failed || qp_failed) {
+            std::cout << "AilaBnb4BitLinearKernelTests (real): failed\n";
+            return 1;
+        }
+        if (sc_rc == aila::test::kSkipReturnCode && qp_rc == aila::test::kSkipReturnCode) {
+            std::cout << "AilaBnb4BitLinearKernelTests (real): skipped\n";
+            return aila::test::kSkipReturnCode;
+        }
+        std::cout << "AilaBnb4BitLinearKernelTests (real): passed\n";
+        return 0;
+    }
+
     const int failed = run_packed_nf4_gemm_layout_test(3, 128) |
                        run_packed_nf4_gemm_layout_test(96, 128) |
                        run_packed_nf4_gemm_layout_test(3, 32) |
@@ -1746,8 +1784,6 @@ int main() {
                        run_packed_nf4_gemm_shape_test(256, 1024, 2816) |
                        run_packed_nf4_gemm_shape_test(256, 4224, 2816) |
                        run_packed_nf4_gemm_shape_test(256, 2112, 2816, true) |
-                       run_real_scgate_kernel_test() |
-                       run_real_qproj_kernel_test() |
                        run_q8_lm_head_aurex_w8a16_test() |
                        run_esimd_nf4_compact_bf16_test() |
                        run_standard_nf4_qmap_recognition_test() |
