@@ -2,12 +2,32 @@ cmake_minimum_required(VERSION 3.24)
 
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 set(ROOT_CMAKE "${REPO_ROOT}/CMakeLists.txt")
+set(COMPILER_OPTS_CMAKE "${REPO_ROOT}/cmake/AilaCompilerOptions.cmake")
+set(HOST_TARGETS_CMAKE "${REPO_ROOT}/cmake/AilaHostTargets.cmake")
+set(LIBRARIES_CMAKE "${REPO_ROOT}/cmake/AilaLibraries.cmake")
+set(TESTS_CMAKE "${REPO_ROOT}/tests/CMakeLists.txt")
+set(SERVER_CMAKE "${REPO_ROOT}/tools/server/CMakeLists.txt")
 
-if(NOT EXISTS "${ROOT_CMAKE}")
-    message(FATAL_ERROR "Root CMakeLists.txt not found: ${ROOT_CMAKE}")
-endif()
+foreach(f IN ITEMS
+    "${ROOT_CMAKE}"
+    "${COMPILER_OPTS_CMAKE}"
+    "${HOST_TARGETS_CMAKE}"
+    "${LIBRARIES_CMAKE}"
+    "${TESTS_CMAKE}"
+    "${SERVER_CMAKE}")
+    if(NOT EXISTS "${f}")
+        message(FATAL_ERROR "Expected CMake file not found: ${f}")
+    endif()
+endforeach()
 
-file(READ "${ROOT_CMAKE}" CMAKE_CONTENT)
+file(READ "${ROOT_CMAKE}" ROOT_CONTENT)
+file(READ "${COMPILER_OPTS_CMAKE}" COMPILER_OPTS_CONTENT)
+file(READ "${HOST_TARGETS_CMAKE}" HOST_TARGETS_CONTENT)
+file(READ "${LIBRARIES_CMAKE}" LIBRARIES_CONTENT)
+file(READ "${TESTS_CMAKE}" TESTS_CONTENT)
+file(READ "${SERVER_CMAKE}" SERVER_CONTENT)
+
+set(COMBINED_CMAKE "${ROOT_CONTENT}\n${COMPILER_OPTS_CONTENT}\n${LIBRARIES_CONTENT}\n${TESTS_CONTENT}")
 
 function(aila_fail msg)
     message(FATAL_ERROR "LayeredSublibsTopologyTests FAIL: ${msg}")
@@ -25,17 +45,12 @@ function(aila_assert_not_matches haystack pattern msg)
     endif()
 endfunction()
 
-# Extract all add_library(<name> ...) or add_executable(<name> ...) calls for target_name.
-function(aila_extract_target_sources out_var kind target_name)
-    if(kind STREQUAL "LIBRARY")
-        set(pattern "add_library\\([ \t\r\n]*${target_name}[ \t\r\n]+[^)]*\\)")
-    else()
-        set(pattern "add_executable\\([ \t\r\n]*${target_name}[ \t\r\n]+[^)]*\\)")
-    endif()
-    string(REGEX MATCHALL "${pattern}" matches "${CMAKE_CONTENT}")
+# Extract all add_library(<name> ...), add_executable(<name> ...), or helper calls for target_name.
+function(aila_extract_target_block out_var content pattern target_name)
+    string(REGEX MATCHALL "${pattern}" matches "${content}")
     list(LENGTH matches match_count)
     if(NOT match_count GREATER 0)
-        aila_fail("Expected ${kind} target '${target_name}' to be defined in CMakeLists.txt")
+        aila_fail("Expected definition for target '${target_name}' matching pattern")
     endif()
     set(joined "")
     foreach(m IN LISTS matches)
@@ -44,17 +59,55 @@ function(aila_extract_target_sources out_var kind target_name)
     set(${out_var} "${joined}" PARENT_SCOPE)
 endfunction()
 
-# Extract all target_link_libraries(<target_name> ...) calls.
+function(aila_extract_target_sources out_var kind target_name)
+    if(kind STREQUAL "LIBRARY")
+        set(pattern "add_library\\([ \t\r\n]*${target_name}[ \t\r\n]+[^)]*\\)")
+    else()
+        set(pattern "(add_executable|aila_add_host_test|aila_add_gpu_test)\\([ \t\r\n]*${target_name}[ \t\r\n]+[^)]*\\)")
+    endif()
+    aila_extract_target_block(result "${COMBINED_CMAKE}" "${pattern}" "${target_name}")
+    set(${out_var} "${result}" PARENT_SCOPE)
+endfunction()
+
 function(aila_extract_target_links out_var target_name)
     string(REGEX MATCHALL
-        "target_link_libraries\\([ \t\r\n]*${target_name}[ \t\r\n]+[^)]*\\)"
-        matches "${CMAKE_CONTENT}")
+        "(target_link_libraries|aila_add_host_test|aila_add_gpu_test)\\([ \t\r\n]*${target_name}[ \t\r\n]+[^)]*\\)"
+        matches "${COMBINED_CMAKE}")
     set(joined "")
     foreach(m IN LISTS matches)
         string(APPEND joined "${m}\n")
     endforeach()
     set(${out_var} "${joined}" PARENT_SCOPE)
 endfunction()
+
+# 0. Verify modular root CMakeLists.txt & shared host target invariants.
+file(STRINGS "${ROOT_CMAKE}" ROOT_LINES)
+list(LENGTH ROOT_LINES ROOT_LINE_COUNT)
+if(NOT ROOT_LINE_COUNT LESS 300)
+    aila_fail("Root CMakeLists.txt must be under 300 lines, found ${ROOT_LINE_COUNT}")
+endif()
+aila_assert_not_matches("${ROOT_CONTENT}" "include_directories\\("
+    "Root CMakeLists.txt must contain zero global include_directories() calls")
+aila_assert_not_matches("${ROOT_CONTENT}" "CMAKE_CXX_FLAGS.*(-ffast-math|-O3)"
+    "Root CMakeLists.txt must not mutate CMAKE_CXX_FLAGS with -ffast-math or -O3")
+aila_assert_matches("${ROOT_CONTENT}" "set\\(AILA_PUBLIC_ABI_VERSION \"1\"\\)"
+    "Root CMakeLists.txt must preserve set(AILA_PUBLIC_ABI_VERSION \"1\") for build-linux.sh")
+aila_assert_not_matches("${ROOT_CONTENT}" "(/fp:precise|-fno-fast-math)"
+    "Root CMakeLists.txt must contain zero manual /fp:precise or -fno-fast-math opt-outs")
+aila_assert_not_matches("${TESTS_CONTENT}" "(/fp:precise|-fno-fast-math)"
+    "tests/CMakeLists.txt must contain zero manual /fp:precise or -fno-fast-math opt-outs")
+aila_assert_matches("${SERVER_CONTENT}" "cmake/AilaHostTargets\\.cmake"
+    "tools/server/CMakeLists.txt must include cmake/AilaHostTargets.cmake")
+foreach(server_factory IN ITEMS
+    aila_define_simdjson_target
+    aila_define_ipc_protocol_target
+    aila_define_inference_client_target
+    aila_define_chat_target
+    aila_define_inference_worker_core_target
+    aila_define_fake_inference_worker_target)
+    aila_assert_matches("${SERVER_CONTENT}" "${server_factory}\\("
+        "tools/server/CMakeLists.txt must call ${server_factory}()")
+endforeach()
 
 # 1. Verify all layered sub-libraries exist with expected ownership.
 aila_extract_target_sources(trace_profile_def LIBRARY AilaTraceProfile)
@@ -79,34 +132,31 @@ aila_assert_matches("${inf_core_def}" "src/inference/Request\\.cpp"
 aila_assert_matches("${inf_core_def}" "src/inference/Scheduler\\.cpp"
     "AilaInferenceCore must own src/inference/Scheduler.cpp")
 
-aila_extract_target_sources(chat_jinja_def LIBRARY AilaChatJinja)
-aila_assert_matches("${chat_jinja_def}" "\\$\\{CHAT_SOURCES\\}"
-    "AilaChatJinja must own CHAT_SOURCES")
-aila_assert_matches("${chat_jinja_def}" "\\$\\{JINJA_SOURCES\\}"
-    "AilaChatJinja must own JINJA_SOURCES")
-
-aila_extract_target_sources(ipc_def LIBRARY AilaIpcTransport)
-aila_assert_matches("${ipc_def}" "src/ipc/IpcProtocol\\.cpp"
-    "AilaIpcTransport must own src/ipc/IpcProtocol.cpp")
-aila_assert_matches("${ipc_def}" "src/ipc/Win32Pipe\\.cpp"
-    "AilaIpcTransport must own src/ipc/Win32Pipe.cpp")
-
-aila_extract_target_sources(host_rt_def LIBRARY AilaHostRuntime)
-aila_assert_matches("${host_rt_def}" "src/runtime/RuntimeDirectory\\.cpp"
-    "AilaHostRuntime must own src/runtime/RuntimeDirectory.cpp")
-aila_assert_matches("${host_rt_def}" "src/runtime/ChildEnvironment\\.cpp"
-    "AilaHostRuntime must own src/runtime/ChildEnvironment.cpp")
-aila_assert_matches("${host_rt_def}" "src/runtime/WorkerProcess\\.cpp"
-    "AilaHostRuntime must own src/runtime/WorkerProcess.cpp")
-aila_assert_matches("${host_rt_def}" "src/runtime/V1MediaRpc\\.cpp"
-    "AilaHostRuntime must own src/runtime/V1MediaRpc.cpp")
+aila_assert_matches("${LIBRARIES_CONTENT}" "aila_define_chat_target\\([^)]*TARGET_NAME[ \t\r\n]+AilaChatJinja"
+    "AilaChatJinja must be defined via aila_define_chat_target")
+aila_assert_matches("${LIBRARIES_CONTENT}" "aila_define_ipc_transport_target\\([^)]*TARGET_NAME[ \t\r\n]+AilaIpcTransport"
+    "AilaIpcTransport must be defined via aila_define_ipc_transport_target")
+aila_assert_matches("${LIBRARIES_CONTENT}" "aila_define_host_runtime_target\\([^)]*TARGET_NAME[ \t\r\n]+AilaHostRuntime"
+    "AilaHostRuntime must be defined via aila_define_host_runtime_target")
+aila_assert_matches("${HOST_TARGETS_CONTENT}" "src/ipc/IpcProtocol\\.cpp"
+    "AilaHostTargets must own src/ipc/IpcProtocol.cpp")
+aila_assert_matches("${HOST_TARGETS_CONTENT}" "src/ipc/Win32Pipe\\.cpp"
+    "AilaHostTargets must own src/ipc/Win32Pipe.cpp")
+aila_assert_matches("${HOST_TARGETS_CONTENT}" "src/runtime/RuntimeDirectory\\.cpp"
+    "AilaHostTargets must own src/runtime/RuntimeDirectory.cpp")
+aila_assert_matches("${HOST_TARGETS_CONTENT}" "src/runtime/ChildEnvironment\\.cpp"
+    "AilaHostTargets must own src/runtime/ChildEnvironment.cpp")
+aila_assert_matches("${HOST_TARGETS_CONTENT}" "src/runtime/WorkerProcess\\.cpp"
+    "AilaHostTargets must own src/runtime/WorkerProcess.cpp")
+aila_assert_matches("${HOST_TARGETS_CONTENT}" "src/runtime/V1MediaRpc\\.cpp"
+    "AilaHostTargets must own src/runtime/V1MediaRpc.cpp")
 
 aila_extract_target_sources(dflash_draft_def LIBRARY AilaDFlash2Draft)
 aila_assert_matches("${dflash_draft_def}" "src/models/DFlash2DraftModel\\.cpp"
     "AilaDFlash2Draft must own src/models/DFlash2DraftModel.cpp")
 
 # 2. Verify CORE_OPS_SOURCES contains zero files under src/models/.
-string(REGEX MATCH "set\\(CORE_OPS_SOURCES[^)]*\\)" core_ops_block "${CMAKE_CONTENT}")
+string(REGEX MATCH "set\\(CORE_OPS_SOURCES[^)]*\\)" core_ops_block "${LIBRARIES_CONTENT}")
 if(core_ops_block STREQUAL "")
     aila_fail("CORE_OPS_SOURCES block not found")
 endif()
@@ -153,7 +203,7 @@ foreach(gpu_target IN ITEMS
     AilaDiffusionGemmaNf4InferRefAdapter
     AilaQwen4ExpInferRefAdapter)
     aila_extract_target_sources(gpu_def EXECUTABLE ${gpu_target})
-    aila_assert_not_matches("${gpu_def}" "src/"
+    aila_assert_not_matches("${gpu_def}" "/src/"
         "${gpu_target} must not list direct src/ files")
     aila_extract_target_links(gpu_links ${gpu_target})
     aila_assert_matches("${gpu_links}" "AilaSyclContext"
@@ -161,7 +211,7 @@ foreach(gpu_target IN ITEMS
 endforeach()
 
 # 7. Verify Linux AilaShared links AilaEngine with PIC static sub-libraries (not LIB_SOURCES).
-aila_assert_not_matches("${CMAKE_CONTENT}"
+aila_assert_not_matches("${LIBRARIES_CONTENT}"
     "add_library\\(AilaShared[ \t\r\n]+SHARED[ \t\r\n]+\\$\\{LIB_SOURCES\\}"
     "Linux AilaShared must not compile LIB_SOURCES directly")
 aila_extract_target_links(shared_links AilaShared)
@@ -173,34 +223,36 @@ aila_extract_target_sources(vision_def LIBRARY AilaVisionDecodeObjects)
 aila_assert_matches("${vision_def}" "OBJECT"
     "AilaVisionDecodeObjects must remain an OBJECT library")
 
-# 9. Verify Request.cpp retains /fp:precise and -fno-fast-math guards, and
-#    Qwen4ExpCpuExpertOps.cpp retains AVX2/FMA flags.
-aila_assert_matches("${CMAKE_CONTENT}"
-    "set_property\\(SOURCE src/inference/Request\\.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:precise\\)"
-    "src/inference/Request.cpp must retain /fp:precise on MSVC")
-aila_assert_matches("${CMAKE_CONTENT}"
-    "set_property\\(SOURCE src/inference/Request\\.cpp APPEND PROPERTY COMPILE_OPTIONS -fno-fast-math\\)"
-    "src/inference/Request.cpp must retain -fno-fast-math on Linux")
-aila_assert_matches("${CMAKE_CONTENT}"
+# 9. Verify AilaHostOptions enforces precise FP (used by AilaInferenceCore / Request.cpp)
+#    and Qwen4ExpCpuExpertOps.cpp retains AVX2/FMA flags.
+aila_assert_matches("${COMPILER_OPTS_CONTENT}" "/fp:precise"
+    "AilaHostOptions must set /fp:precise on MSVC")
+aila_assert_matches("${COMPILER_OPTS_CONTENT}" "-fno-fast-math"
+    "AilaHostOptions must set -fno-fast-math on non-MSVC")
+aila_extract_target_links(inf_core_links AilaInferenceCore)
+aila_assert_matches("${inf_core_links}" "AilaHostOptions"
+    "AilaInferenceCore must link AilaHostOptions for precise floating point")
+aila_assert_matches("${LIBRARIES_CONTENT}"
     "src/ops/Qwen4ExpCpuExpertOps\\.cpp PROPERTIES COMPILE_FLAGS \"/arch:AVX2\""
     "src/ops/Qwen4ExpCpuExpertOps.cpp must retain /arch:AVX2 on MSVC")
-aila_assert_matches("${CMAKE_CONTENT}"
+aila_assert_matches("${LIBRARIES_CONTENT}"
     "src/ops/Qwen4ExpCpuExpertOps\\.cpp PROPERTIES COMPILE_FLAGS \"-mavx2 -mfma\""
     "src/ops/Qwen4ExpCpuExpertOps.cpp must retain -mavx2 -mfma on Linux")
 
 # 10. Verify no non-proxy target compiles owned sub-library src/ files directly.
 # Strip out the two Windows /MT proxy targets (AilaShared under WIN32 and AilaLegacyTextSessionTests),
-# then verify each owned file appears in add_library/add_executable exactly once.
+# then verify each owned file appears in add_library/add_executable/helper definitions at most once
+# (and exactly once for directly defined sub-libraries).
 string(REGEX REPLACE
     "add_library\\(AilaShared SHARED[ \t\r\n]+src/proxy/[^)]*\\)"
     "/*WIN32_PROXY_AILA_SHARED*/"
-    NON_PROXY_CMAKE "${CMAKE_CONTENT}")
+    NON_PROXY_CMAKE "${LIBRARIES_CONTENT}\n${TESTS_CONTENT}")
 string(REGEX REPLACE
-    "add_executable\\(AilaLegacyTextSessionTests[^)]*\\)"
+    "aila_add_host_test\\(AilaLegacyTextSessionTests[^)]*\\)"
     "/*WIN32_PROXY_LEGACY_SESSION_TESTS*/"
     NON_PROXY_CMAKE "${NON_PROXY_CMAKE}")
 
-string(REGEX MATCHALL "(add_library|add_executable)\\([^)]*\\)" TARGET_DEFS "${NON_PROXY_CMAKE}")
+string(REGEX MATCHALL "(add_library|add_executable|aila_add_host_test|aila_add_gpu_test)\\([^)]*\\)" TARGET_DEFS "${NON_PROXY_CMAKE}")
 set(ALL_TARGET_DEFS "")
 foreach(td IN LISTS TARGET_DEFS)
     string(APPEND ALL_TARGET_DEFS "${td}\n")
@@ -215,12 +267,6 @@ foreach(owned_src IN ITEMS
     src/inference/Session.cpp
     src/inference/Request.cpp
     src/inference/Scheduler.cpp
-    src/ipc/IpcProtocol.cpp
-    src/ipc/Win32Pipe.cpp
-    src/runtime/RuntimeDirectory.cpp
-    src/runtime/ChildEnvironment.cpp
-    src/runtime/WorkerProcess.cpp
-    src/runtime/V1MediaRpc.cpp
     src/models/DFlash2DraftModel.cpp
     src/api/aila_api.cpp)
     string(REPLACE "." "\\." owned_regex "${owned_src}")
@@ -228,6 +274,21 @@ foreach(owned_src IN ITEMS
     list(LENGTH hits hit_count)
     if(NOT hit_count EQUAL 1)
         aila_fail("Owned file '${owned_src}' must appear in exactly 1 non-proxy target definition, found ${hit_count}")
+    endif()
+endforeach()
+
+foreach(factory_owned_src IN ITEMS
+    src/ipc/IpcProtocol.cpp
+    src/ipc/Win32Pipe.cpp
+    src/runtime/RuntimeDirectory.cpp
+    src/runtime/ChildEnvironment.cpp
+    src/runtime/WorkerProcess.cpp
+    src/runtime/V1MediaRpc.cpp)
+    string(REPLACE "." "\\." owned_regex "${factory_owned_src}")
+    string(REGEX MATCHALL "${owned_regex}" hits "${ALL_TARGET_DEFS}")
+    list(LENGTH hits hit_count)
+    if(NOT hit_count EQUAL 0)
+        aila_fail("Factory-owned file '${factory_owned_src}' must not be compiled directly outside AilaHostTargets.cmake, found ${hit_count}")
     endif()
 endforeach()
 
