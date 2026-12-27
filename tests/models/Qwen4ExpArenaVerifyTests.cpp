@@ -166,7 +166,7 @@ int main() {
             cpu.StageResidentInput(xd, rows);
             const int predicted = cpu.StartArenaVerifyRows(arena, 0, rows, tc.ids.data(), sycl::event{});
             require(predicted == int(cold_ranks.size()), "coordinator must predict the CPU task count");
-            cpu.JoinArenaVerifyRows(down).wait_and_throw();
+            if (auto ev = cpu.JoinArenaVerifyRows(down)) ev->wait_and_throw();
             ctx.synchronize();
             require(cpu.stats().cpu_tasks_completed - before == uint64_t(cold_ranks.size()),
                     "worker must complete exactly the predicted CPU tasks");
