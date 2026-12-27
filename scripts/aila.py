@@ -143,6 +143,10 @@ CMAKE_SCRIPT_TESTS: tuple[str, ...] = (
 
 WEBUI_TEST_SUITES: tuple[str, ...] = (
     "tests/server/webui_streaming_scanners_test.js",
+    "tests/server/webui_i18n_test.js",
+    "tests/server/webui_health_pill_test.js",
+    "tests/server/webui_drawer_reflow_test.js",
+    "tests/server/webui_pollers_test.js",
 )
 
 SOCKET_FAKE_SUITES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
