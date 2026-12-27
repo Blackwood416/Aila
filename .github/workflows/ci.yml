@@ -41,8 +41,54 @@ jobs:
       - name: Run CMake script tests
         run: python scripts/aila.py test --suite cmake-scripts
 
-      - name: Run WebUI streaming scanner tests
+      - name: Run WebUI Node.js test suites
         run: python scripts/aila.py test --suite webui
+
+  webui-browser-linux:
+    name: WebUI Browser Accessibility Tests (Linux)
+    runs-on: ubuntu-latest
+    env:
+      PLAYWRIGHT_VERSION: "1.65.2"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned Playwright package
+        run: python -m pip install "playwright==${PLAYWRIGHT_VERSION}"
+
+      - name: Check for preinstalled Chromium-based browser
+        id: system-browser
+        run: |
+          if [ -x /usr/bin/google-chrome ] || [ -x /usr/bin/chromium ] || [ -x /usr/bin/chromium-browser ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache Playwright Chromium
+        id: playwright-browser-cache
+        if: steps.system-browser.outputs.found != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-chromium-${{ env.PLAYWRIGHT_VERSION }}
+
+      - name: Install Playwright Chromium fallback
+        if: steps.system-browser.outputs.found != 'true'
+        run: |
+          if [ "${{ steps.playwright-browser-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m playwright install --with-deps chromium
+          else
+            python -m playwright install-deps chromium
+          fi
+
+      - name: Run WebUI browser accessibility tests
+        run: python scripts/aila.py test --suite webui-browser
 
   server-linux:
     name: Host-Only AilaServer (Linux)

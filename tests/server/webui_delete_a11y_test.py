@@ -22,8 +22,11 @@ from pathlib import Path
 
 try:
     from playwright.sync_api import sync_playwright
-except ImportError:  # pragma: no cover
-    sync_playwright = None
+except ImportError as exc:
+    raise ImportError(
+        "Playwright is required to run tests/server/webui_delete_a11y_test.py. "
+        "Install it with: python -m pip install playwright && python -m playwright install chromium"
+    ) from exc
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -82,7 +85,6 @@ def _launch_chromium(pw):
     return pw.chromium.launch(headless=True, args=["--no-sandbox"])
 
 
-@unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class WebUiDeleteA11yTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -93,8 +95,19 @@ class WebUiDeleteA11yTests(unittest.TestCase):
         cls.server_thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
         cls.server_thread.start()
 
-        cls.pw = sync_playwright().start()
-        cls.browser = _launch_chromium(cls.pw)
+        cls.pw = None
+        cls.browser = None
+        try:
+            cls.pw = sync_playwright().start()
+            cls.browser = _launch_chromium(cls.pw)
+        except Exception:
+            if cls.browser is not None:
+                cls.browser.close()
+            if cls.pw is not None:
+                cls.pw.stop()
+            cls.httpd.shutdown()
+            cls.httpd.server_close()
+            raise
 
     @classmethod
     def tearDownClass(cls) -> None:

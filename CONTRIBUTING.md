@@ -56,6 +56,7 @@ python3 tests/server/socket_tests.py --server build-server/AilaServer --worker b
 > - `python` — Python tool unit tests
 > - `cmake-scripts` — CMake script tests
 > - `webui` — Node.js WebUI unit tests (requires Node.js 22+ / `node` in `PATH`)
+> - `webui-browser` — Headless Chromium WebUI accessibility tests (requires Python `playwright` and system Chrome/Chromium or `python -m playwright install chromium`; intentionally excluded from `portable` and `all`)
 > - `portable` — `python` + `cmake-scripts` + `webui` + `server` + `socket-fake` (runs `webui` and fails without `node`)
 > - `cpu` — Worker CPU/ABI CTest (`cpu|abi` on Windows, `cpu` on Linux)
 > - `server` — Full `AilaServer` CTest suite
