@@ -1444,9 +1444,8 @@
     if (next === 'chat') {
       if (state.viewMode === 'grid') renderConcurrentGrid();
       else renderSingleMessages(true);
-    } else {
-      $('backdrop').classList.add('hidden');
     }
+    updateBackdrop();
     if (window.AilaMonitor && typeof window.AilaMonitor.setActive === 'function') {
       window.AilaMonitor.setActive(next === 'monitor');
     }
@@ -2243,10 +2242,7 @@
     if (viewBtn) viewBtn.classList.toggle('hidden', mediaOnly);
     if (paramsToggle) paramsToggle.classList.toggle('hidden', mediaOnly);
     if (mediaOnly) {
-      const drawer = $('params-drawer');
-      if (drawer && !drawer.classList.contains('collapsed')) {
-        drawer.classList.add('collapsed');
-      }
+      setDrawerOpen('params', false, { restoreFocus: true });
       if (state.viewMode === 'grid') {
         state.viewMode = 'single';
         renderViewToggle();
@@ -3464,29 +3460,161 @@
     }
   }
 
-  function bindEvents() {
-    const updateBackdrop = () => {
-      const mobile = window.innerWidth <= 960;
-      const open = mobile && (!$('sidebar').classList.contains('collapsed') || !$('params-drawer').classList.contains('collapsed'));
-      $('backdrop').classList.toggle('hidden', !open);
-    };
+  const narrowDrawerQuery = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(max-width: 960px)')
+    : null;
+  let wasNarrowViewport = false;
 
-    $('sidebar-toggle').addEventListener('click', () => {
-      $('sidebar').classList.toggle('collapsed');
+  function isNarrowViewport() {
+    return narrowDrawerQuery ? narrowDrawerQuery.matches : window.innerWidth <= 960;
+  }
+
+  function isMonitorMode() {
+    const appEl = $('app');
+    return state.workspace === 'monitor' || Boolean(appEl && appEl.classList.contains('is-monitor-mode'));
+  }
+
+  function isFocusableVisible(el) {
+    if (!el || el.disabled || el.classList.contains('hidden')) return false;
+    if (el.closest && el.closest('.hidden, [inert]')) return false;
+    if (typeof window.getComputedStyle === 'function') {
+      const style = window.getComputedStyle(el);
+      if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    }
+    if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+      return false;
+    }
+    return true;
+  }
+
+  function getDrawerElements(which) {
+    if (which === 'params') {
+      return { drawer: $('params-drawer'), toggle: $('params-toggle'), other: 'sidebar' };
+    }
+    return { drawer: $('sidebar'), toggle: $('sidebar-toggle'), other: 'params' };
+  }
+
+  function syncDrawerA11y() {
+    const pairs = [
+      [$('sidebar'), $('sidebar-toggle')],
+      [$('params-drawer'), $('params-toggle')],
+    ];
+    for (const [drawer, toggle] of pairs) {
+      if (!drawer) continue;
+      const isOpen = !drawer.classList.contains('collapsed');
+      drawer.inert = !isOpen;
+      if (toggle) {
+        toggle.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      }
+    }
+  }
+
+  function updateBackdrop() {
+    const backdrop = $('backdrop');
+    if (!backdrop) return;
+    const sidebar = $('sidebar');
+    const paramsDrawer = $('params-drawer');
+    const hasOpenDrawer = Boolean(
+      (sidebar && !sidebar.classList.contains('collapsed')) ||
+      (paramsDrawer && !paramsDrawer.classList.contains('collapsed'))
+    );
+    const showBackdrop = !isMonitorMode() && isNarrowViewport() && hasOpenDrawer;
+    backdrop.classList.toggle('hidden', !showBackdrop);
+  }
+
+  function restoreDrawerFocus(preferredDrawer) {
+    const candidates = preferredDrawer === 'params'
+      ? [$('params-toggle'), $('sidebar-toggle'), $('nav-chat-btn')]
+      : [$('sidebar-toggle'), $('params-toggle'), $('nav-chat-btn')];
+    for (const el of candidates) {
+      if (isFocusableVisible(el) && typeof el.focus === 'function') {
+        el.focus();
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function setDrawerOpen(which, open, { restoreFocus = false } = {}) {
+    const { drawer, other } = getDrawerElements(which);
+    if (!drawer) return;
+    if (open) {
+      if (isNarrowViewport()) {
+        const otherDrawer = getDrawerElements(other).drawer;
+        if (otherDrawer && !otherDrawer.classList.contains('collapsed')) {
+          otherDrawer.classList.add('collapsed');
+        }
+      }
+      drawer.classList.remove('collapsed');
+    } else {
+      if (restoreFocus && document.activeElement && drawer.contains(document.activeElement)) {
+        restoreDrawerFocus(which);
+      }
+      drawer.classList.add('collapsed');
+    }
+    syncDrawerA11y();
+    updateBackdrop();
+  }
+
+  function collapseAllDrawers({ restoreFocus = true, fallbackToOpenDrawer = false } = {}) {
+    const sidebar = $('sidebar');
+    const paramsDrawer = $('params-drawer');
+    const sidebarOpen = Boolean(sidebar && !sidebar.classList.contains('collapsed'));
+    const paramsOpen = Boolean(paramsDrawer && !paramsDrawer.classList.contains('collapsed'));
+
+    if (restoreFocus) {
+      const activeEl = document.activeElement;
+      if (sidebar && activeEl && sidebar.contains(activeEl)) {
+        restoreDrawerFocus('sidebar');
+      } else if (paramsDrawer && activeEl && paramsDrawer.contains(activeEl)) {
+        restoreDrawerFocus('params');
+      } else if (fallbackToOpenDrawer && (sidebarOpen || paramsOpen)) {
+        restoreDrawerFocus(sidebarOpen ? 'sidebar' : 'params');
+      }
+    }
+
+    if (sidebar) sidebar.classList.add('collapsed');
+    if (paramsDrawer) paramsDrawer.classList.add('collapsed');
+    syncDrawerA11y();
+    updateBackdrop();
+  }
+
+  function handleDrawerBreakpointChange() {
+    const isNarrow = isNarrowViewport();
+    if (isNarrow && !wasNarrowViewport) {
+      collapseAllDrawers({ restoreFocus: true });
+    } else {
       updateBackdrop();
+    }
+    wasNarrowViewport = isNarrow;
+  }
+
+  function bindEvents() {
+    $('sidebar-toggle').addEventListener('click', () => {
+      const nextOpen = $('sidebar').classList.contains('collapsed');
+      setDrawerOpen('sidebar', nextOpen, { restoreFocus: false });
     });
     $('params-toggle').addEventListener('click', () => {
-      $('params-drawer').classList.toggle('collapsed');
-      updateBackdrop();
+      const nextOpen = $('params-drawer').classList.contains('collapsed');
+      setDrawerOpen('params', nextOpen, { restoreFocus: false });
     });
     $('backdrop').addEventListener('click', () => {
-      $('sidebar').classList.add('collapsed');
-      $('params-drawer').classList.add('collapsed');
-      updateBackdrop();
+      collapseAllDrawers({ restoreFocus: true, fallbackToOpenDrawer: true });
     });
-    if (window.innerWidth <= 960) {
-      $('sidebar').classList.add('collapsed');
-      $('params-drawer').classList.add('collapsed');
+
+    wasNarrowViewport = isNarrowViewport();
+    if (wasNarrowViewport) {
+      collapseAllDrawers({ restoreFocus: false });
+    } else {
+      syncDrawerA11y();
+      updateBackdrop();
+    }
+    if (narrowDrawerQuery) {
+      if (typeof narrowDrawerQuery.addEventListener === 'function') {
+        narrowDrawerQuery.addEventListener('change', handleDrawerBreakpointChange);
+      } else if (typeof narrowDrawerQuery.addListener === 'function') {
+        narrowDrawerQuery.addListener(handleDrawerBreakpointChange);
+      }
     }
 
     const closeTopbarMoreMenu = () => {
@@ -3519,7 +3647,7 @@
     });
     window.addEventListener('resize', () => {
       closeTopbarMoreMenu();
-      updateBackdrop();
+      handleDrawerBreakpointChange();
     });
 
     $('theme-btn').addEventListener('click', () => {
@@ -4107,9 +4235,7 @@
       const backdrop = $('backdrop');
       if (backdrop && !backdrop.classList.contains('hidden')) {
         e.preventDefault();
-        $('sidebar').classList.add('collapsed');
-        $('params-drawer').classList.add('collapsed');
-        updateBackdrop();
+        collapseAllDrawers({ restoreFocus: true });
         return;
       }
       if (state.editIndex !== null && document.activeElement === $('prompt-input')) {
