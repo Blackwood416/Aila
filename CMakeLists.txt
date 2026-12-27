@@ -1581,6 +1581,17 @@ add_test(NAME AilaProjectionTests COMMAND AilaProjectionTests)
 set_tests_properties(AilaProjectionTests PROPERTIES
     LABELS "gpu;ops" RESOURCE_LOCK aila_gpu TIMEOUT 120)
 
+add_executable(AilaMaskBannedLogitsTests tests/ops/MaskBannedLogitsTests.cpp)
+target_compile_definitions(AilaMaskBannedLogitsTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
+target_include_directories(AilaMaskBannedLogitsTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(AilaMaskBannedLogitsTests PRIVATE AilaCoreOps)
+add_test(NAME AilaMaskBannedLogitsTests COMMAND AilaMaskBannedLogitsTests)
+set_tests_properties(AilaMaskBannedLogitsTests PROPERTIES
+    LABELS "gpu;ops" RESOURCE_LOCK aila_gpu TIMEOUT 120)
+
 add_executable(AilaEnvUtilsTests tests/utils/EnvUtilsTests.cpp)
 target_compile_definitions(AilaEnvUtilsTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AILA_STATIC_LIB)
 target_include_directories(AilaEnvUtilsTests PRIVATE
