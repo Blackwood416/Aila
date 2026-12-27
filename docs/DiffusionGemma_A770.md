@@ -14,6 +14,9 @@ Run a fixed 25-step diffusion generation (init warmup runs a dummy 256-token pas
 
 ```powershell
 $env:AILA_DIFFUSION_STEPS = "25"
+# Opt-in GPU MoE and GPU Gumbel sampling (both default to 0 / false)
+$env:AILA_DG_MOE_GPU = "1"
+$env:AILA_DG_GPU_SAMPLING = "1"
 # Optional: disable early stopping for fixed 25-step benchmarks
 # $env:AILA_DG_CONFIDENCE_THRESHOLD = "0"
 
@@ -31,14 +34,14 @@ See [Environment_Variables.md](Environment_Variables.md) for the complete regist
 - `AILA_DIFFUSION_STEPS` — Number of denoising steps per canvas (default `25`).
 - `AILA_DG_CONFIDENCE_THRESHOLD` — Early-stopping confidence threshold (`0` disables).
 - `AILA_DG_RELEASE_VISION` — Release vision encoder VRAM after load (`1` disables multimodal inputs).
-- `AILA_DG_MOE_GPU` / `AILA_DG_MOE_BATCHED` — GPU-resident / batched MoE execution controls.
-- `AILA_DG_GPU_SAMPLING` — Pure GPU Philox4x32 Gumbel sampling.
+- `AILA_DG_MOE_GPU` / `AILA_DG_MOE_BATCHED` — GPU-resident / batched MoE execution controls (`AILA_DG_MOE_GPU` is opt-in, default `0` (`false`); `AILA_DG_MOE_BATCHED` defaults to `1`).
+- `AILA_DG_GPU_SAMPLING` — Opt-in pure GPU Philox4x32 Gumbel sampling (default `0` (`false`)).
 - `AILA_DG_WARMUP_CANVAS` / `AILA_DG_WARMUP_PASSES` — Init warmup configuration.
 - `AILA_PROFILE_DG` — Stage timing profiler (adds synchronization; do not use for headline numbers).
 
 ## Performance Summary (Arc A770 16 GB, 25 steps)
 
-Production path uses XMX Joint Matrix (`dpasw`) dense NF4 GEMM (`BM=64, BN=64`, 32-bit packed weight loads, 128-bit SIMD vectorization), single-launch grouped MoE with GPU-resident accumulation, parallel cached routing, and pure GPU Gumbel sampling:
+Production path (with `AILA_DG_MOE_GPU=1` and `AILA_DG_GPU_SAMPLING=1`) uses XMX Joint Matrix (`dpasw`) dense NF4 GEMM (`BM=64, BN=64`, 32-bit packed weight loads, 128-bit SIMD vectorization), single-launch grouped MoE with GPU-resident accumulation, parallel cached routing, and pure GPU Gumbel sampling:
 
 | Stage | Median 25-step wall time | Speedup vs Baseline |
 |---|---:|---:|
