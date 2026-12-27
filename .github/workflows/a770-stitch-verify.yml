@@ -46,20 +46,27 @@ jobs:
         shell: pwsh
     env:
       PYTHONUTF8: "1"
+      AILA_CI_BUILD_DIR: build-ci-sycl
+      AILA_CI_SERVER_DIR: build-ci-server
     steps:
-      - name: Initialize persistent runner cache paths
+      - name: Initialize persistent Aurex path
         run: |
           $ws = $env:RUNNER_WORKSPACE
           if ([string]::IsNullOrWhiteSpace($ws)) { throw "RUNNER_WORKSPACE is not set" }
-          "AILA_CI_BUILD_DIR=$ws\cache\build-sycl" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "AILA_CI_SERVER_DIR=$ws\cache\build-server" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "AILA_CI_AUREX_DIR=$ws\Aurex" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Checkout Aila target commit
+      - name: Checkout Aila target commit (preserving build-ci-* caches)
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || inputs.ref || github.ref }}
           fetch-depth: 0
+          clean: false
+
+      - name: Clean untracked workspace files except build-ci caches
+        run: |
+          $ErrorActionPreference = "Stop"
+          git clean -fdx -e build-ci-sycl/ -e build-ci-server/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Sync sibling Aurex (main)
         timeout-minutes: 5
