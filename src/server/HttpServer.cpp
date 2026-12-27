@@ -1726,13 +1726,14 @@ public:
                 std::optional<wire::RuntimeMemoryInfo> aggSample;
                 const char* aggError = nullptr;
                 bool anyBusy = false;
+                bool anyUninitialized = false;
                 bool anyUsage = false;
                 wire::RuntimeMemoryInfo combined{};
-                combined.state = wire::RuntimeMemoryState::Ready;
                 wire::RuntimeMemoryUsage sumUsage{};
                 for (const auto& s : perWorker) {
                     if (s.info) {
                         if (s.info->state == wire::RuntimeMemoryState::Busy) anyBusy = true;
+                        else if (s.info->state == wire::RuntimeMemoryState::Uninitialized) anyUninitialized = true;
                         if (s.info->usage) {
                             anyUsage = true;
                             sumUsage.deviceBytes += s.info->usage->deviceBytes;
@@ -1748,9 +1749,15 @@ public:
                         aggError = s.error;
                     }
                 }
-                if (anyUsage || (!aggError && !perWorker.empty())) {
-                    combined.state = anyBusy ? wire::RuntimeMemoryState::Busy : wire::RuntimeMemoryState::Ready;
-                    if (anyUsage) combined.usage = sumUsage;
+                if (anyBusy && !aggError) {
+                    combined.state = wire::RuntimeMemoryState::Busy;
+                    aggSample = combined;
+                } else if (anyUsage) {
+                    combined.state = wire::RuntimeMemoryState::Ready;
+                    combined.usage = sumUsage;
+                    aggSample = combined;
+                } else if (anyUninitialized && !aggError) {
+                    combined.state = wire::RuntimeMemoryState::Uninitialized;
                     aggSample = combined;
                 }
 

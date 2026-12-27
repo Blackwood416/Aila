@@ -82,7 +82,18 @@ def run_case(args, name, reference):
             check(client.semantic() == semantic, "Memory observation changed SSE semantics")
         finally:
             client.close()
-        runner.idle()
+        if name == "query_timeout":
+            # Resilient memory sampling continues issuing delayed WorkerMemoryQuery
+            # RPCs (1500ms worker sleep vs 100ms interval), so 1 memory query command
+            # may remain in flight until shutdown stops the sampler thread.
+            runner.wait_health(
+                lambda item: item["active_requests"] == 0 and item["ipc"]["outstanding_requests"] == 0
+                and item["ipc"]["pending_commands"] <= 1,
+                timeout=8.0,
+                description="request/session release",
+            )
+        else:
+            runner.idle()
         record.update(passed=True, completion=stats, reference_semantic=semantic)
     except BaseException as error:
         record.update(error=f"{type(error).__name__}: {error}", traceback=traceback.format_exc())

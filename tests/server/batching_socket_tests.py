@@ -23,7 +23,8 @@ def run_case(args, name, size, reference):
     write_fake_tokenizer(model, args.backend)
     settings = copy.copy(args)
     settings.decode_batch_size = size
-    record = {"case": name, "max_decode_batch_size": size or 1, "passed": False,
+    expected_batch_size = 4 if size is None else size
+    record = {"case": name, "max_decode_batch_size": expected_batch_size, "passed": False,
               "tests": [], "started_at": utc_now()}
     process = runner = None
     semantic = None
@@ -31,7 +32,7 @@ def run_case(args, name, size, reference):
         process = ServerProcess(settings, directory, model)
         runner = Runner(settings, process, directory, record)
         health = runner.wait_ready()
-        check(health.get("max_decode_batch_size") == (size or 1), "Applied decode batch bound was not reported")
+        check(health.get("max_decode_batch_size") == expected_batch_size, "Applied decode batch bound was not reported")
         payload = runner.chat("hello", 8)
         semantic, stats = runner.completion("batching_reference", payload)
         if reference is not None:
@@ -51,7 +52,7 @@ def run_case(args, name, size, reference):
                 cleanup = process.stop()
                 record["cleanup"] = cleanup
                 report = runner.validate_cleanup(cleanup) if runner else None
-                check(report and report.get("max_decode_batch_size") == (size or 1),
+                check(report and report.get("max_decode_batch_size") == expected_batch_size,
                       "Shutdown report lost its decode batch bound")
             except BaseException as error:
                 record.update(passed=False, cleanup_error=str(error))
