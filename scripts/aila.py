@@ -141,6 +141,20 @@ CMAKE_SCRIPT_TESTS: tuple[str, ...] = (
     "tests/cmake/RuntimeDllSelectionTests.cmake",
 )
 
+WEBUI_TEST_SUITES: tuple[str, ...] = (
+    "tests/server/webui_streaming_scanners_test.js",
+)
+
+SOCKET_FAKE_SUITES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("socket", "tests/server/socket_tests.py", ("--mode", "fake")),
+    ("config-models", "tests/server/config_models_socket_tests.py", ()),
+    ("dp", "tests/server/dp_socket_tests.py", ()),
+    ("tool", "tests/server/tool_socket_tests.py", ("--mode", "fake")),
+    ("batching", "tests/server/batching_socket_tests.py", ()),
+    ("memory", "tests/server/memory_socket_tests.py", ()),
+    ("pd", "tests/server/pd_socket_tests.py", ()),
+)
+
 
 def cmd_test(args: argparse.Namespace) -> int:
     worker_dir = args.build_dir or default_worker_dir(args.profile)
@@ -177,6 +191,18 @@ def cmd_test(args: argparse.Namespace) -> int:
                 return fail(step, rc)
             ran_steps.append(step)
 
+    if args.suite in ("webui", "portable", "all"):
+        node = shutil.which("node")
+        if not node:
+            print("[aila.py] Error: Node.js (node) not found in PATH.", file=sys.stderr, flush=True)
+            return fail("webui", 2)
+        for script in WEBUI_TEST_SUITES:
+            step = f"webui:{script}"
+            rc = run([node, str(REPO_ROOT / script)])
+            if rc != 0:
+                return fail(step, rc)
+            ran_steps.append(step)
+
     if args.suite in ("cpu", "all"):
         label = "cpu|abi" if IS_WIN else "cpu"
         rc = run(["ctest", "--test-dir", worker_dir, "-L", label, "--output-on-failure"])
@@ -202,17 +228,23 @@ def cmd_test(args: argparse.Namespace) -> int:
     if args.suite in ("socket-fake", "portable", "all"):
         srv_bin = Path(server_dir) / ("AilaServer.exe" if IS_WIN else "AilaServer")
         fake_bin = (Path(worker_dir) / "AilaFakeInferenceWorker.exe") if IS_WIN else (Path(server_dir) / "AilaFakeInferenceWorker")
-        rc = run([
-            sys.executable,
-            str(REPO_ROOT / "tests" / "server" / "socket_tests.py"),
-            "--server", str(srv_bin),
-            "--worker", str(fake_bin),
-            "--mode", "fake",
-            "--output", str(Path(server_dir) / "socket-tests-fake"),
-        ])
-        if rc != 0:
-            return fail("socket-fake", rc)
-        ran_steps.append("socket-fake")
+        output_root = Path(server_dir) / "socket-tests-fake"
+        for name, script, extra_args in SOCKET_FAKE_SUITES:
+            suite_output = output_root / name
+            if suite_output.exists():
+                shutil.rmtree(suite_output)
+            step = f"socket-fake:{name}"
+            rc = run([
+                sys.executable,
+                str(REPO_ROOT / script),
+                "--server", str(srv_bin),
+                "--worker", str(fake_bin),
+                *extra_args,
+                "--output", str(suite_output),
+            ])
+            if rc != 0:
+                return fail(step, rc)
+            ran_steps.append(step)
 
     print(f"[aila.py] PASS ({args.suite}): {', '.join(ran_steps)}", flush=True)
     return 0
@@ -236,10 +268,10 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--targets", nargs="*", help="Specific CMake targets to build")
     pb.set_defaults(func=cmd_build)
 
-    pt = sub.add_parser("test", help="Run Python, CMake script, CTest, and fake-worker socket test suites")
+    pt = sub.add_parser("test", help="Run Python, CMake script, WebUI, CTest, and fake-worker socket test suites")
     pt.add_argument(
         "--suite",
-        choices=["python", "cmake-scripts", "portable", "cpu", "server", "socket-fake", "qwen4exp", "all"],
+        choices=["python", "cmake-scripts", "webui", "portable", "cpu", "server", "socket-fake", "qwen4exp", "all"],
         default="all",
     )
     pt.add_argument("--profile", choices=["dev", "dev-aot", "release"], default="dev-aot")
