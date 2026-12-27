@@ -23,9 +23,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--build-dir", type=Path, default=None,
-                        help="build directory containing AilaServer and AilaWorker (defaults to build-aot on Windows, build-dg2 on Linux)")
+                        help="worker build directory containing AilaWorker (defaults to build-aot on Windows, build-dg2 on Linux)")
+    parser.add_argument("--server-dir", type=Path, default=None,
+                        help="host-only server build directory containing AilaServer (defaults to build-server)")
     parser.add_argument("--server", type=Path, default=None,
-                        help="path to AilaServer executable (overrides --build-dir)")
+                        help="path to AilaServer executable (overrides --server-dir)")
     parser.add_argument("--worker", type=Path, default=None,
                         help="path to AilaWorker executable (overrides --build-dir)")
     parser.add_argument("--context", type=int, default=16384)
@@ -49,7 +51,8 @@ def resolve_binary_paths(cli, *, is_windows=None):
     suffix = ".exe" if use_windows else ""
     default_build_dir = Path("build-aot" if use_windows else "build-dg2")
     build_dir = _resolve_repo_path(cli.build_dir if cli.build_dir is not None else default_build_dir)
-    server = _resolve_repo_path(cli.server) if cli.server is not None else (build_dir / f"AilaServer{suffix}")
+    server_dir = _resolve_repo_path(cli.server_dir if cli.server_dir is not None else Path("build-server"))
+    server = _resolve_repo_path(cli.server) if cli.server is not None else (server_dir / f"AilaServer{suffix}")
     worker = _resolve_repo_path(cli.worker) if cli.worker is not None else (build_dir / f"AilaWorker{suffix}")
     return server, worker
 

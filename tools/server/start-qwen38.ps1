@@ -2,6 +2,7 @@
 param(
     [string]$Model = '',
     [string]$BuildDir = 'build-aot',
+    [string]$ServerDir = 'build-server',
     [string]$ServerExe = '',
     [string]$WorkerExe = '',
     [int]$Port = 8080,
@@ -60,10 +61,11 @@ $resolvedDefaultTemp = if ($DefaultTemperature -ne 'auto') {
 }
 
 $resolvedBuildDir = Resolve-RepoPath $BuildDir
+$resolvedServerDir = Resolve-RepoPath $ServerDir
 $serverPath = if (-not [string]::IsNullOrWhiteSpace($ServerExe)) {
     Resolve-RepoPath $ServerExe
 } else {
-    Join-Path $resolvedBuildDir 'AilaServer.exe'
+    Join-Path $resolvedServerDir 'AilaServer.exe'
 }
 $workerPath = if (-not [string]::IsNullOrWhiteSpace($WorkerExe)) {
     Resolve-RepoPath $WorkerExe
@@ -71,7 +73,7 @@ $workerPath = if (-not [string]::IsNullOrWhiteSpace($WorkerExe)) {
     Join-Path $resolvedBuildDir 'AilaWorker.exe'
 }
 if (-not (Test-Path -LiteralPath $serverPath -PathType Leaf)) {
-    throw "Server executable not found: $serverPath (pass -BuildDir or -ServerExe to override)"
+    throw "Server executable not found: $serverPath (pass -ServerDir or -ServerExe to override)"
 }
 if (-not (Test-Path -LiteralPath $workerPath -PathType Leaf)) {
     throw "Worker executable not found: $workerPath (pass -BuildDir or -WorkerExe to override)"

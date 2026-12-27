@@ -62,7 +62,7 @@ class ScriptPathAndDefaultTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
-        for flag in ("--build-dir", "--server", "--worker", "--model", "--output"):
+        for flag in ("--build-dir", "--server-dir", "--server", "--worker", "--model", "--output"):
             self.assertIn(flag, result.stdout)
 
     def test_qwen38_context_probe_binary_path_defaults_and_overrides(self):
@@ -71,22 +71,23 @@ class ScriptPathAndDefaultTests(unittest.TestCase):
 
         cli_default = parser.parse_args(base_args)
         win_server, win_worker = context_probe.resolve_binary_paths(cli_default, is_windows=True)
-        self.assertEqual(win_server, REPO_ROOT / "build-aot" / "AilaServer.exe")
+        self.assertEqual(win_server, REPO_ROOT / "build-server" / "AilaServer.exe")
         self.assertEqual(win_worker, REPO_ROOT / "build-aot" / "AilaWorker.exe")
 
         lin_server, lin_worker = context_probe.resolve_binary_paths(cli_default, is_windows=False)
-        self.assertEqual(lin_server, REPO_ROOT / "build-dg2" / "AilaServer")
+        self.assertEqual(lin_server, REPO_ROOT / "build-server" / "AilaServer")
         self.assertEqual(lin_worker, REPO_ROOT / "build-dg2" / "AilaWorker")
 
-        cli_rel_build = parser.parse_args(base_args + ["--build-dir", "custom-build"])
+        cli_rel_build = parser.parse_args(base_args + ["--build-dir", "custom-build", "--server-dir", "custom-server"])
         server, worker = context_probe.resolve_binary_paths(cli_rel_build, is_windows=True)
-        self.assertEqual(server, REPO_ROOT / "custom-build" / "AilaServer.exe")
+        self.assertEqual(server, REPO_ROOT / "custom-server" / "AilaServer.exe")
         self.assertEqual(worker, REPO_ROOT / "custom-build" / "AilaWorker.exe")
 
         abs_build = (Path(tempfile.gettempdir()).resolve() / "aila-build-test")
-        cli_abs_build = parser.parse_args(base_args + ["--build-dir", str(abs_build)])
+        abs_srv = (Path(tempfile.gettempdir()).resolve() / "aila-server-test")
+        cli_abs_build = parser.parse_args(base_args + ["--build-dir", str(abs_build), "--server-dir", str(abs_srv)])
         server, worker = context_probe.resolve_binary_paths(cli_abs_build, is_windows=False)
-        self.assertEqual(server, abs_build / "AilaServer")
+        self.assertEqual(server, abs_srv / "AilaServer")
         self.assertEqual(worker, abs_build / "AilaWorker")
 
         abs_server = abs_build / "custom-server"

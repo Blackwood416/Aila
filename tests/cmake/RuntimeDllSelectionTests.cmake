@@ -35,6 +35,9 @@ endfunction()
 
 file(REMOVE_RECURSE "${FIXTURE_ROOT}")
 file(MAKE_DIRECTORY "${SHARED_DIR}" "${COMPILER_DIR}")
+file(REAL_PATH "${FIXTURE_ROOT}" FIXTURE_ROOT)
+file(REAL_PATH "${SHARED_DIR}" SHARED_DIR)
+file(REAL_PATH "${COMPILER_DIR}" COMPILER_DIR)
 
 file(WRITE "${SHARED_DIR}/UMF.dll" "selected shared runtime")
 file(WRITE "${SHARED_DIR}/libhwloc-15.dll" "selected shared hwloc")
