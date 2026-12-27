@@ -425,7 +425,15 @@ public:
     int Capacity() const override { return model->options.maxSequenceLength; }
     int VocabSize() const override { return model->vocabSize; }
     size_t CacheBytes() const override {
-        return cache->CacheBytes() + (model->mtp ? Qwen4ExpMtpRuntime::SessionBytes(model->mtp->Capacity()) : 0) + (dflash2State ? dflash2State->device_bytes : 0);
+        size_t mtpBytes = 0;
+        if (model->mtp) {
+            std::optional<bool> mtpKvInt8;
+            if constexpr (std::is_same_v<Backend, Qwen4ExpBnb4Backend>) {
+                mtpKvInt8 = static_cast<const Qwen4ExpBnb4Backend&>(*model->backend).KvQuantInt8();
+            }
+            mtpBytes = Qwen4ExpMtpRuntime::SessionBytes(model->mtp->Capacity(), mtpKvInt8);
+        }
+        return cache->CacheBytes() + mtpBytes + (dflash2State ? dflash2State->device_bytes : 0);
     }
     bool SupportsDecodeWindow() const noexcept override { return (model->dflash2 != nullptr) || (model->mtp != nullptr); }
     int MaxDecodeWindowWidth() const noexcept override {

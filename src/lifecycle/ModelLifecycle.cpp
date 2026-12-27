@@ -1,7 +1,7 @@
 #include "lifecycle/ModelLifecycle.hpp"
 
 #include "base/EnvUtils.hpp"
-#include "base/Logger.hpp"
+#include "base/Profiling.hpp"
 #include "core/Context.hpp"
 #include "models/DFlash2Runtime.hpp"
 #include "models/IModelBackend.hpp"
@@ -12,7 +12,7 @@
 #include "utils/SafeTensors.hpp"
 #include "vision/Qwen35VisionEncoder.hpp"
 
-#include <aurex/error.hpp>
+#include <aurex/types.hpp>
 #include <sycl/sycl.hpp>
 
 #include <algorithm>

@@ -73,7 +73,7 @@ void test_engine_mode_qwen4exp() {
         cfg.max_sequence_length = 131072;
         cfg.shared_session_mode = false;
         const auto d = ResolveKvQuantPolicy(cfg, fp8_env);
-        expect(d.ok && d.quantized_cache && !d.use_int8_kv && d.auto_selected_int8_for_long_context,
+        expect(d.ok && d.quantized_cache && !d.use_int8_kv && !d.auto_selected_int8_for_long_context,
                "explicit fp8 format must not force int8");
     }
 }

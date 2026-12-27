@@ -714,6 +714,15 @@ bool ProxyEngine::transcribe(
         language = parsed.language;
         clear_error_locked();
         return true;
+    } catch (const runtime::v1media::RpcError& exception) {
+        stream_active_ = false;
+        if (exception.kind() == runtime::v1media::ErrorKind::InvalidArgument) {
+            set_error_locked(AILA_ERR_INVALID_ARGUMENT, exception.what());
+            return false;
+        }
+        shutdown_locked();
+        set_error_locked(AILA_ERR_RUNTIME, exception.what());
+        return false;
     } catch (const std::exception& exception) {
         stream_active_ = false;
         shutdown_locked();

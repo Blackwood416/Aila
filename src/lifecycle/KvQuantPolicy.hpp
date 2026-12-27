@@ -22,7 +22,9 @@ struct KvQuantEnvSnapshot {
     static KvQuantEnvSnapshot ReadFromEnv() {
         KvQuantEnvSnapshot snap;
         snap.kv_quant_override = aila::env::g_kv_quant_override;
-        snap.kv_quant_set = aila::env::read_flag_if_present("AILA_KV_QUANT", &snap.kv_quant_flag);
+        if (!aila::env::read_string("AILA_KV_QUANT", "").empty()) {
+            snap.kv_quant_set = aila::env::read_flag_if_present("AILA_KV_QUANT", &snap.kv_quant_flag);
+        }
         snap.vlm_kv_quant_set = aila::env::read_flag_if_present("AILA_VLM_KV_QUANT", &snap.vlm_kv_quant_flag);
         snap.kv_quant_format = aila::env::read_string("AILA_KV_QUANT_FORMAT", "");
         return snap;
@@ -91,7 +93,7 @@ inline KvQuantPolicyDecision ResolveKvQuantPolicy(
             decision.quantized_cache = true;
             decision.use_int8_kv = env.kv_quant_format.empty() ||
                                    IsInt8KvQuantFormat(env.kv_quant_format);
-            decision.auto_selected_int8_for_long_context = true;
+            decision.auto_selected_int8_for_long_context = decision.use_int8_kv;
             return decision;
         }
         decision.quantized_cache = base_kv_quant;
