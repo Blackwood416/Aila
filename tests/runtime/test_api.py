@@ -3,10 +3,10 @@
 Aila C API smoke / stability test.
 
 Usage:
-  python test_api.py [--model MODEL_DIR] [--quick]
+  python tests/runtime/test_api.py [--model MODEL_DIR] [--quick]
 
 Requires: AilaShared.dll (and all its oneAPI runtime dependencies) in build/
-Run from the repo root (or set --build-dir).
+Run from the repo root or tests/runtime/ (or set --build-dir).
 
 The script exercises every public function in aila_api.h:
   - aila_version, aila_engine_create/destroy, aila_engine_init
@@ -1521,14 +1521,27 @@ def test_default_config(api: AilaAPI):
 # main
 # ---------------------------------------------------------------------------
 
+def resolve_build_dir(build_dir, lib_name):
+    if build_dir is not None:
+        return os.path.abspath(build_dir)
+    cwd_build = os.path.abspath("./build")
+    if os.path.isfile(os.path.join(cwd_build, lib_name)):
+        return cwd_build
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+    repo_build = os.path.join(repo_root, "build")
+    if os.path.isfile(os.path.join(repo_build, lib_name)) or not os.path.isdir(cwd_build):
+        return repo_build
+    return cwd_build
+
+
 def main():
     parser = argparse.ArgumentParser(description="Aila C API smoke test")
     parser.add_argument("--model", default="./models/qwen3.5-0.8B-bnb-nf4-offline",
                         help="Model directory")
     parser.add_argument("--max-seq", type=int, default=4096,
                         help="Max sequence length")
-    parser.add_argument("--build-dir", default="./build",
-                        help="Build output directory")
+    parser.add_argument("--build-dir", default=None,
+                        help="Build output directory (default: ./build or <repo_root>/build)")
     parser.add_argument("--quick", action="store_true",
                         help="Skip stress tests")
     args = parser.parse_args()
@@ -1538,7 +1551,8 @@ def main():
         if sys.platform == "win32"
         else ("libAilaShared.dylib" if sys.platform == "darwin" else "libAilaShared.so")
     )
-    dll = os.path.abspath(os.path.join(args.build_dir, lib_name))
+    resolved_build_dir = resolve_build_dir(args.build_dir, lib_name)
+    dll = os.path.abspath(os.path.join(resolved_build_dir, lib_name))
     if not os.path.isfile(dll):
         print(f"ERROR: Shared library not found at {dll}")
         sys.exit(1)

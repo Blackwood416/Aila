@@ -32,7 +32,7 @@ Qwen-Fixed-Chat-Templates/
 HANDOVER.md
 docs/superpowers/
 
-# Test scripts (keep only test_api.py and export_bnb_nf4.py)
+# Test scripts (canonical scripts live in tests/runtime/test_api.py and tools/export_bnb_nf4.py)
 test_cli_think.py
 test_lora.py
 test_qwen3asr.py

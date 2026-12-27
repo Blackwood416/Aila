@@ -5,11 +5,14 @@ param(
     [string]$BuildDir = "build-refactor",
     [string]$Model = "D:/QwenModels/Qwen3.8-Flash-Next-BNB-NF4-v2",
     [int]$CpuJobs = 8,
+    [string]$OneApiStack = "oneapi-2026.2",
     [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+. (Join-Path $RepoRoot "tools/common/ToolchainEnv.ps1")
 Set-Location $RepoRoot
 
 # ---------------------------------------------------------------------------
@@ -31,44 +34,16 @@ $env:SYCL_PI_LEVEL_ZERO_BATCH_SIZE = "64"
 
 function Invoke-IncrementalBuild {
     param([string[]]$BuildTargets)
-    $vcvarsCandidates = @(
-        "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat",
-        "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
-        "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-    )
-    $vcvars = $vcvarsCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $vcvars) {
-        throw "Cannot locate vcvars64.bat in Visual Studio installation."
-    }
-    $oneApiLibCandidates = @(
-        "C:\Program Files (x86)\Intel\oneAPI\compiler\2026.2\lib",
-        "C:\Program Files (x86)\Intel\oneAPI\compiler\2026.1\lib",
-        "C:\Program Files (x86)\Intel\oneAPI\compiler\latest\lib"
-    )
-    $oneApiLib = $oneApiLibCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $oneApiLib) {
-        throw "Cannot locate Intel oneAPI compiler lib directory."
-    }
-    $tbbLibCandidates = @(
-        "C:\Program Files (x86)\Intel\oneAPI\tbb\2023.2\lib",
-        "C:\Program Files (x86)\Intel\oneAPI\tbb\2023.1\lib",
-        "C:\Program Files (x86)\Intel\oneAPI\tbb\latest\lib"
-    )
-    $tbbLib = $tbbLibCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-    $extraLibs = if ($tbbLib) { "$oneApiLib;$tbbLib" } else { $oneApiLib }
-    $oclocCandidates = @(
-        "C:\Program Files (x86)\Intel\oneAPI\ocloc\2026.2\bin",
-        "C:\Program Files (x86)\Intel\oneAPI\2026.2\bin",
-        "C:\Program Files (x86)\Intel\oneAPI\ocloc\latest\bin"
-    )
-    $oclocBin = $oclocCandidates | Where-Object { Test-Path (Join-Path $_ "ocloc.exe") } | Select-Object -First 1
-    $pathPrefix = if ($oclocBin) { "set `"PATH=$oclocBin;!PATH!`" && " } else { "" }
+    $null = Import-AilaOneApiEnvironment -RepoRoot $RepoRoot -StackName $OneApiStack
 
     $BuildTargets = @($BuildTargets | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
-    $targetArg = if ($BuildTargets.Count -gt 0) { "--target " + ($BuildTargets -join " ") } else { "" }
-    $cmdLine = "call `"$vcvars`" >nul 2>&1 && ${pathPrefix}set `"LIB=$extraLibs;!LIB!`" && cmake --build `"$BuildDir`" $targetArg"
+    $buildArgs = @('--build', $BuildDir)
+    if ($BuildTargets.Count -gt 0) {
+        $buildArgs += '--target'
+        $buildArgs += $BuildTargets
+    }
     Write-Host "[Verify] Building targets: $(if ($BuildTargets.Count -gt 0) { $BuildTargets -join ', ' } else { '<ALL>' })" -ForegroundColor Cyan
-    cmd /v:on /c $cmdLine
+    & cmake @buildArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Incremental build failed with exit code $LASTEXITCODE"
     }

@@ -1,17 +1,6 @@
 {
   "schemaVersion": 1,
   "stacks": {
-    "oneapi-2025.3": {
-      "role": "baseline",
-      "compilerRoot": "C:/Program Files (x86)/Intel/oneAPI/compiler/2025.3",
-      "dnnlRoot": "C:/Program Files (x86)/Intel/oneAPI/dnnl/2025.3",
-      "tbbRoot": "C:/Program Files (x86)/Intel/oneAPI/tbb/2022.3",
-      "umfRoot": "C:/Program Files (x86)/Intel/oneAPI/umf/1.0",
-      "expectedCompilerVersion": "2025.3.3",
-      "expectedDnnlVersion": "3.9.1",
-      "expectedSyclDll": "sycl8.dll",
-      "allowLegacyCompiler": true
-    },
     "oneapi-2026.1": {
       "role": "candidate",
       "compilerRoot": "C:/Program Files (x86)/Intel/oneAPI/compiler/2026.1",
@@ -20,8 +9,7 @@
       "umfRoot": "C:/Program Files (x86)/Intel/oneAPI/umf/1.1",
       "expectedCompilerVersion": "2026.1.0",
       "expectedDnnlVersion": "3.11.2",
-      "expectedSyclDll": "sycl9.dll",
-      "allowLegacyCompiler": false
+      "expectedSyclDll": "sycl9.dll"
     },
     "oneapi-2026.2": {
       "role": "candidate",
@@ -31,8 +19,7 @@
       "umfRoot": "C:/Program Files (x86)/Intel/oneAPI/umf/1.2",
       "expectedCompilerVersion": "2026.2.0",
       "expectedDnnlVersion": "3.13.2",
-      "expectedSyclDll": "sycl9.dll",
-      "allowLegacyCompiler": false
+      "expectedSyclDll": "sycl9.dll"
     }
   }
 }

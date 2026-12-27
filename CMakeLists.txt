@@ -30,8 +30,6 @@ if(AILA_ENABLE_SYCL_PCH AND WIN32 AND MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
     set(CMAKE_DEPFILE_FLAGS_CXX "-QMMD -QMT <OBJECT> -QMF <DEP_FILE>")
 endif()
 
-option(AILA_ALLOW_LEGACY_ONEAPI_BASELINE
-    "Allow the temporary oneAPI 2025.3 comparison build" OFF)
 option(AILA_ENABLE_COMPILER_CACHE "Enable sccache/ccache compiler launcher if available" OFF)
 if(AILA_ENABLE_COMPILER_CACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
     find_program(AILA_CCACHE_PROGRAM NAMES sccache ccache)
@@ -130,11 +128,8 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
     message(FATAL_ERROR "Aila requires the Intel oneAPI DPC++/C++ Compiler")
 endif()
 
-if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS "2026.1" AND
-   NOT AILA_ALLOW_LEGACY_ONEAPI_BASELINE)
-    message(FATAL_ERROR
-        "Aila requires IntelLLVM >= 2026.1; use "
-        "-DAILA_ALLOW_LEGACY_ONEAPI_BASELINE=ON only for the controlled 2025.3 comparison build")
+if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS "2026.1")
+    message(FATAL_ERROR "Aila requires IntelLLVM >= 2026.1")
 endif()
 
 if(MSVC)
