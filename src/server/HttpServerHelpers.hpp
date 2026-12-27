@@ -36,7 +36,7 @@ inline void AppendDeviceSelectorDelta(
     std::vector<runtime::EnvironmentDelta>& deltas,
     std::string_view selector) {
     if (!selector.empty()) {
-        deltas.push_back(runtime::EnvironmentDelta::Set("ONEAPI_DEVICE_SELECTOR", selector));
+        deltas.push_back(runtime::EnvironmentDelta::Set("ONEAPI_DEVICE_SELECTOR", std::string(selector)));
     }
 }
 
@@ -45,7 +45,7 @@ inline void AppendProcessEnvDelta(
     std::string name,
     std::string_view value) {
     if (!value.empty()) {
-        deltas.push_back(runtime::EnvironmentDelta::Set(std::move(name), value));
+        deltas.push_back(runtime::EnvironmentDelta::Set(std::move(name), std::string(value)));
     } else {
         deltas.push_back(runtime::EnvironmentDelta::Unset(std::move(name)));
     }
@@ -65,7 +65,7 @@ inline void AppendDFlash2ScrubDeltas(std::vector<runtime::EnvironmentDelta>& del
         "AILA_DFLASH2_GPU_CODEBOOKS",
     };
     for (const std::string_view key : kKeys) {
-        deltas.push_back(runtime::EnvironmentDelta::Unset(key));
+        deltas.push_back(runtime::EnvironmentDelta::Unset(std::string(key)));
     }
 }
 
