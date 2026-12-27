@@ -134,8 +134,14 @@
       "configurePreset": "win-dev-aot",
       "filter": {
         "include": {
-          "label": "cpu|abi"
+          "label": "cpu"
+        },
+        "exclude": {
+          "label": "gpu"
         }
+      },
+      "execution": {
+        "noTestsAction": "error"
       },
       "output": {
         "outputOnFailure": true
@@ -155,6 +161,9 @@
           "label": "qwen4_exp"
         }
       },
+      "execution": {
+        "noTestsAction": "error"
+      },
       "output": {
         "outputOnFailure": true
       },
@@ -171,7 +180,13 @@
       "filter": {
         "include": {
           "label": "cpu"
+        },
+        "exclude": {
+          "label": "gpu"
         }
+      },
+      "execution": {
+        "noTestsAction": "error"
       },
       "output": {
         "outputOnFailure": true

@@ -48,9 +48,27 @@ def default_server_dir(worker_dir: str) -> str:
     return "build-server"
 
 
+def resolve_clean_target(worker_dir: str, repo_root: Path = REPO_ROOT) -> Path:
+    root = repo_root.resolve()
+    candidate = (root / worker_dir).resolve()
+    if candidate == root or not candidate.is_relative_to(root):
+        raise ValueError(
+            f"Refusing to --clean '{worker_dir}' (resolved to '{candidate}'): "
+            f"target must be a subdirectory inside repository root '{root}'."
+        )
+    return candidate
+
+
 def cmd_build(args: argparse.Namespace) -> int:
     worker_dir = args.build_dir or default_worker_dir(args.profile)
     server_dir = args.server_dir or default_server_dir(worker_dir)
+    clean_target: Path | None = None
+    if args.clean:
+        try:
+            clean_target = resolve_clean_target(worker_dir)
+        except ValueError as exc:
+            print(f"[aila.py] Error: {exc}", file=sys.stderr, flush=True)
+            return 2
 
     if IS_WIN:
         pwsh = shutil.which("pwsh")
@@ -97,10 +115,8 @@ def cmd_build(args: argparse.Namespace) -> int:
     if args.profile == "dev":
         print("[aila.py] Note: Linux uses DG2 AOT preset (linux-dev-aot) for --profile dev.", flush=True)
     preset = "linux-release" if args.profile == "release" else "linux-dev-aot"
-    if args.clean:
-        target_path = REPO_ROOT / worker_dir
-        if target_path.exists():
-            shutil.rmtree(target_path)
+    if clean_target is not None and clean_target.exists():
+        shutil.rmtree(clean_target)
     cfg_cmd = ["cmake", "--preset", preset, "-B", worker_dir]
     if args.aurex_dir:
         cfg_cmd.append(f"-DAILA_AUREX_DIR={args.aurex_dir}")
@@ -131,6 +147,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 
 PYTHON_TEST_SUITES: tuple[tuple[str, str], ...] = (
+    ("scripts", "test_aila.py"),
     ("tools/diagnostics", "test_execution_trace.py"),
     ("tools/server", "test_gpu_run_guard.py"),
     ("tools/server", "test_service_baseline.py"),
@@ -208,20 +225,37 @@ def cmd_test(args: argparse.Namespace) -> int:
             ran_steps.append(step)
 
     if args.suite in ("cpu", "all"):
-        label = "cpu|abi" if IS_WIN else "cpu"
-        rc = run(["ctest", "--test-dir", worker_dir, "-L", label, "--output-on-failure"])
+        rc = run([
+            "ctest",
+            "--test-dir",
+            worker_dir,
+            "-L",
+            "cpu",
+            "-LE",
+            "gpu",
+            "--output-on-failure",
+            "--no-tests=error",
+        ])
         if rc != 0:
             return fail("cpu", rc)
         ran_steps.append("cpu")
 
     if args.suite in ("qwen4exp",):
-        rc = run(["ctest", "--test-dir", worker_dir, "-L", "qwen4_exp", "--output-on-failure"])
+        rc = run([
+            "ctest",
+            "--test-dir",
+            worker_dir,
+            "-L",
+            "qwen4_exp",
+            "--output-on-failure",
+            "--no-tests=error",
+        ])
         if rc != 0:
             return fail("qwen4exp", rc)
         ran_steps.append("qwen4exp")
 
     if args.suite in ("server", "portable", "all"):
-        cmd = ["ctest", "--test-dir", server_dir, "--output-on-failure"]
+        cmd = ["ctest", "--test-dir", server_dir, "--output-on-failure", "--no-tests=error"]
         if IS_WIN:
             cmd += ["-C", "Release"]
         rc = run(cmd)
