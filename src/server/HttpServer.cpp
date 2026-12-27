@@ -4657,11 +4657,12 @@ int RunHttpServer(const ServerOptions& options,
         const auto& path = request->path();
         if (request->method() == drogon::Options) {
             const std::string origin = request->getHeader("origin");
+            const std::string hostHeader = request->getHeader("host");
             const bool isAdminPath = IsStateChangingApiPath(path) ||
                 (path.size() >= 5 && path.substr(0, 5) == "/api/");
             if (!origin.empty() &&
                 !IsAllowedOriginHeader(origin, service->options.host, service->options.port,
-                                       service->options.corsOrigin, isAdminPath)) {
+                                       service->options.corsOrigin, isAdminPath, hostHeader)) {
                 reply(JsonResponse(ApiError(403, "forbidden_origin", "Cross-origin preflight denied").ToJson(), 403));
                 return;
             }
@@ -4693,7 +4694,7 @@ int RunHttpServer(const ServerOptions& options,
             bool originExplicitlyAllowed = false;
             if (!originHeader.empty()) {
                 if (!IsAllowedOriginHeader(originHeader, service->options.host, service->options.port,
-                                           service->options.corsOrigin, /*isAdminEndpoint=*/true)) {
+                                           service->options.corsOrigin, /*isAdminEndpoint=*/true, hostHeader)) {
                     reply(JsonResponse(ApiError(403, "forbidden_origin", "Origin header is not allowed for administrative API").ToJson(), 403));
                     return;
                 }
@@ -4732,8 +4733,9 @@ int RunHttpServer(const ServerOptions& options,
         response->addHeader("Connection", "close");
         const std::string path = request ? request->path() : std::string{};
         const std::string reqOrigin = request ? request->getHeader("origin") : std::string{};
+        const std::string reqHost = request ? request->getHeader("host") : std::string{};
         if (ShouldAttachCorsHeaders(path, service->options.corsOrigin, reqOrigin,
-                                    service->options.host, service->options.port)) {
+                                    service->options.host, service->options.port, reqHost)) {
             response->addHeader("Access-Control-Allow-Origin", service->options.corsOrigin);
             if (service->options.corsOrigin != "*") {
                 response->addHeader("Vary", "Origin");
@@ -5088,7 +5090,7 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_initializing", "Models are still loading; please wait");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                if (ContentTypeBase(contentType) != "application/json") {
                     throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 simdjson::dom::parser parser;
@@ -5178,7 +5180,7 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_initializing", "Models are still loading; please wait");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                if (ContentTypeBase(contentType) != "application/json") {
                     throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 reply(JsonResponse(JsonText(service->UpdateConfig(request->body()))));
@@ -5199,7 +5201,7 @@ int RunHttpServer(const ServerOptions& options,
                     throw ApiError(503, "server_stopping", "Server is stopping");
                 }
                 const auto& contentType = request->getHeader("content-type");
-                if (!contentType.empty() && ContentTypeBase(contentType) != "application/json") {
+                if (ContentTypeBase(contentType) != "application/json") {
                     throw ApiError(415, "unsupported_media_type", "Use application/json");
                 }
                 const Json::Value out = service->RequestRestart(request->body());
