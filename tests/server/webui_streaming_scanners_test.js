@@ -11,9 +11,9 @@ const repoRoot = path.resolve(__dirname, '..', '..');
 const markdownPath = path.join(repoRoot, 'src', 'server', 'webui', 'markdown.js');
 const appPath = path.join(repoRoot, 'src', 'server', 'webui', 'app.js');
 
-function loadMarkdownApi() {
+function loadMarkdownApi(windowOverrides = {}) {
   const code = fs.readFileSync(markdownPath, 'utf8');
-  const sandbox = { window: {} };
+  const sandbox = { window: { ...windowOverrides } };
   vm.runInNewContext(code, sandbox, { filename: markdownPath });
   assert.ok(sandbox.window.AilaMarkdown, 'AilaMarkdown must be attached to window');
   return sandbox.window.AilaMarkdown;
@@ -481,8 +481,84 @@ function runMicroBenchmark() {
   );
 }
 
+function runMathAccessibilityTests() {
+  const expectedAttrs =
+    'class="md-math-block" tabindex="0" role="region" aria-label="Display math formula" data-i18n-aria-label="mathBlockLabel"';
+
+  // 1. Fallback rendering (without KaTeX or AilaI18n) via render() and renderBlocksHtml()
+  {
+    const rendered = mdApi.render('$$\nE = mc^2\n$$');
+    assert.ok(rendered.includes(expectedAttrs), `Expected focusable region attrs in fallback render: ${rendered}`);
+    assert.ok(rendered.includes('<code class="md-math-fallback">E = mc^2</code>'));
+
+    const fastTail = mdApi.renderBlocksHtml('$$\n\\sum_{i=1}^n i', { fastTail: true });
+    assert.ok(fastTail.includes(expectedAttrs), `Expected focusable region attrs in fastTail fallback: ${fastTail}`);
+    assert.ok(fastTail.includes('<code class="md-math-fallback">\\sum_{i=1}^n i</code>'));
+
+    // Inline math must not become a focusable math block region
+    const inlineHtml = mdApi.render('Value $x + y$ here.');
+    assert.ok(!inlineHtml.includes('md-math-block'), `Inline math should not emit md-math-block: ${inlineHtml}`);
+    assert.ok(!inlineHtml.includes('tabindex="0"'), `Inline math should not emit tabindex: ${inlineHtml}`);
+  }
+
+  // 2. Mock KaTeX + localized AilaI18n: verify errorColor, output, and escaped localized aria-label
+  {
+    const calls = [];
+    const customMd = loadMarkdownApi({
+      AilaI18n: { t: (k) => (k === 'mathBlockLabel' ? '数学公式 <"test">' : k) },
+      katex: {
+        renderToString(src, opts) {
+          calls.push({ src, opts });
+          return '<span class="katex"><span class="katex-mathml"><math></math></span><span class="katex-html" aria-hidden="true">ok</span></span>';
+        },
+      },
+    });
+    const html = customMd.render('$$a^2 + b^2 = c^2$$');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].opts.displayMode, true);
+    assert.equal(calls[0].opts.throwOnError, false);
+    assert.equal(calls[0].opts.output, 'htmlAndMathml');
+    assert.equal(calls[0].opts.errorColor, 'var(--sem-error)');
+    assert.ok(
+      html.includes('class="md-math-block" tabindex="0" role="region" aria-label="数学公式 &lt;&quot;test&quot;&gt;" data-i18n-aria-label="mathBlockLabel"'),
+      `Expected escaped localized aria-label: ${html}`
+    );
+    assert.ok(html.includes('class="katex-mathml"'));
+  }
+
+  // 3. Real vendored KaTeX: verify parse errors, unsupported commands, and MathML preservation
+  {
+    const katexPath = path.join(repoRoot, 'src', 'server', 'webui', 'vendor', 'katex', 'katex.min.js');
+    const katex = require(katexPath);
+    const katexMd = loadMarkdownApi({ katex });
+
+    const validBlock = katexMd.render('$$\\int_0^1 x^2 \\, dx = \\frac{1}{3}$$');
+    assert.ok(validBlock.includes(expectedAttrs), `Expected focusable region attrs on KaTeX display block: ${validBlock}`);
+    assert.ok(validBlock.includes('class="katex-mathml"'), 'Expected .katex-mathml to be preserved');
+    assert.ok(validBlock.includes('class="katex-html" aria-hidden="true"'), 'Expected .katex-html aria-hidden="true"');
+
+    const parseErrorBlock = katexMd.render('$$\\frac{1}{$$');
+    assert.ok(parseErrorBlock.includes(expectedAttrs));
+    assert.ok(parseErrorBlock.includes('class="katex-error"'));
+    assert.ok(parseErrorBlock.includes('color:var(--sem-error)'), `Expected var(--sem-error) on parse error: ${parseErrorBlock}`);
+    assert.ok(!parseErrorBlock.includes('#cc0000'), `Hardcoded #cc0000 must not appear: ${parseErrorBlock}`);
+
+    const unsupportedCmdBlock = katexMd.renderBlocksHtml('$$\\notarealcommand + x$$');
+    assert.ok(unsupportedCmdBlock.includes(expectedAttrs));
+    assert.ok(unsupportedCmdBlock.includes('color:var(--sem-error)'), `Expected var(--sem-error) on unsupported command: ${unsupportedCmdBlock}`);
+    assert.ok(!unsupportedCmdBlock.includes('#cc0000'), `Hardcoded #cc0000 must not appear: ${unsupportedCmdBlock}`);
+
+    const inlineError = katexMd.render('Bad inline $\\frac{1}{$ end.');
+    assert.ok(inlineError.includes('class="md-math-inline"'));
+    assert.ok(inlineError.includes('color:var(--sem-error)'));
+    assert.ok(!inlineError.includes('#cc0000'));
+    assert.ok(!inlineError.includes('tabindex="0"'));
+  }
+}
+
 runThinkStateEquivalenceTests();
 runBoundaryScannerEquivalenceTests();
 runLiveNormalizationAndReuseTests();
+runMathAccessibilityTests();
 runMicroBenchmark();
 console.log('All webui streaming scanner tests passed.');

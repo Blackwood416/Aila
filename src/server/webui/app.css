@@ -9,6 +9,7 @@
   --border-strong: #8a8a8a;
   --text: #f4f4f4;
   --text-muted: #b4b4b4;
+  --text-placeholder: #949494;
   --accent: #f4f4f4;
   --accent-hover: #d9d9d9;
   --accent-soft: rgba(255, 255, 255, .10);
@@ -51,6 +52,7 @@
   --border-strong: #595959;
   --text: #161616;
   --text-muted: #555;
+  --text-placeholder: #666666;
   --accent: #222;
   --accent-hover: #474747;
   --accent-soft: rgba(0, 0, 0, .08);
@@ -97,6 +99,11 @@ html, body {
   outline-offset: 2px;
   box-shadow: 0 0 0 2px var(--focus-halo);
 }
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-placeholder);
+  opacity: 1;
+}
 .hidden { display: none !important; }
 .muted { color: var(--text-muted); font-size: 12px; }
 .mono, .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
@@ -113,6 +120,7 @@ html, body {
 .app-shell { display: flex; height: 100vh; overflow: hidden; position: relative; background: var(--bg); }
 .app-shell.is-monitor-mode .sidebar,
 .app-shell.is-monitor-mode .params-drawer,
+.app-shell.is-monitor-mode .backdrop,
 .app-shell.is-monitor-mode #sidebar-toggle,
 .app-shell.is-monitor-mode #params-toggle,
 .app-shell.is-monitor-mode #delete-current-session-btn,
@@ -132,7 +140,7 @@ html, body {
   flex-direction: column;
   transition: margin-left 0.16s ease;
 }
-.sidebar.collapsed { margin-left: -264px; }
+.sidebar.collapsed { margin-left: -264px; visibility: hidden; }
 .sidebar.collapsed ~ .main-pane .topbar-brand { display: inline-flex; }
 .sidebar-header {
   height: 52px;
@@ -170,6 +178,7 @@ html, body {
 .sidebar-search-empty { padding: 16px 12px; text-align: center; font-size: 12.5px; }
 .session-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 3px; }
 .session-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -183,9 +192,19 @@ html, body {
 .session-item.active { background: var(--surface-alt); border-color: var(--border-strong); }
 .session-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .session-live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--sem-ok); flex-shrink: 0; animation: pulse 1.2s infinite ease-in-out; }
-.session-actions { display: none; align-items: center; gap: 4px; flex-shrink: 0; }
+.session-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .session-actions .btn-xs { padding: 1px 5px; font-size: 10.5px; min-width: var(--target-min); min-height: var(--target-min); }
-.session-item:hover .session-actions, .session-item.active .session-actions { display: flex; }
+.session-item:not(:hover):not(.active):not(:focus-within) .session-actions {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
 .sidebar-footer { padding: 8px 10px 10px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
 .sidebar-footer-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
 .sidebar-footer-row .btn-sm { padding: 4px 6px; font-size: 11.5px; }
@@ -1234,7 +1253,7 @@ html, body {
   flex-direction: column;
   transition: margin-right 0.16s ease;
 }
-.params-drawer.collapsed { margin-right: -292px; }
+.params-drawer.collapsed { margin-right: -292px; visibility: hidden; }
 .drawer-header {
   height: 52px;
   padding: 0 14px;
@@ -1577,8 +1596,8 @@ html, body {
 .env-custom-val:hover { border-color: var(--border-strong); }
 
 @media (max-width: 960px) {
-  .sidebar { position: fixed; left: 0; top: 0; bottom: 0; z-index: 30; }
-  .params-drawer { position: fixed; right: 0; top: 0; bottom: 0; z-index: 30; }
+  .sidebar { position: fixed; left: 0; top: 0; bottom: 0; z-index: 30; max-width: calc(100vw - 44px); }
+  .params-drawer { position: fixed; right: 0; top: 0; bottom: 0; z-index: 30; max-width: calc(100vw - 44px); }
   .concurrent-grid, .concurrent-grid.cols-3, .concurrent-grid.cols-4 { grid-template-columns: 1fr; grid-template-rows: auto; }
 }
 
@@ -2262,6 +2281,8 @@ html, body {
   color: #f6f6f6;
 }
 .console-identity {
+  --surface-alt: #1a1a1a;
+  --border: #343434;
   --text: #f6f6f6;
   --text-muted: #bcbcbc;
   --sem-warn: #ffd45d;
@@ -2623,6 +2644,7 @@ html, body {
 .md-math-block {
   margin: 10px 0;
   padding: 6px 4px;
+  border-radius: 6px;
   overflow-x: auto;
   overflow-y: hidden;
   text-align: center;
@@ -2631,14 +2653,16 @@ html, body {
 }
 .md-math-block .katex-display {
   margin: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
 }
 .md-math-inline {
   color: var(--text);
 }
 .md-math-inline .katex {
   font-size: 1.04em;
+}
+.md-math-block .katex-error,
+.md-math-inline .katex-error {
+  color: var(--sem-error) !important;
 }
 .md-math-fallback {
   font-family: var(--mono);
@@ -2651,10 +2675,10 @@ html, body {
   flex-shrink: 0;
   color: var(--text-muted);
 }
-.topbar-del-session-btn:hover,
-.session-actions .delete-session-btn:hover {
-  color: var(--sem-err);
-  border-color: var(--sem-err);
+.topbar-del-session-btn:hover:not(:disabled),
+.session-actions .delete-session-btn:hover:not(:disabled) {
+  color: var(--sem-error);
+  border-color: var(--sem-error);
 }
 .session-actions .delete-session-btn {
   display: inline-flex;

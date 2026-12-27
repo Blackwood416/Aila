@@ -141,6 +141,7 @@ function createHarness(i18n) {
     lastHealth: null,
     lastTelemetry: null,
     healthReachable: false,
+    workspace: 'monitor',
     server: {
       status: 'connecting',
       maxSessions: 4,
@@ -323,6 +324,17 @@ function testAllHealthStatesAndLanguages() {
   updateHealthPillDisplay();
   assert.equal(elements['health-restart-tag'].classList.contains('hidden'), false);
   assert.ok(pill.getAttribute('aria-label').includes(i18n.t('restartPendingBadge')));
+
+  // Chat workspace should drive the pill from /health model_state without telemetry (#93 + #82).
+  state.workspace = 'chat';
+  state.server.restartPending = false;
+  state.server.status = 'ok';
+  state.healthReachable = true;
+  state.lastTelemetry = null;
+  state.lastHealth = { status: 'ok', model_state: 'generating', decode_tok_per_s: 31.4, active_requests: 1 };
+  updateHealthPillDisplay();
+  assert.equal(pill.dataset.healthState, 'generating', 'chat:/health generating data-health-state');
+  assert.equal(shortEl.textContent, 'Gen', 'chat:/health generating short text');
 }
 
 testHtmlAndCssInvariants();

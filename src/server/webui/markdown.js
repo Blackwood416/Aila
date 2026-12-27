@@ -51,6 +51,19 @@
     return null;
   }
 
+  function mathBlockLabel() {
+    if (typeof window !== 'undefined' && window.AilaI18n && typeof window.AilaI18n.t === 'function') {
+      const label = window.AilaI18n.t('mathBlockLabel');
+      if (label && label !== 'mathBlockLabel') return escapeHtml(label);
+    }
+    return 'Display math formula';
+  }
+
+  function wrapMathBlock(innerHtml) {
+    return '<div class="md-math-block" tabindex="0" role="region" aria-label="' +
+      mathBlockLabel() + '" data-i18n-aria-label="mathBlockLabel">' + innerHtml + '</div>';
+  }
+
   function renderLatex(tex, displayMode) {
     const src = String(tex || '').trim();
     if (!src) return '';
@@ -62,16 +75,17 @@
           strict: false,
           trust: false,
           output: 'htmlAndMathml',
+          errorColor: 'var(--sem-error)',
         });
         return displayMode
-          ? '<div class="md-math-block">' + html + '</div>'
+          ? wrapMathBlock(html)
           : '<span class="md-math-inline">' + html + '</span>';
       } catch {
         /* fall through to escaped fallback */
       }
     }
     return displayMode
-      ? '<div class="md-math-block"><code class="md-math-fallback">' + escapeHtml(src) + '</code></div>'
+      ? wrapMathBlock('<code class="md-math-fallback">' + escapeHtml(src) + '</code>')
       : '<code class="md-math-fallback">' + escapeHtml(src) + '</code>';
   }
 
@@ -611,7 +625,7 @@
         if (closed || !opts || !opts.fastTail) {
           out.push(tex ? renderLatex(tex, true) : '');
         } else {
-          out.push('<div class="md-math-block"><code class="md-math-fallback">' + escapeHtml(tex) + '</code></div>');
+          out.push(wrapMathBlock('<code class="md-math-fallback">' + escapeHtml(tex) + '</code>'));
         }
         continue;
       }

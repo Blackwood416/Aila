@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   portable-tests:
-    name: Python & CMake Script Tests (${{ matrix.os }})
+    name: Python, CMake & WebUI Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -30,11 +30,19 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Run Python tool test suites
         run: python scripts/aila.py test --suite python
 
       - name: Run CMake script tests
         run: python scripts/aila.py test --suite cmake-scripts
+
+      - name: Run WebUI streaming scanner tests
+        run: python scripts/aila.py test --suite webui
 
   server-linux:
     name: Host-Only AilaServer (Linux)
