@@ -17,6 +17,184 @@
     return fetch(url, init);
   }
 
+  // ---------- Modal Focus Preservation Helper ----------
+  const FOCUS_DATA_ATTRS = [
+    'data-env-group',
+    'data-env-key',
+    'data-env-clear',
+    'data-tts-voice',
+    'data-tts-lang',
+    'data-align-lang',
+    'data-align-idx',
+  ];
+
+  const TEXT_SELECTION_INPUT_TYPES = new Set(['text', 'search', 'url', 'tel', 'password']);
+  const NATIVELY_FOCUSABLE_TAGS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'A', 'SUMMARY', 'AREA']);
+
+  function escapeCssValue(value) {
+    const str = String(value ?? '');
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      return CSS.escape(str);
+    }
+    return str.replace(/([\\"])/g, '\\$1').replace(/\r?\n/g, '\\a ');
+  }
+
+  function isElementFocusable(el) {
+    if (!el || typeof el.focus !== 'function' || !el.isConnected) return false;
+    if (el.disabled || (typeof el.hasAttribute === 'function' && el.hasAttribute('disabled'))) return false;
+    if (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.hidden || (el.classList && el.classList.contains('hidden'))) return false;
+    if (typeof el.closest === 'function' && el.closest('[hidden], .hidden')) return false;
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const style = window.getComputedStyle(el);
+      if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    }
+    return true;
+  }
+
+  function focusWithoutScroll(el, allowTabIndexFallback = false) {
+    if (!el || typeof el.focus !== 'function') return false;
+    if (allowTabIndexFallback &&
+        !NATIVELY_FOCUSABLE_TAGS.has(el.tagName) &&
+        typeof el.hasAttribute === 'function' &&
+        !el.hasAttribute('tabindex')) {
+      el.setAttribute('tabindex', '-1');
+    }
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      el.focus();
+    }
+    return document.activeElement === el;
+  }
+
+  function supportsTextSelection(el) {
+    if (!el) return false;
+    if (el.tagName === 'TEXTAREA') return true;
+    if (el.tagName === 'INPUT') {
+      return TEXT_SELECTION_INPUT_TYPES.has(String(el.type || 'text').toLowerCase());
+    }
+    return false;
+  }
+
+  function captureFocusDescriptor(active) {
+    const descriptor = {
+      id: active.id || '',
+      attr: '',
+      value: '',
+      envClearKey: '',
+      hasSelection: false,
+      selectionStart: 0,
+      selectionEnd: 0,
+      selectionDirection: 'none',
+    };
+
+    if (typeof active.getAttribute === 'function') {
+      const clearVal = active.getAttribute('data-env-clear');
+      if (clearVal !== null) descriptor.envClearKey = clearVal;
+      if (!descriptor.id) {
+        for (const attr of FOCUS_DATA_ATTRS) {
+          const val = active.getAttribute(attr);
+          if (val !== null) {
+            descriptor.attr = attr;
+            descriptor.value = val;
+            break;
+          }
+        }
+      }
+    }
+
+    if (supportsTextSelection(active)) {
+      try {
+        if (typeof active.selectionStart === 'number' && typeof active.selectionEnd === 'number') {
+          descriptor.hasSelection = true;
+          descriptor.selectionStart = active.selectionStart;
+          descriptor.selectionEnd = active.selectionEnd;
+          descriptor.selectionDirection = active.selectionDirection || 'none';
+        }
+      } catch { /* ignore unsupported selection reads */ }
+    }
+
+    return descriptor;
+  }
+
+  function findFocusMatch(container, descriptor) {
+    if (!container || !descriptor) return null;
+    if (descriptor.id) {
+      const byId = container.querySelector('[id="' + escapeCssValue(descriptor.id) + '"]');
+      if (byId) return byId;
+    }
+    if (descriptor.attr) {
+      return container.querySelector('[' + descriptor.attr + '="' + escapeCssValue(descriptor.value) + '"]');
+    }
+    return null;
+  }
+
+  function restoreTextSelection(el, descriptor) {
+    if (!descriptor || !descriptor.hasSelection || !supportsTextSelection(el)) return;
+    if (typeof el.setSelectionRange !== 'function') return;
+    try {
+      const len = typeof el.value === 'string' ? el.value.length : descriptor.selectionEnd;
+      const start = Math.max(0, Math.min(descriptor.selectionStart, len));
+      const end = Math.max(start, Math.min(descriptor.selectionEnd, len));
+      el.setSelectionRange(start, end, descriptor.selectionDirection || 'none');
+    } catch { /* ignore unsupported selection writes */ }
+  }
+
+  function collectFallbackCandidates(fallbackTarget, descriptor, container) {
+    if (!fallbackTarget) return [];
+    const raw = typeof fallbackTarget === 'function'
+      ? fallbackTarget(descriptor, container)
+      : fallbackTarget;
+    if (!raw) return [];
+    const list = Array.isArray(raw) ? raw : [raw];
+    const resolved = [];
+    for (const item of list) {
+      if (!item) continue;
+      if (typeof item === 'string') {
+        const found = (container && container.querySelector(item)) || document.querySelector(item);
+        if (found) resolved.push(found);
+      } else if (typeof item === 'function') {
+        const fnRes = item(descriptor, container);
+        if (Array.isArray(fnRes)) {
+          for (const sub of fnRes) {
+            if (sub) resolved.push(sub);
+          }
+        } else if (fnRes) {
+          resolved.push(fnRes);
+        }
+      } else {
+        resolved.push(item);
+      }
+    }
+    return resolved;
+  }
+
+  function preserveFocusDuringRender(container, renderFn, fallbackTarget) {
+    if (typeof renderFn !== 'function') return;
+    const active = document.activeElement;
+    if (!container || !active || !container.contains(active)) {
+      renderFn();
+      return;
+    }
+
+    const descriptor = captureFocusDescriptor(active);
+    renderFn();
+
+    const match = findFocusMatch(container, descriptor);
+    if (match && isElementFocusable(match) && focusWithoutScroll(match, false)) {
+      restoreTextSelection(match, descriptor);
+      return;
+    }
+
+    const candidates = collectFallbackCandidates(fallbackTarget, descriptor, container);
+    for (const candidate of candidates) {
+      if (isElementFocusable(candidate) && focusWithoutScroll(candidate, true)) {
+        return;
+      }
+    }
+  }
+
   // ---------- Friendly Actionable Error Mapping ----------
   function formatFriendlyError(input) {
     const info = (input && typeof input === 'object')
@@ -420,17 +598,25 @@
     const sec = $('cfg-env-section');
     const cfg = hostCtx ? hostCtx.getConfigData() : null;
     if (!sec || !cfg) return;
-    const focusId = document.activeElement && document.activeElement.id;
-    const selStart = (focusId === 'env-search-input' && document.activeElement.selectionStart) || 0;
-    const wrapper = document.createElement('div');
-    wrapper.innerHTML = renderEnvSectionHtml(cfg);
-    sec.replaceWith(wrapper.firstElementChild);
-    if (focusId && $(focusId)) {
-      $(focusId).focus();
-      if (focusId === 'env-search-input' && typeof $(focusId).setSelectionRange === 'function') {
-        $(focusId).setSelectionRange(selStart, selStart);
+    const container = $('config-form-body') || sec.parentElement || $('config-modal');
+    preserveFocusDuringRender(
+      container,
+      () => {
+        const wrapper = document.createElement('div');
+        wrapper.innerHTML = renderEnvSectionHtml(cfg);
+        sec.replaceWith(wrapper.firstElementChild);
+      },
+      (descriptor, root) => {
+        const fallbacks = [];
+        if (descriptor && descriptor.envClearKey && root) {
+          const matchingInput = root.querySelector('.env-input[data-env-key="' + escapeCssValue(descriptor.envClearKey) + '"]');
+          if (matchingInput) fallbacks.push(matchingInput);
+        }
+        fallbacks.push($('env-custom-key-input'));
+        fallbacks.push($('config-modal'));
+        return fallbacks;
       }
-    }
+    );
   }
 
   function bindConfigEnvEvents() {
@@ -961,6 +1147,16 @@
     const body = $('media-lab-body');
     if (!body) return;
     body.setAttribute('aria-labelledby', 'media-tab-' + mediaState.tab);
+    preserveFocusDuringRender(
+      body,
+      () => {
+        renderMediaLabBody(body);
+      },
+      [body, $('media-modal')]
+    );
+  }
+
+  function renderMediaLabBody(body) {
     const mods = mediaState.modalities || {};
 
     if (mediaState.tab === 'asr') {
@@ -1791,6 +1987,7 @@
   }
 
   window.AilaExtras = {
+    preserveFocusDuringRender,
     createAudioRecorder,
     formatFriendlyError,
     renderFriendlyErrorHtml,
