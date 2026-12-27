@@ -5,6 +5,7 @@ set(ROOT_CMAKE "${REPO_ROOT}/CMakeLists.txt")
 set(COMPILER_OPTS_CMAKE "${REPO_ROOT}/cmake/AilaCompilerOptions.cmake")
 set(HOST_TARGETS_CMAKE "${REPO_ROOT}/cmake/AilaHostTargets.cmake")
 set(LIBRARIES_CMAKE "${REPO_ROOT}/cmake/AilaLibraries.cmake")
+set(TEST_HELPERS_CMAKE "${REPO_ROOT}/cmake/AilaTestHelpers.cmake")
 set(TESTS_CMAKE "${REPO_ROOT}/tests/CMakeLists.txt")
 set(SERVER_CMAKE "${REPO_ROOT}/tools/server/CMakeLists.txt")
 
@@ -13,6 +14,7 @@ foreach(f IN ITEMS
     "${COMPILER_OPTS_CMAKE}"
     "${HOST_TARGETS_CMAKE}"
     "${LIBRARIES_CMAKE}"
+    "${TEST_HELPERS_CMAKE}"
     "${TESTS_CMAKE}"
     "${SERVER_CMAKE}")
     if(NOT EXISTS "${f}")
@@ -24,6 +26,7 @@ file(READ "${ROOT_CMAKE}" ROOT_CONTENT)
 file(READ "${COMPILER_OPTS_CMAKE}" COMPILER_OPTS_CONTENT)
 file(READ "${HOST_TARGETS_CMAKE}" HOST_TARGETS_CONTENT)
 file(READ "${LIBRARIES_CMAKE}" LIBRARIES_CONTENT)
+file(READ "${TEST_HELPERS_CMAKE}" TEST_HELPERS_CONTENT)
 file(READ "${TESTS_CMAKE}" TESTS_CONTENT)
 file(READ "${SERVER_CMAKE}" SERVER_CONTENT)
 
@@ -86,10 +89,11 @@ list(LENGTH ROOT_LINES ROOT_LINE_COUNT)
 if(NOT ROOT_LINE_COUNT LESS 300)
     aila_fail("Root CMakeLists.txt must be under 300 lines, found ${ROOT_LINE_COUNT}")
 endif()
-aila_assert_not_matches("${ROOT_CONTENT}" "include_directories\\("
-    "Root CMakeLists.txt must contain zero global include_directories() calls")
-aila_assert_not_matches("${ROOT_CONTENT}" "CMAKE_CXX_FLAGS.*(-ffast-math|-O3)"
-    "Root CMakeLists.txt must not mutate CMAKE_CXX_FLAGS with -ffast-math or -O3")
+string(REGEX REPLACE "#[^\n]*" "" COMBINED_NO_COMMENTS "${COMBINED_CMAKE}\n${HOST_TARGETS_CONTENT}")
+aila_assert_not_matches("${COMBINED_NO_COMMENTS}" "(^|[^A-Za-z0-9_])include_directories\\("
+    "CMake modules must contain zero global include_directories() calls")
+aila_assert_not_matches("${COMBINED_NO_COMMENTS}" "CMAKE_CXX_FLAGS.*(-ffast-math|-O3)"
+    "CMake modules must not mutate CMAKE_CXX_FLAGS with -ffast-math or -O3")
 aila_assert_matches("${ROOT_CONTENT}" "set\\(AILA_PUBLIC_ABI_VERSION \"1\"\\)"
     "Root CMakeLists.txt must preserve set(AILA_PUBLIC_ABI_VERSION \"1\") for build-linux.sh")
 aila_assert_not_matches("${ROOT_CONTENT}" "(/fp:precise|-fno-fast-math)"
@@ -203,7 +207,15 @@ foreach(gpu_target IN ITEMS
     AilaDiffusionGemmaNf4InferRefAdapter
     AilaQwen4ExpInferRefAdapter)
     aila_extract_target_sources(gpu_def EXECUTABLE ${gpu_target})
-    aila_assert_not_matches("${gpu_def}" "/src/"
+    string(REGEX MATCH "SOURCES[ 	
+]+(.*)(DEFINES|INCLUDES|COMPILE_OPTIONS|LIBS|LABELS|TIMEOUT|WORKING_DIRECTORY|SKIP_RETURN_CODE|ARGS|ENVIRONMENT|DEPENDS|NO_REGISTER|HOST_ONLY|ENABLE_SYCL_PCH|LINK_LEVEL_ZERO|EXCLUDE_FROM_ALL)" gpu_sources_match "${gpu_def}")
+    if(gpu_sources_match STREQUAL "")
+        set(gpu_sources_section "${gpu_def}")
+    else()
+        set(gpu_sources_section "${CMAKE_MATCH_1}")
+    endif()
+    aila_assert_not_matches("${gpu_sources_section}" "(^|[ 	
+\"/])src/"
         "${gpu_target} must not list direct src/ files")
     aila_extract_target_links(gpu_links ${gpu_target})
     aila_assert_matches("${gpu_links}" "AilaSyclContext"
@@ -223,12 +235,32 @@ aila_extract_target_sources(vision_def LIBRARY AilaVisionDecodeObjects)
 aila_assert_matches("${vision_def}" "OBJECT"
     "AilaVisionDecodeObjects must remain an OBJECT library")
 
-# 9. Verify AilaHostOptions enforces precise FP (used by AilaInferenceCore / Request.cpp)
-#    and Qwen4ExpCpuExpertOps.cpp retains AVX2/FMA flags.
+# 9. Verify AilaPreciseFpOptions / AilaHostOptions enforce precise FP,
+#    AilaSyclKernelOptions is PRIVATE on AilaSyclContext (never leaks fast-math via PUBLIC),
+#    non-PCH GPU tests receive AilaPreciseFpOptions, and Qwen4ExpCpuExpertOps.cpp retains AVX2/FMA flags.
 aila_assert_matches("${COMPILER_OPTS_CONTENT}" "/fp:precise"
-    "AilaHostOptions must set /fp:precise on MSVC")
+    "AilaPreciseFpOptions must set /fp:precise on MSVC")
 aila_assert_matches("${COMPILER_OPTS_CONTENT}" "-fno-fast-math"
-    "AilaHostOptions must set -fno-fast-math on non-MSVC")
+    "AilaPreciseFpOptions must set -fno-fast-math on non-MSVC")
+aila_assert_not_matches("${COMPILER_OPTS_CONTENT}" "target_link_options\\(AilaHostOptions[^)]*-fno-sycl"
+    "AilaHostOptions must not set -fno-sycl in INTERFACE_LINK_OPTIONS (leaks through STATIC PRIVATE deps into SYCL links)")
+aila_assert_matches("${LIBRARIES_CONTENT}"
+    "target_link_libraries\\(AilaSyclContext[ 	
+]+PUBLIC[^)]*AilaSyclOptions"
+    "AilaSyclContext must link AilaSyclOptions PUBLIC")
+aila_assert_not_matches("${LIBRARIES_CONTENT}"
+    "target_link_libraries\\(AilaSyclContext[ 	
+]+PUBLIC[^)]*AilaSyclKernelOptions"
+    "AilaSyclContext must not link AilaSyclKernelOptions PUBLIC (prevents leaking -ffast-math)")
+aila_assert_matches("${LIBRARIES_CONTENT}"
+    "target_link_libraries\\(AilaSyclContext[ 	
+]+PRIVATE[ 	
+]+AilaSyclKernelOptions\\)"
+    "AilaSyclContext must link AilaSyclKernelOptions PRIVATE")
+aila_assert_matches("${TEST_HELPERS_CONTENT}" "AilaPreciseFpOptions"
+    "aila_add_gpu_test must link AilaPreciseFpOptions for non-PCH GPU reference tests")
+aila_assert_matches("${TEST_HELPERS_CONTENT}" "AilaSyclKernelOptions"
+    "aila_add_gpu_test must link AilaSyclKernelOptions for PCH GPU kernel targets")
 aila_extract_target_links(inf_core_links AilaInferenceCore)
 aila_assert_matches("${inf_core_links}" "AilaHostOptions"
     "AilaInferenceCore must link AilaHostOptions for precise floating point")

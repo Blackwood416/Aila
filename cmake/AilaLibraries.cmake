@@ -309,7 +309,8 @@ add_library(AilaSyclContext STATIC
     src/core/InterGpuTransport.cpp
 )
 target_compile_definitions(AilaSyclContext PRIVATE AILA_STATIC_LIB)
-target_link_libraries(AilaSyclContext PUBLIC AilaTraceProfile Aurex::aurex AilaSyclKernelOptions)
+target_link_libraries(AilaSyclContext PUBLIC AilaTraceProfile Aurex::aurex AilaSyclOptions)
+target_link_libraries(AilaSyclContext PRIVATE AilaSyclKernelOptions)
 if(TARGET AilaLevelZero)
     target_link_libraries(AilaSyclContext PUBLIC AilaLevelZero)
 endif()
@@ -333,6 +334,7 @@ target_include_directories(AilaInferenceCore PUBLIC
 
 add_library(AilaCoreOps STATIC ${CORE_OPS_SOURCES})
 target_compile_definitions(AilaCoreOps PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaCoreOps PRIVATE AilaSyclKernelOptions)
 target_link_libraries(AilaCoreOps PUBLIC AilaCore AilaSyclContext TBB::tbb)
 if(NOT WIN32)
     target_link_libraries(AilaCoreOps PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
@@ -353,6 +355,7 @@ endif()
 
 add_library(AilaModelDense STATIC ${MODEL_DENSE_SOURCES})
 target_compile_definitions(AilaModelDense PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaModelDense PRIVATE AilaSyclKernelOptions)
 target_link_libraries(AilaModelDense PUBLIC AilaCoreOps)
 target_include_directories(AilaModelDense PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
@@ -361,6 +364,7 @@ target_include_directories(AilaModelDense PUBLIC
 
 add_library(AilaVisionQwen35 STATIC ${VISION_QWEN35_SOURCES})
 target_compile_definitions(AilaVisionQwen35 PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaVisionQwen35 PRIVATE AilaSyclKernelOptions)
 target_link_libraries(AilaVisionQwen35 PUBLIC AilaCoreOps)
 target_include_directories(AilaVisionQwen35 PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
@@ -369,6 +373,7 @@ target_include_directories(AilaVisionQwen35 PUBLIC
 
 add_library(AilaModelQwen35 STATIC ${MODEL_QWEN35_SOURCES})
 target_compile_definitions(AilaModelQwen35 PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaModelQwen35 PRIVATE AilaSyclKernelOptions)
 target_link_libraries(AilaModelQwen35 PUBLIC AilaCoreOps AilaVisionQwen35)
 target_include_directories(AilaModelQwen35 PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
@@ -377,6 +382,7 @@ target_include_directories(AilaModelQwen35 PUBLIC
 
 add_library(AilaModelQwen4ExpArena STATIC ${MODEL_QWEN4EXP_ARENA_SOURCES})
 target_compile_definitions(AilaModelQwen4ExpArena PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaModelQwen4ExpArena PRIVATE AilaSyclKernelOptions)
 target_link_libraries(AilaModelQwen4ExpArena PUBLIC AilaCoreOps)
 target_include_directories(AilaModelQwen4ExpArena PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
@@ -385,6 +391,7 @@ target_include_directories(AilaModelQwen4ExpArena PUBLIC
 
 add_library(AilaModelQwen4Exp STATIC ${MODEL_QWEN4EXP_SOURCES})
 target_compile_definitions(AilaModelQwen4Exp PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaModelQwen4Exp PRIVATE AilaSyclKernelOptions)
 target_link_libraries(AilaModelQwen4Exp PUBLIC AilaModelQwen4ExpArena AilaVisionQwen35)
 target_include_directories(AilaModelQwen4Exp PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
@@ -393,6 +400,7 @@ target_include_directories(AilaModelQwen4Exp PUBLIC
 
 add_library(AilaModelAudio STATIC ${MODEL_AUDIO_SOURCES})
 target_compile_definitions(AilaModelAudio PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaModelAudio PRIVATE AilaSyclKernelOptions)
 target_link_libraries(AilaModelAudio PUBLIC AilaCoreOps)
 target_include_directories(AilaModelAudio PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
@@ -404,6 +412,7 @@ target_include_directories(AilaModelAudio PRIVATE
 
 add_library(AilaModelDiffusion STATIC ${MODEL_DIFFUSION_SOURCES})
 target_compile_definitions(AilaModelDiffusion PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaModelDiffusion PRIVATE AilaSyclKernelOptions)
 target_link_libraries(AilaModelDiffusion PUBLIC AilaCoreOps)
 target_include_directories(AilaModelDiffusion PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
@@ -412,6 +421,7 @@ target_include_directories(AilaModelDiffusion PUBLIC
 
 add_library(AilaModelMistral5 STATIC ${MODEL_MISTRAL5_SOURCES})
 target_compile_definitions(AilaModelMistral5 PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaModelMistral5 PRIVATE AilaSyclKernelOptions)
 target_link_libraries(AilaModelMistral5 PUBLIC AilaCoreOps)
 target_include_directories(AilaModelMistral5 PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
@@ -422,6 +432,7 @@ add_library(AilaDFlash2Draft STATIC
     src/models/DFlash2DraftModel.cpp
 )
 target_compile_definitions(AilaDFlash2Draft PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaDFlash2Draft PRIVATE AilaSyclKernelOptions)
 target_link_libraries(AilaDFlash2Draft PUBLIC AilaCoreOps)
 target_include_directories(AilaDFlash2Draft PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
@@ -432,6 +443,7 @@ add_library(AilaDFlash2Runtime STATIC
     src/models/DFlash2Runtime.cpp
 )
 target_compile_definitions(AilaDFlash2Runtime PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaDFlash2Runtime PRIVATE AilaSyclKernelOptions)
 target_link_libraries(AilaDFlash2Runtime PUBLIC AilaDFlash2Draft AilaModelDense AilaModelQwen35 AilaModelQwen4Exp)
 target_include_directories(AilaDFlash2Runtime PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
@@ -457,6 +469,7 @@ target_include_directories(AilaApiObjects PRIVATE
 add_library(AilaEngine STATIC ${ENGINE_SOURCES})
 target_sources(AilaEngine PRIVATE $<TARGET_OBJECTS:AilaApiObjects>)
 target_compile_definitions(AilaEngine PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaEngine PRIVATE AilaSyclKernelOptions)
 target_link_libraries(AilaEngine PUBLIC
     AilaInferenceCore
     AilaModelDense
@@ -631,7 +644,7 @@ set_target_properties(AilaShared PROPERTIES OUTPUT_NAME "AilaShared")
 add_executable(Aila src/main.cpp ${CLI_SOURCES})
 target_compile_definitions(Aila PRIVATE AILA_STATIC_LIB)
 target_include_directories(Aila PRIVATE "${PROJECT_SOURCE_DIR}/src/audio")
-target_link_libraries(Aila PRIVATE AilaLib)
+target_link_libraries(Aila PRIVATE AilaLib AilaSyclKernelOptions)
 aila_enable_sycl_pch(Aila SOURCES src/main.cpp ${CLI_SOURCES})
 
 # ============================================================
@@ -651,7 +664,7 @@ if(WIN32)
         "${PROJECT_SOURCE_DIR}/src"
     )
     target_link_directories(AilaWorker PRIVATE "${AILA_COMPILER_ROOT}/lib")
-    target_link_libraries(AilaWorker PRIVATE AilaLib simdjson AilaBuildIdentity AilaInferenceWorkerCore AilaIpcTransport bcrypt)
+    target_link_libraries(AilaWorker PRIVATE AilaLib AilaPreciseFpOptions simdjson AilaBuildIdentity AilaInferenceWorkerCore AilaIpcTransport bcrypt)
 else()
     # Linux isolated inference Worker for AilaServer: IPC v2 over inherited
     # POSIX pipe descriptors. The legacy v1 whole-request protocol is Windows-only.
@@ -666,6 +679,6 @@ else()
         "${PROJECT_SOURCE_DIR}/src"
     )
     target_link_libraries(AilaWorker PRIVATE
-        AilaLib simdjson AilaBuildIdentity AilaInferenceWorkerCore AilaIpcTransport Threads::Threads)
+        AilaLib AilaPreciseFpOptions simdjson AilaBuildIdentity AilaInferenceWorkerCore AilaIpcTransport Threads::Threads)
     message(STATUS "AilaWorker build identity: ${AILA_BUILD_ID}")
 endif()

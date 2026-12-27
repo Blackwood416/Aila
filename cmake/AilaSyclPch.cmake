@@ -73,7 +73,7 @@ function(aila_configure_sycl_pch)
     set(AILA_PCH_CFG_FLAGS "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${AILA_BUILD_TYPE_UPPER}}")
     separate_arguments(AILA_PCH_CFG_FLAGS_LIST WINDOWS_COMMAND "${AILA_PCH_CFG_FLAGS}")
 
-    set(AILA_PCH_KERNEL_FLAGS /Qstd=c++17 /EHsc)
+    set(AILA_PCH_KERNEL_FLAGS -Qstd:c++17 /EHsc)
     if(DEFINED AILA_SYCL_KERNEL_CXX_FLAGS)
         list(APPEND AILA_PCH_KERNEL_FLAGS ${AILA_SYCL_KERNEL_CXX_FLAGS})
     elseif(TARGET AilaSyclKernelOptions)

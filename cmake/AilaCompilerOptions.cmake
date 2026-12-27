@@ -10,28 +10,43 @@ if(WIN32)
     get_filename_component(AILA_COMPILER_ROOT "${AILA_COMPILER_BIN_DIR}/.." ABSOLUTE)
 endif()
 
+# Precise floating-point semantics for host targets and SYCL host-side
+# reference/driver targets (prevents IntelLLVM from folding std::isfinite()
+# or assuming finite-math-only).
+add_library(AilaPreciseFpOptions INTERFACE)
+if(MSVC)
+    target_compile_options(AilaPreciseFpOptions INTERFACE
+        $<$<COMPILE_LANGUAGE:CXX>:/fp:precise>
+    )
+else()
+    target_compile_options(AilaPreciseFpOptions INTERFACE
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math>
+    )
+endif()
+
 # Host-only C++17 compilation options with precise floating-point semantics.
 # Link PRIVATE on host libraries that SYCL libraries also depend on so
 # -fno-sycl and /fp:precise (-fno-fast-math) never leak into SYCL kernel TUs.
 add_library(AilaHostOptions INTERFACE)
 target_compile_features(AilaHostOptions INTERFACE cxx_std_17)
-target_compile_definitions(AilaHostOptions INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(AilaHostOptions INTERFACE AilaPreciseFpOptions)
+if(WIN32)
+    target_compile_definitions(AilaHostOptions INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 if(MSVC)
     target_compile_options(AilaHostOptions INTERFACE
         $<$<COMPILE_LANGUAGE:CXX>:/EHsc>
-        $<$<COMPILE_LANGUAGE:CXX>:/fp:precise>
-    )
-else()
-    target_compile_options(AilaHostOptions INTERFACE
-        $<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math>
     )
 endif()
 if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+    # Note: Do NOT add -fno-sycl to INTERFACE_LINK_OPTIONS on AilaHostOptions.
+    # CMake propagates INTERFACE_LINK_OPTIONS from PRIVATE static-library
+    # dependencies to downstream executables, which would append -fno-sycl to
+    # SYCL executables and disable sycl-post-link/device-code linking.
     target_compile_options(AilaHostOptions INTERFACE
         -fno-sycl
         -Wno-unused-command-line-argument
     )
-    target_link_options(AilaHostOptions INTERFACE -fno-sycl)
     if(WIN32)
         target_link_directories(AilaHostOptions INTERFACE "${AILA_COMPILER_ROOT}/lib")
     endif()
@@ -80,7 +95,9 @@ set(AILA_SYCL_SPLIT_OPT "-fsycl-device-code-split=${AILA_SYCL_DEVICE_CODE_SPLIT}
 
 add_library(AilaSyclOptions INTERFACE)
 target_compile_features(AilaSyclOptions INTERFACE cxx_std_17)
-target_compile_definitions(AilaSyclOptions INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(WIN32)
+    target_compile_definitions(AilaSyclOptions INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 target_compile_options(AilaSyclOptions INTERFACE
     -fsycl
     $<$<BOOL:${AILA_SYCL_AOT_DG2}>:-fsycl-targets=spir64_gen>
