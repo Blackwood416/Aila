@@ -113,6 +113,7 @@ html, body {
 .app-shell { display: flex; height: 100vh; overflow: hidden; position: relative; background: var(--bg); }
 .app-shell.is-monitor-mode .sidebar,
 .app-shell.is-monitor-mode .params-drawer,
+.app-shell.is-monitor-mode .backdrop,
 .app-shell.is-monitor-mode #sidebar-toggle,
 .app-shell.is-monitor-mode #params-toggle,
 .app-shell.is-monitor-mode #delete-current-session-btn,
@@ -132,7 +133,7 @@ html, body {
   flex-direction: column;
   transition: margin-left 0.16s ease;
 }
-.sidebar.collapsed { margin-left: -264px; }
+.sidebar.collapsed { margin-left: -264px; visibility: hidden; }
 .sidebar.collapsed ~ .main-pane .topbar-brand { display: inline-flex; }
 .sidebar-header {
   height: 52px;
@@ -1211,7 +1212,7 @@ html, body {
   flex-direction: column;
   transition: margin-right 0.16s ease;
 }
-.params-drawer.collapsed { margin-right: -292px; }
+.params-drawer.collapsed { margin-right: -292px; visibility: hidden; }
 .drawer-header {
   height: 52px;
   padding: 0 14px;
@@ -1554,8 +1555,8 @@ html, body {
 .env-custom-val:hover { border-color: var(--border-strong); }
 
 @media (max-width: 960px) {
-  .sidebar { position: fixed; left: 0; top: 0; bottom: 0; z-index: 30; }
-  .params-drawer { position: fixed; right: 0; top: 0; bottom: 0; z-index: 30; }
+  .sidebar { position: fixed; left: 0; top: 0; bottom: 0; z-index: 30; max-width: calc(100vw - 44px); }
+  .params-drawer { position: fixed; right: 0; top: 0; bottom: 0; z-index: 30; max-width: calc(100vw - 44px); }
   .concurrent-grid, .concurrent-grid.cols-3, .concurrent-grid.cols-4 { grid-template-columns: 1fr; grid-template-rows: auto; }
 }
 
