@@ -17,7 +17,7 @@ $env:AILA_KV_QUANT = "0"
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `AILA_RUNTIME_DLL_DIR` | directory path | directory containing `AilaShared.dll` | Directory containing `AilaWorker.exe` and the private oneAPI runtime. Relative values resolve relative to AilaShared.dll; absolute values are accepted. The selected path is normalized to an absolute path internally. An unset or empty value enables the legacy flat layout. |
-| `AILA_LEGACY_TEXT_V2` | integer flag | `0` | Set `1` to route supported pure-text legacy C ABI calls through shared Model/Session/Request and IPC v2. Requires matching `AilaInference.dll` beside `AilaShared.dll`; Worker remains in `AILA_RUNTIME_DLL_DIR`. At most 4 Sessions share each owner. The generated-token ceiling follows context capacity, up to 32768, while prompt + generation must fit the shared 32768-token reservation budget. Media/quantized-KV/legacy-linear models retain v1. See [legacy text adapter](async-c-api.md). |
+| `AILA_LEGACY_TEXT_V2` | integer flag | `0` | Set `1` to route supported pure-text legacy C ABI calls through shared Model/Session/Request and IPC v2. Requires matching `AilaInference.dll` beside `AilaShared.dll`; Worker remains in `AILA_RUNTIME_DLL_DIR`. At most 4 Sessions share each owner. The generated-token ceiling follows context capacity, up to 32768, while prompt + generation must fit the shared 32768-token reservation budget. Media/quantized-KV/legacy-linear models retain v1. See [legacy text adapter](../serving/async-c-api.md). |
 | `AILA_LEGACY_TEXT_MAX_SESSIONS` | unsigned decimal, 1–4 | `4` | Lower the number of legacy text Sessions sharing a Model/Worker; a full owner rejects another Engine without starting an extra Worker. |
 | `AILA_LEGACY_TEXT_MAX_SESSION_CACHE_BYTES` | uint64 decimal bytes | `0` | Total reserved device cache/state payload for Sessions sharing one legacy text Model; `0` uses the Session-count bound alone. |
 | `AILA_LEGACY_TEXT_MAX_DEVICE_BYTES` | uint64 decimal bytes | `0` | Maximum explicit device USM owned by this shared legacy Worker, including weights, Session state and execution scratch. `0` disables this additional byte ceiling. |
@@ -351,7 +351,7 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 
 ## DFlash 2 Speculative Decoding (`AILA_DFLASH2_*`)
 
-Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3B`, `B=8`) and `Qwen35Hybrid` (`Qwen3.5-4B`, `B=16`). See [`docs/Qwen4Exp_A770.md`](Qwen4Exp_A770.md) for architecture and A770 benchmark details.
+Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3B`, `B=8`) and `Qwen35Hybrid` (`Qwen3.5-4B`, `B=16`). See [`docs/models/Qwen4Exp_A770.md`](../models/Qwen4Exp_A770.md) for architecture and A770 benchmark details.
 
 > **Mutual Exclusion with Built-In MTP**: Whenever `AILA_DFLASH2_MODEL` is non-empty, built-in `Qwen4Exp` MTP (`AILA_Q4E_MTP_DRAFT` / `AILA_Q4E_SERVER_MTP`) is strictly disabled in both VRAM admission (`MTP = 0.0 MB`) and runtime loading so DFlash 2 owns the speculative VRAM budget.
 
@@ -498,7 +498,7 @@ an inherited path. See [resources-and-tracing.md](resources-and-tracing.md).
 |----------|------|---------|-------------|
 | `AILA_DEBUG_PROMPT_TEXT` | bool | `false` | Log the fully rendered prompt text before prefill, including chat-template special markers such as `<|im_start|>` and `<|im_end|>` |
 | `AILA_DEBUG_CHAT_TEMPLATE` | bool | `false` | Log the selected chat template source/version without dumping the full prompt |
-| `AILA_SERVER_API_KEY` | string | `""` | HTTP Server (`AilaServer.exe`) Bearer token fallback for `/v1/*` and `/api/*` when `--api-key` is omitted and config `api_key` is empty. See [inference-server.md](inference-server.md). |
+| `AILA_SERVER_API_KEY` | string | `""` | HTTP Server (`AilaServer.exe`) Bearer token fallback for `/v1/*` and `/api/*` when `--api-key` is omitted and config `api_key` is empty. See [inference-server.md](../serving/inference-server.md). |
 | `AILA_SERVER_KV_TYPE` | string | `""` | HTTP Server (`AilaServer.exe`) KV type fallback (`auto`/`bf16`/`int8`) when `--kv-type` is not passed on CLI. |
 | `AILA_SERVER_PRIORITY` | string | `normal` | HTTP Server (`AilaServer.exe`) process scheduling priority fallback (`normal`, `above_normal`, `high`). Precedence: `--process-priority > aila-server.json > AILA_SERVER_PRIORITY > normal`. Applied before launching worker processes so Windows child workers inherit it cleanly; on Linux maps to `setpriority` (`-5`/`-10`) and logs a warning on permission failure. |
 | `AILA_TELEMETRY_GPU_LUID` | string | `""` | Windows HTTP Server telemetry override: case-insensitive DXGI adapter LUID match (e.g. `luid_0x00000000_0x00012345` or low-part hex) selecting the monitored GPU when multiple adapters exist. Defaults to preferring Intel discrete (`0x8086`, `> 2 GiB`) over non-Intel GPUs. |
@@ -536,7 +536,7 @@ an inherited path. See [resources-and-tracing.md](resources-and-tracing.md).
 
 ## Multi-GPU (PP / DP / PD)
 
-See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules, and dual-A770 benchmarks.
+See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-exclusion rules, and dual-A770 benchmarks.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
@@ -611,3 +611,14 @@ See [multi-gpu.md](multi-gpu.md) for deployment examples, mutual-exclusion rules
 | `AILA_MG_DFLASH2_CONF_T` | float | `0.45` | Sampling draft confidence `q(chosen)` threshold used to truncate `V_len` to `{4, 8, 12, 16}` when `AILA_MG_DFLASH2_DYN_VLEN=1`. |
 | `AILA_MG_PREFILL_CHUNK` | int | `512` | Maximum prompt tokens processed per prefill chunk under `DFlash2Runtime::PrefillMuseGlimmer`. |
 | `AILA_MG_PROFILE` | bool | `0` | Print per-forward timing breakdown (`embed`, `d2h`, `cpu_mlp`, `copy_wait`, `slot_wait`, `lmhead`, `total` ms) in `MuseGlimmerBackend::Forward`, plus `[MG DynVlen]` bucket info when DFlash 2 is active. |
+| `AILA_DFLASH2_FRACQ4_BF16_SCALES` | bool | `1` | Store pre-quantized `fractional_q4` DFlash 2 drafter scales (e.g., `Muse-Glimmer-1.5-30B-INT4-assistant`) in BF16 instead of FP32, saving VRAM. |
+
+---
+
+## VoxCPM2 (`AILA_VOXCPM2_*`)
+
+See [VoxCPM2_A770.md](../models/VoxCPM2_A770.md) for VoxCPM2 setup, VAE weight conversion, and server integration.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_VOXCPM2_DISABLE_WARMUP` | bool | `0` | Skip VoxCPM2 load-time SYCL kernel warmup (diagnostic only; first synthesis request will pay JIT latency). |

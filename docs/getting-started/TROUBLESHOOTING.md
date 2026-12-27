@@ -21,7 +21,7 @@
 ## 2. Windows Runtime & Embedding Issues
 
 ### Python / ComfyUI / Host app fails to load `AilaShared.dll` or conflicts with host `sycl`/`tbb` DLLs
-- **Fix**: Set `AILA_RUNTIME_DLL_DIR=aila_runtime` before loading `AilaShared.dll` or `AilaInference.dll`, and **never** add `aila_runtime` to the process `PATH`. See [C_API.md](C_API.md).
+- **Fix**: Set `AILA_RUNTIME_DLL_DIR=aila_runtime` before loading `AilaShared.dll` or `AilaInference.dll`, and **never** add `aila_runtime` to the process `PATH`. See [C_API.md](../serving/C_API.md).
 
 ### Slow Qwen4Exp MoE cold expert transfers / Large Pages unavailable
 - **Cause**: Windows Large Pages (`MEM_LARGE_PAGES`) require the `SeLockMemoryPrivilege` ("Lock pages in memory") user right.

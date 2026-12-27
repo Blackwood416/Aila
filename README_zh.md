@@ -5,27 +5,30 @@
 <p align="center">
   <b>专为 Intel Arc 显卡打造的高性能 LLM 与多模态推理引擎</b><br>
   <a href="README.md">English</a> &middot;
-  <a href="docs/inference-server.md">HTTP/SSE 服务文档</a> &middot;
-  <a href="docs/C_API.md">C API 文档</a> &middot;
-  <a href="docs/Environment_Variables.md">环境变量参考</a> &middot;
+  <a href="docs/getting-started/Supported_Models.md">支持模型列表</a> &middot;
+  <a href="docs/models/MLX_Quantization.md">MLX 量化支持</a> &middot;
+  <a href="docs/serving/inference-server.md">HTTP/SSE 服务文档</a> &middot;
+  <a href="docs/serving/C_API.md">C API 文档</a> &middot;
+  <a href="docs/internals/Environment_Variables.md">环境变量参考</a> &middot;
   <a href="docs/README.md">全部文档索引</a> &middot;
   <a href="CONTRIBUTING.md">参与贡献</a>
 </p>
 
 ---
 
-**Aila** 是面向 **Intel Arc（Xe-HPG / DG2）** 显卡的原生 C++ / SYCL / Level Zero 推理引擎，底层由 **[Aurex](https://github.com/Blackwood416/Aurex)** 零溢出 ESIMD XMX（`dpasw`）算子库与原生 Level Zero Regular Command List 解码图驱动。引擎支持 bitsandbytes NF4 量化与 BF16 权重，覆盖 **Qwen4-35B-A3B**、**Qwen3.8-Flash-Next（MoE Hybrid）**、**Qwen3.5 Hybrid**、**Qwen3 Dense**、**DiffusionGemma** 以及多模态同服的 **ASR / 强制对齐 / TTS / YOLO26**，并提供拆分布局的纯 MSVC HTTP/SSE 服务与离线可视化监控 WebUI。
+**Aila** 是面向 **Intel Arc（Xe-HPG / DG2）** 显卡的原生 C++ / SYCL / Level Zero 推理引擎，底层由 **[Aurex](https://github.com/Blackwood416/Aurex)** 零溢出 ESIMD XMX（`dpasw`）算子库与原生 Level Zero Regular Command List 解码图驱动。引擎支持 **Apple MLX（`affine` 2/3/4/5/6/8-bit 与 `mxfp4` 4-bit）零转换直载**、**bitsandbytes NF4** 与 **BF16** 权重，覆盖 **NemoChonk-Nano-95B-A7B-Preview**、**Muse-Glimmer-1.5-30B**、**Qwen4-35B-A3B**、**Qwen3.8-Flash-Next（MoE Hybrid）**、**Qwen3.5 Hybrid**、**Qwen3 Dense**、**DiffusionGemma** 以及多模态同服的 **ASR / 强制对齐 / TTS / VoxCPM2 / YOLO26**，并提供拆分布局的纯 MSVC HTTP/SSE 服务与离线可视化监控 WebUI。
 
 ## ✨ 核心特性
 
-- **⚡ Aurex ESIMD XMX 与原生 Level Zero 管线** — 零寄存器溢出（`0 B` spill）的 ESIMD XMX（`dpasw`）GEMM/SwiGLU、融合 NF4/W8A16 解码 GEMV、ESIMD XMX QSA/GDN Prefill 算子，以及单次提交的原生 Level Zero 解码图（覆盖 `Qwen3`、`Qwen3.5` 与 `Qwen4Exp` 全栈）。
+- **🍎 原生零转换 Apple MLX 量化支持（`affine` 2–8 bit 与 `mxfp4`）** — 直接加载 `mlx-community/*` 与 ModelScope MLX `.safetensors` 权重免离线转换：`Qwen3` / `Qwen3.5` 支持 **2/3/4/5/6/8-bit `mlx_affine`**（`MlxAffineLinear` 融合投影）；`Qwen4-35B-A3B` 与 **`Muse-Glimmer-1.5-30B`** 支持 **4-bit `mlx_affine`**（子层 GPU/CPU MLP 神经元切分、AVX2 Q8-g64 微内核、Aurex ESIMD XMX D128 SDPA 与 Split-K FlashDecoding、INT4 `fractional_q4` DFlash 2）；**`NemoChonk-Nano-95B-A7B-Preview`** 支持 **4-bit `mlx_mxfp4`**（95B/7B 混合 GDP + 稀疏 DSA + 512E MoE，W1-only GPU `AdaptiveCache` + 大页 `W2_col` 主机内存池、异构高速 Prefill 及原生 Tekken v15 `[THINK]`/工具模板）。同时支持 DFlash 2 草稿器在线 MLX 量化（`--dflash2-quant mlx2..mlx8`）— 详见 [MLX 量化指南](docs/models/MLX_Quantization.md)。
+- **⚡ Aurex ESIMD XMX 与原生 Level Zero 管线** — 零寄存器溢出（`0 B` spill）的 ESIMD XMX（`dpasw`）GEMM/SwiGLU、融合 NF4/MLX/W8A16 解码 GEMV、ESIMD XMX QSA/GDN/GDP Prefill 算子，以及单次提交的原生 Level Zero 解码图（覆盖 `Qwen3`、`Qwen3.5`、`Qwen4Exp`、`MuseGlimmer` 与 `MistralLarge5` 全栈）。
 - **🧠 262K 超长上下文 MoE Hybrid（`Qwen4-35B-A3B` 与 `Qwen3.8-Flash-Next`）** — 两级 GPU `AdaptiveCache` + 大页 `HostArena` 异构 CPU/GPU 协同计算、超过 64K 自动切换 INT8 KV（`--kv-type auto`）与 QSA KV 流式卸载、无损投机多 Token 预测（`--mtp`，支持贪心与 `--sample` 拒绝采样）、可选 PLE N-gram 查表卸载至主机内存（`--ple-host-ram`，Windows 下默认通过 `AILA_Q4E_PLE_SHM=1` 在 DP/PD 多 Worker 间共享同一份表），以及低发热默认 CPU 调度（`--cpu-threads`，默认 `clamp(cores/2, 1, 8)`、`500 µs` 自旋）。
-- **🚀 DFlash 2 块并行投机解码（`--dflash2-model`）** — 支持 `Qwen4-35B-A3B`（`B=8`）与 `Qwen3.5`（`B=16`）外部 5 层并行草稿器（CLI 与 `AilaServer` 均已接入）。同时支持 **greedy 与无损投机拒绝采样**（`temperature > 0`、`top_p`、`top_k <= 64`）、多轮快照回滚（`SaveSnapshot`/`RestoreSnapshot`）与空闲卸载恢复（`262K` 上下文 L0 对等恢复）、默认在线 `Q2/nf4` 量化（仅占 `151.4 MB` 显存 + 主机码本）、单 Level Zero 图融合 Drafter+LM Head+Top-K+Selector、单遍 7/8-row ESIMD W8A16 LM Head、零 Barrier Subgroup-16 Split-K FlashDecoding 块注意力、显存驻留感知的 2/3/4 行自适应 Verify 分块，并与内置 MTP 严格互斥释放 `545 MB` 显存；`Qwen4-35B-A3B` 实测可达 **`126.9 tok/s`（`1.82–1.90×`）**。
+- **🚀 DFlash 2 块并行投机解码（`--dflash2-model`）** — 支持 `Qwen4-35B-A3B`（`B=8`，BNB NF4 与 MLX 4-bit）、`Muse-Glimmer-1.5-30B`（`B=16`，INT4 `fractional_q4` 与 BF16）及 `Qwen3.5`（`B=16`）外部 5 层并行草稿器（CLI 与 `AilaServer` 均已接入）。同时支持 **greedy 与无损投机拒绝采样**（`temperature > 0`、`top_p`、`top_k <= 64`）、多轮快照回滚（`SaveSnapshot`/`RestoreSnapshot`）与空闲卸载恢复（`262K` 上下文 L0 对等恢复）、默认在线 `Q2/nf4` 或 `mlx2`–`mlx8` 量化、单 Level Zero 图融合 Drafter+LM Head+Top-K+Selector、单遍 7/8-row ESIMD W8A16 LM Head、零 Barrier Subgroup-16 Split-K FlashDecoding 块注意力、显存驻留感知的自适应 Verify 分块，并与内置 MTP 严格互斥释放 `545 MB` 显存；`Qwen4-35B-A3B` 实测可达 **`126.9 tok/s`（`1.82–1.90×`）**。
 - **🌐 Unified Console WebUI 与黑白双极 TUI 监控（`AilaServer`）** — 跨平台隔离式 C++17 Drogon 服务（Windows 命名管道 / Linux POSIX 管道），支持 `/v1/chat/completions`（SSE 流式、思考预算、跨轮短 `tool_call_id` 复用、LCP 前缀复用与取消保留 N-1 快照、最高 **16 张** 视觉图片、连续批处理）、`/v1/audio/*` 与 `/v1/vision/detections`。内置改版 **Unified Console WebUI**（Chat 支持 `>10K` 增量尾部 Markdown 渲染与剔除 TTFT 的纯 Decode `tok/s`，Monitor 集成 `GET /api/telemetry` 1 Hz 遥测与 MoE 蜂窝驻留热力图，以及 Media Lab、Config、Logs）与交互式 **Obsidian Monochrome TUI**（`--tui` / `AilaServer top`，支持 `--tui-seam block|smooth|tri`）。
 - **🐧 原生 Linux Intel Arc 支持** — 支持 Linux x64 下运行 `Qwen4Exp`（`262K` INT8 KV、DFlash 2）与原生 `AilaServer` / `AilaWorker`，并提供 `process_madvise` 批量 PLE 页预取（`AILA_Q4E_PLE_PREFETCH=1`）。
 - **🎙️ 全栈多模态能力** — Qwen4 / Qwen3.8 / Qwen3.5 视觉理解、Qwen3-ASR（离线与流式转录）、Qwen3-ForcedAligner 词级对齐、Qwen3-TTS（ICL 与 x-vector 零样本音色克隆、CustomVoice、VoiceDesign、24 kHz 流式 PCM，RTF `0.89`）、VoxCPM2（原生 SYCL TSLM + flow-matching DiT，48 kHz，RTF `0.45`）、DiffusionGemma-26B-A4B 块扩散以及 NMS-free YOLO26 目标检测。
-- **🖥️ 多卡并行推理（`PP` / `DP` / `PD` 分离）** — `AilaServer` 提供三种无需 P2P 的双卡 Intel Arc A770（DG2）部署模式（特别感谢 **`大地女神`** 提供双卡 A770 实机支持）：流水线并行（`--pp-devices`，当前支持 `qwen4exp_nf4`，异构显存 DG2 自动按显存加权切分）用于单流提速与 512K 显存池化、数据并行（`--dp-devices`）扩展并发吞吐、PD 分离（`--pd-prefill-devices` / `--pd-decode-devices`）经命名共享内存隔离长 prefill 与实时流式 decode 尾延迟，并内置复杂拓扑准入守卫与 Windows `--ple-host-ram` 跨进程共享去重 — 详见 [docs/multi-gpu.md](docs/multi-gpu.md)。
-- **🔌 稳定隔离的 C API** — 拆分布局的 `AilaShared.dll` 与 `AilaInference.dll` 宿主代理层（无 oneAPI 导入），便于 Python、C#、Rust、Go 与 ComfyUI 安全集成，详见 [docs/C_API.md](docs/C_API.md)。
+- **🖥️ 多卡并行推理（`PP` / `DP` / `PD` 分离）** — `AilaServer` 提供三种无需 P2P 的双卡 Intel Arc A770（DG2）部署模式（特别感谢 **`大地女神`** 提供双卡 A770 实机支持）：流水线并行（`--pp-devices`，当前支持 `qwen4exp_nf4`，异构显存 DG2 自动按显存加权切分）用于单流提速与 512K 显存池化、数据并行（`--dp-devices`）扩展并发吞吐、PD 分离（`--pd-prefill-devices` / `--pd-decode-devices`）经命名共享内存隔离长 prefill 与实时流式 decode 尾延迟，并内置复杂拓扑准入守卫与 Windows `--ple-host-ram` 跨进程共享去重 — 详见 [docs/serving/multi-gpu.md](docs/serving/multi-gpu.md)。
+- **🔌 稳定隔离的 C API** — 拆分布局的 `AilaShared.dll` 与 `AilaInference.dll` 宿主代理层（无 oneAPI 导入），便于 Python、C#、Rust、Go 与 ComfyUI 安全集成，详见 [docs/serving/C_API.md](docs/serving/C_API.md)。
 
 ---
 
@@ -51,25 +54,20 @@
 
 ---
 
-## 📦 支持的模型
+## 📦 支持的模型家族
 
-| 模型 | 架构 | 量化 | 视觉 | 语音 (ASR / TTS) |
-|------|------|------|------|------------------|
-| [Qwen4-35B-A3B](https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4) (`qwen4exp_nf4`) | MoE Hybrid（30 GDN + 10 QSA，256E，PLE） | BNB NF4 | ✅ | ❌ |
-| [Qwen3.8-Flash-Next](https://www.modelscope.cn/models/Blackwood416/Qwen3.8-Flash-Next-BNB-NF4-v2) | MoE Hybrid（36 GDN + 12 QSA，512E，PLE） | BNB NF4 | ✅ | ❌ |
-| [Qwen3.5-0.8B](https://huggingface.co/Blackwood416/Qwen3.5-0.8B-BNB-NF4-with-vision) / [4B](https://huggingface.co/Blackwood416/Qwen3.5-4B-BNB-NF4-with-vision) | Hybrid（GQA + DeltaNet） | BNB NF4, BF16 | ✅ | ❌ |
-| [Qwen3-0.6B](https://huggingface.co/Blackwood416/Qwen3-0.6B-BNB-NF4) / [4B](https://huggingface.co/Blackwood416/Qwen3-4B-BNB-NF4) | Dense（GQA） | BNB NF4, BF16 | ❌ | ❌ |
-| [DiffusionGemma-26B-A4B-it](https://www.modelscope.cn/models/Blackwood416/DiffusionGemma-26B-A4B-it-BNB-NF4) | 块扩散（Gemma 4 + MoE） | BNB NF4 | ✅ | ❌ |
-| [Qwen3-ASR-0.6B](https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4) / [1.7B](https://huggingface.co/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ ASR |
-| [Qwen3-ForcedAligner-0.6B](https://huggingface.co/Blackwood416/Qwen3-ForcedAligner-0.6B-BNB-NF4) | Dense + Audio Encoder | BNB NF4, BF16 | ❌ | ✅ 对齐 |
-| [Qwen3-TTS-12Hz-0.6B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) / [1.7B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | Talker + Mimi Vocoder（Base / CustomVoice / VoiceDesign） | BF16 | ❌ | ✅ TTS |
-| [VoxCPM2](https://huggingface.co/OpenBMB/VoxCPM2) | TSLM + RALM + LocDiT flow-matching + AudioVAE V2 | BF16 LM/DiT, FP32 VAE | ❌ | ✅ TTS（48 kHz） |
-| [YOLO26 n/s/m/l/x](https://docs.ultralytics.com/models/yolo26/) | 端到端 NMS-Free 目标检测（640×640） | FP16 | ✅ 检测 | ❌ |
-| **DFlash 2 草稿模型（Qwen4-35B-A3B）** — [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) / [ModelScope](https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2) | 5 层因果块并行草稿器（`B=8`，`sw=2048`） | 在线 NF4（默认）, BF16 | ❌ | ❌ |
-| **DFlash 2 草稿模型（Qwen3.5-4B）** — [Hugging Face](https://huggingface.co/nchapman/Qwen3.5-4B-DFlash2) / [vLLM 镜像](https://huggingface.co/vllm/Qwen3.5-4B-DFlash2) | 5 层双向块并行草稿器（`B=16`） | 在线 NF4（默认）, BF16 | ❌ | ❌ |
+Aila 原生加载 **Apple MLX（`affine` 2–8 bit 与 `mxfp4`）**、**bitsandbytes NF4** 与 **BF16/FP16** 权重，覆盖 LLM、VLM、投机草稿器、语音与目标检测全栈：
 
-> YOLO26 权重需先转换为 Aila 稳定格式，详见 [docs/YOLO26.md](docs/YOLO26.md)。
-> VoxCPM2 需要派生的 AudioVAE 权重，见 [docs/VoxCPM2_A770.md](docs/VoxCPM2_A770.md)。
+| 模型家族 | 代表模型 | 量化格式 | 后端指南 |
+| :--- | :--- | :--- | :--- |
+| **Mistral Large 5（MoE Hybrid）** | `NemoChonk-Nano-95B-A7B-Preview`（95B / 7B 激活，Tekken v15） | MLX `mxfp4`（4-bit） | [MistralLarge5_A770.md](docs/models/MistralLarge5_A770.md) |
+| **Muse-Glimmer 1.5（30B 稠密）** | `Muse-Glimmer-1.5-30B` + INT4/BF16 DFlash 2 Assistant | MLX `affine`（4-bit） | [MuseGlimmer_A770.md](docs/models/MuseGlimmer_A770.md) |
+| **Qwen4 / Qwen3.8（MoE Hybrid）** | `Qwen4-35B-A3B`（支持 DFlash 2 / MTP）、`Qwen3.8-Flash-Next` | BNB NF4、MLX `affine`（4-bit） | [Qwen4Exp_A770.md](docs/models/Qwen4Exp_A770.md) |
+| **Qwen3 / Qwen3.5（Dense &amp; Hybrid）** | `Qwen3-0.6B/4B`、`Qwen3.5-0.8B/4B`（含视觉与 DFlash 2） | BNB NF4、MLX `affine`（2/3/4/5/6/8-bit）、BF16 | [MLX_Quantization.md](docs/models/MLX_Quantization.md) |
+| **块扩散模型** | `DiffusionGemma-26B-A4B-it`（含视觉） | BNB NF4 | [DiffusionGemma_A770.md](docs/models/DiffusionGemma_A770.md) |
+| **语音与目标检测** | `Qwen3-ASR`、`Qwen3-ForcedAligner`、`Qwen3-TTS`、`VoxCPM2`（48 kHz）、`YOLO26` | BNB NF4、BF16、FP16 | [VoxCPM2_A770.md](docs/models/VoxCPM2_A770.md) · [YOLO26.md](docs/models/YOLO26.md) |
+
+👉 完整的已验证模型清单、Hugging Face / ModelScope 权重下载直链与后端能力矩阵，请参阅 **[docs/getting-started/Supported_Models.md](docs/getting-started/Supported_Models.md)**。
 
 ---
 
@@ -96,15 +94,30 @@
 | **Qwen3.8-Flash-Next BNB NF4** | 8K Prefill（`7,764 tok`, `chunk=8192`） | **678.2 tok/s** | `11.45 s`（48 层，512 专家，62 GB 专家权重） |
 | **Qwen3.8-Flash-Next BNB NF4** | Decode B1 / MTP `T=2` | **28.4 / 30.4 tok/s** | 两级 GPU `AdaptiveCache` + 大页 `HostArena` |
 
-### 语音合成（`Qwen3-TTS-12Hz-0.6B-Base`）
+### 原生 MLX 模型基准（`Muse-Glimmer-1.5-30B`、`NemoChonk-Nano-95B`、`Qwen4-35B-A3B MLX4`、`Qwen3`/`Qwen3.5` MLX）
+
+实测环境：**Intel Arc A770 16 GB**（Windows 11，18 核 Xeon / 64 GB 内存，greedy，Warmup ON）。完整 `3/4/6/8-bit` 位宽对比见 [docs/models/MLX_Quantization.md](docs/models/MLX_Quantization.md)。
+
+| 模型 | 量化与体积 | 测试场景 | Prefill | Decode | 说明 |
+|------|------------|----------|--------:|-------:|------|
+| **NemoChonk-Nano-95B-A7B-Preview**（`mistral_large5_mxfp4`） | MLX `mxfp4` 4-bit（`56.7 GB`） | `pp=2048, tg=128` | **771.7 tok/s** *（热态 814.2）* | **39.7 tok/s** *（热态 41.4）* | 95B/7B MoE Hybrid；`pp=8192` 达 `564.8` / `32.9 tok/s`（[MistralLarge5_A770.md](docs/models/MistralLarge5_A770.md)） |
+| **Muse-Glimmer-1.5-30B**（`muse_glimmer_mlx4`） | MLX `affine` 4-bit（`19.5 GB`） | `pp=2048, tg=128` | **700.2 tok/s** | **16.6 tok/s** | 30B 稠密；`pp=8192` 达 `390.8` / `16.5 tok/s` 零衰减（[MuseGlimmer_A770.md](docs/models/MuseGlimmer_A770.md)） |
+| **Muse-Glimmer-1.5-30B + INT4 DFlash 2** | MLX4 + `fractional_q4`（`B=16`） | 代码提示词（`tg=256`） | — | **29.3 tok/s** | 较单模型提速 **`1.76×`**（`EAL=2.66`，草稿显存 `1,320 MB`） |
+| **Qwen4-35B-A3B-4bit**（`qwen4exp_nf4`） | MLX `affine` 4-bit（`32.2 GB`） | `pp=8192, tg=64`（`--ple-host-ram`） | **2,655.1 tok/s** | **84.6 tok/s** | `pp=2048, tg=128` 达 `1,641.0` / **`90.4 tok/s`** |
+| **Qwen4-35B-A3B-4bit + DFlash 2**（`--dflash2-quant mlx4`） | MLX4 + 在线 MLX4（`B=8`） | 代码提示词（`tg=256`） | — | **117.1 tok/s** | `EAL=3.19`，草稿显存仅 `159.0 MB` |
+| **Qwen3.5-0.8B MLX**（`mlx-community`） | MLX `affine` 4-bit（`0.65 GB`） | `pp=2048, tg=256` | **7,753.6 tok/s** | **192.4 tok/s** | 3/6/8-bit 解码：`192.5` / `174.1` / `170.8 tok/s` |
+| **Qwen3-0.6B MLX**（`mlx-community`） | MLX `affine` 4-bit（`0.35 GB`） | `pp=2048, tg=256` | **3,772.5 tok/s** | **144.4 tok/s** | 3/6/8-bit 解码：`144.7` / `135.8` / `136.0 tok/s` |
+
+### 语音合成（`Qwen3-TTS-12Hz-0.6B-Base` 与 `VoxCPM2`）
 
 | 引擎 | 模型 | RTF | 说明 |
 |------|------|----:|------|
-| **Aila** | Qwen3-TTS-12Hz-0.6B-Base | **0.89** | 原生 SG=16 BF16 GEMV（较基线 `8.08` 提速 9×，快于实时） |
+| **Aila** | VoxCPM2（48 kHz） | **0.45** | 原生 SYCL TSLM + RALM + LocDiT + FP32 AudioVAE V2（见 [VoxCPM2_A770.md](docs/models/VoxCPM2_A770.md)） |
+| **Aila** | Qwen3-TTS-12Hz-0.6B-Base（24 kHz） | **0.89** | 原生 SG=16 BF16 GEMV（较基线 `8.08` 提速 9×，快于实时） |
 
 ### 多卡基准测试（双卡 Intel Arc A770 16 GB，Windows 11，`Qwen4-35B-A3B BNB NF4`）
 
-实测环境：双卡 **Intel Arc A770 16 GB**（Windows 11 LTSC，64 GB RAM，驱动 `32.0.101.9261`，oneAPI 2026.2，`--kv-type int8 --ple-host-ram --context 262144 --reuse-sessions 1`，Warmup ON）。特别感谢 **`大地女神`** 提供双卡 A770 实机。完整拓扑守卫与压测详情见 [docs/multi-gpu.md](docs/multi-gpu.md)（英文）。
+实测环境：双卡 **Intel Arc A770 16 GB**（Windows 11 LTSC，64 GB RAM，驱动 `32.0.101.9261`，oneAPI 2026.2，`--kv-type int8 --ple-host-ram --context 262144 --reuse-sessions 1`，Warmup ON）。特别感谢 **`大地女神`** 提供双卡 A770 实机。完整拓扑守卫与压测详情见 [docs/serving/multi-gpu.md](docs/serving/multi-gpu.md)（英文）。
 
 #### 模式对比（`PP=2` vs `DP=2` vs `PD 1P1D`）
 
@@ -137,7 +150,7 @@
 ## 📥 安装与拆分运行时布局
 
 1. 安装最新 **Intel Arc 显卡驱动**。
-2. 从 [GitHub Releases](https://github.com/Blackwood416/Aila/releases) 下载并解压 `Aila-v0.4.2-win64.zip`（Linux 端可从源码编译，详见 [docs/Linux-A770.md](docs/Linux-A770.md)）。
+2. 从 [GitHub Releases](https://github.com/Blackwood416/Aila/releases) 下载并解压 `Aila-v0.4.2-win64.zip`（Linux 端可从源码编译，详见 [docs/getting-started/Linux-A770.md](docs/getting-started/Linux-A770.md)）。
 3. 将模型目录放入 `./models/`（或直接传入绝对路径）。
 
 ```text
@@ -155,7 +168,7 @@ Aila-v0.4.2-win64/
 
 - 在解压根目录直接启动 `AilaServer.exe` 时会自动探测 `aila_runtime\AilaWorker.exe`（无需手写 `--worker`）。
 - 同一发行包内 `AilaServer.exe`、`AilaShared.dll`、`AilaInference.dll` 与 `AilaWorker.exe` 会校验 `AILA_BUILD_ID`，请勿混用跨版本二进制。
-- Python / ComfyUI 等 C API 宿主嵌入时请先设置 `AILA_RUNTIME_DLL_DIR=aila_runtime`，不要将 `aila_runtime` 加入宿主 `PATH`（详见 [docs/C_API.md](docs/C_API.md)）。
+- Python / ComfyUI 等 C API 宿主嵌入时请先设置 `AILA_RUNTIME_DLL_DIR=aila_runtime`，不要将 `aila_runtime` 加入宿主 `PATH`（详见 [docs/serving/C_API.md](docs/serving/C_API.md)）。
 
 ---
 
@@ -173,6 +186,12 @@ Aila-v0.4.2-win64/
 # 进一步降低 CPU 发热（将冷专家 CPU 线程池限制为 6 线程；默认 clamp(cores/2, 1, 8)）
 .\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --context 262144 --mtp --ple-host-ram --cpu-threads 6
 
+# Muse-Glimmer-1.5-30B MLX4 + INT4 DFlash 2 草稿器（自动识别后端）
+.\AilaServer.exe --model .\models\Muse-Glimmer-1.5-30B-MLX-4bit --dflash2-model .\models\Muse-Glimmer-1.5-30B-INT4-assistant --context 16384 --open
+
+# NemoChonk-Nano-95B-A7B-Preview MXFP4（自动识别后端，建议 >= 64 GB 主机内存）
+.\AilaServer.exe --model .\models\NemoChonk-Nano-95B-A7B-Preview-MLX-4bit --context 16384 --open
+
 # Qwen3.5-4B Hybrid NF4 + 连续批处理解码
 .\AilaServer.exe --backend qwen35_nf4 --model .\models\Qwen3.5-4B-BNB-NF4-with-vision --sessions 4 --decode-batch-size 4 --open
 
@@ -183,7 +202,7 @@ Aila-v0.4.2-win64/
     --yolo-model .\models\yolo26\aila\n --port 8080
 ```
 
-浏览器访问 `http://127.0.0.1:8080/` 即可使用内置 **Chat**、**Monitor（实时监控面板）**、**Media Lab**、**Config** 与 **Logs**；或在终端运行自带黑白双极交互监控 **Obsidian Monochrome TUI**（`--tui` 同服启动，或 `AilaServer top [http://host:port]` / `AilaServer --attach URL` 挂载到运行中的实例，支持 `[1-4]` 切换视图、MoE 驻留蜂窝图、热改配置及 `[r]x2` 重启）。完整服务选项与端点（`--api-key`、`--cors-origin`、`--config`、`--no-webui`、`--tui`）见 [docs/inference-server.md](docs/inference-server.md)。
+浏览器访问 `http://127.0.0.1:8080/` 即可使用内置 **Chat**、**Monitor（实时监控面板）**、**Media Lab**、**Config** 与 **Logs**；或在终端运行自带黑白双极交互监控 **Obsidian Monochrome TUI**（`--tui` 同服启动，或 `AilaServer top [http://host:port]` / `AilaServer --attach URL` 挂载到运行中的实例，支持 `[1-4]` 切换视图、MoE 驻留蜂窝图、热改配置及 `[r]x2` 重启）。完整服务选项与端点（`--api-key`、`--cors-origin`、`--config`、`--no-webui`、`--tui`）见 [docs/serving/inference-server.md](docs/serving/inference-server.md)。
 
 ### ⌨️ 独立命令行（`aila_runtime\Aila.exe`）
 
@@ -207,17 +226,17 @@ Aila-v0.4.2-win64/
 .\aila_runtime\Aila.exe -m .\models\Qwen3-TTS-12Hz-0.6B-Base --synthesize "你好，世界。" --ref ref.wav --ref-text "参考文本" --output-wav out.wav
 ```
 
-常用新参数（完整列表见 `--help` 及 [docs/Environment_Variables.md](docs/Environment_Variables.md)）：
+常用新参数（完整列表见 `--help` 及 [docs/internals/Environment_Variables.md](docs/internals/Environment_Variables.md)）：
 - `--kv-type auto|bf16|int8`：`Qwen4Exp` 在 64K 以上自动启用 INT8 KV 与流式卸载。
 - `--mtp` / `--no-mtp`、`--mtp-max-context N`（默认 `262144`）：投机 MTP 草稿/验证解码。
-- `--dflash2-model <path>`、`--dflash2-quant nf4|bf16|q1|q2|q3`（默认 `nf4`）、`--dflash2-gpu-codebooks`：启用 DFlash 2 块并行草稿器（纯文本请求同时支持 greedy 与 `temperature > 0` / `top_p` / `top_k <= 64` 无损投机采样，并具备多轮快照回滚与空闲卸载能力；多模态与 penalties 自动透明回退单 token 解码；与内置 MTP 严格互斥并自动释放 `545 MB` 显存）。
+- `--dflash2-model <path>`、`--dflash2-quant nf4|bf16|q1|q2|q3|mlx2..mlx8|mlx4-all`（默认 `nf4`）、`--dflash2-gpu-codebooks`：启用 DFlash 2 块并行草稿器（覆盖 `Qwen4-35B-A3B` BNB/MLX4、`Muse-Glimmer-1.5-30B` INT4/BF16、`Qwen3.5-4B`；纯文本请求同时支持 greedy 与 `temperature > 0` / `top_p` / `top_k <= 64` 无损投机采样，并具备多轮快照回滚与空闲卸载能力；多模态与 penalties 自动透明回退单 token 解码；与内置 MTP 严格互斥并自动释放 `545 MB` 显存）。
 - `--ple-host-ram` / `--no-ple-host-ram`：将 128 个 PLE N-gram 分片（35B 约 `11.9 GiB`）拷入匿名主机内存（需保留至少 `4 GiB` 物理内存余量），消除 SSD 缺页抖动并自动解除 PLE SafeTensors 映射。
 - `--cpu-threads N`（`1..18`，默认 `clamp(cores/2, 1, 8)`）：限制冷专家 CPU 线程池占用。
 - `--tui`、`--tui-compact`、`--tui-plain`、`--tui-seam block|smooth|tri`、`--tui-refresh-ms N`、`top [URL]`、`--attach URL`：内置交互式黑白终端监控（`AilaServer --model ... --tui` 或 `AilaServer top http://127.0.0.1:8080`；按 `s` 可在 `block` `▟` 与 Powerline `smooth` `` 斜切拼缝间实时切换）。
 
 ### 多卡并行推理（`PP` / `DP` / `PD` 分离）
 
-无需 P2P 直连即可在双卡 Intel Arc A770（DG2）上启动 `AilaServer`（特别感谢 **`大地女神`** 出借双卡 A770 实机支持；完整参数、拓扑限制与实测选型见 [docs/multi-gpu.md](docs/multi-gpu.md)）：
+无需 P2P 直连即可在双卡 Intel Arc A770（DG2）上启动 `AilaServer`（特别感谢 **`大地女神`** 出借双卡 A770 实机支持；完整参数、拓扑限制与实测选型见 [docs/serving/multi-gpu.md](docs/serving/multi-gpu.md)）：
 
 > **支持范围与限制**：官方验证覆盖双卡 **DG2 A770 16 GB**（`PP` 当前仅支持 `qwen4exp_nf4`；3+ 卡与异构 DG2 为实验性放行；默认拒绝 Xe2 / 核显 / 非 Intel 及跨架构 PP）。**Windows** 下 `--ple-host-ram` 在 DP/PD 多 Worker 间默认共享同一份 `11.92 GiB` 只读内存（`AILA_Q4E_PLE_SHM=1`）；**Linux** 下当前仍按 Worker 私有 `malloc` 分配。异构 DG2（如 A770+A750）可省略 `--pp-split` 启用显存加权自动切分。
 

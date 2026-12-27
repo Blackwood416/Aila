@@ -26,7 +26,7 @@ For `AilaServer`, `--backend diffusion_gemma_nf4` is single-GPU only (multi-GPU 
 
 ## Active Environment Variables
 
-See [Environment_Variables.md](Environment_Variables.md) for the complete registry:
+See [Environment_Variables.md](../internals/Environment_Variables.md) for the complete registry:
 
 - `AILA_DIFFUSION_STEPS` — Number of denoising steps per canvas (default `25`).
 - `AILA_DG_CONFIDENCE_THRESHOLD` — Early-stopping confidence threshold (`0` disables).

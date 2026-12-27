@@ -108,7 +108,7 @@ and inheriting them would activate tracing layers and load the host's profiling
 DLLs inside the isolated worker; an inherited `SYCL_CACHE_PERSISTENT=1`
 additionally crashes the bundled DPC++ runtime at the first JIT build (issue
 #4). Set `AILA_WORKER_ENV_PASSTHROUGH` (see
-`docs/Environment_Variables.md`) to forward specific scrubbed variables on
+`docs/internals/Environment_Variables.md`) to forward specific scrubbed variables on
 purpose. At
 startup the proxy verifies the protocol, public ABI, build identity, executable
 path, runtime directory, and child `PATH`. `aila_engine_init` reports missing

@@ -18,7 +18,7 @@ Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `3
 
 ## CLI Flags & Environment Variables
 
-Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive and are not supported with `diffusion_gemma_nf4`. See [Environment_Variables.md](Environment_Variables.md) for the full registry.
+Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive and are not supported with `diffusion_gemma_nf4`. See [Environment_Variables.md](../internals/Environment_Variables.md) for the full registry.
 
 ### Pipeline Parallelism (`PP`, currently `qwen4exp_nf4` only)
 
@@ -198,4 +198,4 @@ Host RAM warnings fire automatically when launching `>= 2` DP/PD workers with `<
 
 - **Linux `--ple-host-ram`**: Cross-process SHM deduplication is currently Windows-only (`Local\AilaPleArena_<hash>`). On Linux, multi-worker runs allocate private `malloc` copies per worker (`2× 11.92 GiB`); on memory-constrained hosts, disable `--ple-host-ram` and use mmap + `AILA_Q4E_PLE_PREFETCH=1`.
 - **PD `cached_tokens` accounting**: P-Worker internal `p_cached` hits are not exported in OpenAI `usage.prompt_tokens_details.cached_tokens` (which reports D-Worker reuse only). `/api/telemetry` `ttft_ms` / `prefill_tok_per_s` / `decode_tok_per_s` include P-Worker prefill + SHM handoff + D-Worker first token.
-- **Hardware probe**: Run [`AilaMultiGpuProbe`](../tools/diagnostics/MULTIGPU_PROBE_README.md) to measure topology, PCIe bandwidth, and P2P/copy behavior before deployment. *Xe2 support in the probe is diagnostic-only and does not imply official Aila inference support.*
+- **Hardware probe**: Run [`AilaMultiGpuProbe`](../../tools/diagnostics/MULTIGPU_PROBE_README.md) to measure topology, PCIe bandwidth, and P2P/copy behavior before deployment. *Xe2 support in the probe is diagnostic-only and does not imply official Aila inference support.*
