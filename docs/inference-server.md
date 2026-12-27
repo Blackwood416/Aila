@@ -83,6 +83,12 @@ Precedence: `CLI > Config JSON (--config) > Env`. Multi-GPU flags are documented
 
 Unauthorized requests return `401 Unauthorized` with `WWW-Authenticate: Bearer realm="AilaServer"` and `invalid_api_key` (constant-time compare).
 
+### Host Header Validation (DNS Rebinding Protection)
+
+All matched endpoints except `GET /healthz` validate the HTTP `Host` header against the bound listener address and port, rejecting mismatched hosts with `403 Forbidden` (`invalid_host`). Loopback binds (`127.0.0.1`, `::1`, `localhost`) accept loopback aliases on the bound port, and wildcard binds (`0.0.0.0`, `::`) accept any valid hostname on the bound port.
+
+If you run `AilaServer` behind a reverse proxy that forwards to a loopback-bound listener (`127.0.0.1`) with an external `Host` header, either preserve/rewrite the `Host` header to `127.0.0.1:<port>` at the proxy, or bind `AilaServer` to a wildcard interface (`--host 0.0.0.0` or `--host ::`) with `--api-key` enabled.
+
 ### Chat Completions & SSE Notes
 
 - Streaming chunks use `data: <JSON>\n\n` ending with `data: [DONE]\n\n`. `finish_reason` is `stop`, `length`, or `tool_calls`. With `stream_options: {"include_usage": true}`, a final usage chunk with empty `choices` precedes `[DONE]`.

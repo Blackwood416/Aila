@@ -163,9 +163,14 @@ std::optional<std::string_view> ExtractBearerToken(std::string_view authHeader) 
 bool IsAuthorizedBearerHeader(std::string_view authHeader, std::string_view expectedApiKey) noexcept;
 bool IsAuthorizedRequest(std::string_view authHeader, std::string_view xApiKeyHeader, std::string_view expectedApiKey) noexcept;
 bool IsStateChangingApiPath(std::string_view path) noexcept;
+bool RequiresHostHeaderValidation(std::string_view path) noexcept;
 bool IsAllowedHostHeader(std::string_view hostHeader,
                          std::string_view boundHost,
                          uint16_t boundPort) noexcept;
+bool IsHostHeaderAllowedForPath(std::string_view path,
+                                std::string_view hostHeader,
+                                std::string_view boundHost,
+                                uint16_t boundPort) noexcept;
 bool IsAllowedOriginHeader(std::string_view originHeader,
                            std::string_view boundHost,
                            uint16_t boundPort,
