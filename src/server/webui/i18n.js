@@ -686,6 +686,7 @@
       monDenseLayersFmt: '{layers} layers',
       monUnavailable: 'Unavailable',
       monFallbackBanner: 'Telemetry endpoint (/api/telemetry) unavailable — showing live /health fallback metrics.',
+      mathBlockLabel: 'Display math formula',
     },
     zh: {
       pageTitle: 'Aila 推理工作台',
@@ -1369,6 +1370,7 @@
       monDenseLayersFmt: '{layers} 层',
       monUnavailable: '不可用',
       monFallbackBanner: '遥测接口 (/api/telemetry) 暂不可用 — 当前显示 /health 实时回退数据。',
+      mathBlockLabel: '数学公式',
     },
   };
 
