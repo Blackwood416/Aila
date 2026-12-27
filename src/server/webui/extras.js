@@ -516,6 +516,7 @@
     clearedBeforeSeq: 0,
     serverLevel: 'info',
     timer: null,
+    inFlight: false,
     autoScroll: true,
   };
 
@@ -571,7 +572,23 @@
     }
   }
 
+  function clearLogPollTimer() {
+    if (logState.timer) {
+      clearTimeout(logState.timer);
+      logState.timer = null;
+    }
+  }
+
+  function shouldPollLogs() {
+    if (document.hidden) return false;
+    const autoOn = $('logs-auto-checkbox') ? $('logs-auto-checkbox').checked : true;
+    return isLogsModalOpen() && autoOn;
+  }
+
   async function pollLogs() {
+    if (logState.inFlight) return;
+    logState.inFlight = true;
+    clearLogPollTimer();
     try {
       const resp = await doFetch('/api/logs?since=' + encodeURIComponent(String(logState.latestSeq)) + '&limit=500');
       if (!resp.ok) return;
@@ -594,17 +611,20 @@
       }
       if (isLogsModalOpen()) renderLogsModal();
     } catch { /* ignore transient poll errors */ }
+    finally {
+      logState.inFlight = false;
+      scheduleLogPoll();
+    }
   }
 
   function scheduleLogPoll() {
-    if (logState.timer) {
-      clearInterval(logState.timer);
+    clearLogPollTimer();
+    if (!shouldPollLogs() || logState.inFlight) return;
+    logState.timer = setTimeout(() => {
       logState.timer = null;
-    }
-    const autoOn = $('logs-auto-checkbox') ? $('logs-auto-checkbox').checked : true;
-    if (isLogsModalOpen() && autoOn) {
-      logState.timer = setInterval(pollLogs, 1000);
-    }
+      if (!shouldPollLogs()) return;
+      pollLogs();
+    }, 1000);
   }
 
   function openLogsModal(open) {
@@ -612,10 +632,13 @@
     if (!modal) return;
     modal.classList.toggle('hidden', !open);
     if (open) {
-      pollLogs();
-      scheduleLogPoll();
+      if (!document.hidden) {
+        pollLogs();
+      } else {
+        clearLogPollTimer();
+      }
     } else {
-      scheduleLogPoll();
+      clearLogPollTimer();
     }
   }
 
@@ -1756,6 +1779,13 @@
             return;
           }
         }
+      }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        clearLogPollTimer();
+      } else if (shouldPollLogs()) {
+        pollLogs();
       }
     });
   }
