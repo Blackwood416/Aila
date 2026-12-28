@@ -155,6 +155,10 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
     uint64_t logQueueBytes = 0;
     uint64_t peakLogQueueBytes = 0;
     bool logsClosed = false;
+    static constexpr size_t MaxQueuedTelemetry = 128;
+    std::deque<InferenceTelemetryEvent> telemetryQueue;
+    uint64_t droppedTelemetry = 0;
+    bool telemetryClosed = false;
     Clock::time_point writeStarted;
     Clock::time_point shutdownDeadline;
     uint32_t shutdownGraceMs = 0;
@@ -815,6 +819,14 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
                         peakLogQueueBytes = std::max(peakLogQueueBytes, logQueueBytes);
                     } catch (...) { ++droppedLogs; }
                 }
+            } else if (event.kind == wire::EventKind::Telemetry) {
+                if (telemetryClosed || !event.telemetry || telemetryQueue.size() >= MaxQueuedTelemetry) {
+                    ++droppedTelemetry;
+                } else {
+                    try {
+                        telemetryQueue.push_back({event.eventOrdinal, std::move(event.epoch), std::move(*event.telemetry)});
+                    } catch (...) { ++droppedTelemetry; }
+                }
             } else if (event.kind == wire::EventKind::DomainFault) {
                 status = wire::DomainStatus::Faulted;
             } else {
@@ -1207,7 +1219,7 @@ std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
 
 InferenceClient::InferenceClient(std::shared_ptr<detail::InferenceConnection> connection)
     : connection_(std::move(connection)) { connection_->AddOwner(); }
-InferenceClient::~InferenceClient() { CloseLogStream(); connection_->ReleaseOwner(); }
+InferenceClient::~InferenceClient() { CloseLogStream(); CloseTelemetryStream(); connection_->ReleaseOwner(); }
 
 std::shared_ptr<InferenceClient> InferenceClient::Start(
     const std::filesystem::path& runtime, const std::filesystem::path& executable,
@@ -1338,6 +1350,12 @@ bool InferenceClient::SupportsStateTransfer() const noexcept {
     return std::find(connection_->capabilities.begin(), connection_->capabilities.end(),
                      "session_state_transfer_v1") != connection_->capabilities.end();
 }
+bool InferenceClient::SupportsEngineTelemetry() const noexcept {
+    if (!connection_) return false;
+    std::lock_guard<std::mutex> lock(connection_->mutex);
+    return std::find(connection_->capabilities.begin(), connection_->capabilities.end(),
+                     wire::kEngineTelemetryCapability) != connection_->capabilities.end();
+}
 void InferenceClient::ReleaseTransfer(std::string transferKey, std::chrono::milliseconds timeout) {
     OperationOwner operation(connection_);
     wire::Command command;
@@ -1386,6 +1404,31 @@ void InferenceClient::CloseLogStream() noexcept {
         connection_->droppedLogs += connection_->logs.size();
         connection_->logs.clear();
         connection_->logQueueBytes = 0;
+        connection_->changed.notify_all();
+    } catch (...) {}
+}
+
+InferenceTelemetryReadResult InferenceClient::ReadTelemetry(std::chrono::milliseconds timeout) {
+    auto& core = *connection_;
+    std::unique_lock<std::mutex> lock(core.mutex);
+    core.changed.wait_for(lock, std::max(timeout, 0ms), [&] {
+        return !core.telemetryQueue.empty() || core.telemetryClosed || core.dead;
+    });
+    if (core.telemetryQueue.empty()) {
+        return {core.telemetryClosed || core.dead ? InferenceReadStatus::Closed
+                : InferenceReadStatus::Timeout, {}, core.droppedTelemetry};
+    }
+    InferenceTelemetryReadResult result{InferenceReadStatus::Event, std::move(core.telemetryQueue.front()), core.droppedTelemetry};
+    core.telemetryQueue.pop_front();
+    return result;
+}
+
+void InferenceClient::CloseTelemetryStream() noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(connection_->mutex);
+        connection_->telemetryClosed = true;
+        connection_->droppedTelemetry += connection_->telemetryQueue.size();
+        connection_->telemetryQueue.clear();
         connection_->changed.notify_all();
     } catch (...) {}
 }

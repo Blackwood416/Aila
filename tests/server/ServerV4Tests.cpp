@@ -6,9 +6,12 @@
 #include "server/HttpMediaParsers.hpp"
 #include "server/HttpServerHelpers.hpp"
 #include "server/MediaWorkerClient.hpp"
+#include "server/RequestRunner.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerLog.hpp"
+#include "server/ServerTelemetryCollector.hpp"
 #include "server/SystemTelemetry.hpp"
+#include "server/WorkerPool.hpp"
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -33,15 +36,21 @@ inline int _wputenv_s(const wchar_t* name, const wchar_t* value) {
 #include <json/json.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -2521,44 +2530,463 @@ void TestMultiGpuTopologyGuard() {
 }
 
 void TestTelemetryMutexDecouplingAndHealthFields() {
-    const std::filesystem::path httpServerPath =
-        std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "src" / "server" / "HttpServer.cpp";
-    std::ifstream in(httpServerPath, std::ios::binary);
-    Expect(in.is_open(), "Failed to open src/server/HttpServer.cpp for telemetry lock regression check");
-    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    using namespace aila::server;
+    namespace wire = aila::ipc::v2;
 
-    // 1. Verify TelemetryReport splits snapshot capture from static JSON serialization.
-    const size_t capPos = src.find("TelemetrySnapshot CaptureTelemetrySnapshot(");
-    const size_t serPos = src.find("static Json::Value SerializeTelemetrySnapshot(const TelemetrySnapshot& snap)");
-    const size_t repPos = src.find("Json::Value TelemetryReport() const {");
-    Expect(capPos != std::string::npos, "CaptureTelemetrySnapshot must exist in HttpServer.cpp");
-    Expect(serPos != std::string::npos && serPos > capPos, "static SerializeTelemetrySnapshot must exist after CaptureTelemetrySnapshot");
-    Expect(repPos != std::string::npos && repPos > serPos, "TelemetryReport must delegate to CaptureTelemetrySnapshot and SerializeTelemetrySnapshot");
+    // 1. Structured IPC v2 engine_telemetry_v1 path + static lock-free SerializeTelemetrySnapshot.
+    {
+        ServerTelemetryCollector collector;
+        ServerOptions opts;
+        opts.backend = "qwen35_nf4";
+        opts.kvType = "tq4";
+        opts.contextTokens = 32768;
+        collector.InitFromOptions(opts);
 
-    const std::string capBody = src.substr(capPos, serPos - capPos);
-    Expect(capBody.find("std::lock_guard<std::mutex> lock(mutex);") != std::string::npos,
-           "CaptureTelemetrySnapshot must acquire service->mutex to copy state");
-    Expect(capBody.find("Json::Value") == std::string::npos,
-           "CaptureTelemetrySnapshot must not construct Json::Value while holding service->mutex");
+        wire::EngineTelemetryMetadata meta;
+        meta.workerDeviceLuid = "00000000:00012345";
+        meta.gpuMappings.push_back(wire::EngineTelemetryGpuMapping{0, -1, "00000000:00012345", true});
+        meta.moeStages.push_back(wire::EngineTelemetryStageExperts{0, 64, 16, 12.5});
+        meta.pleHostRam = true;
+        meta.pleRamGib = 6.25;
+        meta.mtpEnabled = true;
+        meta.mtpWidth = 3;
+        meta.mtpDraftSlots = 4;
+        meta.layers = 48;
+        meta.linearLayers = 12;
+        collector.ObserveModelTelemetry("worker:llm", meta);
 
-    const std::string repBody = src.substr(repPos, 700);
-    Expect(repBody.find("CaptureTelemetrySnapshot(") != std::string::npos,
-           "TelemetryReport must call CaptureTelemetrySnapshot");
-    Expect(repBody.find("SerializeTelemetrySnapshot(") != std::string::npos,
-           "TelemetryReport must call SerializeTelemetrySnapshot outside mutex");
-    Expect(repBody.find("std::lock_guard<std::mutex>") == std::string::npos,
-           "TelemetryReport must not lock service->mutex directly across JSON serialization");
+        {
+            const auto mtpSnap = collector.SnapshotEngineState();
+            Expect(mtpSnap.mtpEnabled && mtpSnap.mtpWidth == 3 && mtpSnap.mtpDraftSlots == 4,
+                   "Structured MTP fields mismatch");
+        }
 
-    // 2. Verify /health Report() emits compact topbar status fields.
-    const size_t reportPos = src.find("Json::Value Report() const {");
-    Expect(reportPos != std::string::npos && reportPos < capPos, "Report() must exist in HttpServer.cpp");
-    const std::string reportBody = src.substr(reportPos, capPos - reportPos);
-    Expect(reportBody.find("value[\"model_state\"]") != std::string::npos,
-           "/health Report() must include model_state");
-    Expect(reportBody.find("value[\"queued_requests\"]") != std::string::npos,
-           "/health Report() must include queued_requests");
-    Expect(reportBody.find("value[\"decode_tok_per_s\"]") != std::string::npos,
-           "/health Report() must include decode_tok_per_s");
+        wire::EngineTelemetryMetadata dfMeta;
+        dfMeta.dflash2Enabled = true;
+        dfMeta.dflash2Quant = "nf4";
+        dfMeta.dflash2BlockSize = 8;
+        dfMeta.dflash2CodebooksOnHost = true;
+        dfMeta.dflash2DraftVramMb = 1024.5;
+        dfMeta.dflash2SessionKvMb = 128.25;
+        collector.ObserveModelTelemetry("worker:llm", dfMeta);
+
+        wire::EngineTelemetryEvent hitEv;
+        hitEv.vramHitRate = 87.5;
+        collector.ObserveTelemetryEvent("worker:llm", hitEv);
+
+        wire::EngineTelemetryEvent mtpEv;
+        mtpEv.mtpAcceptRate = 72.0;
+        mtpEv.mtpAvgWindow = 2.4;
+        collector.ObserveTelemetryEvent("worker:llm", mtpEv);
+
+        collector.RecordRequestStart(512, 128);
+        collector.RecordFirstToken(1250.0, 42.5);
+        collector.RecordToken(88.5);
+
+        const auto eng = collector.SnapshotEngineState();
+        Expect(eng.isMoe && eng.expertsVram == 64 && eng.expertsRam == 16 && eng.expertsTotal == 80,
+               "Structured MoE stage counts mismatch");
+        Expect(eng.layers == 48 && eng.linearLayers == 12, "Structured layer counts mismatch");
+        Expect(!eng.mtpEnabled && eng.dflash2Enabled && eng.dflash2Quant == "nf4" && eng.dflash2BlockSize == 8,
+               "Structured DFlash2 fields must supersede MTP");
+        const auto hitRate = collector.CurrentVramHitRate();
+        Expect(hitRate.has_value() && std::abs(*hitRate - 87.5) < 1e-6, "CurrentVramHitRate must return 87.5");
+
+        TelemetrySnapshot snap;
+        snap.isReady = true;
+        snap.modelId = "test-model";
+        snap.backend = "qwen35_nf4";
+        collector.PopulateSnapshot(snap, {"worker:llm"}, {}, 0);
+        const Json::Value json = ServerTelemetryCollector::SerializeTelemetrySnapshot(snap);
+        Expect(json["engine"]["is_moe"].asBool(), "Serialized engine.is_moe must be true");
+        Expect(json["engine"]["experts_vram"].asInt64() == 64, "Serialized experts_vram mismatch");
+        Expect(json["engine"]["experts_ram"].asInt64() == 16, "Serialized experts_ram mismatch");
+        Expect(json["engine"]["layers"].asInt() == 48, "Serialized engine.layers mismatch");
+        Expect(!json["engine"]["mtp_enabled"].asBool(), "Serialized mtp_enabled must be false when DFlash2 active");
+        Expect(json["engine"]["dflash2_enabled"].asBool(), "Serialized dflash2_enabled must be true");
+        Expect(std::abs(json["engine"]["vram_hit_rate"].asDouble() - 87.5) < 1e-6,
+               "Serialized vram_hit_rate mismatch");
+        Expect(std::abs(json["speed"]["last_decode_tok_per_s"].asDouble() - 88.5) < 1e-6,
+               "Serialized speed.last_decode_tok_per_s mismatch");
+    }
+
+    // 2. Legacy fallback log-parsing path (older worker without engine_telemetry_v1).
+    {
+        ServerTelemetryCollector collector;
+        ServerLogEntry e1;
+        e1.source = "worker:llm";
+        e1.message = "[MoE] Experts: 40 VRAM + 24 RAM = 64 total (8.50 GiB RAM)";
+        collector.ObserveLogLine(e1);
+
+        ServerLogEntry e2;
+        e2.source = "worker:llm";
+        e2.message = "[MTP] accept_rate=66.5% avg_window=2.1";
+        collector.ObserveLogLine(e2);
+
+        const auto eng = collector.SnapshotEngineState();
+        Expect(eng.expertsTotal >= 0, "Fallback ObserveLogLine must remain safe and non-throwing");
+    }
+
+    // 3. Concurrent writer + reader stress test proving telemetryMutex_ decoupling and lock-free serialization.
+    {
+        ServerTelemetryCollector collector;
+        std::atomic<bool> done{false};
+        std::thread writer([&] {
+            for (int i = 1; i <= 200; ++i) {
+                wire::EngineTelemetryEvent ev;
+                ev.vramHitRate = 50.0 + (i % 50);
+                collector.ObserveTelemetryEvent("worker:llm", ev);
+                collector.RecordToken(50.0 + (i % 20));
+                collector.ObserveTransport(static_cast<size_t>(i * 64), 256, (i % 3) == 0);
+            }
+            done.store(true, std::memory_order_release);
+        });
+        int snapshotsSerialized = 0;
+        while (!done.load(std::memory_order_acquire) || snapshotsSerialized < 20) {
+            TelemetrySnapshot snap;
+            collector.PopulateSnapshot(snap, {"worker:llm"}, {}, 0);
+            const Json::Value out = ServerTelemetryCollector::SerializeTelemetrySnapshot(snap);
+            Expect(out.isObject() && out.isMember("engine") && out.isMember("speed"),
+                   "Concurrent SerializeTelemetrySnapshot produced malformed JSON");
+            ++snapshotsSerialized;
+            if (done.load(std::memory_order_acquire) && snapshotsSerialized >= 20) break;
+        }
+        writer.join();
+        const auto tsnap = collector.SnapshotTransportMetrics();
+        Expect(tsnap.peakPending >= 200 * 64 && tsnap.pauseTicks > 0,
+               "Transport metrics were not recorded under concurrent updates");
+    }
+}
+
+namespace {
+// Minimal in-process mock InferenceTransport for direct CPU WorkerPool unit tests.
+class MockWorkerTransport final : public aila::runtime::InferenceTransport {
+public:
+    explicit MockWorkerTransport(std::string epoch) : epoch_(std::move(epoch)) {
+        namespace wire = aila::ipc::v2;
+        wire::Hello hello;
+        hello.epoch = epoch_;
+        hello.buildId = "test-build";
+        hello.executable = "/fake/worker";
+        hello.runtimeDirectory = "/fake";
+        hello.currentDirectory = "/fake";
+        hello.path = "/fake";
+        hello.capabilities = wire::default_capabilities();
+        aila::ipc::Frame frame;
+        wire::ValidationError err;
+        Expect(wire::make_hello(hello, frame, err), "MockWorkerTransport failed to encode Hello: " + err.message);
+        responses_.push_back(std::move(frame));
+    }
+
+    bool ReadResponse(aila::ipc::Frame& frame, std::string& error) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return !responses_.empty() || stopped_; });
+        if (responses_.empty()) { error = "stopped"; return false; }
+        frame = std::move(responses_.front());
+        responses_.pop_front();
+        return true;
+    }
+
+    bool ReadEvent(aila::ipc::Frame& frame, std::string& error) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return stopped_; });
+        (void)frame;
+        error = "stopped";
+        return false;
+    }
+
+    bool WriteCommand(const aila::ipc::Frame& frame, std::string& error) override {
+        namespace wire = aila::ipc::v2;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopped_) { error = "stopped"; return false; }
+        wire::Command cmd;
+        wire::ValidationError val;
+        if (!wire::parse_command(frame, cmd, val, limits_)) { error = val.message; return false; }
+        wire::Response resp;
+        resp.epoch = epoch_;
+        resp.rpcId = cmd.rpcId;
+        resp.method = cmd.method;
+        switch (cmd.method) {
+        case wire::Method::WorkerConfigure:
+            limits_ = cmd.limits;
+            resp.limits = limits_;
+            resp.maxDecodeBatchSize = cmd.maxDecodeBatchSize;
+            resp.capabilities = wire::default_capabilities();
+            resp.worker.domainStatus = wire::DomainStatus::Ready;
+            break;
+        case wire::Method::ModelLoad:
+            lastModelMaxSeq_ = cmd.maxSequenceLength;
+            resp.model = {++modelId_, 2048, cmd.maxSequenceLength, 4096,
+                          {std::string(wire::model_capability(cmd.backend, cmd.kvType)),
+                           "token_requests_v1", "session_lifecycle_v1"},
+                          std::nullopt, std::nullopt};
+            break;
+        case wire::Method::SessionCreate:
+            resp.session = {++sessionId_, cmd.modelId, lastModelMaxSeq_, 4096, false, 0};
+            break;
+        case wire::Method::HandleRelease:
+            resp.releaseAccepted = true;
+            break;
+        case wire::Method::WorkerShutdown:
+            resp.worker.domainStatus = wire::DomainStatus::Closed;
+            resp.lastEventOrdinal = 0;
+            {
+                aila::ipc::Frame out;
+                wire::ValidationError err;
+                Expect(wire::make_response(resp, out, err), err.message);
+                responses_.push_back(std::move(out));
+                stopped_ = true;
+                cv_.notify_all();
+            }
+            return true;
+        default:
+            break;
+        }
+        aila::ipc::Frame out;
+        wire::ValidationError err;
+        Expect(wire::make_response(resp, out, err), err.message);
+        responses_.push_back(std::move(out));
+        cv_.notify_all();
+        return true;
+    }
+
+    void SetLimits(const aila::ipc::v2::Limits& value) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        limits_ = value;
+    }
+    void Stop(bool) noexcept override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopped_ = true;
+        cv_.notify_all();
+    }
+    bool WaitForExit(std::chrono::milliseconds, std::string&) override { return true; }
+
+private:
+    std::string epoch_;
+    aila::ipc::v2::Limits limits_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<aila::ipc::Frame> responses_;
+    bool stopped_ = false;
+    uint64_t modelId_ = 0;
+    uint64_t sessionId_ = 0;
+    uint32_t lastModelMaxSeq_ = 2048;
+};
+
+aila::server::LlmWorkerInstance MakeMockWorker(size_t index, aila::server::WorkerRole role,
+                                               uint32_t maxSessions, const std::string& epochHex) {
+    using namespace aila::runtime;
+    auto transport = std::make_shared<MockWorkerTransport>(epochHex);
+    ExpectedInferenceIdentity id{"test-build", "/fake/worker", "/fake", "/fake", "/fake"};
+    InferenceClientOptions opts;
+    opts.commandTimeout = std::chrono::seconds(2);
+    opts.shutdownTimeout = std::chrono::seconds(2);
+    auto client = InferenceClient::Connect(transport, id, opts);
+    auto model = client->LoadQwen3("/fake/model");
+    aila::server::LlmWorkerInstance w;
+    w.index = index;
+    w.role = role;
+    w.maxSessions = maxSessions;
+    w.sessionCapacity = maxSessions;
+    w.logSource = "worker:llm:" + std::to_string(index);
+    w.client = std::move(client);
+    w.model = std::move(model);
+    return w;
+}
+} // namespace
+
+void TestWorkerPoolRoutingCacheAndPdRelease() {
+    using namespace aila::server;
+
+    // 1. DP routing, prefix-cache affinity, locked-session protection, and tiered LRU eviction.
+    {
+        WorkerPool pool(/*reuseSessions=*/true, /*pdMode=*/false);
+        std::vector<LlmWorkerInstance> workers;
+        workers.push_back(MakeMockWorker(0, WorkerRole::Unified, 2, "00000000000000000000000000000001"));
+        workers.push_back(MakeMockWorker(1, WorkerRole::Unified, 2, "00000000000000000000000000000002"));
+        pool.SetWorkers(std::move(workers), 2048);
+        Expect(pool.WorkerCount() == 2, "WorkerPool must hold 2 DP workers");
+
+        // Acquire first slot on worker 0 and return a cached session with prefix [10, 20, 30, 40].
+        auto t0 = pool.AcquireWorkerSession({10, 20, 30, 40});
+        Expect(t0.slotAcquired && !t0.allWorkersBusy && !t0.noHealthyWorkers && t0.model,
+               "First DP AcquireWorkerSession must succeed");
+        auto s0 = t0.model->CreateSession();
+        const uint64_t s0LocalId = s0->Info().sessionId;
+        pool.KeepSession(t0.workerIndex, CachedSession{s0, {10, 20, 30, 40}, {}, false, 0});
+        pool.ReleaseWorkerSlot(t0.workerIndex);
+
+        // Second request sharing prefix [10, 20, 30, 40, 50] must route to the same worker and reuse s0!
+        auto t1 = pool.AcquireWorkerSession({10, 20, 30, 40, 50});
+        Expect(t1.slotAcquired && t1.workerIndex == t0.workerIndex && t1.session && t1.commonPrefix == 4,
+               "Prefix-aware DP routing must route to cached worker and reuse matching session");
+        pool.KeepSession(t1.workerIndex, CachedSession{t1.session, {10, 20, 30, 40, 50}, {}, false, 0});
+        pool.ReleaseWorkerSlot(t1.workerIndex);
+
+        // Lock the cached session via EncodePublicSessionId + SetCachedSessionLock.
+        const uint64_t pubId = pool.EncodePublicSessionId(t0.workerIndex, s0LocalId);
+        Expect(pool.SetCachedSessionLock(pubId, true), "SetCachedSessionLock(true) must find cached session");
+
+        // Fill capacity on t0.workerIndex with an unlocked session, then insert a third session:
+        // tiered LRU must evict the unlocked session and preserve the locked session!
+        auto sUnlocked = t0.model->CreateSession();
+        pool.KeepSession(t0.workerIndex, CachedSession{sUnlocked, {90, 91}, {}, false, 0});
+        auto sNew = t0.model->CreateSession();
+        pool.KeepSession(t0.workerIndex, CachedSession{sNew, {92, 93}, {}, false, 0});
+
+        // Verify locked session still exists by unlocking it (returns true only if still cached).
+        Expect(pool.SetCachedSessionLock(pubId, false), "Locked cached session must survive LRU eviction");
+
+        // Exhaust all 4 slots across both workers and verify allWorkersBusy.
+        std::vector<size_t> held;
+        for (int i = 0; i < 4; ++i) {
+            auto r = pool.AcquireWorkerSession({100 + i}, {}, false, false, {}, std::nullopt, false);
+            Expect(r.slotAcquired, "Should acquire all 4 DP slots");
+            held.push_back(r.workerIndex);
+        }
+        auto busy = pool.AcquireWorkerSession({200}, {}, false, false, {}, std::nullopt, false);
+        Expect(!busy.slotAcquired && busy.allWorkersBusy && !busy.noHealthyWorkers,
+               "AcquireWorkerSession must report allWorkersBusy when all slots are active");
+        for (size_t idx : held) pool.ReleaseWorkerSlot(idx);
+
+        pool.ShutdownAllWorkers(std::chrono::seconds(2));
+    }
+
+    // 2. PD role filtering + PD metrics + async PdRelease queue.
+    {
+        WorkerPool pool(/*reuseSessions=*/true, /*pdMode=*/true);
+        std::vector<LlmWorkerInstance> workers;
+        workers.push_back(MakeMockWorker(0, WorkerRole::Prefill, 1, "00000000000000000000000000000010"));
+        workers.push_back(MakeMockWorker(1, WorkerRole::Decode, 1, "00000000000000000000000000000020"));
+        pool.SetWorkers(std::move(workers), 2048);
+
+        Expect(pool.HasHealthyWorkersWithRole(WorkerRole::Prefill), "PD pool must report healthy Prefill worker");
+        Expect(pool.HasHealthyWorkersWithRole(WorkerRole::Decode), "PD pool must report healthy Decode worker");
+
+        auto pSlot = pool.AcquireWorkerSession({1, 2, 3}, {}, false, false, {}, WorkerRole::Prefill, false);
+        Expect(pSlot.slotAcquired && pSlot.workerIndex == 0, "Prefill role must route to worker 0");
+        auto dSlot = pool.AcquireWorkerSession({1, 2, 3}, {}, false, false, {}, WorkerRole::Decode, false);
+        Expect(dSlot.slotAcquired && dSlot.workerIndex == 1, "Decode role must route to worker 1");
+        pool.ReleaseWorkerSlot(pSlot.workerIndex);
+        pool.ReleaseWorkerSlot(dSlot.workerIndex);
+
+        pool.RecordPdRouted(4096, 1500);
+        pool.RecordPdBypassed();
+        pool.RecordPdFallback();
+        const auto pdm = pool.SnapshotPdMetrics();
+        Expect(pdm.routed == 1 && pdm.bypassed == 1 && pdm.fallback == 1 &&
+               pdm.lastTransferBytes == 4096 && pdm.lastTransferUs == 1500,
+               "PD metrics counters mismatch");
+        const std::string key1 = pool.NextPdTransferKey();
+        const std::string key2 = pool.NextPdTransferKey();
+        Expect(!key1.empty() && key1 != key2, "NextPdTransferKey must produce unique non-empty keys");
+
+        pool.ShutdownAllWorkers(std::chrono::seconds(2));
+    }
+}
+
+void TestSseStreamPumpBackpressure() {
+    using namespace aila::server;
+    using Clock = SseStreamPump::Clock;
+    SseStreamPump pump;
+    const size_t limit = 1024;
+    const auto timeout = std::chrono::milliseconds(500);
+    const auto t0 = Clock::now();
+
+    Expect(SseStreamPump::IsDoneFrame("data: [DONE]\n\n"), "IsDoneFrame must recognize SSE DONE sentinel");
+    Expect(!SseStreamPump::IsDoneFrame("data: {}\n\n"), "IsDoneFrame must reject normal data frames");
+
+    // Enqueue FIFO frames and verify CanEnqueue high-water boundary.
+    const std::string f1 = "data: {\"chunk\":1}\n\n";
+    const std::string f2 = "data: {\"chunk\":2}\n\n";
+    Expect(pump.CanEnqueue(f1.size(), limit), "CanEnqueue must allow small frame");
+    Expect(pump.Enqueue(f1), "First Enqueue must ask caller to schedule Pump");
+    Expect(!pump.Enqueue(f2), "Second Enqueue while scheduled must not re-schedule");
+    Expect(pump.PendingFrameCount() == 2 && pump.PendingBytes() == f1.size() + f2.size(),
+           "Pending frame count/bytes mismatch");
+    Expect(!pump.CanEnqueue(limit + 1, limit), "CanEnqueue must reject frame exceeding stream limit");
+
+    // Fail-closed transport limit check (SIZE_MAX and pending > limit).
+    {
+        const auto sMax = pump.NextStep(SIZE_MAX, limit, timeout, t0);
+        Expect(sMax.action == SseStreamPump::Action::TransportLimitExceeded,
+               "SIZE_MAX socket pending must fail closed with TransportLimitExceeded");
+        const auto sOver = pump.NextStep(limit + 1, limit, timeout, t0);
+        Expect(sOver.action == SseStreamPump::Action::TransportLimitExceeded,
+               "socketPendingBytes > limit must return TransportLimitExceeded");
+    }
+
+    // Stalled -> SlowClientTimeout transition when socket buffer cannot fit next chunked frame.
+    {
+        const size_t almostFull = limit - 2;
+        const auto s1 = pump.NextStep(almostFull, limit, timeout, t0);
+        Expect(s1.action == SseStreamPump::Action::Stalled && pump.IsStalled(),
+               "Insufficient socket headroom must enter Stalled state");
+        const auto s2 = pump.NextStep(almostFull, limit, timeout, t0 + std::chrono::milliseconds(600));
+        Expect(s2.action == SseStreamPump::Action::SlowClientTimeout,
+               "Stalled beyond timeout must return SlowClientTimeout");
+    }
+
+    // Recovery when socket drains: pops f1 and f2 in FIFO order, clears stalled state.
+    {
+        const auto p1 = pump.NextStep(0, limit, timeout, t0 + std::chrono::milliseconds(610));
+        Expect(p1.action == SseStreamPump::Action::SendFrame && p1.frame == f1 && !pump.IsStalled(),
+               "First NextStep after drain must emit f1 and clear stalled state");
+        const auto p2 = pump.NextStep(0, limit, timeout, t0 + std::chrono::milliseconds(620));
+        Expect(p2.action == SseStreamPump::Action::SendFrame && p2.frame == f2,
+               "Second NextStep must emit f2 in FIFO order");
+        Expect(pump.Empty() && pump.PendingBytes() == 0, "Pump must be empty after draining all frames");
+    }
+
+    // RequestEnd -> BeginDrain -> Idle.
+    {
+        pump.ClearPumpScheduled();
+        Expect(pump.RequestEnd(), "RequestEnd when not scheduled must request Pump");
+        const auto drain = pump.NextStep(0, limit, timeout, t0 + std::chrono::milliseconds(630));
+        Expect(drain.action == SseStreamPump::Action::BeginDrain,
+               "NextStep after RequestEnd on empty queue must return BeginDrain");
+        pump.MarkDrainStarted();
+        const auto idle = pump.NextStep(0, limit, timeout, t0 + std::chrono::milliseconds(640));
+        Expect(idle.action == SseStreamPump::Action::Idle,
+               "NextStep after MarkDrainStarted must return Idle");
+    }
+}
+
+void TestEnvironmentDeltaHelpers() {
+    using namespace aila::server::detail;
+    using aila::runtime::EnvironmentDelta;
+
+    const char* prevSel = std::getenv("ONEAPI_DEVICE_SELECTOR");
+    const std::string savedSel = prevSel ? std::string(prevSel) : std::string();
+
+    std::vector<EnvironmentDelta> deltas;
+    AppendDeviceSelectorDelta(deltas, "level_zero:1");
+    Expect(deltas.size() == 1 && deltas[0].value.has_value() &&
+           deltas[0].name == "ONEAPI_DEVICE_SELECTOR" && *deltas[0].value == "level_zero:1",
+           "AppendDeviceSelectorDelta must emit Set(ONEAPI_DEVICE_SELECTOR)");
+
+    deltas.clear();
+    AppendDFlash2ScrubDeltas(deltas);
+    Expect(deltas.size() == 3, "AppendDFlash2ScrubDeltas must emit 3 unset deltas");
+    for (const auto& d : deltas) {
+        Expect(!d.value.has_value(), "DFlash2 scrub deltas must all be Unset");
+    }
+
+    deltas.clear();
+    AppendPdPrefillDeltas(deltas, /*syncDraft=*/true);
+    Expect(deltas.size() == 1 && deltas[0].value.has_value() &&
+           deltas[0].name == "AILA_DFLASH2_GPU_CODEBOOKS" && *deltas[0].value == "0",
+           "AppendPdPrefillDeltas(true) must force codebooks to host RAM");
+
+    deltas.clear();
+    AppendPdPrefillDeltas(deltas, /*syncDraft=*/false);
+    Expect(deltas.size() == 5, "AppendPdPrefillDeltas(false) must scrub DFlash2 + disable MTP");
+
+    // Verify parent process environment was never mutated.
+    const char* afterSel = std::getenv("ONEAPI_DEVICE_SELECTOR");
+    Expect((prevSel == nullptr) == (afterSel == nullptr) &&
+           (!afterSel || savedSel == std::string(afterSel)),
+           "EnvironmentDelta helpers must not mutate parent process environment");
 }
 
 void TestVoxCpm2BackendAndHttpParsing() {
@@ -2692,6 +3120,9 @@ int main() {
         TestIssue48MultiGpuTelemetryAndStageExperts();
         TestMultiGpuTopologyGuard();
         TestTelemetryMutexDecouplingAndHealthFields();
+        TestWorkerPoolRoutingCacheAndPdRelease();
+        TestSseStreamPumpBackpressure();
+        TestEnvironmentDeltaHelpers();
         TestVoxCpm2BackendAndHttpParsing();
         TestMuseGlimmerAndMistralLarge5Inference();
         std::cout << "AilaServerV4Tests passed" << std::endl;

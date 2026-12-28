@@ -390,6 +390,12 @@ public:
         event.message = message;
         return Event(std::move(event));
     }
+    uint64_t Telemetry(wire::EngineTelemetryEvent payload) {
+        wire::Event event;
+        event.kind = wire::EventKind::Telemetry;
+        event.telemetry = std::move(payload);
+        return Event(std::move(event));
+    }
     void Finish(const wire::Command& submit, uint64_t count, bool finalFirst = true,
                 wire::RequestStatus status = wire::RequestStatus::Completed,
                 wire::EndReason reason = wire::EndReason::Length) {
@@ -1820,6 +1826,126 @@ void RuntimeMemoryCapabilityAndControlReserve() {
     fixture.Close();
 }
 
+void EngineTelemetryNegotiationAndStreaming() {
+    // 1. Worker advertises engine_telemetry_v1: structured EngineTelemetryMetadata + EngineTelemetryEvent.
+    {
+        auto hello = Hello();
+        hello.capabilities.emplace_back("engine_telemetry_v1");
+        Fixture fixture({}, 1, hello);
+        Expect(fixture.client->SupportsEngineTelemetry(),
+               "Client did not detect engine_telemetry_v1 capability");
+
+        // Verify structured EngineTelemetryMetadata round-trip via held ModelLoad response.
+        fixture.transport->Hold(wire::Method::ModelLoad);
+        auto loadFuture = std::async(std::launch::async, [&] { return fixture.client->LoadQwen3("C:\\fake-telemetry"); });
+        const auto loadCmd = fixture.transport->Take(wire::Method::ModelLoad);
+        auto loadResp = fixture.transport->Base(loadCmd);
+        loadResp.model = {99, 2048, loadCmd.maxSequenceLength, 4096,
+                          {std::string(wire::model_capability(loadCmd.backend, loadCmd.kvType)),
+                           "token_requests_v1", "session_lifecycle_v1"}};
+        wire::EngineTelemetryMetadata mt;
+        mt.workerDeviceLuid = "00000000:00012345";
+        mt.gpuMappings.push_back(wire::EngineTelemetryGpuMapping{0, -1, "00000000:00012345", true});
+        mt.moeStages.push_back(wire::EngineTelemetryStageExperts{0, 64, 16, 12.5});
+        mt.pleHostRam = true;
+        mt.pleRamGib = 6.25;
+        mt.mtpEnabled = true;
+        mt.mtpWidth = 3;
+        mt.mtpDraftSlots = 4;
+        mt.layers = 48;
+        mt.linearLayers = 12;
+        mt.dflash2Enabled = true;
+        mt.dflash2Quant = "nf4";
+        mt.dflash2BlockSize = 8;
+        mt.dflash2CodebooksOnHost = true;
+        mt.dflash2DraftVramMb = 1024.5;
+        mt.dflash2SessionKvMb = 128.25;
+        loadResp.model.telemetry = mt;
+        fixture.transport->Reply(std::move(loadResp));
+        auto telModel = Get(loadFuture);
+        Expect(telModel->Info().telemetry.has_value(), "ModelInfo::telemetry was lost across IPC");
+        const auto& gotMt = *telModel->Info().telemetry;
+        Expect(gotMt.workerDeviceLuid == "00000000:00012345" &&
+               gotMt.gpuMappings.size() == 1 && gotMt.gpuMappings[0].luid == "00000000:00012345" &&
+               gotMt.moeStages.size() == 1 && gotMt.moeStages[0].expertsVram == 64 &&
+               gotMt.moeStages[0].expertsRam == 16 && gotMt.moeStages[0].expertsRamGib == 12.5 &&
+               gotMt.pleHostRam == true && gotMt.mtpEnabled == true && gotMt.mtpWidth == 3 &&
+               gotMt.layers == 48 && gotMt.linearLayers == 12 &&
+               gotMt.dflash2Enabled == true && gotMt.dflash2Quant == "nf4" &&
+               gotMt.dflash2BlockSize == 8,
+               "ModelInfo::telemetry fields did not round-trip accurately");
+        telModel->Release();
+        fixture.transport->Take(wire::Method::HandleRelease, 99);
+
+        // Stream structured telemetry events concurrently with an active token request.
+        auto [request, submit] = fixture.Submit(0, 2);
+
+        wire::EngineTelemetryEvent hitEv;
+        hitEv.vramHitRate = 92.5;
+        fixture.transport->Telemetry(hitEv);
+
+        fixture.transport->Token(submit, 1, 501);
+
+        wire::EngineTelemetryEvent mtpEv;
+        mtpEv.mtpAcceptRate = 78.25;
+        mtpEv.mtpAvgWindow = 2.6;
+        fixture.transport->Telemetry(mtpEv);
+
+        fixture.transport->Token(submit, 2, 502);
+        fixture.transport->Finish(submit, 2);
+
+        // Verify token stream was completely unaffected by telemetry events.
+        Expect(ReadToken(request, 1).tokenId == 501, "Telemetry disrupted token 1");
+        Expect(ReadToken(request, 2).tokenId == 502, "Telemetry disrupted token 2");
+        ReadTerminal(request);
+        fixture.Acked(request, 3);
+
+        // Verify both telemetry events arrived in FIFO order on the dedicated telemetry queue.
+        const auto r1 = fixture.client->ReadTelemetry(2s);
+        Expect(r1.status == InferenceReadStatus::Event && r1.event &&
+               r1.event->payload.vramHitRate.has_value() &&
+               *r1.event->payload.vramHitRate == 92.5,
+               "vramHitRate telemetry event did not match");
+        const auto r2 = fixture.client->ReadTelemetry(2s);
+        Expect(r2.status == InferenceReadStatus::Event && r2.event &&
+               r2.event->payload.mtpAcceptRate.has_value() &&
+               *r2.event->payload.mtpAcceptRate == 78.25 &&
+               r2.event->payload.mtpAvgWindow.has_value() &&
+               *r2.event->payload.mtpAvgWindow == 2.6,
+               "MTP telemetry event did not match");
+        Expect(fixture.client->ReadTelemetry(0ms).status == InferenceReadStatus::Timeout,
+               "Unexpected extra telemetry event");
+
+        // CloseTelemetryStream must wake up readers cleanly.
+        fixture.client->CloseTelemetryStream();
+        Expect(fixture.client->ReadTelemetry(0ms).status == InferenceReadStatus::Closed,
+               "CloseTelemetryStream did not transition ReadTelemetry to Closed");
+        fixture.Close();
+    }
+
+    // 2. Legacy worker without engine_telemetry_v1: backward-compatible handshake and normal inference.
+    {
+        auto hello = Hello();
+        hello.capabilities.erase(
+            std::remove(hello.capabilities.begin(), hello.capabilities.end(), "engine_telemetry_v1"),
+            hello.capabilities.end());
+        Fixture fixture({}, 1, hello);
+        Expect(!fixture.client->SupportsEngineTelemetry(),
+               "Client falsely reported engine_telemetry_v1 for legacy worker");
+        Expect(!fixture.model->Info().telemetry.has_value(),
+               "Legacy worker unexpectedly produced EngineTelemetryMetadata");
+        Expect(fixture.client->ReadTelemetry(0ms).status == InferenceReadStatus::Timeout,
+               "Legacy worker ReadTelemetry should time out when empty");
+        auto [request, submit] = fixture.Submit(0, 1);
+        fixture.transport->Token(submit, 1, 777);
+        fixture.transport->Finish(submit, 1);
+        Expect(ReadToken(request, 1).tokenId == 777, "Legacy worker inference broken");
+        ReadTerminal(request);
+        fixture.Acked(request, 2);
+        fixture.Close();
+    }
+}
+
 void HandshakeAndReusedObjectIds() {
     {
         auto hello = Hello();
@@ -1891,6 +2017,7 @@ int main() {
         {"Session context late response and pending owner release", SessionContextTimeoutAndRelease},
         {"Session mutations preserve reserved control admission", SessionContextPreservesControlReserve},
         {"runtime memory capability, exact response and reserved control", RuntimeMemoryCapabilityAndControlReserve},
+        {"engine telemetry v1 negotiation, streaming and legacy compatibility", EngineTelemetryNegotiationAndStreaming},
         {"handshake rejection and stale object IDs", HandshakeAndReusedObjectIds},
     };
     for (const auto& test : tests) {

@@ -210,6 +210,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         size_t sessions = 0; // Includes allocation/reaper jobs, not just handles.
         std::shared_ptr<InferenceModel> model;
         std::optional<wire::ModelMemoryInfo> memory;
+        std::optional<wire::EngineTelemetryMetadata> telemetry;
     };
     struct SessionRecord {
         uint64_t id = 0;
@@ -601,6 +602,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     if (!record->model || record->model->VocabSize() <= 0 || record->model->MaxSequenceLength() <= 0)
                         throw core::Error(core::ErrorCode::RuntimeFault, "Model factory returned invalid metadata");
                     record->memory = record->model->MemoryInfo();
+                    record->telemetry = record->model->TelemetryInfo();
                     if (record->memory.has_value() != options.allocationLimits.has_value() ||
                         (record->memory && !(record->memory->limits == *options.allocationLimits))) {
                         throw core::Error(core::ErrorCode::RuntimeFault, "Model factory did not enforce allocation limits");
@@ -628,6 +630,9 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     if (record->memory) {
                         response.model.memory = record->memory;
                         response.model.capabilities.emplace_back("allocation_limits_v1");
+                    }
+                    if (record->telemetry) {
+                        response.model.telemetry = record->telemetry;
                     }
                     if (record->model->VisionEnabled()) {
                         response.model.capabilities.emplace_back("vision_input_v1");
@@ -1606,6 +1611,36 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         });
     }
 
+    void Telemetry(wire::EngineTelemetryEvent payload) noexcept {
+        if (!logsAccepting.load()) return;
+        try {
+            {
+                std::unique_lock<std::mutex> lock(telemetryMutex, std::try_to_lock);
+                if (!lock.owns_lock() || !logsAccepting.load() || telemetryEvents.size() >= MaxQueuedTelemetry) {
+                    return;
+                }
+                telemetryEvents.push_back(std::move(payload));
+            }
+            WakeControl();
+        } catch (...) {}
+    }
+
+    void PumpTelemetry() {
+        std::optional<wire::EngineTelemetryEvent> payload;
+        {
+            std::lock_guard<std::mutex> lock(telemetryMutex);
+            if (!telemetryEvents.empty()) {
+                payload = std::move(telemetryEvents.front());
+                telemetryEvents.pop_front();
+            }
+        }
+        if (!payload) return;
+        wire::Event event;
+        event.kind = wire::EventKind::Telemetry;
+        event.telemetry = std::move(*payload);
+        SendEvent(std::move(event), [] {});
+    }
+
     void FinishShutdown() {
         if (!shutdownCommand || shutdownQueued) return;
         if (Clock::now() >= shutdownDeadline) { Fail("Worker shutdown grace period expired"); return; }
@@ -1653,6 +1688,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                 }
                 PumpRequests();
                 PumpLog();
+                PumpTelemetry();
                 Reap();
                 FinishShutdown();
                 std::unique_lock<std::mutex> lock(inputMutex);
@@ -1766,6 +1802,9 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     std::atomic<uint32_t> minimumLogLevel{0};
     std::atomic<uint64_t> logLimit{64 * 1024}, droppedLogs{0};
     uint64_t logBytes = 0;
+    static constexpr size_t MaxQueuedTelemetry = 128;
+    std::mutex telemetryMutex;
+    std::deque<wire::EngineTelemetryEvent> telemetryEvents;
     std::shared_ptr<Input> shutdownCommand;
     Clock::time_point shutdownDeadline;
     bool schedulerStopped = false, shutdownQueued = false;
@@ -1778,6 +1817,7 @@ bool InferenceWorker::Enqueue(ipc::Frame command, std::string& error) { return s
 bool InferenceWorker::ReadResponse(InferenceWorkerOutput& output, std::chrono::milliseconds timeout) { return state->responses.Read(output, timeout); }
 bool InferenceWorker::ReadEvent(InferenceWorkerOutput& output, std::chrono::milliseconds timeout) { return state->events.Read(output, timeout); }
 void InferenceWorker::Log(int level, std::string_view message) noexcept { state->Log(level, message); }
+void InferenceWorker::Telemetry(ipc::v2::EngineTelemetryEvent event) noexcept { state->Telemetry(std::move(event)); }
 void InferenceWorker::TransportFailed(std::string_view message) noexcept { state->Fail(message); }
 bool InferenceWorker::Closed() const noexcept { return state->closed.load(); }
 bool InferenceWorker::Failed() const noexcept { return state->abort.load() && !state->closed.load(); }

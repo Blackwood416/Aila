@@ -161,6 +161,17 @@ struct InferenceLogReadResult {
     uint64_t droppedLogs = 0; // Host queue drops, independent of Worker drops.
 };
 
+struct InferenceTelemetryEvent {
+    uint64_t eventOrdinal = 0;
+    std::string epoch;
+    wire::EngineTelemetryEvent payload;
+};
+struct InferenceTelemetryReadResult {
+    InferenceReadStatus status = InferenceReadStatus::Timeout;
+    std::optional<InferenceTelemetryEvent> event;
+    uint64_t droppedTelemetry = 0;
+};
+
 class InferenceModel;
 class InferenceSession;
 class InferenceRequest;
@@ -218,6 +229,7 @@ public:
     // Older workers advertising only vision_chat_v1 remain capped at kLegacyMaxVisionImages (8).
     uint32_t MaxVisionImages() const noexcept;
     bool SupportsStateTransfer() const noexcept;
+    bool SupportsEngineTelemetry() const noexcept;
     // Optional session_state_transfer_v1: release a previously exported shared-memory transfer.
     void ReleaseTransfer(std::string transferKey, std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
     // Bounded by limits.maxLogQueueBytes. Overflow drops new logs, never token
@@ -226,6 +238,10 @@ public:
     // Nonblocking release of this Client's log consumer; children stay usable.
     // Wakes a blocked ReadLog, discards queued logs and prevents re-opening.
     void CloseLogStream() noexcept;
+    // Optional engine_telemetry_v1 structured telemetry stream. Bounded queue;
+    // overflow drops new telemetry events, never token events.
+    InferenceTelemetryReadResult ReadTelemetry(std::chrono::milliseconds timeout);
+    void CloseTelemetryStream() noexcept;
     // Optional worker_log_control_v1; 0=debug, 1=info, 2=warning, 3=error.
     void SetLogLevel(uint32_t level, std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
     // Idempotent and shared by concurrent callers. Stops new user operations,

@@ -31,6 +31,7 @@ public:
     virtual size_t SessionReservationBytes() const noexcept = 0;
     virtual bool VisionEnabled() const noexcept { return false; }
     virtual std::optional<ipc::v2::ModelMemoryInfo> MemoryInfo() const { return {}; }
+    virtual std::optional<ipc::v2::EngineTelemetryMetadata> TelemetryInfo() const { return {}; }
 };
 
 class InferenceModelFactory {
@@ -88,6 +89,7 @@ public:
     bool ReadResponse(InferenceWorkerOutput& output, std::chrono::milliseconds timeout);
     bool ReadEvent(InferenceWorkerOutput& output, std::chrono::milliseconds timeout);
     void Log(int level, std::string_view message) noexcept;
+    void Telemetry(ipc::v2::EngineTelemetryEvent event) noexcept;
     void TransportFailed(std::string_view message) noexcept;
     bool Closed() const noexcept;
     bool Failed() const noexcept;

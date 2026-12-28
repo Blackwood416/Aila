@@ -1,0 +1,857 @@
+#include "server/WorkerPool.hpp"
+
+#include "base/EnvUtils.hpp"
+#include "base/Profiling.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <limits>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace aila::server {
+namespace {
+
+using namespace std::chrono_literals;
+namespace wire = ipc::v2;
+namespace host = runtime;
+
+constexpr uint64_t kSessionReuseMinPercent = 50;
+
+bool PrefixDiagEnabled() noexcept {
+    static const bool enabled = aila::env::read_flag("AILA_SERVER_PREFIX_DIAG", false);
+    return enabled;
+}
+
+unsigned long CurrentPid() noexcept {
+#ifdef _WIN32
+    return static_cast<unsigned long>(::GetCurrentProcessId());
+#else
+    return static_cast<unsigned long>(::getpid());
+#endif
+}
+
+} // namespace
+
+WorkerPool::WorkerPool(bool reuseSessions, bool pdMode)
+    : reuseSessions_(reuseSessions), pdMode_(pdMode) {}
+
+WorkerPool::~WorkerPool() {
+    StopPdReleaseThread();
+}
+
+void WorkerPool::Configure(bool reuseSessions, bool pdMode) noexcept {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    reuseSessions_ = reuseSessions;
+    pdMode_ = pdMode;
+}
+
+uint64_t WorkerPool::EncodePublicSessionIdLocked(size_t workerIndex, uint64_t localSessionId) const noexcept {
+    if (localSessionId == 0) return 0;
+    if (workers_.size() <= 1) return localSessionId;
+    return static_cast<uint64_t>(workerIndex + 1) * 1000000ULL + localSessionId;
+}
+
+uint64_t WorkerPool::EncodePublicSessionId(size_t workerIndex, uint64_t localSessionId) const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    return EncodePublicSessionIdLocked(workerIndex, localSessionId);
+}
+
+WorkerPool::PublishSummary WorkerPool::SetWorkers(std::vector<LlmWorkerInstance> loadedWorkers, uint32_t defaultContext) {
+    PublishSummary summary;
+    summary.minContext = defaultContext;
+    std::vector<LlmWorkerInstance> oldWorkers;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        oldWorkers = std::move(workers_);
+        workers_ = std::move(loadedWorkers);
+        bool hasVisionCap = false;
+        for (size_t i = 0; i < workers_.size(); ++i) {
+            workers_[i].index = i;
+            if (workers_[i].model) {
+                const uint32_t seq = workers_[i].model->Info().maxSequenceLength;
+                summary.minContext = summary.hasContext ? std::min(summary.minContext, seq) : seq;
+                summary.hasContext = true;
+                const auto& caps = workers_[i].model->Info().capabilities;
+                const bool wVision = std::find(caps.begin(), caps.end(), "vision_input_v1") != caps.end();
+                summary.hasVision = (i == 0) ? wVision : (summary.hasVision && wVision);
+            }
+            if (workers_[i].client) {
+                const uint32_t wMaxVis = workers_[i].client->MaxVisionImages();
+                summary.maxVisionImages = hasVisionCap ? std::min(summary.maxVisionImages, wMaxVis) : wMaxVis;
+                hasVisionCap = true;
+            }
+        }
+        visionTokenCountCache_.clear();
+        visionTokenCountOrder_.clear();
+    }
+    // Destroy previous worker captures/sessions outside poolMutex_.
+    oldWorkers.clear();
+    return summary;
+}
+
+size_t WorkerPool::WorkerCount() const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    return workers_.size();
+}
+
+std::vector<std::shared_ptr<host::InferenceClient>> WorkerPool::SnapshotClients() const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    std::vector<std::shared_ptr<host::InferenceClient>> out;
+    out.reserve(workers_.size());
+    for (const auto& w : workers_) out.push_back(w.client);
+    return out;
+}
+
+std::vector<std::string> WorkerPool::SnapshotLogSources() const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    std::vector<std::string> out;
+    out.reserve(workers_.size());
+    for (const auto& w : workers_) out.push_back(w.logSource);
+    return out;
+}
+
+std::vector<WorkerPoolHealthSnap> WorkerPool::SnapshotForHealth() const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    std::vector<WorkerPoolHealthSnap> out;
+    out.reserve(workers_.size());
+    for (const auto& w : workers_) {
+        size_t lockedCount = 0;
+        for (const auto& cs : w.cachedSessions) {
+            if (cs.locked) ++lockedCount;
+        }
+        out.push_back(WorkerPoolHealthSnap{
+            w.index, w.role, w.maxSessions, w.deviceSelector, w.logSource,
+            w.client, w.model, w.activeSlots, w.cachedSessions.size(), lockedCount,
+            w.prefixHits, w.cachedPromptTokens, w.totalServed, w.totalFailed, w.memoryInfo
+        });
+    }
+    return out;
+}
+
+std::shared_ptr<host::InferenceClient> WorkerPool::WorkerClientAt(size_t workerIndex) const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    if (workerIndex < workers_.size()) return workers_[workerIndex].client;
+    return nullptr;
+}
+
+uint32_t WorkerPool::WorkerPrefillChunkSizeAt(size_t workerIndex, uint32_t fallbackChunkSize) const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    if (workerIndex < workers_.size() && workers_[workerIndex].prefillChunkSize > 0) {
+        return workers_[workerIndex].prefillChunkSize;
+    }
+    return fallbackChunkSize;
+}
+
+bool WorkerPool::LlmDomainDead() const {
+    struct RoleClient { WorkerRole role; std::shared_ptr<host::InferenceClient> client; };
+    std::vector<RoleClient> snap;
+    bool pdMode = false;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        pdMode = pdMode_;
+        snap.reserve(workers_.size());
+        for (const auto& w : workers_) snap.push_back({w.role, w.client});
+    }
+    if (snap.empty()) return false;
+    size_t relevantCount = 0;
+    size_t deadCount = 0;
+    for (const auto& rc : snap) {
+        if (pdMode && rc.role != WorkerRole::Decode) continue;
+        ++relevantCount;
+        if (!rc.client) { ++deadCount; continue; }
+        const auto status = rc.client->Snapshot().status;
+        if (status == wire::DomainStatus::Faulted || status == wire::DomainStatus::Closed) {
+            ++deadCount;
+        }
+    }
+    return relevantCount > 0 && deadCount == relevantCount;
+}
+
+bool WorkerPool::HasHealthyWorkersWithRole(WorkerRole role) const {
+    std::vector<std::shared_ptr<host::InferenceClient>> clients;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        for (const auto& w : workers_) {
+            if (w.role == role && w.model && w.client) clients.push_back(w.client);
+        }
+    }
+    for (const auto& c : clients) {
+        if (c && c->Snapshot().status == wire::DomainStatus::Ready) return true;
+    }
+    return false;
+}
+
+size_t WorkerPool::EstimateBestPrefixLcp(WorkerRole role,
+                                         const std::vector<int32_t>& prompt,
+                                         const std::vector<VisionTokenSpan>& spans) const {
+    if (prompt.size() <= 1) return 0;
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    if (!reuseSessions_) return 0;
+    const size_t maxPrefix = prompt.size() - 1;
+    size_t bestLcp = 0;
+    for (const auto& w : workers_) {
+        if (w.role != role || !w.model) continue;
+        for (const auto& cs : w.cachedSessions) {
+            const size_t lcp = ComputeMultimodalPrefixLcp(cs.tokens, cs.imageSpans, prompt, spans, maxPrefix);
+            if (lcp > bestLcp) bestLcp = lcp;
+        }
+    }
+    return bestLcp;
+}
+
+TakeSessionResult WorkerPool::AcquireWorkerSession(
+    const std::vector<int32_t>& prompt,
+    const std::vector<VisionTokenSpan>& promptSpans,
+    bool allowFullMatch,
+    bool forceEvict,
+    const std::vector<bool>& skipWorkers,
+    std::optional<WorkerRole> requiredRole,
+    bool allowReuse) {
+    // Snapshot worker health outside poolMutex_ to preserve strict lock ordering.
+    const auto snapClients = SnapshotClients();
+    std::vector<bool> workerHealthy(snapClients.size(), false);
+    for (size_t i = 0; i < snapClients.size(); ++i) {
+        if (i < skipWorkers.size() && skipWorkers[i]) continue;
+        if (snapClients[i] && snapClients[i]->Snapshot().status == wire::DomainStatus::Ready) {
+            workerHealthy[i] = true;
+        }
+    }
+
+    TakeSessionResult result;
+    std::vector<std::string> diagLines;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        const size_t W = workers_.size();
+        if (W == 0) {
+            result.noHealthyWorkers = true;
+            return result;
+        }
+        size_t healthyCount = 0;
+        size_t availableCount = 0;
+        for (size_t wi = 0; wi < W; ++wi) {
+            if (requiredRole && workers_[wi].role != *requiredRole) continue;
+            const bool ok = wi < workerHealthy.size() && workerHealthy[wi] && workers_[wi].model != nullptr;
+            if (!ok) continue;
+            ++healthyCount;
+            if (workers_[wi].activeSlots < workers_[wi].maxSessions) {
+                ++availableCount;
+            }
+        }
+        if (healthyCount == 0) {
+            result.noHealthyWorkers = true;
+            return result;
+        }
+        if (availableCount == 0) {
+            result.allWorkersBusy = true;
+            return result;
+        }
+
+        const size_t maxPrefix = allowFullMatch
+            ? prompt.size()
+            : (prompt.size() > 1 ? prompt.size() - 1 : 0);
+
+        std::vector<std::vector<size_t>> allLcps(W);
+        bool hasStrong = false;
+        size_t strongWorker = 0;
+        size_t strongSlot = 0;
+        size_t strongBestLcp = 0;
+        bool strongBestExact = false;
+        size_t strongWorkerLoad = std::numeric_limits<size_t>::max();
+
+        if (reuseSessions_ && allowReuse) {
+            for (size_t wi = 0; wi < W; ++wi) {
+                if (requiredRole && workers_[wi].role != *requiredRole) continue;
+                if (!(wi < workerHealthy.size() && workerHealthy[wi] && workers_[wi].model)) continue;
+                if (workers_[wi].activeSlots >= workers_[wi].maxSessions) continue;
+                auto& csList = workers_[wi].cachedSessions;
+                allLcps[wi].resize(csList.size(), 0);
+                for (size_t si = 0; si < csList.size(); ++si) {
+                    const auto& tokens = csList[si].tokens;
+                    const auto& spans = csList[si].imageSpans;
+                    const size_t lcp = ComputeMultimodalPrefixLcp(tokens, spans, prompt, promptSpans, maxPrefix);
+                    allLcps[wi][si] = lcp;
+                    const bool exact = (lcp == tokens.size());
+                    const bool strong = !tokens.empty() &&
+                        detail::IsStrongPrefixCacheMatch(lcp, tokens.size(), kSessionReuseMinPercent);
+                    if (strong) {
+                        const bool better = !hasStrong ||
+                            lcp > strongBestLcp ||
+                            (lcp == strongBestLcp && exact && !strongBestExact) ||
+                            (lcp == strongBestLcp && exact == strongBestExact && workers_[wi].activeSlots < strongWorkerLoad);
+                        if (better) {
+                            hasStrong = true;
+                            strongWorker = wi;
+                            strongSlot = si;
+                            strongBestLcp = lcp;
+                            strongBestExact = exact;
+                            strongWorkerLoad = workers_[wi].activeSlots;
+                        }
+                    }
+                }
+            }
+        }
+
+        size_t chosenWorker = 0;
+        size_t selectedSlot = 0;
+        size_t bestLcp = 0;
+        bool bestExact = false;
+        bool haveCachedCandidate = false;
+
+        if (hasStrong) {
+            chosenWorker = strongWorker;
+            selectedSlot = strongSlot;
+            bestLcp = strongBestLcp;
+            bestExact = strongBestExact;
+            haveCachedCandidate = true;
+        } else {
+            bool foundWorker = false;
+            size_t bestLoad = std::numeric_limits<size_t>::max();
+            bool bestNeedsEvict = true;
+            bool bestCanSatisfy = false;
+            size_t bestRrDist = std::numeric_limits<size_t>::max();
+            for (size_t wi = 0; wi < W; ++wi) {
+                if (requiredRole && workers_[wi].role != *requiredRole) continue;
+                if (!(wi < workerHealthy.size() && workerHealthy[wi] && workers_[wi].model)) continue;
+                if (workers_[wi].activeSlots >= workers_[wi].maxSessions) continue;
+                const auto& w = workers_[wi];
+                const uint32_t cap = w.sessionCapacity;
+                bool hasEmptyIdle = false;
+                for (const auto& cs : w.cachedSessions) {
+                    if (!cs.locked && cs.tokens.empty() && cs.imageSpans.empty()) {
+                        hasEmptyIdle = true;
+                        break;
+                    }
+                }
+                const bool needsEvict = !hasEmptyIdle && (w.cachedSessions.size() + w.activeSlots >= cap);
+                bool hasUnlocked = false;
+                for (const auto& cs : w.cachedSessions) {
+                    if (!cs.locked) { hasUnlocked = true; break; }
+                }
+                const bool canSatisfy = (!needsEvict) || hasUnlocked;
+                const size_t rrDist = (wi + W - (rrCursor_ % W)) % W;
+                const bool better = !foundWorker ||
+                    (canSatisfy && !bestCanSatisfy) ||
+                    (canSatisfy == bestCanSatisfy && w.activeSlots < bestLoad) ||
+                    (canSatisfy == bestCanSatisfy && w.activeSlots == bestLoad && !needsEvict && bestNeedsEvict) ||
+                    (canSatisfy == bestCanSatisfy && w.activeSlots == bestLoad && needsEvict == bestNeedsEvict && rrDist < bestRrDist);
+                if (better) {
+                    foundWorker = true;
+                    chosenWorker = wi;
+                    bestLoad = w.activeSlots;
+                    bestNeedsEvict = needsEvict;
+                    bestCanSatisfy = canSatisfy;
+                    bestRrDist = rrDist;
+                }
+            }
+            rrCursor_ = (chosenWorker + 1) % W;
+
+            auto& w = workers_[chosenWorker];
+            if (reuseSessions_ && !w.cachedSessions.empty()) {
+                for (size_t i = 0; i < w.cachedSessions.size(); ++i) {
+                    if (!w.cachedSessions[i].locked &&
+                        w.cachedSessions[i].tokens.empty() &&
+                        w.cachedSessions[i].imageSpans.empty()) {
+                        haveCachedCandidate = true;
+                        selectedSlot = i;
+                        bestLcp = 0;
+                        bestExact = true;
+                        break;
+                    }
+                }
+                if (!haveCachedCandidate && (forceEvict || w.cachedSessions.size() + w.activeSlots >= w.sessionCapacity)) {
+                    for (size_t i = 0; i < w.cachedSessions.size(); ++i) {
+                        if (w.cachedSessions[i].locked) continue;
+                        const size_t candLen = w.cachedSessions[i].tokens.size();
+                        const size_t candLcp = i < allLcps[chosenWorker].size() ? allLcps[chosenWorker][i] : 0;
+                        const bool promptMatch = maxPrefix > 0 &&
+                            (static_cast<uint64_t>(candLcp) * 100ULL >= static_cast<uint64_t>(maxPrefix) * kSessionReuseMinPercent);
+                        if (promptMatch && (!haveCachedCandidate || candLcp > bestLcp ||
+                            (candLcp == bestLcp && candLen < w.cachedSessions[selectedSlot].tokens.size()))) {
+                            haveCachedCandidate = true;
+                            selectedSlot = i;
+                            bestLcp = candLcp;
+                            bestExact = (candLcp == candLen);
+                        }
+                    }
+                    if (!haveCachedCandidate) {
+                        for (size_t i = 0; i < w.cachedSessions.size(); ++i) {
+                            if (w.cachedSessions[i].locked) continue;
+                            const size_t candLen = w.cachedSessions[i].tokens.size();
+                            const size_t candLcp = i < allLcps[chosenWorker].size() ? allLcps[chosenWorker][i] : 0;
+                            const detail::PrefixCacheVictimCandidate cand{
+                                w.cachedSessions[i].tokens.empty() && w.cachedSessions[i].imageSpans.empty(),
+                                !w.cachedSessions[i].imageSpans.empty(),
+                                candLen,
+                                w.cachedSessions[i].lastUsedSeq,
+                                candLcp,
+                            };
+                            bool betterVictim = !haveCachedCandidate;
+                            if (!betterVictim) {
+                                const detail::PrefixCacheVictimCandidate cur{
+                                    w.cachedSessions[selectedSlot].tokens.empty() && w.cachedSessions[selectedSlot].imageSpans.empty(),
+                                    !w.cachedSessions[selectedSlot].imageSpans.empty(),
+                                    w.cachedSessions[selectedSlot].tokens.size(),
+                                    w.cachedSessions[selectedSlot].lastUsedSeq,
+                                    bestLcp,
+                                };
+                                betterVictim = detail::IsBetterPrefixCacheVictim(cand, cur);
+                            }
+                            if (betterVictim) {
+                                haveCachedCandidate = true;
+                                selectedSlot = i;
+                                bestLcp = candLcp;
+                                bestExact = (candLcp == candLen);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        auto& target = workers_[chosenWorker];
+        if (PrefixDiagEnabled()) {
+            diagLines.reserve(target.cachedSessions.size() + 1);
+            char buf[512];
+            for (size_t i = 0; i < target.cachedSessions.size(); ++i) {
+                const auto& tokens = target.cachedSessions[i].tokens;
+                const auto& spans = target.cachedSessions[i].imageSpans;
+                const size_t diagCommon = std::min(tokens.size(), prompt.size());
+                size_t diverge = 0;
+                while (diverge < diagCommon && tokens[diverge] == prompt[diverge]) ++diverge;
+                const size_t slotLcp = i < allLcps[chosenWorker].size() ? allLcps[chosenWorker][i] : 0;
+                const bool slotExact = (slotLcp == tokens.size());
+                std::snprintf(buf, sizeof(buf),
+                    "[PfxDiag] take worker=%zu slot=%zu cached_len=%zu cached_imgs=%zu locked=%d prompt_len=%zu prompt_imgs=%zu "
+                    "diverge_at=%zu lcp=%zu exact=%d cached_tok=%lld prompt_tok=%lld",
+                    chosenWorker, i, tokens.size(), spans.size(), target.cachedSessions[i].locked ? 1 : 0,
+                    prompt.size(), promptSpans.size(), diverge, slotLcp, slotExact ? 1 : 0,
+                    diverge < tokens.size() ? static_cast<long long>(tokens[diverge]) : -1LL,
+                    diverge < prompt.size() ? static_cast<long long>(prompt[diverge]) : -1LL);
+                diagLines.emplace_back(buf);
+            }
+            std::snprintf(buf, sizeof(buf),
+                "[PfxDiag] take worker=%zu prompt_len=%zu prompt_imgs=%zu idle=%zu selected=%d selected_slot=%zu selected_len=%zu lcp=%zu exact=%d strong=%d force=%d",
+                chosenWorker, prompt.size(), promptSpans.size(), target.cachedSessions.size(),
+                haveCachedCandidate ? 1 : 0,
+                haveCachedCandidate ? selectedSlot : 0,
+                haveCachedCandidate ? target.cachedSessions[selectedSlot].tokens.size() : 0,
+                haveCachedCandidate ? bestLcp : 0, haveCachedCandidate && bestExact ? 1 : 0,
+                hasStrong ? 1 : 0, forceEvict ? 1 : 0);
+            diagLines.emplace_back(buf);
+        }
+
+        result.workerIndex = chosenWorker;
+        result.model = target.model;
+        result.slotAcquired = true;
+        ++target.activeSlots;
+        if (haveCachedCandidate) {
+            result.session = std::move(target.cachedSessions[selectedSlot].session);
+            result.cachedTokens = target.cachedSessions[selectedSlot].tokens.size();
+            result.cachedTokenIds = std::move(target.cachedSessions[selectedSlot].tokens);
+            result.cachedImageSpans = std::move(target.cachedSessions[selectedSlot].imageSpans);
+            result.commonPrefix = bestLcp;
+            result.locked = target.cachedSessions[selectedSlot].locked;
+            target.cachedSessions.erase(target.cachedSessions.begin() + static_cast<std::ptrdiff_t>(selectedSlot));
+        }
+    }
+    for (const auto& line : diagLines) {
+        AILA_LOG_WARN("%s", line.c_str());
+    }
+    return result;
+}
+
+void WorkerPool::ReleaseWorkerSlot(size_t workerIndex) noexcept {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    if (workerIndex < workers_.size() && workers_[workerIndex].activeSlots > 0) {
+        --workers_[workerIndex].activeSlots;
+    }
+}
+
+void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
+    std::vector<std::shared_ptr<host::InferenceSession>> evicted;
+    const bool diag = PrefixDiagEnabled();
+    size_t diagTokens = 0, diagImgs = 0, diagIdleBefore = 0, diagEvicted = 0;
+    bool diagLocked = false, diagStored = false;
+    uint32_t diagCap = 0;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        bool keep = workerIndex < workers_.size() && reuseSessions_ &&
+                    !stopping_.load() && workers_[workerIndex].maxSessions > 0;
+        size_t evictedCount = 0;
+        if (keep) {
+            auto& csList = workers_[workerIndex].cachedSessions;
+            const uint32_t workerCap = workers_[workerIndex].sessionCapacity;
+            if (!value.tokens.empty() || !value.imageSpans.empty()) {
+                value.lastUsedSeq = ++cacheLruSeq_;
+            } else {
+                value.lastUsedSeq = 0;
+            }
+            while (csList.size() >= workerCap) {
+                std::optional<size_t> victim;
+                for (size_t i = 0; i < csList.size(); ++i) {
+                    if (csList[i].locked) continue;
+                    if (!victim) {
+                        victim = i;
+                        continue;
+                    }
+                    const detail::PrefixCacheVictimCandidate cand{
+                        csList[i].tokens.empty() && csList[i].imageSpans.empty(),
+                        !csList[i].imageSpans.empty(),
+                        csList[i].tokens.size(),
+                        csList[i].lastUsedSeq,
+                        0,
+                    };
+                    const detail::PrefixCacheVictimCandidate cur{
+                        csList[*victim].tokens.empty() && csList[*victim].imageSpans.empty(),
+                        !csList[*victim].imageSpans.empty(),
+                        csList[*victim].tokens.size(),
+                        csList[*victim].lastUsedSeq,
+                        0,
+                    };
+                    if (detail::IsBetterPrefixCacheVictim(cand, cur)) {
+                        victim = i;
+                    }
+                }
+                if (!victim) {
+                    keep = false;
+                    break;
+                }
+                if (csList[*victim].session) {
+                    evicted.push_back(std::move(csList[*victim].session));
+                }
+                csList.erase(csList.begin() + static_cast<std::ptrdiff_t>(*victim));
+                ++evictedCount;
+            }
+            if (diag) {
+                diagTokens = value.tokens.size();
+                diagImgs = value.imageSpans.size();
+                diagLocked = value.locked;
+                diagIdleBefore = csList.size() + evictedCount;
+                diagCap = workerCap;
+                diagEvicted = evictedCount;
+                diagStored = keep;
+            }
+            if (keep) {
+                csList.push_back(std::move(value));
+            } else if (value.session) {
+                evicted.push_back(std::move(value.session));
+            }
+        } else if (value.session) {
+            evicted.push_back(std::move(value.session));
+        }
+    }
+    if (diag) {
+        AILA_LOG_WARN("[PfxDiag] keep worker=%zu tokens=%zu imgs=%zu locked=%d idle_before=%zu cap=%u evicted=%zu stored=%d",
+            workerIndex, diagTokens, diagImgs, diagLocked ? 1 : 0,
+            diagIdleBefore, diagCap, diagEvicted, diagStored ? 1 : 0);
+    }
+    for (auto& session : evicted) {
+        if (session) session->Release();
+    }
+}
+
+bool WorkerPool::SetCachedSessionLock(uint64_t publicSessionId, bool locked) {
+    if (publicSessionId == 0) return false;
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    for (size_t wi = 0; wi < workers_.size(); ++wi) {
+        for (auto& cs : workers_[wi].cachedSessions) {
+            if (cs.session && EncodePublicSessionIdLocked(wi, cs.session->Info().sessionId) == publicSessionId) {
+                cs.locked = locked;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool WorkerPool::HasUnlockedCachedSession(std::optional<size_t> workerIndex) const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    if (workerIndex) {
+        if (*workerIndex >= workers_.size()) return false;
+        return std::any_of(workers_[*workerIndex].cachedSessions.begin(),
+            workers_[*workerIndex].cachedSessions.end(),
+            [](const CachedSession& cs) { return !cs.locked; });
+    }
+    for (const auto& w : workers_) {
+        if (std::any_of(w.cachedSessions.begin(), w.cachedSessions.end(),
+                        [](const CachedSession& cs) { return !cs.locked; })) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WorkerPool::HasAvailableOrUnlockedSlot(std::optional<size_t> workerIndex, uint32_t defaultSessionCapacity) const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    auto checkWorker = [&](const LlmWorkerInstance& w) {
+        for (const auto& cs : w.cachedSessions) {
+            if (!cs.locked) return true;
+        }
+        const uint32_t cap = w.sessionCapacity > 0 ? w.sessionCapacity : defaultSessionCapacity;
+        return w.cachedSessions.size() < cap;
+    };
+    if (workerIndex) {
+        return *workerIndex < workers_.size() && checkWorker(workers_[*workerIndex]);
+    }
+    for (const auto& w : workers_) {
+        if (checkWorker(w)) return true;
+    }
+    return false;
+}
+
+void WorkerPool::RecordCacheHit(size_t workerIndex, uint64_t reusedTokens) {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    if (reusedTokens) ++prefixHits_;
+    cachedPromptTokens_ += reusedTokens;
+    if (workerIndex < workers_.size()) {
+        workers_[workerIndex].cachedPromptTokens += reusedTokens;
+        if (reusedTokens) ++workers_[workerIndex].prefixHits;
+    }
+}
+
+void WorkerPool::RecordWorkerOutcome(size_t workerIndex, bool failed) {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    if (workerIndex < workers_.size()) {
+        if (failed) ++workers_[workerIndex].totalFailed;
+        else ++workers_[workerIndex].totalServed;
+    }
+}
+
+void WorkerPool::ApplyMemorySamples(const std::vector<WorkerMemorySampleResult>& perWorker,
+                                    std::vector<std::string>& warningsOut) {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    for (size_t i = 0; i < perWorker.size() && i < workers_.size(); ++i) {
+        auto& w = workers_[i];
+        w.memoryInfo = perWorker[i].info;
+        w.memoryError = perWorker[i].error;
+        ++w.memorySamples;
+        if (perWorker[i].error) {
+            ++w.memoryFailures;
+            warningsOut.push_back("Runtime memory query failed on " + w.logSource + " (" +
+                perWorker[i].error + (perWorker[i].errorDetail.empty() ? "" : (": " + perWorker[i].errorDetail)) + ")");
+        } else if (w.memoryInfo && w.memoryInfo->state == wire::RuntimeMemoryState::Busy) {
+            ++w.memoryBusySamples;
+        }
+    }
+}
+
+std::vector<std::optional<uint32_t>> WorkerPool::LookupVisionTokenCounts(const std::vector<std::string>& hashes) const {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    std::vector<std::optional<uint32_t>> out;
+    out.reserve(hashes.size());
+    for (const auto& h : hashes) {
+        const auto it = visionTokenCountCache_.find(h);
+        if (it != visionTokenCountCache_.end()) out.push_back(it->second);
+        else out.push_back(std::nullopt);
+    }
+    return out;
+}
+
+void WorkerPool::RememberVisionTokenCounts(const std::vector<std::string>& hashes, const std::vector<uint32_t>& counts) {
+    if (hashes.size() != counts.size()) return;
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    constexpr size_t kMaxCachedVisionImages = 256;
+    for (size_t i = 0; i < hashes.size(); ++i) {
+        if (hashes[i].empty() || counts[i] == 0) continue;
+        const auto [it, inserted] = visionTokenCountCache_.emplace(hashes[i], counts[i]);
+        if (inserted) {
+            visionTokenCountOrder_.push_back(hashes[i]);
+            while (visionTokenCountOrder_.size() > kMaxCachedVisionImages) {
+                visionTokenCountCache_.erase(visionTokenCountOrder_.front());
+                visionTokenCountOrder_.pop_front();
+            }
+        } else {
+            it->second = counts[i];
+        }
+    }
+}
+
+void WorkerPool::ClearVisionTokenCountCache() {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    visionTokenCountCache_.clear();
+    visionTokenCountOrder_.clear();
+}
+
+void WorkerPool::RecordPdRouted(uint64_t bytes, uint64_t us) noexcept {
+    pdRoutedRequests_.fetch_add(1);
+    pdLastTransferBytes_.store(bytes);
+    pdLastTransferUs_.store(us);
+}
+
+PdMetricsSnapshot WorkerPool::SnapshotPdMetrics() const noexcept {
+    return {pdRoutedRequests_.load(), pdBypassedRequests_.load(), pdFallbackRequests_.load(),
+            pdLastTransferBytes_.load(), pdLastTransferUs_.load()};
+}
+
+std::string WorkerPool::NextPdTransferKey() {
+    const uint64_t seq = ++pdTransferSeq_;
+    return "aila_pd_" + std::to_string(CurrentPid()) + "_" + std::to_string(seq);
+}
+
+bool WorkerPool::EnqueuePdRelease(size_t workerIndex,
+                                  std::shared_ptr<host::InferenceClient> client,
+                                  std::string key) noexcept {
+    if (!client || key.empty()) return false;
+    try {
+        std::lock_guard<std::mutex> lock(pdReleaseMutex_);
+        if (pdReleaseStop_) return false;
+        if (!pdReleaseThread_.joinable()) {
+            pdReleaseThread_ = std::thread([this] { PdReleaseLoop(); });
+        }
+        pdReleaseQueue_.push_back(PdReleaseJob{workerIndex, std::move(client), std::move(key)});
+        try {
+            ++pdPendingReleaseByWorker_[workerIndex];
+        } catch (...) {
+            pdReleaseQueue_.pop_back();
+            throw;
+        }
+    } catch (...) {
+        return false;
+    }
+    pdReleaseCv_.notify_one();
+    return true;
+}
+
+void WorkerPool::WaitForPendingPdRelease(size_t workerIndex, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(pdReleaseMutex_);
+    pdReleaseCv_.wait_for(lock, timeout, [&] {
+        auto it = pdPendingReleaseByWorker_.find(workerIndex);
+        return it == pdPendingReleaseByWorker_.end() || it->second == 0;
+    });
+}
+
+void WorkerPool::StopPdReleaseThread() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(pdReleaseMutex_);
+        pdReleaseStop_ = true;
+    }
+    pdReleaseCv_.notify_all();
+    if (pdReleaseThread_.joinable()) {
+        try { pdReleaseThread_.join(); } catch (...) {}
+    }
+}
+
+void WorkerPool::PdReleaseLoop() noexcept {
+    for (;;) {
+        PdReleaseJob job;
+        {
+            std::unique_lock<std::mutex> lock(pdReleaseMutex_);
+            pdReleaseCv_.wait(lock, [&] { return !pdReleaseQueue_.empty() || pdReleaseStop_; });
+            if (pdReleaseQueue_.empty()) {
+                if (pdReleaseStop_) return;
+                continue;
+            }
+            job = std::move(pdReleaseQueue_.front());
+            pdReleaseQueue_.pop_front();
+        }
+        try {
+            if (job.client) job.client->ReleaseTransfer(std::move(job.key), 5s);
+        } catch (...) {}
+        {
+            std::lock_guard<std::mutex> lock(pdReleaseMutex_);
+            auto it = pdPendingReleaseByWorker_.find(job.workerIndex);
+            if (it != pdPendingReleaseByWorker_.end() && it->second > 0) {
+                if (--it->second == 0) pdPendingReleaseByWorker_.erase(it);
+            }
+        }
+        pdReleaseCv_.notify_all();
+    }
+}
+
+PoolTelemetryData WorkerPool::CaptureTelemetryData(
+    const std::vector<host::InferenceClientSnapshot>& workerIpcSnaps,
+    const std::vector<TelemetryActiveSnap>& activeSlots) const {
+    PoolTelemetryData data;
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    data.workerCount = workers_.size();
+    data.totalPrefixHits = prefixHits_;
+    data.totalCachedPromptTokens = cachedPromptTokens_;
+    data.workerLogSources.reserve(workers_.size());
+    data.workers.reserve(workers_.size());
+    for (size_t wi = 0; wi < workers_.size(); ++wi) {
+        const auto& w = workers_[wi];
+        data.workerLogSources.push_back(w.logSource);
+        data.totalIdleCached += w.cachedSessions.size();
+        for (const auto& cs : w.cachedSessions) {
+            TelemetryCachedSlotSnap c;
+            c.workerIndex = wi;
+            c.sessionId = cs.session ? EncodePublicSessionIdLocked(wi, cs.session->Info().sessionId) : 0;
+            c.locked = cs.locked;
+            c.ctxUsed = static_cast<uint64_t>(cs.tokens.size());
+            data.cachedSlots.push_back(c);
+        }
+        double wLiveTps = 0.0;
+        for (const auto& a : activeSlots) {
+            if (a.workerIndex && *a.workerIndex == wi && a.hasFirstToken) {
+                wLiveTps += a.liveDecodeTps;
+            }
+        }
+        uint64_t wUsmBytes = 0;
+        if (w.memoryInfo && w.memoryInfo->usage) {
+            wUsmBytes = w.memoryInfo->usage->deviceBytes;
+        } else if (w.model && w.model->Info().memory) {
+            wUsmBytes = w.model->Info().memory->residentDeviceBytes;
+        }
+        if (w.model && w.model->Info().memory) {
+            data.fallbackUsmDeviceBytes += w.model->Info().memory->residentDeviceBytes;
+        }
+        TelemetryWorkerSnap ws;
+        ws.index = wi;
+        ws.role = w.role;
+        ws.deviceSelector = w.deviceSelector;
+        ws.status = wi < workerIpcSnaps.size()
+            ? std::string(wire::to_string(workerIpcSnaps[wi].status))
+            : std::string("unknown");
+        ws.activeRequests = w.activeSlots;
+        ws.maxSessions = w.maxSessions;
+        ws.cachedSessions = w.cachedSessions.size();
+        ws.prefixHits = w.prefixHits;
+        ws.reusedTokens = w.cachedPromptTokens;
+        ws.totalServed = w.totalServed;
+        ws.totalFailed = w.totalFailed;
+        ws.liveDecodeTokPerS = wLiveTps;
+        ws.usmDeviceBytes = wUsmBytes;
+        data.workers.push_back(std::move(ws));
+    }
+    return data;
+}
+
+void WorkerPool::ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout) {
+    StopPdReleaseThread();
+    std::vector<std::shared_ptr<runtime::InferenceSession>> sessionsToRelease;
+    std::vector<std::shared_ptr<runtime::InferenceModel>> modelsToRelease;
+    std::vector<std::shared_ptr<runtime::InferenceClient>> clientsToShutdown;
+    std::vector<std::unique_ptr<WorkerTelemetryCapture>> telemetriesToStop;
+    std::vector<std::unique_ptr<detail::WorkerLogCapture>> logsToStop;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        stopping_.store(true);
+        for (auto& w : workers_) {
+            for (auto& cs : w.cachedSessions) {
+                if (cs.session) sessionsToRelease.push_back(std::move(cs.session));
+            }
+            w.cachedSessions.clear();
+            if (w.workerTelemetry) telemetriesToStop.push_back(std::move(w.workerTelemetry));
+            if (w.workerLog) logsToStop.push_back(std::move(w.workerLog));
+            if (w.model) modelsToRelease.push_back(w.model);
+            if (w.client) clientsToShutdown.push_back(w.client);
+        }
+    }
+    for (auto& s : sessionsToRelease) s->Release();
+    for (auto& t : telemetriesToStop) t->Stop();
+    logsToStop.clear();
+    for (auto& m : modelsToRelease) m->Release();
+    for (auto& c : clientsToShutdown) {
+        try { c->Shutdown(shutdownTimeout); } catch (...) {}
+    }
+}
+
+} // namespace aila::server
