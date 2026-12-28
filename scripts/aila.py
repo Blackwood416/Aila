@@ -152,6 +152,7 @@ PYTHON_TEST_SUITES: tuple[tuple[str, str], ...] = (
     ("scripts", "test_check_include_graph.py"),
     ("tests/docs", "test_model_guides_doc_drift.py"),
     ("tests/docs", "test_c_api_docs.py"),
+    ("tests/docs", "test_serving_ipc_docs.py"),
     ("tests/python", "test_env_var_docs.py"),
     ("tools/diagnostics", "test_doc_hygiene.py"),
     ("tools/diagnostics", "test_execution_trace.py"),

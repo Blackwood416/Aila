@@ -41,7 +41,7 @@ Shared across `RequestState`, IPC v2 (`thinking_budget_v1` / `thinking_budget_cl
   4. Invalid types, duplicate aliases, or values `< -1` return HTTP `400`.
 - Only tokens inside thinking tags count toward the budget (not `<think>` / `</think>` itself). On exhaustion, the state machine injects the tokenizer-encoded closing sequence (e.g., `</think>\n\n`) as normal output tokens counted in completion usage and KV, then continues answering.
 - Total output remains bounded by `max_tokens` / `max_completion_tokens`. If remaining room cannot fit the full closing sequence, the request stops with `finish_reason="length"` without emitting a partial tag.
-- Over IPC v2, `thinkingBudget` carries `maxTokens`, `openTokenId`, `closeTokenId`, `promptOpensThink`, and `closeTokenIds` (`1..16`, validated against the model vocabulary).
+- Over IPC v2, `thinkingBudget` carries `maxTokens`, `openTokenId`, `closeTokenId`, `promptOpensThink`, `closeTokenIds` (`1..16`, validated against the model vocabulary), and optional `closeOnce` (when `thinking_budget_close_once_v1` is negotiated).
 
 ## 5. Verification
 
