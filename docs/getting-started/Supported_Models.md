@@ -2,7 +2,7 @@
 
 > Back to [Project Overview](../../README.md) ([简体中文](../../README_zh.md)) · Related: [MLX Quantization](../models/MLX_Quantization.md) · [Inference Server](../serving/inference-server.md) · [Multi-GPU Serving](../serving/multi-gpu.md) · [Environment Variables](../internals/Environment_Variables.md)
 
-This page is the authoritative reference for model families, verified checkpoints, quantization formats, speculative drafters, and multimodal backends supported by **Aila** on **Intel Arc (DG2 / Xe-HPG)** GPUs.
+This page is the authoritative reference for model families, verified checkpoints, quantization formats, speculative drafters, and multimodal backends supported by **Aila** on **Intel Arc (DG2 / Xe-HPG)** GPUs. A machine-readable companion catalog (`schemaVersion: 1`, using direct upstream URLs) is also available at [model-catalog.json](model-catalog.json).
 
 ---
 

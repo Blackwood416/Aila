@@ -1,0 +1,481 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-28",
+  "runtimeReleaseUrl": "https://github.com/Blackwood416/Aila/releases/download/0.4.3/Aila-v0.4.3-win64.zip",
+  "runtimeReleaseTagUrl": "https://github.com/Blackwood416/Aila/releases/tag/0.4.3",
+  "entries": [
+    {
+      "category": "Flagship & MoE Models (16 GB VRAM)",
+      "name": "Qwen4-35B-A3B-BNB-NF4",
+      "vramTier": "16 GB VRAM",
+      "sourceTag": "ModelScope",
+      "sizeHint": "31.4 GB",
+      "description": "40-layer MoE Hybrid flagship (256 experts, qwen4exp_nf4) with vision, built-in MTP / DFlash 2, 262K-512K INT8 KV, PLE host RAM offload, and multi-GPU PP/DP/PD.",
+      "url": "https://www.modelscope.cn/models/Blackwood416/Qwen4-35B-A3B-BNB-NF4"
+    },
+    {
+      "category": "Flagship & MoE Models (16 GB VRAM)",
+      "name": "Qwen4-35B-A3B-4bit (MLX 4-bit)",
+      "vramTier": "16 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "30.0 GB",
+      "description": "Zero-conversion Apple MLX affine 4-bit checkpoint (auto-detected by qwen4exp_nf4); omits built-in MTP head - pair with Qwen4-35B-A3B-Dflash2 for speculative decoding.",
+      "url": "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/mlx-community/Qwen4-35B-A3B-4bit"
+        }
+      ]
+    },
+    {
+      "category": "Flagship & MoE Models (16 GB VRAM)",
+      "name": "Muse-Glimmer-1.5-30B-MLX-4bit",
+      "vramTier": "16 GB VRAM + 32 GB RAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "18.2 GB",
+      "description": "52-layer Dense GQA (sliding window 2048 + full attention) MLX 4-bit text model (muse_glimmer_mlx4). Pair with Muse-Glimmer-1.5-30B-INT4-assistant for DFlash 2 acceleration.",
+      "url": "https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit"
+        }
+      ]
+    },
+    {
+      "category": "Flagship & MoE Models (16 GB VRAM)",
+      "name": "NemoChonk-Nano-95B-A7B-Preview-MLX-4bit",
+      "vramTier": "16 GB VRAM + 64 GB RAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "52.8 GB",
+      "description": "40-layer 95B total / 7B active sparse MoE (512 experts) + Linear GDP + Sparse DSA in MLX MXFP4 (mistral_large5_mxfp4), with Tekken v15 reasoning and tool calling (text-only).",
+      "url": "https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit"
+        }
+      ]
+    },
+    {
+      "category": "Flagship & MoE Models (16 GB VRAM)",
+      "name": "Qwen3.8-Flash-Next-BNB-NF4-v2",
+      "vramTier": "16 GB VRAM + 64 GB RAM",
+      "sourceTag": "ModelScope",
+      "sizeHint": "94.5 GB",
+      "description": "48-layer 512-expert MoE Hybrid model (qwen4exp_nf4) with vision, built-in MTP, and multi-GPU PP support for high-RAM hosts.",
+      "url": "https://www.modelscope.cn/models/Blackwood416/Qwen3.8-Flash-Next-BNB-NF4-v2"
+    },
+    {
+      "category": "Flagship & MoE Models (16 GB VRAM)",
+      "name": "DiffusionGemma-26B-A4B-it-BNB-NF4",
+      "vramTier": "16 GB VRAM",
+      "sourceTag": "ModelScope",
+      "sizeHint": "13.5 GB",
+      "description": "Block-diffusion Gemma 4 + MoE vision-language model (diffusion_gemma_nf4).",
+      "url": "https://www.modelscope.cn/models/Blackwood416/DiffusionGemma-26B-A4B-it-BNB-NF4"
+    },
+    {
+      "category": "Speculative Decoding Drafters (DFlash 2)",
+      "name": "Qwen4-35B-A3B-Dflash2",
+      "vramTier": "Drafter for Qwen4-35B",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "0.74 GB",
+      "description": "5-layer causal block-parallel drafter (B=8, hidden=2048) compatible with both Qwen4-35B BNB NF4 and MLX 4-bit checkpoints.",
+      "url": "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/RadixArk/Qwen4-35B-A3B-Dflash2"
+        }
+      ]
+    },
+    {
+      "category": "Speculative Decoding Drafters (DFlash 2)",
+      "name": "Muse-Glimmer-1.5-30B-INT4-assistant",
+      "vramTier": "Recommended for Muse-Glimmer",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "1.63 GB",
+      "description": "Pre-quantized fractional_q4 block-parallel drafter (B=16); recommended for Muse-Glimmer-1.5-30B on 16 GB Arc A770 (33+ tok/s decode).",
+      "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant"
+        }
+      ]
+    },
+    {
+      "category": "Speculative Decoding Drafters (DFlash 2)",
+      "name": "Muse-Glimmer-1.5-30B-assistant (BF16)",
+      "vramTier": "Drafter for Muse-Glimmer",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "5.16 GB",
+      "description": "Unquantized BF16 DFlash 2 block-parallel drafter (B=16) for Muse-Glimmer-1.5-30B (higher VRAM footprint than the INT4 assistant).",
+      "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B-assistant"
+        }
+      ]
+    },
+    {
+      "category": "Speculative Decoding Drafters (DFlash 2)",
+      "name": "Qwen3.5-4B-DFlash2",
+      "vramTier": "Drafter for Qwen3.5-4B",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "1.23 GB",
+      "description": "5-layer bidirectional block-parallel speculative drafter (B=16) for Qwen3.5-4B (BNB NF4 / BF16 / MLX).",
+      "url": "https://huggingface.co/vllm/Qwen3.5-4B-DFlash2"
+    },
+    {
+      "category": "Compact & 6-8 GB VRAM Models (BNB NF4 & MLX)",
+      "name": "Qwen3.5-4B-BNB-NF4-with-vision",
+      "vramTier": "8 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "3.54 GB",
+      "description": "Hybrid (GQA + DeltaNet) vision-language model (qwen35_nf4) with continuous batching and DFlash 2 support; ideal for Arc A750 / A580.",
+      "url": "https://huggingface.co/Blackwood416/Qwen3.5-4B-BNB-NF4-with-vision",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/Blackwood416/Qwen3.5-4B-BNB-NF4-with-vision"
+        }
+      ]
+    },
+    {
+      "category": "Compact & 6-8 GB VRAM Models (BNB NF4 & MLX)",
+      "name": "Qwen3.5-0.8B-BNB-NF4-with-vision",
+      "vramTier": "<= 6 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "0.92 GB",
+      "description": "Ultra-lightweight Hybrid vision-language model with continuous batching; ideal for Arc A380 and quick smoke testing.",
+      "url": "https://huggingface.co/Blackwood416/Qwen3.5-0.8B-BNB-NF4-with-vision",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/Blackwood416/Qwen3.5-0.8B-BNB-NF4-with-vision"
+        }
+      ]
+    },
+    {
+      "category": "Compact & 6-8 GB VRAM Models (BNB NF4 & MLX)",
+      "name": "Qwen3-4B-BNB-NF4",
+      "vramTier": "6-8 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "2.48 GB",
+      "description": "Dense text-only GQA model (qwen3_nf4) with continuous batching, low VRAM footprint, and fast cold start.",
+      "url": "https://huggingface.co/Blackwood416/Qwen3-4B-BNB-NF4",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/Blackwood416/Qwen3-4B-BNB-NF4"
+        }
+      ]
+    },
+    {
+      "category": "Compact & 6-8 GB VRAM Models (BNB NF4 & MLX)",
+      "name": "Qwen3-0.6B-BNB-NF4",
+      "vramTier": "<= 6 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "0.51 GB",
+      "description": "Minimal dense text-only model (qwen3_nf4) for onboarding and smoke verification.",
+      "url": "https://huggingface.co/Blackwood416/Qwen3-0.6B-BNB-NF4",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/Blackwood416/Qwen3-0.6B-BNB-NF4"
+        }
+      ]
+    },
+    {
+      "category": "Compact & 6-8 GB VRAM Models (BNB NF4 & MLX)",
+      "name": "Qwen3.5-0.8B-4bit (MLX 4-bit)",
+      "vramTier": "<= 6 GB VRAM (MLX)",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "0.61 GB",
+      "description": "Zero-conversion Apple MLX 4-bit affine checkpoint (auto-detected by qwen35_nf4; supports 2/3/4/5/6/8-bit MLX affine).",
+      "url": "https://huggingface.co/mlx-community/Qwen3.5-0.8B-4bit",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/mlx-community/Qwen3.5-0.8B-4bit"
+        }
+      ]
+    },
+    {
+      "category": "Compact & 6-8 GB VRAM Models (BNB NF4 & MLX)",
+      "name": "Qwen3.5-0.8B-6bit (MLX 6-bit)",
+      "vramTier": "<= 6 GB VRAM (MLX)",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "0.78 GB",
+      "description": "Zero-conversion Apple MLX 6-bit balanced-precision checkpoint (auto-detected by qwen35_nf4).",
+      "url": "https://huggingface.co/mlx-community/Qwen3.5-0.8B-6bit",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/mlx-community/Qwen3.5-0.8B-6bit"
+        }
+      ]
+    },
+    {
+      "category": "Compact & 6-8 GB VRAM Models (BNB NF4 & MLX)",
+      "name": "Qwen3.5-0.8B-8bit (MLX 8-bit)",
+      "vramTier": "<= 6 GB VRAM (MLX)",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "0.96 GB",
+      "description": "Zero-conversion Apple MLX 8-bit high-precision checkpoint (auto-detected by qwen35_nf4).",
+      "url": "https://huggingface.co/mlx-community/Qwen3.5-0.8B-8bit",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/mlx-community/Qwen3.5-0.8B-8bit"
+        }
+      ]
+    },
+    {
+      "category": "Compact & 6-8 GB VRAM Models (BNB NF4 & MLX)",
+      "name": "Qwen3.5-0.8B-3bit (MLX 3-bit)",
+      "vramTier": "Ultra-low VRAM (MLX)",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "0.52 GB",
+      "description": "Zero-conversion Apple MLX 3-bit ultra-compact checkpoint (auto-detected by qwen35_nf4).",
+      "url": "https://huggingface.co/mlx-community/Qwen3.5-0.8B-3bit",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/mlx-community/Qwen3.5-0.8B-3bit"
+        }
+      ]
+    },
+    {
+      "category": "Compact & 6-8 GB VRAM Models (BNB NF4 & MLX)",
+      "name": "Qwen3-0.6B-4bit (MLX 4-bit)",
+      "vramTier": "<= 6 GB VRAM (MLX)",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "0.33 GB",
+      "description": "Zero-conversion Apple MLX 4-bit dense text model (auto-detected by qwen3_nf4; supports 2/3/4/5/6/8-bit MLX affine).",
+      "url": "https://huggingface.co/mlx-community/Qwen3-0.6B-4bit",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/mlx-community/Qwen3-0.6B-4bit"
+        }
+      ]
+    },
+    {
+      "category": "Compact & 6-8 GB VRAM Models (BNB NF4 & MLX)",
+      "name": "Qwen3-0.6B-6bit (MLX 6-bit)",
+      "vramTier": "<= 6 GB VRAM (MLX)",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "0.47 GB",
+      "description": "Zero-conversion Apple MLX 6-bit dense text model (auto-detected by qwen3_nf4).",
+      "url": "https://huggingface.co/mlx-community/Qwen3-0.6B-6bit",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/mlx-community/Qwen3-0.6B-6bit"
+        }
+      ]
+    },
+    {
+      "category": "Compact & 6-8 GB VRAM Models (BNB NF4 & MLX)",
+      "name": "Qwen3-0.6B-8bit (MLX 8-bit)",
+      "vramTier": "<= 6 GB VRAM (MLX)",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "0.60 GB",
+      "description": "Zero-conversion Apple MLX 8-bit high-precision dense text model (auto-detected by qwen3_nf4).",
+      "url": "https://huggingface.co/mlx-community/Qwen3-0.6B-8bit",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/mlx-community/Qwen3-0.6B-8bit"
+        }
+      ]
+    },
+    {
+      "category": "Compact & 6-8 GB VRAM Models (BNB NF4 & MLX)",
+      "name": "Qwen3-0.6B-3bit (MLX 3-bit)",
+      "vramTier": "Ultra-low VRAM (MLX)",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "0.26 GB",
+      "description": "Zero-conversion Apple MLX 3-bit ultra-compact dense text model (auto-detected by qwen3_nf4).",
+      "url": "https://huggingface.co/mlx-community/Qwen3-0.6B-3bit",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/mlx-community/Qwen3-0.6B-3bit"
+        }
+      ]
+    },
+    {
+      "category": "Text-to-Speech (TTS)",
+      "name": "VoxCPM2 (48 kHz Native Streaming TTS)",
+      "vramTier": "8-16 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "4.62 GB",
+      "description": "48 kHz streaming TTS (TSLM + RALM + LocDiT + AudioVAE V2, backend voxcpm2) supporting voice design, controllable cloning, and ultimate cloning. Requires running tools/voxcpm2/convert_vae_weights.py once to produce sibling VoxCPM2-aila/vae_f32.safetensors.",
+      "url": "https://huggingface.co/OpenBMB/VoxCPM2",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/OpenBMB/VoxCPM2"
+        }
+      ]
+    },
+    {
+      "category": "Text-to-Speech (TTS)",
+      "name": "Qwen3-TTS-12Hz-1.7B-Base (Voice Cloning)",
+      "vramTier": "8 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "4.23 GB",
+      "description": "24 kHz streaming TTS (BF16, qwen3_tts) supporting ICL and x-vector zero-shot voice cloning; co-hostable via --tts-model.",
+      "url": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+        }
+      ]
+    },
+    {
+      "category": "Text-to-Speech (TTS)",
+      "name": "Qwen3-TTS-12Hz-1.7B-CustomVoice",
+      "vramTier": "8 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "4.21 GB",
+      "description": "24 kHz streaming TTS (BF16, qwen3_tts) with built-in preset speakers and style instruction control.",
+      "url": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+        }
+      ]
+    },
+    {
+      "category": "Text-to-Speech (TTS)",
+      "name": "Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+      "vramTier": "8 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "4.21 GB",
+      "description": "24 kHz streaming TTS (BF16, qwen3_tts) supporting natural-language voice design.",
+      "url": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+        }
+      ]
+    },
+    {
+      "category": "Text-to-Speech (TTS)",
+      "name": "Qwen3-TTS-12Hz-0.6B-Base (Compact Voice Cloning)",
+      "vramTier": "6 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "2.34 GB",
+      "description": "Compact 24 kHz zero-shot voice cloning model (BF16, qwen3_tts), suitable for co-hosting alongside an LLM.",
+      "url": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+        }
+      ]
+    },
+    {
+      "category": "Text-to-Speech (TTS)",
+      "name": "Qwen3-TTS-12Hz-0.6B-CustomVoice",
+      "vramTier": "6 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "2.33 GB",
+      "description": "Compact 24 kHz preset-speaker TTS model (BF16, qwen3_tts) with low VRAM footprint.",
+      "url": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+        }
+      ]
+    },
+    {
+      "category": "Speech Recognition (ASR) & Forced Alignment",
+      "name": "Qwen3-ASR-1.7B-BNB-NF4",
+      "vramTier": "6-8 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "1.86 GB",
+      "description": "High-accuracy multilingual offline and streaming ASR (qwen3_asr, /v1/audio/transcriptions); co-hostable via --asr-model.",
+      "url": "https://huggingface.co/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/Blackwood416/Qwen3-ASR-1.7B-BNB-NF4"
+        }
+      ]
+    },
+    {
+      "category": "Speech Recognition (ASR) & Forced Alignment",
+      "name": "Qwen3-ASR-0.6B-BNB-NF4",
+      "vramTier": "<= 6 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "0.86 GB",
+      "description": "Lightweight multilingual offline and streaming ASR (qwen3_asr) with low latency and VRAM usage.",
+      "url": "https://huggingface.co/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/Blackwood416/Qwen3-ASR-0.6B-BNB-NF4"
+        }
+      ]
+    },
+    {
+      "category": "Speech Recognition (ASR) & Forced Alignment",
+      "name": "Qwen3-ForcedAligner-0.6B-BNB-NF4",
+      "vramTier": "<= 6 GB VRAM",
+      "sourceTag": "HuggingFace",
+      "sizeHint": "1.12 GB",
+      "description": "Word/character-level audio-text forced timestamp alignment model (qwen3_forced_aligner); co-hostable via --align-model.",
+      "url": "https://huggingface.co/Blackwood416/Qwen3-ForcedAligner-0.6B-BNB-NF4",
+      "mirrors": [
+        {
+          "label": "ModelScope",
+          "url": "https://www.modelscope.cn/models/Blackwood416/Qwen3-ForcedAligner-0.6B-BNB-NF4"
+        }
+      ]
+    },
+    {
+      "category": "Vision Object Detection",
+      "name": "YOLO26 (n / s / m / l / x)",
+      "vramTier": "<= 6 GB VRAM",
+      "sourceTag": "Ultralytics",
+      "description": "End-to-end NMS-free real-time object detector (640x640, FP16, yolo26, /v1/vision/detections). Obtain weights from Ultralytics and convert with tools/prepare_yolo26.py.",
+      "url": "https://docs.ultralytics.com/models/yolo26/"
+    },
+    {
+      "category": "Aila v0.4.3 Runtime & Drivers",
+      "name": "Aila v0.4.3 Windows x64 Release Archive (Aila-v0.4.3-win64.zip)",
+      "vramTier": "v0.4.3 DG2 AOT",
+      "sourceTag": "GitHub",
+      "description": "Self-contained Windows x64 DG2 AOT bundle including AilaServer, AilaWorker, Aila CLI, C ABI proxies, and oneAPI/SYCL/TBB/MSVC runtime DLLs.",
+      "url": "https://github.com/Blackwood416/Aila/releases/download/0.4.3/Aila-v0.4.3-win64.zip"
+    },
+    {
+      "category": "Aila v0.4.3 Runtime & Drivers",
+      "name": "Aila v0.4.3 Release Notes (Tag 0.4.3)",
+      "vramTier": "Release Notes",
+      "sourceTag": "GitHub",
+      "description": "Full v0.4.3 changelog, standalone binaries, and SHA256SUMS.txt.",
+      "url": "https://github.com/Blackwood416/Aila/releases/tag/0.4.3"
+    },
+    {
+      "category": "Aila v0.4.3 Runtime & Drivers",
+      "name": "Intel Arc Graphics Driver",
+      "vramTier": "Required Driver",
+      "sourceTag": "Intel",
+      "description": "Install a recent official Intel Arc Graphics Driver with Level Zero support.",
+      "url": "https://www.intel.com/content/www/us/en/products/docs/discrete-gpus/arc/software/drivers.html"
+    }
+  ]
+}

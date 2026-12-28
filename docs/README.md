@@ -19,6 +19,7 @@ docs/
 | :--- | :--- |
 | [README.md](../README.md) / [README_zh.md](../README_zh.md) | Project overview, quick start, WebUI/TUI showcase, single- & multi-GPU benchmarks |
 | [Supported_Models.md](getting-started/Supported_Models.md) | Complete verified model catalog (Apple MLX affine/MXFP4, BNB NF4, BF16, DFlash 2, Vision, Audio, Detection) |
+| [model-catalog.json](getting-started/model-catalog.json) | Machine-readable JSON catalog (`schemaVersion: 1`) of verified model checkpoints, drafters, and official release URLs |
 | [Linux-A770.md](getting-started/Linux-A770.md) | Building and running `Aila` CLI, DFlash 2, and `AilaServer` (`systemd`) on Linux x64 |
 | [TROUBLESHOOTING.md](getting-started/TROUBLESHOOTING.md) | Common Windows & Linux build, driver, runtime isolation, and memory fixes |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Cross-repo (`Aila` + `Aurex`) build/test gates and pull request workflow |
