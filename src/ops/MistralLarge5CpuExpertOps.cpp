@@ -20,6 +20,16 @@ namespace cpu {
 
 namespace {
 
+inline unsigned long bitscan_forward(unsigned mask) noexcept {
+#if defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, mask);
+    return idx;
+#else
+    return static_cast<unsigned long>(__builtin_ctz(mask));
+#endif
+}
+
 // Exact 2x integer representation of OCP FP4 E2M1:
 // {0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, -1, -1.5, -2, -3, -4, -6} * 2
 alignas(32) constexpr int8_t kE2m1Times2[16] = {
@@ -766,8 +776,7 @@ inline void build_grouped_w2_chunk_sparse(
                 if (m) {
                     _mm256_store_ps(tmp, v);
                     do {
-                        unsigned long bit = 0;
-                        _BitScanForward(&bit, m);
+                        const unsigned long bit = bitscan_forward(m);
                         active_cols_dst[n_act] = static_cast<uint16_t>(j + static_cast<int>(bit));
                         col_counts_dst[n_act] = 1u;
                         nz_rows_dst[n_act] = 0u;
@@ -797,8 +806,7 @@ inline void build_grouped_w2_chunk_sparse(
                 const __m256 v = _mm256_loadu_ps(h + j);
                 unsigned m = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
                 while (m) {
-                    unsigned long bit = 0;
-                    _BitScanForward(&bit, m);
+                    const unsigned long bit = bitscan_forward(m);
                     const int col = j + static_cast<int>(bit);
                     active_cols_dst[n_act] = static_cast<uint16_t>(col);
                     col_counts_dst[n_act] = 1u;
@@ -847,8 +855,7 @@ inline void build_grouped_w2_chunk_sparse(
                 const __m256 v = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16));
                 unsigned m = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
                 while (m) {
-                    unsigned long bit = 0;
-                    _BitScanForward(&bit, m);
+                    const unsigned long bit = bitscan_forward(m);
                     col_mask[j + static_cast<int>(bit)] |= bit_r;
                     m &= (m - 1u);
                 }
@@ -866,8 +873,7 @@ inline void build_grouped_w2_chunk_sparse(
                 const __m256 v = _mm256_loadu_ps(h + j);
                 unsigned m = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
                 while (m) {
-                    unsigned long bit = 0;
-                    _BitScanForward(&bit, m);
+                    const unsigned long bit = bitscan_forward(m);
                     col_mask[j + static_cast<int>(bit)] |= bit_r;
                     m &= (m - 1u);
                 }
@@ -886,12 +892,7 @@ inline void build_grouped_w2_chunk_sparse(
         active_cols_dst[n_act] = static_cast<uint16_t>(j);
         uint8_t rc = 0;
         while (m) {
-            unsigned long r = 0;
-#if defined(_MSC_VER)
-            _BitScanForward(&r, m);
-#else
-            r = static_cast<unsigned long>(__builtin_ctz(m));
-#endif
+            const unsigned long r = bitscan_forward(m);
             float val = 0.0f;
             if constexpr (InputBf16) {
                 const uint16_t u16 = reinterpret_cast<const uint16_t*>(h_base)[static_cast<size_t>(r) * Eh + j];
@@ -916,8 +917,7 @@ inline void build_grouped_w2_chunk_sparse(
         const unsigned eq = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi16(mv, z256)));
         unsigned nz_even = (~eq) & 0x55555555u;
         while (nz_even) {
-            unsigned long bit = 0;
-            _BitScanForward(&bit, nz_even);
+            const unsigned long bit = bitscan_forward(nz_even);
             const int col = j + static_cast<int>(bit >> 1);
             emit_col(col, col_mask[col]);
             nz_even &= (nz_even - 1u);
@@ -1362,14 +1362,7 @@ void mxfp4_cpu_expert_batch_forward(
                 const __m256 v = _mm256_loadu_ps(hf + j);
                 unsigned mask = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
                 while (mask) {
-                    unsigned bit = 0;
-#if defined(_MSC_VER)
-                    unsigned long idx = 0;
-                    _BitScanForward(&idx, mask);
-                    bit = static_cast<unsigned>(idx);
-#else
-                    bit = static_cast<unsigned>(__builtin_ctz(mask));
-#endif
+                    const unsigned bit = static_cast<unsigned>(bitscan_forward(mask));
                     const int col = j + static_cast<int>(bit);
                     nz_idx[n_nz] = static_cast<uint16_t>(col);
                     nz_val_h[n_nz] = 0.5f * hf[col];
@@ -1938,14 +1931,7 @@ void mxfp4_cpu_w2_col_batch_forward(
                 if (mask) {
                     _mm256_store_ps(tmp, v);
                     do {
-                        unsigned bit = 0;
-#if defined(_MSC_VER)
-                        unsigned long idx = 0;
-                        _BitScanForward(&idx, mask);
-                        bit = static_cast<unsigned>(idx);
-#else
-                        bit = static_cast<unsigned>(__builtin_ctz(mask));
-#endif
+                        const unsigned bit = static_cast<unsigned>(bitscan_forward(mask));
                         nz_idx[n_nz] = static_cast<uint16_t>(j + static_cast<int>(bit));
                         nz_val_h[n_nz] = 0.5f * tmp[bit];
                         ++n_nz;
