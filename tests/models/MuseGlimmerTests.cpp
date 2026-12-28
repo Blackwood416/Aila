@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 #include "ops/MlxAffineCpuOps.hpp"
@@ -242,12 +243,13 @@ void test_scale_softcap(Context& ctx) {
     check(max_err < 0.2f, "muse_glimmer_scale_softcap_bf16 matches tanh softcap reference");
 }
 
-void test_modelspec_and_tokenizer() {
+bool test_modelspec_and_tokenizer(const std::string& cli_model_dir) {
     std::cout << "\n=== Test 4: MuseGlimmer ModelSpec & Tokenizer multi-EOS ===\n";
-    const std::string model_dir = "F:/OtherModels/Muse-Glimmer-1.5-30B-MLX-4bit";
-    if (!fs::exists(model_dir)) {
-        std::cout << "  [SKIP] " << model_dir << " not present\n";
-        return;
+    const std::string model_dir =
+        aila::test::resolve_fixture_path(cli_model_dir, "AILA_MUSE_GLIMMER_MODEL_DIR");
+    if (model_dir.empty() || !fs::exists(model_dir) || !fs::exists(model_dir + "/config.json")) {
+        std::cout << "  [SKIP] Muse-Glimmer model dir not present (set AILA_MUSE_GLIMMER_MODEL_DIR or pass --model <dir>)\n";
+        return false;
     }
     ModelSpec spec;
     std::string err;
@@ -271,6 +273,7 @@ void test_modelspec_and_tokenizer() {
     std::string rt = tok.decode(ids);
     std::cout << "  encoded len=" << ids.size() << " decoded=[" << rt << "]\n";
     check(!ids.empty() && rt.find("fibonacci") != std::string::npos, "Tokenizer round-trip preserves Python code");
+    return true;
 }
 
 void test_mlx4_gate_up_swiglu_rows(Context& ctx) {
@@ -849,8 +852,25 @@ void test_decode_attention_splitk_l0_and_eager(Context& ctx) {
 
 int main(int argc, char** argv) {
     bool run_bench = false;
+    bool real_only = false;
+    std::string cli_model_dir;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--bench-cpu") run_bench = true;
+        const std::string arg = argv[i];
+        if (arg == "--bench-cpu") run_bench = true;
+        else if (arg == "--real-only") real_only = true;
+        else if (arg == "--model" && i + 1 < argc) cli_model_dir = argv[++i];
+    }
+    if (real_only) {
+        const bool ran = test_modelspec_and_tokenizer(cli_model_dir);
+        if (g_failures > 0) {
+            std::cerr << "\nMuseGlimmerTests (--real-only) FAILED (" << g_failures << ")\n";
+            return 1;
+        }
+        if (!ran) {
+            return aila::test::kSkipReturnCode;
+        }
+        std::cout << "\nALL MuseGlimmerTests (--real-only) PASSED!\n";
+        return 0;
     }
     Context ctx;
     test_rms_norm_unit_offset(ctx);
@@ -858,7 +878,7 @@ int main(int argc, char** argv) {
     test_prefill_attention_xmx(ctx);
     test_decode_attention_splitk_l0_and_eager(ctx);
     test_scale_softcap(ctx);
-    test_modelspec_and_tokenizer();
+    (void)test_modelspec_and_tokenizer(cli_model_dir);
     test_mlx4_gate_up_swiglu_rows(ctx);
     test_mlx4_cpu_mlp_and_split(ctx, run_bench);
     if (g_failures > 0) {

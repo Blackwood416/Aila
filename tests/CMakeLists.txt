@@ -588,9 +588,12 @@ aila_add_gpu_test(AilaMuseGlimmerTests
     INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
     LIBS AilaModelDense
     LABELS "gpu;models;muse_glimmer"
-    SKIP_RETURN_CODE 77
     TIMEOUT 300
 )
+add_test(NAME AilaMuseGlimmerRealFixtureTests
+    COMMAND AilaMuseGlimmerTests --real-only)
+set_tests_properties(AilaMuseGlimmerRealFixtureTests PROPERTIES
+    LABELS "gpu;models;muse_glimmer" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 aila_add_gpu_test(AilaMistralLarge5Tests
     SOURCES "${AILA_REPO_ROOT}/tests/models/MistralLarge5Tests.cpp"
@@ -598,12 +601,15 @@ aila_add_gpu_test(AilaMistralLarge5Tests
     INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
     LIBS AilaModelMistral5
     LABELS "gpu;models;mistral5"
-    SKIP_RETURN_CODE 77
     TIMEOUT 300
 )
 if(NOT MSVC)
     target_compile_options(AilaMistralLarge5Tests PRIVATE -mavx2 -mfma)
 endif()
+add_test(NAME AilaMistralLarge5RealFixtureTests
+    COMMAND AilaMistralLarge5Tests --real-only)
+set_tests_properties(AilaMistralLarge5RealFixtureTests PROPERTIES
+    LABELS "gpu;models;mistral5" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 aila_add_gpu_test(AilaQwen4ExpModuleTests
     SOURCES "${AILA_REPO_ROOT}/tests/models/Qwen4ExpModuleTests.cpp"

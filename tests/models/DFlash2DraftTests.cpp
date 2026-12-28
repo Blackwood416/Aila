@@ -702,7 +702,7 @@ void test_mlx_online_quant_alignment(Context& ctx, const std::string& model_dir)
     }
 }
 
-void test_fractional_q4_config_and_math() {
+void test_fractional_q4_config_and_math(const std::string& int4_dir) {
     std::cout << "\n=== Test: fractional_q4 -> MLX4 F32 exact equivalence ===\n";
     auto fp16_to_f32 = [](uint16_t h) -> float {
         const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
@@ -743,8 +743,7 @@ void test_fractional_q4_config_and_math() {
     }
     check(max_err <= 1e-6f, "fractional_q4 (q+off)*s matches MLX4 q*s+b in F32 (max_err=" + std::to_string(max_err) + ")");
 
-    const std::string int4_dir = "F:/OtherModels/Muse-Glimmer-1.5-30B-INT4-assistant";
-    if (fs::exists(int4_dir)) {
+    if (!int4_dir.empty() && fs::exists(int4_dir)) {
         aila::DFlash2Config cfg{};
         std::string err;
         check(aila::LoadDFlash2Config(int4_dir, cfg, &err), "LoadDFlash2Config parses INT4-assistant: " + err);
@@ -764,6 +763,7 @@ int main(int argc, char** argv) {
     std::string cli_q4_golden;
     std::string cli_q35_model;
     std::string cli_q35_golden;
+    std::string cli_int4_model;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--quant-ablation") quant_ablation = true;
@@ -772,6 +772,7 @@ int main(int argc, char** argv) {
         else if (arg == "--q4-golden" && i + 1 < argc) cli_q4_golden = argv[++i];
         else if (arg == "--q35-model" && i + 1 < argc) cli_q35_model = argv[++i];
         else if (arg == "--q35-golden" && i + 1 < argc) cli_q35_golden = argv[++i];
+        else if (arg == "--int4-model" && i + 1 < argc) cli_int4_model = argv[++i];
     }
 
     Context ctx;
@@ -783,6 +784,8 @@ int main(int argc, char** argv) {
         aila::test::resolve_fixture_path(cli_q35_model, "AILA_DFLASH2_Q35_MODEL_DIR");
     const std::string q35_golden =
         aila::test::resolve_fixture_path(cli_q35_golden, "AILA_DFLASH2_Q35_GOLDEN");
+    const std::string int4_model =
+        aila::test::resolve_fixture_path(cli_int4_model, "AILA_DFLASH2_INT4_MODEL_DIR");
 
     int fixture_checks_ran = 0;
     if (quant_ablation) {
@@ -795,7 +798,7 @@ int main(int argc, char** argv) {
         if (test_golden_alignment(ctx, "Qwen3.5-4B-DFlash2", q35_model, q35_golden, /*codebooks_on_host=*/true)) ++fixture_checks_ran;
     } else {
         test_validation_guards();
-        test_fractional_q4_config_and_math();
+        test_fractional_q4_config_and_math(int4_model);
         test_selector_sampling_and_margins();
         test_indexer_tail_compaction_rollback_invariants();
         test_row_topk(ctx);
