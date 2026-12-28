@@ -68,6 +68,31 @@ set(AILA_HOST_FAKE_WORKER_SOURCES
     src/worker/InferenceWorkerMain.cpp
 )
 
+set(AILA_HOST_CHAT_TEST_SOURCES
+    tests/chat/ChatTestMain.cpp
+    tests/chat/AssistantOutputParserTests.cpp
+    tests/chat/ChatJsonTests.cpp
+    tests/chat/ChatStreamJsonTests.cpp
+    tests/chat/ChatTemplateEngineTests.cpp
+    tests/chat/ChatFormatterTests.cpp
+    tests/chat/ChatCacheAndAnchorTests.cpp
+    tests/chat/ThinkingBudgetControllerTests.cpp
+    tests/chat/StructuredStreamParserTests.cpp
+    tests/chat/ToolPolicyTests.cpp
+)
+
+set(AILA_HOST_KV_QUANT_POLICY_TEST_SOURCES
+    tests/lifecycle/KvQuantPolicyTests.cpp
+)
+
+set(AILA_HOST_INFERENCE_PROTOCOL_TEST_SOURCES
+    tests/runtime/InferenceProtocolTests.cpp
+)
+
+set(AILA_HOST_RUNTIME_FAULT_TEST_SOURCES
+    tests/inference/RuntimeFaultTests.cpp
+)
+
 function(_aila_prefix_sources out_var repo_root)
     set(prefixed)
     foreach(rel_src IN LISTS ARGN)
@@ -309,4 +334,64 @@ function(aila_define_fake_inference_worker_target)
     if(WIN32)
         target_link_libraries("${ARG_TARGET_NAME}" PRIVATE bcrypt winmm)
     endif()
+endfunction()
+
+function(aila_define_portable_host_tests)
+    cmake_parse_arguments(PARSE_ARGV 0 ARG
+        ""
+        "REPO_ROOT;OPTIONS_TARGET;CHAT_TARGET;PROTOCOL_TARGET"
+        ""
+    )
+    if(NOT ARG_REPO_ROOT OR NOT ARG_OPTIONS_TARGET OR NOT ARG_CHAT_TARGET OR NOT ARG_PROTOCOL_TARGET)
+        message(FATAL_ERROR "aila_define_portable_host_tests requires REPO_ROOT, OPTIONS_TARGET, CHAT_TARGET, and PROTOCOL_TARGET.")
+    endif()
+
+    _aila_prefix_sources(chat_test_sources "${ARG_REPO_ROOT}" ${AILA_HOST_CHAT_TEST_SOURCES})
+    add_executable(AilaChatTests ${chat_test_sources})
+    target_compile_definitions(AilaChatTests PRIVATE AILA_STATIC_LIB)
+    target_include_directories(AilaChatTests PRIVATE
+        "${ARG_REPO_ROOT}/src"
+        "${ARG_REPO_ROOT}/include"
+        "${ARG_REPO_ROOT}/tests/chat"
+    )
+    target_link_libraries(AilaChatTests PRIVATE
+        "${ARG_OPTIONS_TARGET}"
+        "${ARG_CHAT_TARGET}"
+        Threads::Threads
+    )
+    add_test(NAME AilaChatTests COMMAND AilaChatTests)
+    set_tests_properties(AilaChatTests PROPERTIES LABELS "cpu;chat" TIMEOUT 60)
+
+    _aila_prefix_sources(kv_quant_policy_test_sources "${ARG_REPO_ROOT}" ${AILA_HOST_KV_QUANT_POLICY_TEST_SOURCES})
+    add_executable(AilaKvQuantPolicyTests ${kv_quant_policy_test_sources})
+    target_include_directories(AilaKvQuantPolicyTests PRIVATE
+        "${ARG_REPO_ROOT}/include"
+        "${ARG_REPO_ROOT}/src"
+    )
+    target_link_libraries(AilaKvQuantPolicyTests PRIVATE "${ARG_OPTIONS_TARGET}")
+    add_test(NAME AilaKvQuantPolicyTests COMMAND AilaKvQuantPolicyTests)
+    set_tests_properties(AilaKvQuantPolicyTests PROPERTIES LABELS "cpu" TIMEOUT 30)
+
+    _aila_prefix_sources(inference_protocol_test_sources "${ARG_REPO_ROOT}" ${AILA_HOST_INFERENCE_PROTOCOL_TEST_SOURCES})
+    add_executable(AilaInferenceProtocolTests ${inference_protocol_test_sources})
+    target_link_libraries(AilaInferenceProtocolTests PRIVATE
+        "${ARG_OPTIONS_TARGET}"
+        "${ARG_PROTOCOL_TARGET}"
+        Threads::Threads
+    )
+    add_test(NAME AilaInferenceProtocolTests COMMAND AilaInferenceProtocolTests)
+    set_tests_properties(AilaInferenceProtocolTests PROPERTIES LABELS "cpu;ipc" TIMEOUT 30)
+
+    _aila_prefix_sources(runtime_fault_test_sources "${ARG_REPO_ROOT}" ${AILA_HOST_RUNTIME_FAULT_TEST_SOURCES})
+    add_executable(AilaRuntimeFaultTests ${runtime_fault_test_sources})
+    target_include_directories(AilaRuntimeFaultTests PRIVATE
+        "${ARG_REPO_ROOT}/include"
+        "${ARG_REPO_ROOT}/src"
+    )
+    target_link_libraries(AilaRuntimeFaultTests PRIVATE
+        "${ARG_OPTIONS_TARGET}"
+        Threads::Threads
+    )
+    add_test(NAME AilaRuntimeFaultTests COMMAND AilaRuntimeFaultTests)
+    set_tests_properties(AilaRuntimeFaultTests PROPERTIES LABELS "cpu;inference" TIMEOUT 30)
 endfunction()

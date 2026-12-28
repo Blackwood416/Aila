@@ -108,10 +108,15 @@ foreach(server_factory IN ITEMS
     aila_define_inference_client_target
     aila_define_chat_target
     aila_define_inference_worker_core_target
-    aila_define_fake_inference_worker_target)
+    aila_define_fake_inference_worker_target
+    aila_define_portable_host_tests)
     aila_assert_matches("${SERVER_CONTENT}" "${server_factory}\\("
         "tools/server/CMakeLists.txt must call ${server_factory}()")
 endforeach()
+aila_assert_matches("${TESTS_CONTENT}" "aila_define_portable_host_tests\\("
+    "tests/CMakeLists.txt must call aila_define_portable_host_tests()")
+aila_assert_matches("${HOST_TARGETS_CONTENT}" "function\\(aila_define_portable_host_tests\\)"
+    "cmake/AilaHostTargets.cmake must define aila_define_portable_host_tests()")
 
 # 1. Verify all layered sub-libraries exist with expected ownership.
 aila_extract_target_sources(trace_profile_def LIBRARY AilaTraceProfile)

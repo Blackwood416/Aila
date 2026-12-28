@@ -257,6 +257,12 @@ target_compile_definitions(AilaServer PRIVATE AILA_WORKER_BUILD_ID="${AILA_WORKE
 target_link_libraries(AilaServer PRIVATE AilaServerCore AilaServerTui)
 
 enable_testing()
+aila_define_portable_host_tests(
+    REPO_ROOT "${AILA_REPO_ROOT}"
+    OPTIONS_TARGET AilaServerBuildOptions
+    CHAT_TARGET AilaServerChat
+    PROTOCOL_TARGET AilaServerProtocol
+)
 if(WIN32)
 # Exercises the pinned Windows Trantor poller.
 add_executable(AilaServerChannelTests "${AILA_REPO_ROOT}/tests/server/ChannelTests.cpp")

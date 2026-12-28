@@ -705,7 +705,7 @@ wire::Response Result(wire::Method method) {
     response.worker.domainStatus = wire::DomainStatus::Ready;
     response.worker.accepting = true;
     response.capabilities = wire::default_capabilities();
-    response.model = {3, 1000, 512, 1024, {"qwen3_nf4_bf16_kv"}};
+    response.model = {3, 1000, 512, 1024, {"qwen3_nf4_bf16_kv"}, std::nullopt, std::nullopt};
     response.session = {7, 3, 512, 1024, false, uint32_t{0}};
     response.cancelRequested = true;
     response.summary.status = wire::RequestStatus::Decode;

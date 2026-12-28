@@ -273,8 +273,8 @@ void run_chat_formatter_tests() {
     {
         ChatFormatter formatter;
         ChatRequest req;
-        ChatMessage sys_msg; sys_msg.role = ChatRole::System; sys_msg.content.push_back(ChatContentPart{ContentType::Text, "Be concise."});
-        ChatMessage usr_msg; usr_msg.role = ChatRole::User; usr_msg.content.push_back(ChatContentPart{ContentType::Text, "What is 2+2?"});
+        ChatMessage sys_msg; sys_msg.role = ChatRole::System; sys_msg.content.push_back(ChatContentPart::text_part("Be concise."));
+        ChatMessage usr_msg; usr_msg.role = ChatRole::User; usr_msg.content.push_back(ChatContentPart::text_part("What is 2+2?"));
         req.messages.push_back(sys_msg);
         req.messages.push_back(usr_msg);
         req.template_options.reasoning_effort = "high";

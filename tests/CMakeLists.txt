@@ -10,29 +10,11 @@ set(AILA_REPO_ROOT "${PROJECT_SOURCE_DIR}")
 # ============================================================
 # Host-only CPU & chat tests
 # ============================================================
-set(CHAT_TEST_SOURCES
-    "${AILA_REPO_ROOT}/tests/chat/ChatTestMain.cpp"
-    "${AILA_REPO_ROOT}/tests/chat/AssistantOutputParserTests.cpp"
-    "${AILA_REPO_ROOT}/tests/chat/ChatJsonTests.cpp"
-    "${AILA_REPO_ROOT}/tests/chat/ChatStreamJsonTests.cpp"
-    "${AILA_REPO_ROOT}/tests/chat/ChatTemplateEngineTests.cpp"
-    "${AILA_REPO_ROOT}/tests/chat/ChatFormatterTests.cpp"
-    "${AILA_REPO_ROOT}/tests/chat/ChatCacheAndAnchorTests.cpp"
-    "${AILA_REPO_ROOT}/tests/chat/ThinkingBudgetControllerTests.cpp"
-    "${AILA_REPO_ROOT}/tests/chat/StructuredStreamParserTests.cpp"
-    "${AILA_REPO_ROOT}/tests/chat/ToolPolicyTests.cpp"
-)
-
-aila_add_host_test(AilaChatTests
-    SOURCES ${CHAT_TEST_SOURCES}
-    DEFINES AILA_STATIC_LIB
-    INCLUDES
-        "${AILA_REPO_ROOT}/src"
-        "${AILA_REPO_ROOT}/include"
-        "${AILA_REPO_ROOT}/tests/chat"
-    LIBS AilaChatJinja Threads::Threads
-    LABELS "cpu;chat"
-    TIMEOUT 60
+aila_define_portable_host_tests(
+    REPO_ROOT "${AILA_REPO_ROOT}"
+    OPTIONS_TARGET AilaHostOptions
+    CHAT_TARGET AilaChatJinja
+    PROTOCOL_TARGET AilaInferenceProtocol
 )
 
 aila_add_host_test(AilaRequestStateTests
@@ -183,33 +165,11 @@ aila_add_host_test(AilaV1MediaRpcTests
     TIMEOUT 30
 )
 
-aila_add_host_test(AilaKvQuantPolicyTests
-    SOURCES "${AILA_REPO_ROOT}/tests/lifecycle/KvQuantPolicyTests.cpp"
-    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
-    LABELS "cpu"
-    TIMEOUT 30
-)
-
-aila_add_host_test(AilaInferenceProtocolTests
-    SOURCES "${AILA_REPO_ROOT}/tests/runtime/InferenceProtocolTests.cpp"
-    LIBS AilaInferenceProtocol
-    LABELS "cpu;ipc"
-    TIMEOUT 30
-)
-
 aila_add_host_test(AilaInferenceWorkerTests
     SOURCES "${AILA_REPO_ROOT}/tests/runtime/InferenceWorkerTests.cpp"
     LIBS AilaInferenceWorkerCore AilaInferenceCore
     LABELS "cpu;inference;ipc"
     TIMEOUT 90
-)
-
-aila_add_host_test(AilaRuntimeFaultTests
-    SOURCES "${AILA_REPO_ROOT}/tests/inference/RuntimeFaultTests.cpp"
-    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
-    LIBS Threads::Threads
-    LABELS "cpu;inference"
-    TIMEOUT 30
 )
 
 aila_add_host_test(AilaExecutionTraceTests
