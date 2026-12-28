@@ -35,17 +35,8 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run Python tool test suites
-        run: python scripts/aila.py test --suite python
-
-      - name: Check C++ module include graph
-        run: python scripts/check_include_graph.py
-
-      - name: Run CMake script tests
-        run: python scripts/aila.py test --suite cmake-scripts
-
-      - name: Run WebUI Node.js test suites
-        run: python scripts/aila.py test --suite webui
+      - name: Run portable test suites (Python, CMake scripts, WebUI)
+        run: python scripts/aila.py test --suite portable
 
   webui-browser-linux:
     name: WebUI Browser Accessibility Tests (Linux)
@@ -125,20 +116,12 @@ jobs:
         if: steps.server-deps-cache.outputs.cache-hit != 'true'
         run: bash tools/server/dependencies-linux.sh "${{ runner.temp }}/aila-server-deps" "$(nproc)"
 
-      - name: Configure and build host-only AilaServer
+      - name: Build host-only AilaServer
         run: |
-          version=$(tr -d '[:space:]' < VERSION.txt)
-          abi=$(sed -nE 's/^set\(AILA_PUBLIC_ABI_VERSION "([0-9]+)"\)/\1/p' CMakeLists.txt)
-          revision=$(git rev-parse HEAD)
-          build_id="aila-${version}-abi${abi}-${revision}"
-          cmake -S tools/server -B build-server -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${{ runner.temp }}/aila-server-deps/prefix" \
-            -DAILA_WORKER_BUILD_ID="${build_id}"
-          cmake --build build-server --parallel "$(nproc)"
+          python3 scripts/aila.py build --server-only \
+            --server-dir build-server \
+            --deps-dir "${{ runner.temp }}/aila-server-deps/prefix" \
+            -j "$(nproc)"
 
-      - name: Run AilaServer CTest suite
-        run: python3 scripts/aila.py test --suite server --server-dir build-server
-
-      - name: Run fake-worker socket tests
-        run: python3 scripts/aila.py test --suite socket-fake --server-dir build-server
+      - name: Run AilaServer CTest and fake-worker socket suites
+        run: python3 scripts/aila.py test --suite server-all --server-dir build-server

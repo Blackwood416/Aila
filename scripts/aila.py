@@ -63,6 +63,48 @@ def resolve_clean_target(worker_dir: str, repo_root: Path = REPO_ROOT) -> Path:
 def cmd_build(args: argparse.Namespace) -> int:
     worker_dir = args.build_dir or default_worker_dir(args.profile)
     server_dir = args.server_dir or default_server_dir(worker_dir)
+
+    if args.server_only:
+        incompatible = []
+        if args.build_dir:
+            incompatible.append("--build-dir")
+        if args.aurex_dir:
+            incompatible.append("--aurex-dir")
+        if args.with_server:
+            incompatible.append("--with-server")
+        if args.targets:
+            incompatible.append("--targets")
+        if args.clean:
+            incompatible.append("--clean")
+        if incompatible:
+            print(
+                "[aila.py] Error: --server-only cannot be combined with worker-only "
+                f"flag(s): {', '.join(incompatible)}.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        if IS_WIN:
+            print(
+                "[aila.py] Error: --server-only is currently only supported on Linux "
+                "(Windows tools/server/build.ps1 requires a worker build directory).",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        srv_env = os.environ.copy()
+        if args.jobs:
+            srv_env["JOBS"] = str(args.jobs)
+        srv_cmd = [
+            "bash",
+            str(REPO_ROOT / "tools" / "server" / "build-linux.sh"),
+            "--server-only",
+            server_dir,
+        ]
+        if args.deps_dir:
+            srv_cmd.append(args.deps_dir)
+        return run(srv_cmd, env=srv_env)
+
     clean_target: Path | None = None
     if args.clean:
         try:
@@ -288,6 +330,20 @@ def cmd_test(args: argparse.Namespace) -> int:
             return fail("cpu", rc)
         ran_steps.append("cpu")
 
+    if args.suite in ("gpu-smoke",):
+        rc = run([
+            "ctest",
+            "--test-dir",
+            worker_dir,
+            "-L",
+            "gpu_smoke",
+            "--output-on-failure",
+            "--no-tests=error",
+        ])
+        if rc != 0:
+            return fail("gpu-smoke", rc)
+        ran_steps.append("gpu-smoke")
+
     if args.suite in ("qwen4exp",):
         rc = run([
             "ctest",
@@ -302,7 +358,7 @@ def cmd_test(args: argparse.Namespace) -> int:
             return fail("qwen4exp", rc)
         ran_steps.append("qwen4exp")
 
-    if args.suite in ("server", "portable", "all"):
+    if args.suite in ("server", "server-all", "all"):
         cmd = ["ctest", "--test-dir", server_dir, "--output-on-failure", "--no-tests=error"]
         if IS_WIN:
             cmd += ["-C", "Release"]
@@ -311,7 +367,7 @@ def cmd_test(args: argparse.Namespace) -> int:
             return fail("server", rc)
         ran_steps.append("server")
 
-    if args.suite in ("socket-fake", "portable", "all"):
+    if args.suite in ("socket-fake", "server-all", "all"):
         srv_bin = Path(server_dir) / ("AilaServer.exe" if IS_WIN else "AilaServer")
         fake_bin = (Path(worker_dir) / "AilaFakeInferenceWorker.exe") if IS_WIN else (Path(server_dir) / "AilaFakeInferenceWorker")
         output_root = Path(server_dir) / "socket-tests-fake"
@@ -347,6 +403,11 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--deps-dir", help="Override server dependency root (Win -DependencyRoot / Linux deps-prefix)")
     pb.add_argument("--aurex-dir", help="Override path to sibling Aurex repo")
     pb.add_argument("--with-server", action="store_true", help="Also build AilaServer")
+    pb.add_argument(
+        "--server-only",
+        action="store_true",
+        help="Build host-only AilaServer without building AilaWorker (Linux)",
+    )
     pb.add_argument("--skip-deps", action="store_true", help="Skip server dependency bootstrap (Windows)")
     pb.add_argument("--fresh-server", action="store_true", help="Force --fresh on server CMake configure (Windows)")
     pb.add_argument("--clean", action="store_true", help="Clean worker build directory first")
@@ -369,6 +430,8 @@ def build_parser() -> argparse.ArgumentParser:
             "cpu",
             "server",
             "socket-fake",
+            "server-all",
+            "gpu-smoke",
             "qwen4exp",
             "all",
         ],

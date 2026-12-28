@@ -153,6 +153,27 @@
       }
     },
     {
+      "name": "win-gpu-smoke",
+      "displayName": "Windows GPU Smoke Tests",
+      "configurePreset": "win-dev-aot",
+      "filter": {
+        "include": {
+          "label": "gpu_smoke"
+        }
+      },
+      "execution": {
+        "noTestsAction": "error"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
       "name": "win-qwen4exp",
       "displayName": "Windows Qwen4Exp GPU Tests",
       "configurePreset": "win-dev-aot",
