@@ -57,7 +57,7 @@ At ~19.54 GB on disk, the 4-bit MLX weights exceed the 16 GB VRAM capacity of a 
 flowchart LR
     GPU["Intel Arc A770 (16 GB VRAM)<br/>Embeddings, LM Head, All Attention,<br/>Full-GPU Layers + Split MLP GPU Slices"]
     CE["Interleaved Copy Engine<br/>(AILA_MG_STAGING_SLOTS = 1..2)"]
-    CPU["Host LargePages Arena (MEM_LARGE_PAGES)<br/>Q8-g64 Packed Split MLP Slices<br/>AVX2 MlxAffineCpuOps + hpack Merge"]
+    CPU["Host LargePages Arena (MEM_LARGE_PAGES)<br/>Q8-g64 Packed Split MLP Slices<br/>AVX2 MlxAffineCpuOps (hpack4_epi32 Reduction)"]
 
     GPU <-->|"Overlap hidden states &<br/>partial MLP outputs"| CE
     CE <-->|"DMA transfer"| CPU
@@ -82,13 +82,13 @@ Rather than offloading entire Transformer layers (which would force attention an
 GPU-resident compute uses specialized Aurex ESIMD XMX kernels tailored to Muse-Glimmer's shapes (`D=128`, `32:2` GQA, `group_size=64`):
 
 - **Decode & Speculative Verify (`M <= 16`):** MLX4 burst and fused SwiGLU kernels accelerate both single-token decode (`M=1`) and multi-token speculative verification (`M <= 16`).
-- **Prefill SDPA (`D=128`):** Aurex ESIMD XMX `D=128` prefill Scaled Dot-Product Attention delivers a **13.4× speedup at 16K prefill** compared to the scalar fallback. Chunked prefill is governed by `AILA_MG_PREFILL_CHUNK` (default `512`).
+- **Prefill SDPA (`D=128`):** Aurex ESIMD XMX `D=128` prefill Scaled Dot-Product Attention delivers a **13.4× speedup at 16K prefill** compared to the scalar fallback. When DFlash 2 is active, `DFlash2Runtime::PrefillMuseGlimmer` (`src/models/DFlash2Runtime.cpp`) chunks prompt prefill using `AILA_MG_PREFILL_CHUNK` (default `512`).
 - **Long-Context Decode:** Aurex ESIMD XMX Split-K GQA FlashDecoding keeps decode latency flat across long contexts.
 
-### 4. Segmented Level Zero Decode Graph & `hpack` Merge
+### 4. Segmented Level Zero Decode Graph & AVX2 `hpack` Reduction
 
 - **Segmented Level Zero Decode Graph (`AILA_MG_L0_GRAPH=1`):** Enabled by default to minimize host command submission overhead across both full-GPU layers and split layers.
-- **AVX2 `hpack` Merge:** Efficiently packs and merges partial split-layer activations between the host and device paths.
+- **AVX2 `hpack` Dot-Product Reduction:** Inside `MlxAffineCpuOps` (`hpack4_epi32` in `src/ops/MlxAffineCpuOps.cpp`), an internal CPU AVX2 horizontal-pack dot-product reduction (`_mm256_hadd_epi32`) packs four 8-lane `int32` partial dot vectors during Q8-g64 host MLP execution.
 
 ---
 
@@ -180,7 +180,7 @@ All Muse-Glimmer and DFlash 2 runtime knobs below are verified against the Aila 
 | `AILA_MG_CPU_EXACT_F32` | `0` | Enable (`1`) slower reference FP32 CPU dequantization path for numerical verification. |
 | `AILA_MG_L0_GRAPH` | `1` | Enable (`1`) or disable (`0`) the segmented Level Zero decode graph. |
 | `AILA_MG_LARGE_PAGES` | `1` | Enable (`1`) or disable (`0`) `MEM_LARGE_PAGES` / hugepages for the host Q8 MLP arena. |
-| `AILA_MG_PREFILL_CHUNK` | `512` | Prefill chunk size for Muse-Glimmer attention/MLP and DFlash 2 prefill. |
+| `AILA_MG_PREFILL_CHUNK` | `512` | Maximum prompt tokens per chunk in `DFlash2Runtime::PrefillMuseGlimmer` (`src/models/DFlash2Runtime.cpp`). |
 | `AILA_MG_DFLASH2_DYN_VLEN` | `1` | Enable (`1`) dynamic DFlash 2 verify length (`V_len`) tuning. |
 | `AILA_MG_DFLASH2_MARGIN_T` | `3.5` | Drafter logit margin threshold used by dynamic `V_len` tuning. |
 | `AILA_MG_DFLASH2_CONF_T` | `0.45` | Drafter confidence threshold used by dynamic `V_len` tuning. |
