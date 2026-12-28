@@ -150,11 +150,11 @@ Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `3
 ## 📥 Installation & Split Runtime Layout
 
 1. Install the latest **Intel Arc Graphics Driver**.
-2. Download and extract `Aila-v0.4.2-win64.zip` from [GitHub Releases](https://github.com/Blackwood416/Aila/releases) (or build from source on Linux — see [docs/getting-started/Linux-A770.md](docs/getting-started/Linux-A770.md)).
+2. Download and extract `Aila-v0.4.3-win64.zip` from [GitHub Releases](https://github.com/Blackwood416/Aila/releases) (or build from source on Linux — see [docs/getting-started/Linux-A770.md](docs/getting-started/Linux-A770.md)).
 3. Place your model directories under `./models/` (or pass an absolute path).
 
 ```text
-Aila-v0.4.2-win64/
+Aila-v0.4.3-win64/
 ├── AilaServer.exe              # Pure MSVC C++17 HTTP/SSE server (zero oneAPI imports)
 ├── AilaShared.dll              # Legacy C ABI host proxy
 ├── AilaInference.dll           # Async C ABI host proxy

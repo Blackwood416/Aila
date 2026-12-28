@@ -150,11 +150,11 @@ Aila 原生加载 **Apple MLX（`affine` 2–8 bit 与 `mxfp4`）**、**bitsandb
 ## 📥 安装与拆分运行时布局
 
 1. 安装最新 **Intel Arc 显卡驱动**。
-2. 从 [GitHub Releases](https://github.com/Blackwood416/Aila/releases) 下载并解压 `Aila-v0.4.2-win64.zip`（Linux 端可从源码编译，详见 [docs/getting-started/Linux-A770.md](docs/getting-started/Linux-A770.md)）。
+2. 从 [GitHub Releases](https://github.com/Blackwood416/Aila/releases) 下载并解压 `Aila-v0.4.3-win64.zip`（Linux 端可从源码编译，详见 [docs/getting-started/Linux-A770.md](docs/getting-started/Linux-A770.md)）。
 3. 将模型目录放入 `./models/`（或直接传入绝对路径）。
 
 ```text
-Aila-v0.4.2-win64/
+Aila-v0.4.3-win64/
 ├── AilaServer.exe              # 纯 MSVC C++17 HTTP/SSE 服务（无 oneAPI 导入）
 ├── AilaShared.dll              # 兼容层 C ABI 宿主代理
 ├── AilaInference.dll           # 异步 C ABI 宿主代理

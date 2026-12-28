@@ -1283,7 +1283,7 @@ typedef void (*AilaLogCallback)(int level, const char* message, void* user_data)
 const char* aila_version(void);
 ```
 
-Returns the library version string (currently `"0.4.2"`, matching `VERSION.txt`). The pointer is static and must not be freed.
+Returns the library version string (currently `"0.4.3"`, matching `VERSION.txt`). The pointer is static and must not be freed.
 
 ## Language Bindings
 
