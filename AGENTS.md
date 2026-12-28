@@ -1,6 +1,6 @@
 # Aila Project Guide
 
-Aila is a high-performance SYCL & Level Zero LLM inference engine optimized for Intel Arc GPUs (DG2 / Alchemist, e.g. A770). It integrates **Aurex** (`Aurex::aurex`) for ESIMD XMX GEMM, native Level Zero Regular Command List Decode Graphs, and fused Domain-I kernels, supporting bitsandbytes NF4-quantized and BF16 models (Qwen3 dense, Qwen3.5 Hybrid, Qwen4Exp MoE Hybrid, DiffusionGemma) with shared-model multi-session execution, continuous batching, multimodal co-hosting (ASR/TTS/YOLO26), and isolated C++ HTTP/SSE serving with an embedded offline WebUI.
+Aila is a high-performance SYCL & Level Zero LLM inference engine optimized for Intel Arc GPUs (DG2 / Alchemist, e.g. A770). It integrates **Aurex** (`Aurex::aurex`) for ESIMD XMX GEMM, native Level Zero Regular Command List Decode Graphs, and fused Domain-I kernels, supporting zero-conversion Apple MLX (`affine` 2–8 bit & `mxfp4` 4-bit), bitsandbytes NF4-quantized, and BF16 models (Qwen3 dense, Qwen3.5 Hybrid, Qwen4Exp MoE Hybrid, MuseGlimmer, MistralLarge5, DiffusionGemma) with shared-model multi-session execution, continuous batching, multimodal co-hosting (ASR/TTS/YOLO26), and isolated C++ HTTP/SSE serving with an embedded offline WebUI.
 
 ---
 
@@ -39,6 +39,15 @@ Artifacts produced in the build directory:
 - `AilaInference.dll`: Core async C ABI export (`aila_inference.h`).
 - CTest test executables (CPU, ABI, GPU kernel/batch/session/policy suites).
 
+Build configuration is factored into seven CMake modules under `cmake/`:
+- `cmake/AilaCompilerOptions.cmake` (SYCL/MSVC compiler flags, DG2 AOT, `-fno-sycl-rdc`)
+- `cmake/AilaHostTargets.cmake` (host proxy DLLs & fake worker targets)
+- `cmake/AilaLibraries.cmake` (layered core/ops/models/inference static sub-libraries)
+- `cmake/AilaRuntimeDllSelection.cmake` (Windows oneAPI/TBB/SYCL runtime DLL selection)
+- `cmake/AilaRuntimeStaging.cmake` (split-layout `aila_runtime/` staging)
+- `cmake/AilaSyclPch.cmake` (optional SYCL precompiled headers when RDC is enabled)
+- `cmake/AilaTestHelpers.cmake` (CTest registration & label helpers)
+
 ### Building the HTTP/SSE Inference Server
 Prerequisites: build the primary Worker directory first (`build-refactor/` by default, or pass `-WorkerBuildDir`), which must contain `AilaWorker.exe`, `AilaFakeInferenceWorker.exe`, and `build_info.json` (`schemaVersion: 2`).
 
@@ -50,7 +59,7 @@ pwsh -NoProfile -File tools/server/build.ps1
 pwsh -NoProfile -File tools/server/build.ps1 -SkipDependencies
 ```
 Artifacts produced in `build-refactor-server/`:
-- `AilaServer.exe`: High-concurrency Drogon-based HTTP/SSE OpenAI-compatible server (pure MSVC C++17, zero SYCL/Aurex/Level Zero linkage).
+- `AilaServer.exe`: High-concurrency Drogon-based HTTP/SSE OpenAI-compatible server (pure MSVC C++17, zero SYCL/Aurex/Level Zero linkage), linked against the `AilaServerCore` static library (`tools/server/CMakeLists.txt`, encapsulating server config, telemetry, worker pool, request runner, HTTP route registry, media worker/job tracking, and env catalog) plus `AilaServerChat` and `AilaServerTui`.
 
 ---
 
@@ -93,16 +102,21 @@ Artifacts produced in `build-refactor-server/`:
 | `Request` | Single generation lifecycle: input prompt token IDs, generation limits, sampling parameters (RNG seed, temp, top-k/p, penalties), thinking budget controller, and stream cancellation flags. |
 | `Scheduler` | Round-robin token/chunk scheduler running on a dedicated worker thread. Handles dynamic continuous batching, admission limits, backpressure, and fault propagation. |
 
+### Layered Module & Capability Boundaries
+- **`src/base/`**: Leaf utility layer (`EnvUtils.hpp`, `AllocationBudget.hpp`, `CpuCorePartition.hpp`, `DxgiMemory.hpp`, `LargePages.hpp`, `Profiling.hpp`, `ThinkingBudget.hpp`, `ToolCallGuard.hpp`) with zero outgoing internal module edges and zero SYCL/oneDNN includes (enforced by `scripts/check_include_graph.py`).
+- **`src/lifecycle/`**: Model loading lifecycle and KV cache quantization policy orchestration (`ModelLifecycle.hpp`, `KvQuantPolicy.hpp`).
+- **`src/models/BackendCapabilities.hpp`**: Opt-in polymorphic capability interfaces (`ISessionCapability`, `IBatchDecodeCapability`, `ISpeculativeCapability`, `IResidencyCapability`, `IVisionCapability`, `IAuxiliaryModelCapability`) decoupling `src/inference/` from concrete model backends.
+
 ---
 
 ## 3. Kernel & Compute Architecture
 
-### Quantization (BNB NF4)
-- NormalFloat 4-bit weights packed into `uint8` (2 × 4-bit nibbles per byte) with per-block float absmax and a 16-element float dequantization LUT.
-- 0.5 bytes/weight provides a fundamental 4× memory bandwidth advantage over BF16 for memory-bound decode GEMV.
+### Quantization (BNB NF4 & Apple MLX)
+- **BNB NF4**: NormalFloat 4-bit weights packed into `uint8` (2 × 4-bit nibbles per byte) with per-block float absmax and a 16-element float dequantization LUT. 0.5 bytes/weight provides a fundamental 4× memory bandwidth advantage over BF16 for memory-bound decode GEMV.
+- **Apple MLX (`affine` & `mxfp4`)**: Zero-conversion native loading of MLX `.safetensors` checkpoints via `MlxAffineLinear` (`src/ops/MlxAffineLinear.hpp`) for 2/3/4/5/6/8-bit affine quantization (`gs=64` typical, used by `Qwen3`, `Qwen3.5`, `Qwen4Exp`, and `MuseGlimmerBackend`) and 4-bit Microscaling FP4 (`mxfp4`, `gs=32`, UE8M0 scales, used by `MistralLarge5Backend`).
 
 ### Continuous Decode Batching & Aurex Decode Graphs
-- **Batch Bounds**: Configurable via `--decode-batch-size 1..4` (default `4` in `AilaServer`) for `qwen3_nf4`, `qwen3_bf16`, `qwen35_nf4`, and `qwen35_bf16` (`qwen4exp_nf4` keeps `SupportsDecodeBatch() == false`).
+- **Batch Bounds**: Configurable via `--decode-batch-size 1..4` (default `4` in `AilaServer`) for `qwen3_nf4`, `qwen3_bf16`, `qwen35_nf4`, `qwen35_bf16`, and `qwen4exp_nf4`. `Qwen4ExpBnb4Backend` implements `IBatchDecodeCapability`, returns `true` from `SupportsDecodeBatch()`, and supports 1 to 4 session cross-session decode batching (`src/models/Qwen4ExpBnb4Backend.hpp`, `src/models/Qwen4ExpL0Decode.cpp`).
 - **Aurex Level Zero Decode Graphs**: Single-row text decode on `Qwen3Backend` (`AILA_Q3_DECODE_GRAPH=1`) and `Qwen35HybridBackend` (`AILA_Q35_DECODE_GRAPH=1`) captures the full layer stack into a closed native Level Zero Regular Command List (`aurex::ExecutableGraph`) with fixed-address `GraphControl` indirect replay and dedicated fixed-address `decode_logits`, automatically guarded against unsupported modes (quantized KV, decode window/sink, LoRA, multimodal/MRoPE).
 - **Multi-Row Decode Projections & LM Head**:
   - NF4: `Bnb4BitLinear::ForwardDecodeRows` routes standard packed NF4 projections through Aurex NF4 GEMV (`Aurex::aurex`) when packed weight / blocksize / K alignment checks pass, and uses Aila's `packed_nf4_decode_rows_bf16<2..4>` weight-reuse path for Qwen4Exp verification windows; `try_forward_decode_gate_up_swiglu` dispatches fused `rows=1..4` `Gate+Up+SwiGLU`.
@@ -116,7 +130,9 @@ Artifacts produced in `build-refactor-server/`:
 ### Model Backends
 - `Qwen3Backend` (unified NF4 + BF16 via `WeightPrecision`): Dense Qwen3 models (0.6B, 4B) with GQA full attention and Aurex Decode Graph support.
 - `Qwen35HybridBackend` (unified NF4 + BF16 via `WeightPrecision`): Qwen3.5 Hybrid models (0.8B, 4B) with alternating GQA full attention (`head_dim=256`) and DeltaNet linear attention (`head_dim=128`), Aurex Decode Graph, and `HybridDecodeBatchExecutor`.
-- `Qwen4ExpBnb4Backend`: Qwen4-35B-A3B (40-layer Hybrid: 30 Gated DeltaNet + 10 Query-Sparse Attention, 256 routed NF4 experts top-8 + 1 shared expert) and Qwen3.8-Flash-Next (48-layer Hybrid: 36 GDN + 12 QSA, 512 routed experts) — 4-stream Hyper-Connection, Layer-1 PLE, 2-tier `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena` residency, built-in MTP, and opt-in DFlash 2 block-parallel speculative decoding via `DFlash2Runtime` + `DFlash2DraftModel` + `DFlash2L0Ops`. See `docs/models/Qwen4Exp_A770.md`.
+- `Qwen4ExpBnb4Backend`: Qwen4-35B-A3B (40-layer Hybrid: 30 Gated DeltaNet + 10 Query-Sparse Attention, 256 routed NF4/MLX4 experts top-8 + 1 shared expert) and Qwen3.8-Flash-Next (48-layer Hybrid: 36 GDN + 12 QSA, 512 routed experts) — 4-stream Hyper-Connection, Layer-1 PLE, 2-tier `Qwen4ExpAdaptiveCache` + `Qwen4ExpHostArena` residency, 1–4 session cross-session decode batching (`IBatchDecodeCapability`), built-in MTP, and opt-in DFlash 2 block-parallel speculative decoding via `DFlash2Runtime` + `DFlash2DraftModel` + `DFlash2L0Ops`. See `docs/models/Qwen4Exp_A770.md`.
+- `MuseGlimmerBackend`: Muse-Glimmer-1.5-30B (`muse_glimmer_mlx4`, `src/models/MuseGlimmerBackend.hpp`) — 52-layer dense GQA model with 4-bit Apple MLX `affine` weights (`MlxAffineLinear`), heterogeneous GPU/CPU MLP split, segmented L0 decode graph, and INT4/BF16 DFlash 2 drafter support. See `docs/models/MuseGlimmer_A770.md`.
+- `MistralLarge5Backend`: NemoChonk-Nano-95B-A7B-Preview (`mistral_large5_mxfp4`, `src/models/MistralLarge5Backend.hpp`) — 40-layer hybrid GDP + sparse DSA + 512-expert MoE model with 4-bit MLX `mxfp4` weights, W1-only GPU `MistralLarge5ExpertCache`, LargePages host arena, and Tekken v15 chat template. See `docs/models/MistralLarge5_A770.md`.
 - `DiffusionGemmaBnb4Backend`: DiffusionGemma 26B A4B MoE Block Diffusion Model.
 - `Qwen3ASRBackend`: Qwen3-ASR offline and streaming speech recognition backend (`src/models/Qwen3ASRBackend.hpp`).
 - `Qwen3ForceAlignerBackend`: Qwen3-ForcedAligner word/character timestamp alignment backend (`src/models/Qwen3ForceAlignerBackend.hpp`).
@@ -136,8 +152,8 @@ Artifacts produced in `build-refactor-server/`:
 
 ## 5. Verification & Testing Guide
 
-### 0. Unified 3-Tier Verification Entry Point (`tools/verify-q4e.ps1`)
-All incremental target builds, operator tests, CTest suites, and real-model acceptance runs for `Qwen4Exp` go through `tools/verify-q4e.ps1` (which automatically configures MSVC + Intel oneAPI library paths and sanitizes SYCL/Level Zero runtime environment variables):
+### 0. Unified Verification Entry Point (`tools/verify-q4e.ps1`)
+All incremental target builds, operator tests, CTest suites, decode checks, and real-model acceptance runs for `Qwen4Exp` go through `tools/verify-q4e.ps1` (`-Tier build|fast|ctest|real|decode|all`, which automatically configures MSVC + Intel oneAPI library paths and sanitizes SYCL/Level Zero runtime environment variables):
 
 ```powershell
 # Incremental build of specific target(s) only:
@@ -146,17 +162,18 @@ pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier build -Targets Aila,AilaQwen4Ex
 # Tier 1 (Fast Inner Loop, ~2 min): Operator & kernel unit suites (Bnb4BitLinear, GDN, MoeExpertXmx, HostArena, ArenaVerify, ExpertReader)
 pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier fast
 
-# Tier 2 (Pre-Commit Gate, ~6 min): Bnb4BitLinearKernelTests + CTest 'qwen4_exp' (18 suites) + CTest 'cpu|abi' (35 suites)
+# Tier 2 (Pre-Commit Gate, ~6 min): Bnb4BitLinearKernelTests + CTest 'qwen4_exp' (18 suites) + CTest 'cpu|abi' (40 suites)
 pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier ctest
 
 # Tier 3 (Real-Model & Preset Promotion Gate, ~5 min): Real-model E2E tolerance (--model), preset interior-checkpoint parity (--preset-model), and 8K prefill benchmark
 pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier real
 ```
 
-### 1. Unified Portable & CI Test Coordinator (`scripts/aila.py test`)
+### 1. Unified Portable & CI Test Coordinator (`scripts/aila.py test` & `scripts/check_include_graph.py`)
 Matches `.github/workflows/ci.yml` across Windows and Linux (`--suite`: `python`, `cmake-scripts`, `webui`, `webui-browser`, `portable`, `cpu`, `server`, `socket-fake`, `qwen4exp`, `all`; `webui` is included in `portable` and `all` and requires `node` (Node.js 22+) in `PATH`, whereas `webui-browser` is opt-in and requires Python `playwright` plus system Chrome/Chromium or `python -m playwright install chromium`; use `--build-dir` / `--server-dir` to override defaults):
 ```powershell
 python scripts/aila.py test --suite python
+python scripts/check_include_graph.py
 python scripts/aila.py test --suite cmake-scripts
 python scripts/aila.py test --suite webui
 python scripts/aila.py test --suite webui-browser
@@ -201,7 +218,7 @@ python tools/server/service_benchmark.py --server build-refactor-server/AilaServ
 - **Class Methods & Public Types**: `PascalCase` with `camelCase` private members.
 - **SYCL Types**: `using bf16 = sycl::ext::oneapi::bfloat16;`.
 - **Sub-group Attribute**: Explicit `[[sycl::reqd_sub_group_size(16)]]` or `[[sycl::reqd_sub_group_size(8)]]`.
-- **Environment Variables**: Cached read-once static locals via `read_env_int_local` or `aila::env::read_*`.
+- **Environment Variables**: Use `aila::env::*` (`src/base/EnvUtils.hpp`) and immutable `ExecutionPolicy` snapshots (`src/core/ExecutionPolicy.hpp`) rather than raw `std::getenv` or legacy `read_env_int_local` helpers.
 - **Zero Allocations on Hot Path**: Decode loops must never issue dynamic USM allocations or reallocate graph workspaces. Scratchpads and intermediate buffers must be pre-allocated per execution slot.
 - **Memory Safety & Cancellation**: Canceled requests must drain submitted GPU work before freeing USM; never free device pointers while kernels may still reference them.
 
