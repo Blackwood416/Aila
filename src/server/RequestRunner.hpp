@@ -36,6 +36,7 @@
 
 class Tokenizer;
 
+#include "server/PinnedSystemPrefix.hpp"
 namespace aila::server {
 
 using HttpReply = std::function<void(const drogon::HttpResponsePtr&)>;
@@ -216,6 +217,8 @@ private:
 // called outside all mutexes.
 class RequestRunner final : public std::enable_shared_from_this<RequestRunner> {
 public:
+    std::mutex systemPrefixMutex;
+    std::shared_ptr<const detail::PinnedSystemPrefix> systemPrefix;
     using Clock = std::chrono::steady_clock;
 
     struct ConfigSnapshot {

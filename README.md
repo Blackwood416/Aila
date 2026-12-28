@@ -176,6 +176,8 @@ Aila-v0.4.3-win64/
 
 ### 🌐 HTTP / SSE Server & Offline WebUI (`AilaServer.exe`)
 
+On Linux, a single Qwen4Exp NF4 worker can optionally [reuse long system and tool instructions](docs/internals/Environment_Variables.md) after chat eviction with `AILA_Q4E_SYSTEM_TOOLS_CACHE=1`. This costs host memory and extra cold-start work; leave it off on shared deployments.
+
 ```powershell
 # Qwen4-35B-A3B (262K context, auto INT8 KV + streaming, speculative MTP, PLE N-gram in host RAM)
 .\AilaServer.exe --model .\models\Qwen4-35B-A3B-BNB-NF4 --context 262144 --kv-type auto --mtp --ple-host-ram --open

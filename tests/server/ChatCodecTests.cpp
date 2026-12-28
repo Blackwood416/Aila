@@ -1,5 +1,8 @@
 #include "../TestEnvUtils.hpp"
 #include "server/ChatCodec.hpp"
+#include "server/PinnedSystemPrefix.hpp"
+#include "server/SystemPrefixGuard.hpp"
+#include <cstring>
 #include "utils/Tokenizer.hpp"
 
 #include <json/json.h>
@@ -842,6 +845,129 @@ ChatSettings Qwen4ExpSettings(const Fixture& fixture) {
     auto settings = fixture.settings;
     settings.family = ModelFamily::Qwen4Exp;
     return settings;
+}
+
+void SystemPrefixGuardPolicy() {
+    using namespace aila::server::detail;
+    Expect(!SystemPrefixEligible(159) && !SystemPrefixEligible(8191), "Auxiliary/title request eligible");
+    Expect(SystemPrefixEligible(25010) && SystemPrefixEligible(32768) && !SystemPrefixEligible(32769), "25k/32k bounds wrong");
+    const auto bound = SystemPrefixUpperBytes(32768, true);
+    Expect(bound == 1009954400 && bound < kSystemPrefixMaxBytes, "Audited state bound drifted");
+    Expect(SystemPrefixResourcesAllow(bound, 8ull<<30, 4ull<<30, false), "Sufficient budget rejected");
+    Expect(!SystemPrefixResourcesAllow(bound, 0, 4ull<<30, false), "Unknown RAM accepted");
+    Expect(!SystemPrefixResourcesAllow(bound, 8ull<<30, 0, false), "Unknown SHM accepted");
+    Expect(!SystemPrefixResourcesAllow(bound, 8ull<<30, 4ull<<30, true), "Explicit host budget bypassed");
+    Expect(!SystemPrefixResourcesAllow(kSystemPrefixMaxBytes+1, 8ull<<30, 4ull<<30, false), "Oversized transfer accepted");
+    int oldReleased=0, newReleased=0;
+    std::shared_ptr<const PinnedSystemPrefix> slot;
+    auto tiny=std::make_shared<PinnedSystemPrefix>(); tiny->tokens.assign(159,1);
+    Expect(!PublishSystemPrefix(slot,tiny) && !slot, "Tiny request took initial pin");
+    auto first=std::make_shared<PinnedSystemPrefix>(); first->tokens.assign(25010,1); first->epoch="e";
+    first->release=[&]{++oldReleased;};
+    Expect(PublishSystemPrefix(slot,std::move(first)), "Real system failed to pin");
+    Expect(!PublishSystemPrefix(slot,tiny) && slot->tokens[0]==1, "Tiny request stole full pin");
+    Expect(!PublishSystemPrefix(slot,{}) && slot->tokens[0]==1, "Failed replacement lost old pin");
+    auto second=std::make_shared<PinnedSystemPrefix>(); second->tokens.assign(25011,2); second->epoch="e";
+    second->release=[&]{++newReleased;};
+    Expect(PublishSystemPrefix(slot,std::move(second)) && slot->tokens[0]==2 && oldReleased==1,
+           "Changed eligible system could not refresh/release old pin");
+    slot.reset(); Expect(newReleased==1,"Refreshed backing not released");
+    using C=aila::runtime::ClientErrorCode;
+    using E=aila::ipc::v2::ErrorCode;
+    Expect(RecoverableSystemPrefixError({C::RemoteError,"budget",E::ResourceLimit}), "Resource fallback unavailable");
+    Expect(RecoverableSystemPrefixError({C::RemoteError,"export",E::RequestFailed}), "Terminal export fallback unavailable");
+    Expect(!RecoverableSystemPrefixError({C::Timeout,"timeout"}), "Uncertain timeout swallowed");
+    Expect(!RecoverableSystemPrefixError({C::RemoteError,"fault",E::RuntimeFault}), "GPU fault swallowed");
+    Expect(!RecoverableSystemPrefixError({C::RemoteError,"busy",E::Busy}), "Pending operation swallowed");
+    // Header compatibility only, not numerical target/draft state. The real
+    // backend still parses/validates the full payload during actual import.
+    SystemPrefixTargetHeader h{};
+    std::memcpy(h.magic,"AILAQ4E1",8); h.version=1; h.flags=2; h.layers=40; h.length=25010;
+    h.valueHeads=32; h.convChannels=8192; h.kvHeads=2; h.headDim=256; h.indexerDim=128;
+    h.pleLength=9; h.pleChannels=8192;
+    SystemPrefixDraftHeader d{};
+    std::memcpy(d.magic,"AILADF21",8); d.version=1; d.length=25010; d.count=2048; d.start=d.length-d.count;
+    d.layers=5; d.heads=2; d.dim=128; d.window=2048; d.bytes=48+5ull*2*d.count*2*128*2;
+    h.reserved[0]=d.bytes; h.bytes=96+d.bytes;
+    std::vector<unsigned char> buffer(h.bytes);
+    const auto fill=[&]{std::memcpy(buffer.data(),&h,96);std::memcpy(buffer.data()+96,&d,48);};
+    fill(); Expect(ValidateSystemPrefixTransfer(buffer.data(),buffer.size(),25010,true),"Supported draft header rejected");
+    h.flags=0; fill(); Expect(!ValidateSystemPrefixTransfer(buffer.data(),buffer.size(),25010,true),"Missing draft advertised compatible");
+    h.flags=2; d.window=0; fill(); Expect(!ValidateSystemPrefixTransfer(buffer.data(),buffer.size(),25010,true),"Invalid draft ring accepted");
+    d.window=2048; d.length=25009; fill(); Expect(!ValidateSystemPrefixTransfer(buffer.data(),buffer.size(),25010,true),"Mismatched target/draft length accepted");
+    d.length=25010; fill(); Expect(!ValidateSystemPrefixTransfer(buffer.data(),buffer.size()-1,25010,true),"Truncated transfer accepted");
+}
+
+void DedicatedSystemPrefix(const Fixture& fixture) {
+    const char* name = "AILA_Q4E_SYSTEM_TOOLS_CACHE";
+    const auto old = std::getenv(name);
+    const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
+    struct Restore { const char* name; std::optional<std::string> saved;
+        ~Restore() { aila::test::set_env(name, saved ? saved->c_str() : nullptr); }
+    } restore{name, saved};
+    auto settings = Qwen4ExpSettings(fixture);
+    auto body = Request();
+    Json::Value system(Json::objectValue);
+    system["role"] = "system";
+    system["content"] = "Fixed system rules.";
+    body["messages"].insert(0, system);
+    const auto encode = [&](const Json::Value& value, const Tokenizer& tok) {
+        return PrepareChat(Serialize(value), tok, settings);
+    };
+    aila::test::set_env(name, "0");
+    const auto off = encode(body, fixture.tokenizer);
+    Expect(off.systemToolsPrefixIds.empty(), "System prefix must be opt-in");
+    aila::test::set_env(name, "1");
+    const auto a = encode(body, fixture.tokenizer);
+    Expect(!a.systemToolsPrefixIds.empty(), "Explicit system prefix missing");
+    Expect(a.promptIds == off.promptIds, "Opt-in changed prompt tokens");
+    body["messages"][1]["content"] = "Other private chat.";
+    const auto b = encode(body, fixture.tokenizer);
+    Expect(a.systemToolsPrefixIds == b.systemToolsPrefixIds, "Private chat entered shared prefix");
+    Expect(a.promptIds != b.promptIds, "Private suffix test is vacuous");
+    int released = 0;
+    {
+        detail::PinnedSystemPrefix pinned;
+        pinned.tokens = a.systemToolsPrefixIds;
+        pinned.epoch = "epoch";
+        pinned.release = [&] { ++released; };
+        Expect(pinned.Matches("epoch", b.systemToolsPrefixIds, b.promptIds), "B cannot reuse system-only pin");
+        Expect(!pinned.Matches("other", b.systemToolsPrefixIds, b.promptIds), "Cross-epoch reuse");
+        auto wrongPrompt = b.promptIds;
+        wrongPrompt[0] ^= 1;
+        Expect(!pinned.Matches("epoch", b.systemToolsPrefixIds, wrongPrompt), "Prompt mismatch accepted");
+        body["messages"][0]["content"] = "Changed system rules.";
+        const auto changed = encode(body, fixture.tokenizer);
+        Expect(!pinned.Matches("epoch", changed.systemToolsPrefixIds, changed.promptIds), "Changed system accepted");
+        auto restored = pinned.tokens;
+        restored.push_back(999); // Mutating a destination never mutates source.
+        Expect(pinned.Matches("epoch", a.systemToolsPrefixIds, a.promptIds), "Pin consumed by first use");
+        // Host token partition parity: prefix + suffix must reconstruct the exact
+        // ordinary input. This is NOT numerical GPU/recurrent-state parity.
+        auto joined = pinned.tokens;
+        joined.insert(joined.end(), b.promptIds.begin() + pinned.tokens.size(), b.promptIds.end());
+        Expect(joined == b.promptIds, "Split-prefill host token parity failed");
+    }
+    Expect(released == 1, "Pinned backing must be released exactly once");
+    TempDirectory dir;
+    WriteTokenizer(dir.path / "tools", std::string("{%- for tool in tools -%}{{- tool | tojson -}}{%- endfor -%}") + TrustedTemplate());
+    Tokenizer toolsTokenizer;
+    Expect(toolsTokenizer.load((dir.path / "tools").string()), "Tool prefix fixture failed");
+    body["tools"][0]["type"] = "function";
+    body["tools"][0]["function"]["name"] = "inspect";
+    body["tools"][0]["function"]["description"] = "Original description";
+    body["tools"][0]["function"]["parameters"]["type"] = "object";
+    const auto toolsA = encode(body, toolsTokenizer);
+    body["tools"][0]["function"]["description"] = "Different description";
+    const auto toolsB = encode(body, toolsTokenizer);
+    Expect(!toolsA.systemToolsPrefixIds.empty() && toolsA.systemToolsPrefixIds != toolsB.systemToolsPrefixIds,
+           "Changed tool tokens did not invalidate prefix");
+    auto noSystem = Request();
+    Expect(encode(noSystem, fixture.tokenizer).systemToolsPrefixIds.empty(), "Implicit user prefix admitted");
+    body["messages"][0]["content"] = std::string(33000, 's');
+    settings.maxPromptTokens = 65536;
+    settings.maxContextTokens = 131072;
+    Expect(encode(body, toolsTokenizer).systemToolsPrefixIds.empty(), "Oversized system prefix admitted");
 }
 
 void Qwen4ExpTemplateRequirement(const Fixture& fixture) {
@@ -3220,6 +3346,8 @@ int main() {
             {"Hybrid prepared JSON and SSE parity", [&] { HybridPreparedOutputParity(fixture); }},
             {"Hybrid vision metadata and text-only boundary", [&] { HybridVisionTextBoundary(fixture); }},
             {"Hybrid limits and template failures", [&] { HybridLimitsAndTemplateFailures(fixture); }},
+            {"System prefix 25k/32k admission, refresh, resource fallback and DFlash2 headers", SystemPrefixGuardPolicy},
+            {"Dedicated system/tools prefix isolation, invalidation and host token parity", [&] { DedicatedSystemPrefix(fixture); }},
             {"Qwen4Exp trusted template and missing-template rejection", [&] { Qwen4ExpTemplateRequirement(fixture); }},
             {"reasoning_effort tier detection, routing and conflict handling", [&] { ReasoningEffortTierRouting(fixture); }},
             {"nonstream and SSE schema", NonstreamAndSseSchema},

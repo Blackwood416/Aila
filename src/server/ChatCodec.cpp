@@ -1479,6 +1479,35 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
         if (ids.empty() || ids.size() > settings.maxPromptTokens) {
             Invalid("messages", "Rendered prompt token count exceeds the server limit or is empty");
         }
+        if (settings.family == ModelFamily::Qwen4Exp &&
+            aila::env::read_flag("AILA_Q4E_SYSTEM_TOOLS_CACHE", false)) {
+            auto prefixRequest = renderRequest;
+            auto boundary = std::find_if(prefixRequest.messages.begin(), prefixRequest.messages.end(),
+                [](const chat::ChatMessage& m) {
+                    return m.role != chat::ChatRole::System && m.role != chat::ChatRole::Developer;
+                });
+            // A nonempty explicit leading system block is required. Never infer a
+            // boundary by matching two conversations or a user-controlled sentinel.
+            if (boundary != prefixRequest.messages.begin()) {
+                prefixRequest.messages.erase(boundary, prefixRequest.messages.end());
+                auto prefixInput = input;
+                prefixInput.request = &prefixRequest;
+                chat::ChatFormatTextResult prefixRendered;
+                std::string prefixError;
+                if (chat::ChatFormatter{}.render_text(prefixInput, false, prefixRendered, &prefixError) &&
+                    !prefixRendered.text.empty() &&
+                    rendered.text.compare(0, prefixRendered.text.size(), prefixRendered.text) == 0) {
+                    const auto prefixIds = tokenizer.encode(prefixRendered.text);
+                    // Full token equality protects against BPE boundary merges.
+                    // Admission is separate: small auxiliary requests cannot pin,
+                    // while the audited host budget permits real 25k prefixes.
+                    if (!prefixIds.empty() && prefixIds.size() <= 32768 && prefixIds.size() < ids.size() &&
+                        std::equal(prefixIds.begin(), prefixIds.end(), ids.begin())) {
+                        prepared.systemToolsPrefixIds.assign(prefixIds.begin(), prefixIds.end());
+                    }
+                }
+            }
+        }
         if (prepared.autoMaxNewTokens) {
             if (ids.size() >= settings.maxContextTokens) {
                 throw ApiError(400, "context_length_exceeded", "Prompt fills or exceeds the configured context", "messages");
