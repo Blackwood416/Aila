@@ -1,3 +1,4 @@
+#include "../TestCommon.hpp"
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 #include "models/MistralLarge5ExpertCache.hpp"
@@ -18,7 +19,6 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <malloc.h>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -403,18 +403,19 @@ void test_expert_cache_synthetic(Context& ctx) {
     check_close("expert_cache_grouped_vs_decode", h_grp, h_dec, 1e-3f, 1e-3f);
 }
 
-void test_real_metadata_and_tokenizer() {
-    const std::string model_dir = "F:/OtherModels/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit";
-    if (!std::filesystem::exists(model_dir + "/config.json")) {
-        std::printf("[SKIP] real_metadata_and_tokenizer (model dir absent)\n");
-        return;
+bool test_real_metadata_and_tokenizer(const std::string& cli_model_dir) {
+    const std::string model_dir =
+        aila::test::resolve_fixture_path(cli_model_dir, "AILA_MISTRAL_LARGE5_MODEL_DIR");
+    if (model_dir.empty() || !std::filesystem::exists(model_dir + "/config.json")) {
+        std::printf("[SKIP] real_metadata_and_tokenizer (model dir absent; set AILA_MISTRAL_LARGE5_MODEL_DIR or pass --model <dir>)\n");
+        return false;
     }
     ModelSpec spec;
     std::string err;
     if (!aila::modelspec::load_from_dir(model_dir, spec, &err)) {
         std::printf("[FAIL] modelspec: %s\n", err.c_str());
         ++g_failures;
-        return;
+        return true;
     }
     int n_gdp = 0, n_dsa = 0, n_moe = 0, n_dense = 0, n_none = 0;
     for (const auto& b : spec.mistral_large5.blocks) {
@@ -438,7 +439,7 @@ void test_real_metadata_and_tokenizer() {
     if (!tok.load(model_dir)) {
         std::printf("[FAIL] tekken tokenizer load failed\n");
         ++g_failures;
-        return;
+        return true;
     }
     if (tok.vocab_size() != 262144 || tok.special_token_id("<s>") != 1 ||
         tok.special_token_id("</s>") != 2 || tok.special_token_id("[INST]") != 3 ||
@@ -447,7 +448,7 @@ void test_real_metadata_and_tokenizer() {
         tok.special_token_id("[/MODEL_SETTINGS]") != 37) {
         std::printf("[FAIL] tekken special ids mismatch (vocab=%d)\n", tok.vocab_size());
         ++g_failures;
-        return;
+        return true;
     }
     const std::vector<std::string> samples = {
         "What is the capital of Australia?",
@@ -462,17 +463,18 @@ void test_real_metadata_and_tokenizer() {
         if (dec != s) {
             std::printf("[FAIL] tekken roundtrip: '%s' -> '%s'\n", s.c_str(), dec.c_str());
             ++g_failures;
-            return;
+            return true;
         }
     }
     auto chat_ids = tok.apply_chat_template("", "What is the capital of Australia?");
     if (chat_ids.empty() || chat_ids.front() != 1 || chat_ids.back() != 4) {
         std::printf("[FAIL] tekken chat template boundaries\n");
         ++g_failures;
-        return;
+        return true;
     }
     std::printf("[PASS] tekken_v15: vocab=%d roundtrip=%zu chat_len=%zu\n",
                 tok.vocab_size(), samples.size(), chat_ids.size());
+    return true;
 }
 
 float cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
@@ -2076,12 +2078,17 @@ void run_prefill_microbench(Context& ctx) {
         void* dev_buf = ctx.alloc_device(bytes);
         void* pin_buf = sycl::malloc_host(bytes, ctx.queue());
         void* large_buf = nullptr;
+        aila::test::AlignedHostBuffer fallback_large_buf;
         bool is_large = false;
         try {
             large_buf = ctx.alloc_large_host(bytes);
             is_large = (large_buf != nullptr);
         } catch (...) {}
-        if (!large_buf) large_buf = _aligned_malloc(bytes, 4096);
+        if (!large_buf) {
+            fallback_large_buf = aila::test::AlignedHostBuffer(bytes, 4096);
+            large_buf = fallback_large_buf.data();
+        }
+        aila::test::require(large_buf != nullptr, "Failed to allocate aligned host buffer");
         std::memset(pin_buf, 1, bytes);
         std::memset(large_buf, 2, bytes);
 
@@ -2144,7 +2151,6 @@ void run_prefill_microbench(Context& ctx) {
         ctx.free_device(dev_buf);
         sycl::free(pin_buf, ctx.queue());
         if (is_large) ctx.free_host(large_buf);
-        else _aligned_free(large_buf);
     }
 }
 
@@ -2153,10 +2159,27 @@ void run_prefill_microbench(Context& ctx) {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool bench_only = false;
+    bool real_only = false;
+    std::string cli_model_dir;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--bench") bench_only = true;
+        const std::string arg = argv[i];
+        if (arg == "--bench") bench_only = true;
+        else if (arg == "--real-only") real_only = true;
+        else if (arg == "--model" && i + 1 < argc) cli_model_dir = argv[++i];
     }
     try {
+        if (real_only) {
+            const bool ran = test_real_metadata_and_tokenizer(cli_model_dir);
+            if (g_failures > 0) {
+                std::printf("[FAILED] %d failures\n", g_failures);
+                return 1;
+            }
+            if (!ran) {
+                return aila::test::kSkipReturnCode;
+            }
+            std::printf("[ALL PASS] AilaMistralLarge5Tests (--real-only)\n");
+            return 0;
+        }
         auto ctx = Context::make_primary_context();
         if (bench_only) {
             run_prefill_microbench(*ctx);
@@ -2180,7 +2203,7 @@ int main(int argc, char** argv) {
         test_prefill_dsa_mqa_slm_vs_ref(*ctx);
         test_l0_dsa_sparse_pipeline_ctrl(*ctx);
         test_grouped_cpu_w2_and_ce_direct_prefill(*ctx);
-        test_real_metadata_and_tokenizer();
+        (void)test_real_metadata_and_tokenizer(cli_model_dir);
         if (g_failures > 0) {
             std::printf("[FAILED] %d failures\n", g_failures);
             return 1;

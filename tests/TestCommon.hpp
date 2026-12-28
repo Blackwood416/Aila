@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -12,6 +13,7 @@
 #include <utility>
 
 #ifdef _WIN32
+#include <malloc.h>
 #include <process.h>
 #else
 #include <unistd.h>
@@ -166,6 +168,84 @@ private:
     }
 
     std::filesystem::path path_;
+};
+
+inline void* aligned_alloc_host(size_t size, size_t alignment) noexcept {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+        return nullptr;
+    }
+    const size_t effective_size = (size == 0) ? alignment : size;
+#ifdef _WIN32
+    return _aligned_malloc(effective_size, alignment);
+#else
+    const size_t rem = effective_size % alignment;
+    if (rem != 0 && effective_size > static_cast<size_t>(-1) - (alignment - rem)) {
+        return nullptr;
+    }
+    const size_t aligned_size = (rem == 0) ? effective_size : (effective_size + (alignment - rem));
+    return std::aligned_alloc(alignment, aligned_size);
+#endif
+}
+
+inline void aligned_free_host(void* ptr) noexcept {
+    if (!ptr) {
+        return;
+    }
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+
+class AlignedHostBuffer final {
+public:
+    AlignedHostBuffer() noexcept = default;
+
+    AlignedHostBuffer(size_t size, size_t alignment) noexcept
+        : ptr_(aligned_alloc_host(size, alignment)),
+          size_(ptr_ ? size : 0),
+          alignment_(ptr_ ? alignment : 0) {}
+
+    ~AlignedHostBuffer() { reset(); }
+
+    AlignedHostBuffer(const AlignedHostBuffer&) = delete;
+    AlignedHostBuffer& operator=(const AlignedHostBuffer&) = delete;
+
+    AlignedHostBuffer(AlignedHostBuffer&& other) noexcept
+        : ptr_(std::exchange(other.ptr_, nullptr)),
+          size_(std::exchange(other.size_, 0)),
+          alignment_(std::exchange(other.alignment_, 0)) {}
+
+    AlignedHostBuffer& operator=(AlignedHostBuffer&& other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = std::exchange(other.ptr_, nullptr);
+            size_ = std::exchange(other.size_, 0);
+            alignment_ = std::exchange(other.alignment_, 0);
+        }
+        return *this;
+    }
+
+    void reset() noexcept {
+        if (ptr_) {
+            aligned_free_host(ptr_);
+            ptr_ = nullptr;
+            size_ = 0;
+            alignment_ = 0;
+        }
+    }
+
+    void* data() noexcept { return ptr_; }
+    const void* data() const noexcept { return ptr_; }
+    size_t size() const noexcept { return size_; }
+    size_t alignment() const noexcept { return alignment_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    void* ptr_ = nullptr;
+    size_t size_ = 0;
+    size_t alignment_ = 0;
 };
 
 } // namespace aila::test

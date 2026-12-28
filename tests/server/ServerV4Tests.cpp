@@ -2458,7 +2458,6 @@ void TestMultiGpuTopologyGuard() {
     // 9. Server CLI duplicate / P-D overlap rejection and env override.
     {
         using aila::server::ParseServerCliArgs;
-        using aila::server::ReadProcessEnvUtf8;
         using aila::server::ResolveServerStartupOptions;
         using aila::server::ServerOptions;
         aila::test::ScopedTempDir tempDirGuard("aila_topo_guard_tests");
@@ -2467,16 +2466,11 @@ void TestMultiGpuTopologyGuard() {
         const auto fakeWorker = tempDir / "fake_worker.exe";
         { std::ofstream f(emptyCfg); f << "{}"; }
         { std::ofstream f(fakeWorker); f << "stub"; }
-        const auto prevDup = ReadProcessEnvUtf8("AILA_ALLOW_DUPLICATE_DEVICES");
-        const auto prevDp = ReadProcessEnvUtf8("AILA_DP_DEVICES");
-        const auto prevPdP = ReadProcessEnvUtf8("AILA_PD_PREFILL_DEVICES");
-        const auto prevPdD = ReadProcessEnvUtf8("AILA_PD_DECODE_DEVICES");
-        const auto prevPp = ReadProcessEnvUtf8("AILA_PP_DEVICES");
-        _putenv_s("AILA_ALLOW_DUPLICATE_DEVICES", "");
-        _putenv_s("AILA_DP_DEVICES", "");
-        _putenv_s("AILA_PD_PREFILL_DEVICES", "");
-        _putenv_s("AILA_PD_DECODE_DEVICES", "");
-        _putenv_s("AILA_PP_DEVICES", "");
+        aila::test::ScopedEnv dupGuard("AILA_ALLOW_DUPLICATE_DEVICES", std::nullopt);
+        aila::test::ScopedEnv dpGuard("AILA_DP_DEVICES", std::nullopt);
+        aila::test::ScopedEnv pdPGuard("AILA_PD_PREFILL_DEVICES", std::nullopt);
+        aila::test::ScopedEnv pdDGuard("AILA_PD_DECODE_DEVICES", std::nullopt);
+        aila::test::ScopedEnv ppGuard("AILA_PP_DEVICES", std::nullopt);
 
         ExpectThrows([&] {
             ServerOptions opts;
@@ -2499,8 +2493,8 @@ void TestMultiGpuTopologyGuard() {
             ResolveServerStartupOptions(parsed, opts);
         }, "Overlapping --pd-prefill-devices 0 / --pd-decode-devices 0 must throw by default");
 
-        _putenv_s("AILA_ALLOW_DUPLICATE_DEVICES", "1");
         {
+            aila::test::ScopedEnv allowDupGuard("AILA_ALLOW_DUPLICATE_DEVICES", std::string("1"));
             ServerOptions opts1;
             const auto parsed1 = ParseServerCliArgs(std::vector<std::string>{
                 "--worker", fakeWorker.u8string(), "--model", tempDir.u8string(),
@@ -2518,14 +2512,6 @@ void TestMultiGpuTopologyGuard() {
             }, opts2);
             ResolveServerStartupOptions(parsed2, opts2);
         }
-        auto restore = [](const char* k, const std::optional<std::string>& v) {
-            _putenv_s(k, v.has_value() ? v->c_str() : "");
-        };
-        restore("AILA_ALLOW_DUPLICATE_DEVICES", prevDup);
-        restore("AILA_DP_DEVICES", prevDp);
-        restore("AILA_PD_PREFILL_DEVICES", prevPdP);
-        restore("AILA_PD_DECODE_DEVICES", prevPdD);
-        restore("AILA_PP_DEVICES", prevPp);
     }
 }
 
@@ -3118,8 +3104,8 @@ void TestVoxCpm2BackendAndHttpParsing() {
 
 void TestMuseGlimmerAndMistralLarge5Inference() {
     using namespace aila::server;
-    const auto tempDir = std::filesystem::temp_directory_path() / "aila_mlx_backends_server_test";
-    std::filesystem::remove_all(tempDir);
+    aila::test::ScopedTempDir tempDirGuard("aila_mlx_backends_server_test");
+    const auto& tempDir = tempDirGuard.path();
     const auto mgDir = tempDir / "mg_model";
     const auto ml5Dir = tempDir / "ml5_model";
     std::filesystem::create_directories(mgDir);
@@ -3149,7 +3135,6 @@ void TestMuseGlimmerAndMistralLarge5Inference() {
            "IsValidBackend must accept muse_glimmer_mlx4 and mistral_large5_mxfp4");
     Expect(IsAllowedConfigEnvKey("AILA_MG_VRAM_RESERVE_MB") && IsAllowedConfigEnvKey("AILA_ML5_PREFILL_CHUNK"),
            "EnvCatalog must allow AILA_MG_* and AILA_ML5_* keys");
-    std::filesystem::remove_all(tempDir);
 }
 } // namespace
 
