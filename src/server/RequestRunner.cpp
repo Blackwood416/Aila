@@ -11,6 +11,8 @@ inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(::getpid()); }
 #endif
 
 #include "server/RequestRunner.hpp"
+#include "server/SystemPrefixGuard.hpp"
+#include "ipc/SharedMemorySegment.hpp"
 
 #include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"
@@ -1457,6 +1459,133 @@ void RequestRun::Execute() noexcept {
                     TouchActivity();
                 }
             }
+            size_t systemPrefixBuiltTokens = 0;
+            const auto ppDevices = configSnap.options.env.find("AILA_PP_DEVICES");
+            const bool prefixPipeline = (ppDevices != configSnap.options.env.end() && ppDevices->second.find(',') != std::string::npos) ||
+                aila::env::read_string("AILA_PP_DEVICES").find(',') != std::string::npos;
+            if (prepared.cachePrompt && !hasVisionRequest && !isPdMode && !prefixPipeline && configSnap.options.reuseSessions &&
+                configSnap.options.backend == "qwen4exp_nf4" && configSnap.options.maxSessions == 1 &&
+                configSnap.options.WorkerCount() == 1 && detail::SystemPrefixEligible(prepared.systemToolsPrefixIds.size()) &&
+                service->Pool().WorkerClientAt(*boundWorkerIndex)->SupportsStateTransfer() &&
+                aila::env::read_flag("AILA_Q4E_SYSTEM_TOOLS_CACHE", false)) {
+                // Admission already belongs to this request. No third live session,
+                // no VRAM reservation, no LCP/percentage shortcut, no history copy.
+                std::lock_guard<std::mutex> prefixLock(service->systemPrefixMutex);
+                const auto client = service->Pool().WorkerClientAt(*boundWorkerIndex);
+                const auto epoch = client->Snapshot().epoch;
+                const auto modelId = session->Info().modelId;
+                if (service->systemPrefix && (service->systemPrefix->epoch != epoch ||
+                    service->systemPrefix->modelId != modelId))
+                    service->systemPrefix.reset();
+                const auto& prefixIds = prepared.systemToolsPrefixIds;
+                const auto df = configSnap.options.env.find("AILA_DFLASH2_MODEL");
+                const auto draftPath = df != configSnap.options.env.end() ? df->second :
+                    aila::env::read_string("AILA_DFLASH2_MODEL", "");
+                const bool expectDraft = !draftPath.empty();
+                const uint64_t reserveBytes = detail::SystemPrefixUpperBytes(prefixIds.size(), expectDraft);
+                const auto resources = detail::ReadSystemPrefixResources();
+                bool geometryOk = false;
+                try { geometryOk = detail::AuditedSystemPrefixGeometry(configSnap.options.modelDirectory,
+                    std::filesystem::u8path(draftPath), configSnap.options.mtp == "off"); } catch (...) {}
+                const bool canUseSystemPrefix = geometryOk && detail::SystemPrefixResourcesAllow(reserveBytes,
+                    resources.ram, resources.shm, configSnap.options.maxPinnedHostBytes != 0 ||
+                    configSnap.options.maxSessionHostBytes != 0);
+                const bool sameIdentity = service->systemPrefix &&
+                    service->systemPrefix->Matches(epoch, prefixIds, prepared.promptIds);
+                if (!canUseSystemPrefix)
+                    DefaultServerLog().Info("http", "[system-prefix] bypass geometry-or-host-budget");
+                if (service->systemPrefix && !sameIdentity)
+                    DefaultServerLog().Info("http", "[system-prefix] miss identity; refresh eligible");
+                if (canUseSystemPrefix && sameIdentity && cachedPromptTokens < prefixIds.size()) {
+                    pdSubmittedAt = Clock::now();
+                    try {
+                        const auto imported = session->ImportState(service->systemPrefix->key,
+                            service->systemPrefix->bytes, RemainingBudget());
+                        if (!imported.contextLength || *imported.contextLength != prefixIds.size()) {
+                            service->systemPrefix.reset();
+                            session->Reset(RemainingBudget());
+                            cachedPromptTokens = 0;
+                            DefaultServerLog().Warn("http", "[system-prefix] import length mismatch; cold fallback");
+                        } else {
+                            cachedPromptTokens = prefixIds.size();
+                            lcpTokens = cachedPromptTokens;
+                            truncRestored = cachedPromptTokens;
+                            DefaultServerLog().Info("http", "[system-prefix] hit tokens=" + std::to_string(cachedPromptTokens));
+                        }
+                    } catch (const host::InferenceClientError& error) {
+                        if (!detail::RecoverableSystemPrefixError(error)) throw;
+                        service->systemPrefix.reset();
+                        session->Reset(RemainingBudget());
+                        cachedPromptTokens = 0;
+                        DefaultServerLog().Warn("http", "[system-prefix] import rejected; cold fallback");
+                    }
+                    if (cachedPromptTokens == 0) { lcpTokens = 0; truncRestored = 0; }
+                    TouchActivity();
+                } else if (canUseSystemPrefix && !sameIdentity) {
+                    // Pin at the real recurrent boundary BEFORE any private token.
+                    // The retained export is immutable and reusable after any number
+                    // of imports; worker pool ownership remains inUse until release.
+                    pdSubmittedAt = Clock::now();
+                    if (cachedPromptTokens != 0) session->Reset(RemainingBudget());
+                    cachedPromptTokens = 0;
+                    lcpTokens = 0;
+                    truncRestored = 0;
+                    auto prefill = session->Prefill(prefixIds,
+                        service->Pool().WorkerPrefillChunkSizeAt(*boundWorkerIndex, configSnap.chat.prefillChunkSize), RemainingBudget());
+                    bool done = false;
+                    while (Alive()) {
+                        const auto next = prefill->Read(10ms);
+                        if (next.status == host::InferenceReadStatus::Timeout) continue;
+                        if (next.status == host::InferenceReadStatus::Closed || !next.event) break;
+                        TouchActivity();
+                        if (next.event->terminal) {
+                            done = next.event->summary.status == wire::RequestStatus::Completed &&
+                                !next.event->localFailure && !next.event->deliveryAbandoned;
+                            break;
+                        }
+                    }
+                    if (!done) {
+                        try { prefill->Cancel(1s); } catch (...) {}
+                        prefill->Release();
+                        throw ApiError(502, "system_prefix_prefill_failed", "System prefix prefill did not complete");
+                    }
+                    prefill->Release();
+                    cachedPromptTokens = prefixIds.size();
+                    systemPrefixBuiltTokens = prefixIds.size();
+                    try {
+                        auto pinned = std::make_shared<detail::PinnedSystemPrefix>();
+                        const auto exported = session->ExportState(service->Pool().NextPdTransferKey(), RemainingBudget());
+                        pinned->key = exported.transferKey;
+                        pinned->release = [client, key = pinned->key] { client->ReleaseTransfer(key, 5s); };
+                        pinned->bytes = exported.transferBytes;
+                        bool valid = false;
+                        if (exported.transferBytes <= reserveBytes && exported.session.contextLength == prefixIds.size()) {
+                            auto source = ipc::SharedMemorySegment::OpenReadOnly(exported.transferKey, exported.transferBytes);
+                            valid = detail::ValidateSystemPrefixTransfer(source.Data(), exported.transferBytes,
+                                prefixIds.size(), expectDraft);
+                        }
+                        if (valid) {
+                            pinned->tokens = prefixIds;
+                            pinned->epoch = epoch;
+                            pinned->modelId = modelId;
+                            (void)detail::PublishSystemPrefix(service->systemPrefix, std::move(pinned));
+                            DefaultServerLog().Info("http", "[system-prefix] pinned tokens=" + std::to_string(prefixIds.size()) +
+                                " bytes=" + std::to_string(exported.transferBytes) +
+                                " draft=" + (expectDraft ? "validated-header" : "none"));
+                        } else {
+                            DefaultServerLog().Warn("http", "[system-prefix] export bounds/draft mismatch; uncached continuation");
+                        }
+                    } catch (const host::InferenceClientError& error) {
+                        if (!detail::RecoverableSystemPrefixError(error)) throw;
+                        DefaultServerLog().Warn("http", "[system-prefix] export rejected; uncached continuation");
+                    } catch (const std::exception&) {
+                        // Only local allocation/map/validation work can reach here;
+                        // transport timeout/fault exceptions were rethrown above.
+                        DefaultServerLog().Warn("http", "[system-prefix] host snapshot unavailable; uncached continuation");
+                    }
+                    TouchActivity();
+                }
+            }
             const size_t totalPromptTokens = prepared.promptIds.size();
             keepableSession = configSnap.options.reuseSessions && prepared.cachePrompt &&
                 (!hasVisionRequest || requestImageSpans.size() == prepared.images.size());
@@ -1487,7 +1616,7 @@ void RequestRun::Execute() noexcept {
                 " cached_tokens=" + std::to_string(cachedPromptTokens) +
                 " lcp=" + std::to_string(lcpTokens) +
                 " trunc_restored=" + std::to_string(truncRestored) + ignoredSummary);
-            const uint64_t reportedCachedTokens = pdImportedOnDecode ? 0u : cachedPromptTokens;
+            const uint64_t reportedCachedTokens = pdImportedOnDecode ? 0u : cachedPromptTokens - systemPrefixBuiltTokens;
             prepared.cachedPromptTokens = reportedCachedTokens;
             output = std::make_unique<ChatOutput>(identity_, prepared, configSnap.chat.maxOutputBytes);
             if (cachedPromptTokens) {

@@ -63,6 +63,9 @@ struct PreparedChat {
     bool includeUsage = false;
     bool parallelToolCalls = true;
     std::vector<int32_t> promptIds;
+    // Independently rendered leading system/developer + tools, never chat history.
+    // Empty unless opt-in Qwen4 RAM prefix caching is enabled and exact-prefix verified.
+    std::vector<int32_t> systemToolsPrefixIds;
     std::vector<ChatVisionImage> images;
     std::vector<std::pair<size_t, size_t>> visionTokenSpans;
     std::vector<std::string> stopSequences;
