@@ -141,7 +141,7 @@ Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `3
 - **GPU (Pre-built Release Archive)**: **Intel Arc Alchemist (DG2 / Xe-HPG)** — **A770 (16 GB, primary target)**, A750, A580, A380 (`≥ 8 GB VRAM`).
   > [!IMPORTANT]
   > Starting with **v0.4.0**, official Windows release bundles are compiled AOT for **DG2 (`-device dg2`)** with **Aurex ESIMD XMX (`dpasw`)** and **native Level Zero** queues/graphs. Non-DG2 GPUs (e.g., Xe-LP / UHD iGPUs, or Xe2 / Battlemage B580) are **not binary-compatible** with the pre-built DG2 AOT archive; users on other XMX-capable Intel GPUs must build from source with JIT (`-Profile Dev`) or a matching target device. The OpenCL SYCL backend is no longer supported for Aurex ESIMD/L0 graph paths.
-- **OS**: Windows 10 22H2+ / Windows 11 x64 (prebuilt release) and Linux x64 (source build; see [docs/Linux-A770.md](docs/getting-started/Linux-A770.md)).
+- **OS**: Windows 10 22H2+ / Windows 11 x64 (prebuilt release) and Linux x64 (source build; see [docs/getting-started/Linux-A770.md](docs/getting-started/Linux-A770.md)).
 - **Driver**: Recent [Intel Arc Graphics Driver](https://www.intel.com/content/www/us/en/products/docs/discrete-gpus/arc/software/drivers.html) with Level Zero support.
 - **Runtime DLLs**: All required oneAPI 2026.2, SYCL, TBB, and MSVC CRT DLLs are bundled inside `Aila-vX.Y.Z-win64.zip`.
 
@@ -266,7 +266,7 @@ python tools/export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qw
 
 ## 🛠️ Build from Source
 
-**Prerequisites**: Windows 10/11 x64 (Visual Studio 2022+ MSVC C++17/C++20, PowerShell 7 `pwsh`) or Linux x64 (GCC/Clang C++17 for `AilaServer`; see [docs/Linux-A770.md](docs/getting-started/Linux-A770.md)), Intel oneAPI Base Toolkit **2026.2+** (`icx-cl 2026.2.0` on Windows / `icx` & `icpx` on Linux, oneTBB), **Level Zero SDK 1.33+**, CMake >= 3.24, Ninja, and the sibling **[Aurex](https://github.com/Blackwood416/Aurex)** repo at `../Aurex` (or pass `-AurexDir <path>`).
+**Prerequisites**: Windows 10/11 x64 (Visual Studio 2022+ MSVC C++17/C++20, PowerShell 7 `pwsh`) or Linux x64 (GCC/Clang C++17 for `AilaServer`; see [docs/getting-started/Linux-A770.md](docs/getting-started/Linux-A770.md)), Intel oneAPI Base Toolkit **2026.2+** (`icx-cl 2026.2.0` on Windows / `icx` & `icpx` on Linux, oneTBB), **Level Zero SDK 1.33+**, CMake >= 3.24, Ninja, and the sibling **[Aurex](https://github.com/Blackwood416/Aurex)** repo at `../Aurex` (or pass `-AurexDir <path>`).
 
 ```powershell
 # 1. Release / DG2 AOT Worker, CLI, Shared DLLs & Tests

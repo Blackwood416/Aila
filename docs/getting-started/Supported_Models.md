@@ -78,7 +78,7 @@ These models can be run standalone via CLI/`AilaServer` (`--model` or modality f
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`qwen3`** | BNB NF4, MLX affine (2/3/4/5/6/8-bit), BF16 | `qwen3_nf4`, `qwen3_bf16` | ✅ | ❌ / ❌ | ❌ | ✅ (`--decode-batch-size 1..4`) | `DP` |
 | **`qwen35`** | BNB NF4, MLX affine (2/3/4/5/6/8-bit), BF16 | `qwen35_nf4`, `qwen35_bf16` | ✅ | ✅ (4B, `B=16`) / ❌ | ✅ | ✅ (`--decode-batch-size 1..4`) | `DP` |
-| **`qwen4exp`** | BNB NF4, MLX affine (4-bit) | `qwen4exp_nf4` | ✅ | ✅ (`B=8`) / ✅ (MTP) | ✅ | Interleaved `--sessions > 1` (no cross-session batch) | `PP`, `DP`, `PD` |
+| **`qwen4exp`** | BNB NF4, MLX affine (4-bit) | `qwen4exp_nf4` | ✅ | ✅ (`B=8`) / ✅ (MTP) | ✅ | ✅ (`--decode-batch-size 1..4`) | `PP`, `DP`, `PD` |
 | **`muse_glimmer`** | MLX affine (4-bit, `gs=64`) | `muse_glimmer_mlx4` | ✅ | ✅ (`B=16`) / ❌ | ❌ | ❌ | `DP` (`PP` is `qwen4exp_nf4` only; `PD` unsupported) |
 | **`mistral_large5`** | MLX `mxfp4` (4-bit, `gs=32`) | `mistral_large5_mxfp4` | ✅ | ❌ / ❌ | ❌ | ❌ | `DP` (`PP` is `qwen4exp_nf4` only; `PD` unsupported) |
 | **`diffusion_gemma`** | BNB NF4 | `diffusion_gemma_nf4` | ❌ | ❌ / ❌ (block diffusion) | ✅ | ❌ | Single-GPU only |
@@ -97,10 +97,10 @@ If a Hugging Face checkpoint is only published in BF16/FP16 and you want a bitsa
 
 ```bash
 # Text-only or ASR model
-python export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qwen3-ASR-1.7B-BNB-NF4
+python tools/export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qwen3-ASR-1.7B-BNB-NF4
 
 # Multimodal (Vision-Language) model
-python export_bnb_nf4.py --source Qwen/Qwen3.5-4B --output ./models/Qwen3.5-4B-BNB-NF4-with-vision --vision
+python tools/export_bnb_nf4.py --source Qwen/Qwen3.5-4B --output ./models/Qwen3.5-4B-BNB-NF4-with-vision --vision
 ```
 
 For MLX checkpoints (`affine` 2/3/4/5/6/8-bit and `mxfp4` 4-bit), no export script is needed—download the safetensors directory directly and load it with `--backend auto` (or the corresponding backend ID). See [MLX Quantization](../models/MLX_Quantization.md) for format details and memory layout.

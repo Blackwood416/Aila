@@ -7,7 +7,10 @@ import importlib.util
 from pathlib import Path
 import re
 import subprocess
+import tempfile
+from typing import Iterator
 import unittest
+from urllib.parse import unquote
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -18,6 +21,18 @@ PERSONAL_HOME_RE = re.compile(
 SUMMARY_COUNT_RE = re.compile(r"<summary>.*?\b(\d+)\b.*?</summary>", re.DOTALL)
 AVATAR_HANDLE_RE = re.compile(r'href="https://github\.com/([A-Za-z0-9-]+)"\s+title="@([A-Za-z0-9-]+)"')
 TABLE_HANDLE_RE = re.compile(r"^\|\s*\*\*\[@([A-Za-z0-9-]+)\]\(https://github\.com/\1\)\*\*\s*\|")
+FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+INLINE_CODE_OR_LINK_RE = re.compile(
+    r"(?P<code>`+[^`]*`+)|!?\[(?P<label>[^\]]+)\]\((?P<target>[^)]+)\)"
+)
+FLAT_DOCS_LABEL_RE = re.compile(r"^docs/[^/]+\.md$")
+EXTERNAL_SCHEME_RE = re.compile(r"^(?:https?|mailto|ftp|tel):", re.IGNORECASE)
+SUPPORTS_DECODE_BATCH_IMPL_RE = re.compile(
+    r"bool\s+SupportsDecodeBatch\s*\(\s*\)\s*const(?:\s+noexcept)?\s+override\s*\{\s*return\s+(true|false)\s*;\s*\}"
+)
+STALE_SUPPORTS_DECODE_BATCH_FALSE_RE = re.compile(
+    r"SupportsDecodeBatch\s*\(\s*\)\s*==\s*false", re.IGNORECASE
+)
 
 
 def list_tracked_markdown_files(repo_root: Path = REPO_ROOT) -> list[Path]:
@@ -101,6 +116,113 @@ def get_aila_test_suites(repo_root: Path = REPO_ROOT) -> list[str]:
                     if "--suite" in test_action.option_strings and test_action.choices:
                         return list(test_action.choices)
     raise RuntimeError("Could not locate `test --suite` choices in scripts/aila.py")
+
+
+def iter_non_fenced_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Yield (1-based line number, line) tuples outside fenced code blocks."""
+    fence_char = ""
+    fence_len = 0
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        match = FENCE_RE.match(line)
+        if match:
+            marker = match.group(1)
+            if not fence_char:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+            if marker[0] == fence_char and len(marker) >= fence_len and line[match.end():].strip() == "":
+                fence_char = ""
+                fence_len = 0
+                continue
+        if not fence_char:
+            yield lineno, line
+
+
+def _normalize_markdown_target(raw_target: str) -> str:
+    """Extract the URL/path portion from a markdown link target."""
+    target = raw_target.strip()
+    if target.startswith("<") and ">" in target:
+        return target[1:target.index(">")].strip()
+    # Strip optional title suffix such as: path/to/file.md "Title"
+    parts = target.split(None, 1)
+    return parts[0] if parts else ""
+
+
+def extract_markdown_links(text: str) -> list[tuple[int, str, str]]:
+    """Return (1-based line number, label, target) for links outside fenced/inline code."""
+    links: list[tuple[int, str, str]] = []
+    for lineno, line in iter_non_fenced_lines(text):
+        for match in INLINE_CODE_OR_LINK_RE.finditer(line):
+            if match.group("code") is not None:
+                continue
+            label = match.group("label")
+            target = _normalize_markdown_target(match.group("target"))
+            if target:
+                links.append((lineno, label, target))
+    return links
+
+
+def _resolve_relative_link_target(target: str, source_path: Path) -> Path | None:
+    """Resolve an internal relative link target against source_path, or None if external/anchor."""
+    if not target or target.startswith("#") or EXTERNAL_SCHEME_RE.match(target):
+        return None
+    path_part = unquote(target.split("#", 1)[0].split("?", 1)[0])
+    if not path_part:
+        return None
+    return (source_path.parent / path_part).resolve()
+
+
+def find_broken_relative_links(text: str, source_path: Path) -> list[tuple[int, str, str]]:
+    """Return (line, label, target) tuples for internal relative links whose targets do not exist."""
+    broken: list[tuple[int, str, str]] = []
+    for lineno, label, target in extract_markdown_links(text):
+        resolved = _resolve_relative_link_target(target, source_path)
+        if resolved is not None and not resolved.exists():
+            broken.append((lineno, label, target))
+    return broken
+
+
+def find_flat_docs_labels(
+    text: str,
+    source_path: Path,
+    repo_root: Path = REPO_ROOT,
+) -> list[tuple[int, str, str, str]]:
+    """Return (line, label, target, rel_resolved) for flat docs/<file>.md labels targeting a docs/ subdir."""
+    findings: list[tuple[int, str, str, str]] = []
+    resolved_root = repo_root.resolve()
+    for lineno, label, target in extract_markdown_links(text):
+        clean_label = label.strip().strip("`*_")
+        if not FLAT_DOCS_LABEL_RE.fullmatch(clean_label):
+            continue
+        resolved = _resolve_relative_link_target(target, source_path)
+        if resolved is None:
+            continue
+        try:
+            rel_resolved = resolved.relative_to(resolved_root).as_posix()
+        except ValueError:
+            continue
+        if rel_resolved.startswith("docs/") and rel_resolved.count("/") >= 2:
+            findings.append((lineno, label, target, rel_resolved))
+    return findings
+
+
+def qwen4exp_supports_decode_batch(repo_root: Path = REPO_ROOT) -> bool:
+    """Read Qwen4ExpBnb4Backend::SupportsDecodeBatch() return value from C++ header."""
+    header_path = repo_root / "src" / "models" / "Qwen4ExpBnb4Backend.hpp"
+    header_text = header_path.read_text(encoding="utf-8")
+    match = SUPPORTS_DECODE_BATCH_IMPL_RE.search(header_text)
+    if not match:
+        raise ValueError(f"Could not locate SupportsDecodeBatch() override in {header_path}")
+    return match.group(1) == "true"
+
+
+def find_stale_qwen4exp_decode_batch_claims(text: str) -> list[tuple[int, str]]:
+    """Return (line, text) tuples claiming qwen4exp_nf4 has SupportsDecodeBatch() == false."""
+    findings: list[tuple[int, str]] = []
+    for lineno, line in iter_non_fenced_lines(text):
+        if "qwen4exp" in line.lower() and STALE_SUPPORTS_DECODE_BATCH_FALSE_RE.search(line):
+            findings.append((lineno, line.strip()))
+    return findings
 
 
 class DocHygieneTests(unittest.TestCase):
@@ -187,6 +309,132 @@ class DocHygieneTests(unittest.TestCase):
         self.assertEqual(avatars, ["alice", "bob"])
         self.assertEqual(table, ["alice"])
         self.assertNotEqual(declared, len(table))
+
+    def test_relative_markdown_links_resolve_in_tracked_markdown(self) -> None:
+        markdown_files = list_tracked_markdown_files(REPO_ROOT)
+        self.assertGreater(len(markdown_files), 0, "Expected tracked markdown files")
+
+        violations: list[str] = []
+        for path in markdown_files:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            text = path.read_text(encoding="utf-8")
+            for lineno, label, target in find_broken_relative_links(text, path):
+                violations.append(f"{rel}:{lineno}: [{label}]({target})")
+
+        self.assertEqual(
+            violations,
+            [],
+            "Found broken internal relative markdown links:\n" + "\n".join(violations),
+        )
+
+    def test_no_flat_docs_labels_for_subdirectory_targets(self) -> None:
+        markdown_files = list_tracked_markdown_files(REPO_ROOT)
+        self.assertGreater(len(markdown_files), 0, "Expected tracked markdown files")
+
+        violations: list[str] = []
+        for path in markdown_files:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            text = path.read_text(encoding="utf-8")
+            for lineno, label, target, rel_resolved in find_flat_docs_labels(text, path, REPO_ROOT):
+                violations.append(f"{rel}:{lineno}: [{label}]({target}) -> {rel_resolved}")
+
+        self.assertEqual(
+            violations,
+            [],
+            "Found stale flat docs/<file>.md link labels targeting docs subdirectories:\n"
+            + "\n".join(violations),
+        )
+
+    def test_no_stale_qwen4exp_decode_batch_false_claims(self) -> None:
+        if not qwen4exp_supports_decode_batch(REPO_ROOT):
+            return
+
+        markdown_files = list_tracked_markdown_files(REPO_ROOT)
+        violations: list[str] = []
+        for path in markdown_files:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            text = path.read_text(encoding="utf-8")
+            for lineno, line in find_stale_qwen4exp_decode_batch_claims(text):
+                violations.append(f"{rel}:{lineno}: {line}")
+
+        self.assertEqual(
+            violations,
+            [],
+            "Found stale qwen4exp_nf4 SupportsDecodeBatch() == false claims:\n"
+            + "\n".join(violations),
+        )
+
+    def test_relative_link_checker_validates_targets_and_ignores_fences_and_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "docs" / "getting-started").mkdir(parents=True)
+            (root / "docs" / "getting-started" / "Guide.md").write_text("# Guide\n", encoding="utf-8")
+            source = root / "README.md"
+            sample = "\n".join(
+                [
+                    "Valid file: [Guide](docs/getting-started/Guide.md#intro)",
+                    "Valid dir: [Getting Started](docs/getting-started/)",
+                    "External: [GitHub](https://example.com/missing.md) and [HTTP](http://example.com/x)",
+                    "Anchor only: [Section](#overview) and inline `[Bad](missing.md)`",
+                    "```markdown",
+                    "Fenced link should be ignored: [Ignored](does/not/exist.md)",
+                    "```",
+                    "~~~",
+                    "Tilde fenced link ignored: [Ignored2](also/missing.md)",
+                    "~~~",
+                    "Broken link: [Missing](docs/getting-started/Nope.md)",
+                    "Broken with anchor: [Missing2](missing_dir/file.md#sec)",
+                ]
+            )
+            broken = find_broken_relative_links(sample, source)
+            self.assertEqual(
+                broken,
+                [
+                    (11, "Missing", "docs/getting-started/Nope.md"),
+                    (12, "Missing2", "missing_dir/file.md#sec"),
+                ],
+            )
+
+    def test_flat_docs_label_checker_detects_stale_labels_and_allows_valid_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "docs" / "getting-started").mkdir(parents=True)
+            (root / "docs" / "README.md").write_text("# Index\n", encoding="utf-8")
+            (root / "docs" / "getting-started" / "Linux-A770.md").write_text("# Linux\n", encoding="utf-8")
+            source = root / "README.md"
+            sample = "\n".join(
+                [
+                    "Valid subdir label: [docs/getting-started/Linux-A770.md](docs/getting-started/Linux-A770.md)",
+                    "Valid root docs label: [docs/README.md](docs/README.md)",
+                    "Valid prose label: [Linux Guide](docs/getting-started/Linux-A770.md)",
+                    "```markdown",
+                    "Fenced flat label ignored: [docs/Linux-A770.md](docs/getting-started/Linux-A770.md)",
+                    "```",
+                    "Stale flat label: [docs/Linux-A770.md](docs/getting-started/Linux-A770.md)",
+                    "Stale code flat label: [`docs/Linux-A770.md`](docs/getting-started/Linux-A770.md)",
+                ]
+            )
+            findings = find_flat_docs_labels(sample, source, root)
+            self.assertEqual(
+                findings,
+                [
+                    (7, "docs/Linux-A770.md", "docs/getting-started/Linux-A770.md", "docs/getting-started/Linux-A770.md"),
+                    (8, "`docs/Linux-A770.md`", "docs/getting-started/Linux-A770.md", "docs/getting-started/Linux-A770.md"),
+                ],
+            )
+
+    def test_stale_qwen4exp_decode_batch_scanner_detects_false_claims_and_allows_true(self) -> None:
+        sample = "\n".join(
+            [
+                "`qwen4exp_nf4` returns `true` from `SupportsDecodeBatch()`.",
+                "```text",
+                "qwen4exp_nf4 keeps SupportsDecodeBatch() == false",
+                "```",
+                "(`qwen4exp_nf4` keeps `SupportsDecodeBatch() == false`).",
+            ]
+        )
+        findings = find_stale_qwen4exp_decode_batch_claims(sample)
+        self.assertEqual([lineno for lineno, _ in findings], [5])
 
 
 if __name__ == "__main__":

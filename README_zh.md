@@ -141,7 +141,7 @@ Aila 原生加载 **Apple MLX（`affine` 2–8 bit 与 `mxfp4`）**、**bitsandb
 - **显卡（预编译发行包）**：**Intel Arc Alchemist（DG2 / Xe-HPG）** 独立显卡 — **A770（16 GB，主要测试平台）**、A750、A580、A380（`≥ 8 GB` 显存）。
   > [!IMPORTANT]
   > 自 **v0.4.0** 起，官方 Windows 预编译发行包采用 **DG2 AOT（`-device dg2`）**、**Aurex ESIMD XMX（`dpasw`）** 与 **原生 Level Zero** 队列/解码图编译。非 DG2 架构显卡（如旧款 Xe-LP / UHD 核显，或 Xe2 / Battlemage B580）**无法直接二进制运行 DG2 AOT 预编译包**；其他具备 XMX 的 Intel GPU 需从源码开启 JIT（`-Profile Dev`）或指定对应目标设备自行编译。Aurex ESIMD/L0 图路径不再支持 OpenCL 后端。
-- **操作系统**：Windows 10 22H2+ / Windows 11 x64（预编译发行包）与 Linux x64（源码构建，详见 [docs/Linux-A770.md](docs/getting-started/Linux-A770.md)）。
+- **操作系统**：Windows 10 22H2+ / Windows 11 x64（预编译发行包）与 Linux x64（源码构建，详见 [docs/getting-started/Linux-A770.md](docs/getting-started/Linux-A770.md)）。
 - **显卡驱动**：最新 [Intel Arc 显卡驱动](https://www.intel.cn/content/www/cn/zh/products/docs/discrete-gpus/arc/software/drivers.html)（含 Level Zero 运行时）。
 - **依赖运行库**：`Aila-vX.Y.Z-win64.zip` 已完整内置所需 oneAPI 2026.2、SYCL、TBB 与 MSVC CRT DLL。
 
@@ -266,7 +266,7 @@ python tools/export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qw
 
 ## 🛠️ 从源码构建
 
-**环境要求**：Windows 10/11 x64（Visual Studio 2022+ MSVC C++17/C++20、PowerShell 7 `pwsh`）或 Linux x64（GCC/Clang C++17 用于 `AilaServer`，详见 [docs/Linux-A770.md](docs/getting-started/Linux-A770.md)）、Intel oneAPI Base Toolkit **2026.2+**（Windows 端 `icx-cl 2026.2.0` / Linux 端 `icx` 与 `icpx`、oneTBB）、**Level Zero SDK 1.33+**、CMake >= 3.24、Ninja，以及同级目录的 **[Aurex](https://github.com/Blackwood416/Aurex)** 仓库（`../Aurex`，或通过 `-AurexDir <path>` 指定）。
+**环境要求**：Windows 10/11 x64（Visual Studio 2022+ MSVC C++17/C++20、PowerShell 7 `pwsh`）或 Linux x64（GCC/Clang C++17 用于 `AilaServer`，详见 [docs/getting-started/Linux-A770.md](docs/getting-started/Linux-A770.md)）、Intel oneAPI Base Toolkit **2026.2+**（Windows 端 `icx-cl 2026.2.0` / Linux 端 `icx` 与 `icpx`、oneTBB）、**Level Zero SDK 1.33+**、CMake >= 3.24、Ninja，以及同级目录的 **[Aurex](https://github.com/Blackwood416/Aurex)** 仓库（`../Aurex`，或通过 `-AurexDir <path>` 指定）。
 
 ```powershell
 # 1. Release / DG2 AOT 构建（Worker、CLI、共享库与测试）
