@@ -17,6 +17,19 @@ MODEL_GUIDES: tuple[str, ...] = (
     "docs/models/YOLO26.md",
     "docs/models/DiffusionGemma_A770.md",
     "docs/models/VoxCPM2_A770.md",
+    "docs/models/Qwen4Exp_A770.md",
+    "docs/models/MuseGlimmer_A770.md",
+    "docs/models/MistralLarge5_A770.md",
+    "docs/models/MLX_Quantization.md",
+)
+
+GUIDES_WITH_REPO_PATHS: frozenset[str] = frozenset(
+    {
+        "docs/models/YOLO26.md",
+        "docs/models/VoxCPM2_A770.md",
+        "docs/models/Qwen4Exp_A770.md",
+        "docs/models/MuseGlimmer_A770.md",
+    }
 )
 
 REPO_PATH_RE = re.compile(
@@ -62,6 +75,30 @@ def parse_cpp_env_flag_default(cpp_source: str, env_name: str) -> bool:
     if not match:
         raise ValueError(f"Could not find aila::env::read_flag default for {env_name}")
     return match.group(1) == "true"
+
+
+def parse_cpp_env_int_default(cpp_source: str, env_name: str) -> int:
+    """Extract the integer literal default passed to aila::env::read_int(env_name, <default>)."""
+    pattern = re.compile(
+        rf'aila::env::read_int\(\s*"{re.escape(env_name)}"\s*,\s*(-?[0-9]+)\s*\)',
+        re.DOTALL,
+    )
+    match = pattern.search(cpp_source)
+    if not match:
+        raise ValueError(f"Could not find aila::env::read_int default for {env_name}")
+    return int(match.group(1))
+
+
+def parse_muse_glimmer_cpu_threads_cap(cpp_source: str) -> int:
+    """Extract the default thread cap N from std::min(N, ...PhysicalCoreCount()) before AILA_MG_CPU_THREADS."""
+    pattern = re.compile(
+        r"default_threads\s*=\s*std::min\(\s*([0-9]+)\s*,[\s\S]*?PhysicalCoreCount\(\)[\s\S]*?"
+        r'aila::env::read_int\(\s*"AILA_MG_CPU_THREADS"\s*,\s*default_threads\s*\)',
+    )
+    match = pattern.search(cpp_source)
+    if not match:
+        raise ValueError("Could not find AILA_MG_CPU_THREADS default cap in MuseGlimmerBackend.cpp")
+    return int(match.group(1))
 
 
 def parse_python_arg_default(py_source: str, flag_name: str) -> float:
@@ -175,14 +212,136 @@ def validate_yolo26_max_ap_loss_doc(guide_md: str, expected_default: float) -> l
     return errors
 
 
+def validate_qwen4exp_vram_reserve_doc(guide_md: str, expected_mb: int) -> list[str]:
+    """Validate that docs/models/Qwen4Exp_A770.md consistently states the built-in AILA_Q4E_VRAM_RESERVE_MB default."""
+    errors: list[str] = []
+    expected_str = str(expected_mb)
+
+    inline_matches = re.findall(r"AILA_Q4E_VRAM_RESERVE_MB\s*=\s*([0-9]+)", guide_md)
+    # Ignore explicit 256K override examples (e.g. "setting `AILA_Q4E_VRAM_RESERVE_MB=1800`").
+    builtin_default_lines = [
+        line
+        for line in guide_md.splitlines()
+        if "AILA_Q4E_VRAM_RESERVE_MB" in line
+        and ("headroom reserve" in line.lower() or "built-in" in line.lower())
+    ]
+    if len(builtin_default_lines) < 2:
+        errors.append(
+            "docs/models/Qwen4Exp_A770.md must document built-in AILA_Q4E_VRAM_RESERVE_MB default "
+            "in both architecture and default configuration sections"
+        )
+    for line in builtin_default_lines:
+        vals = re.findall(r"AILA_Q4E_VRAM_RESERVE_MB\s*=\s*([0-9]+)", line)
+        if not vals or any(v != expected_str for v in vals):
+            errors.append(
+                f"docs/models/Qwen4Exp_A770.md built-in AILA_Q4E_VRAM_RESERVE_MB line does not match "
+                f"C++ default {expected_mb}: {line!r}"
+            )
+
+    wddm_pat = re.compile(
+        r"WDDM VRAM Reserve \(`AILA_Q4E_VRAM_RESERVE_MB`\)[^\n]*\n\s*-\s*The built-in default \(`([0-9]+)\s*MB`",
+        re.IGNORECASE,
+    )
+    wddm_match = wddm_pat.search(guide_md)
+    if not wddm_match:
+        errors.append(
+            "docs/models/Qwen4Exp_A770.md is missing the WDDM VRAM Reserve built-in default statement"
+        )
+    elif wddm_match.group(1) != expected_str:
+        errors.append(
+            f"docs/models/Qwen4Exp_A770.md WDDM VRAM Reserve built-in default states "
+            f"{wddm_match.group(1)} MB, expected {expected_mb} MB"
+        )
+
+    if not inline_matches:
+        errors.append("docs/models/Qwen4Exp_A770.md has no AILA_Q4E_VRAM_RESERVE_MB assignments")
+
+    return errors
+
+
+def validate_muse_glimmer_defaults_doc(
+    guide_md: str,
+    expected_reserve_mb: int,
+    expected_cpu_threads_cap: int,
+) -> list[str]:
+    """Validate AILA_MG_VRAM_RESERVE_MB and AILA_MG_CPU_THREADS defaults in MuseGlimmer_A770.md."""
+    errors: list[str] = []
+
+    reserve_row = re.search(
+        r"^\|\s*`AILA_MG_VRAM_RESERVE_MB`\s*\|\s*`([0-9]+)`\s*\|",
+        guide_md,
+        re.MULTILINE,
+    )
+    if not reserve_row:
+        errors.append("docs/models/MuseGlimmer_A770.md table is missing AILA_MG_VRAM_RESERVE_MB default")
+    elif int(reserve_row.group(1)) != expected_reserve_mb:
+        errors.append(
+            f"docs/models/MuseGlimmer_A770.md table lists AILA_MG_VRAM_RESERVE_MB={reserve_row.group(1)}, "
+            f"expected {expected_reserve_mb}"
+        )
+
+    reserve_prose = re.search(
+        r"`AILA_MG_VRAM_RESERVE_MB`[^\n]*?Defaults to `([0-9]+)` MiB",
+        guide_md,
+        re.IGNORECASE,
+    )
+    if not reserve_prose:
+        errors.append("docs/models/MuseGlimmer_A770.md prose is missing AILA_MG_VRAM_RESERVE_MB default")
+    elif int(reserve_prose.group(1)) != expected_reserve_mb:
+        errors.append(
+            f"docs/models/MuseGlimmer_A770.md prose states AILA_MG_VRAM_RESERVE_MB={reserve_prose.group(1)}, "
+            f"expected {expected_reserve_mb}"
+        )
+
+    threads_row = re.search(
+        r"^\|\s*`AILA_MG_CPU_THREADS`\s*\|\s*`min\(\s*([0-9]+)\s*,\s*PhysicalCoreCount\s*\)`\s*\|",
+        guide_md,
+        re.MULTILINE,
+    )
+    if not threads_row:
+        errors.append(
+            "docs/models/MuseGlimmer_A770.md table must list AILA_MG_CPU_THREADS as "
+            f"`min({expected_cpu_threads_cap}, PhysicalCoreCount)`"
+        )
+    elif int(threads_row.group(1)) != expected_cpu_threads_cap:
+        errors.append(
+            f"docs/models/MuseGlimmer_A770.md table lists AILA_MG_CPU_THREADS cap {threads_row.group(1)}, "
+            f"expected {expected_cpu_threads_cap}"
+        )
+
+    threads_prose = re.search(
+        r"`AILA_MG_CPU_THREADS`[^\n]*?min\(\s*([0-9]+)\s*,\s*PhysicalCoreCount\s*\)",
+        guide_md,
+    )
+    if not threads_prose:
+        errors.append(
+            "docs/models/MuseGlimmer_A770.md prose must state AILA_MG_CPU_THREADS default "
+            f"min({expected_cpu_threads_cap}, PhysicalCoreCount)"
+        )
+    elif int(threads_prose.group(1)) != expected_cpu_threads_cap:
+        errors.append(
+            f"docs/models/MuseGlimmer_A770.md prose states AILA_MG_CPU_THREADS cap {threads_prose.group(1)}, "
+            f"expected {expected_cpu_threads_cap}"
+        )
+
+    return errors
+
+
 class ModelGuidesDocDriftTests(unittest.TestCase):
+    def test_model_guides_list_covers_all_docs_models_files(self) -> None:
+        discovered = sorted(
+            p.relative_to(REPO_ROOT).as_posix()
+            for p in (REPO_ROOT / "docs" / "models").glob("*.md")
+        )
+        self.assertEqual(sorted(MODEL_GUIDES), discovered)
+
     def test_referenced_repo_paths_exist(self) -> None:
         for rel_guide in MODEL_GUIDES:
             guide_path = REPO_ROOT / rel_guide
             self.assertTrue(guide_path.is_file(), f"Guide not found: {rel_guide}")
             markdown = guide_path.read_text(encoding="utf-8")
             extracted = extract_repo_paths(markdown)
-            if rel_guide != "docs/models/DiffusionGemma_A770.md":
+            if rel_guide in GUIDES_WITH_REPO_PATHS:
                 self.assertTrue(
                     extracted,
                     f"Expected at least one tools/, src/, or tests/ path in {rel_guide}",
@@ -193,6 +352,23 @@ class ModelGuidesDocDriftTests(unittest.TestCase):
                 [],
                 f"{rel_guide} references nonexistent repository paths: {missing}",
             )
+
+    def test_qwen4exp_vram_reserve_default_matches_code(self) -> None:
+        loader_src = (REPO_ROOT / "src/models/Qwen4ExpLoader.cpp").read_text(encoding="utf-8")
+        expected_reserve = parse_cpp_env_int_default(loader_src, "AILA_Q4E_VRAM_RESERVE_MB")
+        guide_md = (REPO_ROOT / "docs/models/Qwen4Exp_A770.md").read_text(encoding="utf-8")
+        errors = validate_qwen4exp_vram_reserve_doc(guide_md, expected_reserve)
+        self.assertEqual(errors, [], "\n".join(errors))
+
+    def test_muse_glimmer_defaults_match_code(self) -> None:
+        backend_src = (REPO_ROOT / "src/models/MuseGlimmerBackend.cpp").read_text(encoding="utf-8")
+        expected_reserve = parse_cpp_env_int_default(backend_src, "AILA_MG_VRAM_RESERVE_MB")
+        expected_threads_cap = parse_muse_glimmer_cpu_threads_cap(backend_src)
+        guide_md = (REPO_ROOT / "docs/models/MuseGlimmer_A770.md").read_text(encoding="utf-8")
+        errors = validate_muse_glimmer_defaults_doc(
+            guide_md, expected_reserve, expected_threads_cap
+        )
+        self.assertEqual(errors, [], "\n".join(errors))
 
     def test_yolo26_max_ap_loss_default_matches_code(self) -> None:
         validator_src = (REPO_ROOT / "tools/validate_yolo26_coco.py").read_text(encoding="utf-8")
@@ -278,6 +454,24 @@ class ModelGuidesDocDriftTests(unittest.TestCase):
             bad_dg_md, env_vars_md, "AILA_DG_MOE_GPU", False
         )
         self.assertGreaterEqual(len(dg_errors), 2)
+
+        bad_q4e_md = (
+            "- headroom reserve (`AILA_Q4E_VRAM_RESERVE_MB = 1050`)\n"
+            "- **Built-in `Qwen4Exp` Defaults**: `AILA_Q4E_VRAM_RESERVE_MB=1400`.\n"
+            "- **WDDM VRAM Reserve (`AILA_Q4E_VRAM_RESERVE_MB`)**:\n"
+            "  - The built-in default (`1400 MB`) is comfortable at `128K`.\n"
+        )
+        q4e_errors = validate_qwen4exp_vram_reserve_doc(bad_q4e_md, 1050)
+        self.assertGreaterEqual(len(q4e_errors), 2)
+
+        bad_mg_md = (
+            "- **VRAM Budgeting (`AILA_MG_VRAM_RESERVE_MB`):** Defaults to `1800` MiB.\n"
+            "- (`AILA_MG_CPU_THREADS`, defaulting to `min(8, PhysicalCoreCount)`).\n"
+            "| `AILA_MG_VRAM_RESERVE_MB` | `1800` | reserve |\n"
+            "| `AILA_MG_CPU_THREADS` | `min(8, PhysicalCoreCount)` | threads |\n"
+        )
+        mg_errors = validate_muse_glimmer_defaults_doc(bad_mg_md, 1400, 16)
+        self.assertEqual(len(mg_errors), 4)
 
 
 if __name__ == "__main__":
