@@ -380,6 +380,7 @@ void TestModelCapabilities() {
     current.emplace_back("session_state_transfer_v1");
     current.emplace_back("muse_glimmer_mlx4_bf16_kv");
     current.emplace_back("mistral_large5_mxfp4_bf16_kv");
+    current.emplace_back(wire::kEngineTelemetryCapability);
     Expect(wire::supported_capabilities() == current, "Worker capabilities omitted a backend or changed Qwen3");
     Expect(wire::model_capability("qwen3_nf4") == "qwen3_nf4_bf16_kv" &&
            wire::model_capability("qwen3_bf16", "bf16") == "qwen3_bf16_bf16_kv" &&
@@ -1642,6 +1643,134 @@ void TestDirectValidationErrorParityAndTokenBenchmark() {
               << " ms (" << (elapsedUs / kTokenCount) << " us/tok)\n";
 }
 
+void TestEngineTelemetryExtension() {
+    wire::ValidationError error;
+    const auto defaults = wire::default_capabilities();
+    const auto supported = wire::supported_capabilities();
+    Expect(std::find(defaults.begin(), defaults.end(), std::string(wire::kEngineTelemetryCapability)) == defaults.end(),
+           "default_capabilities must not require optional engine_telemetry_v1");
+    Expect(std::find(supported.begin(), supported.end(), std::string(wire::kEngineTelemetryCapability)) != supported.end(),
+           "supported_capabilities must advertise engine_telemetry_v1");
+
+    // 1. ModelLoad response without telemetry omits the optional wire object.
+    {
+        wire::Response legacyResp = Result(wire::Method::ModelLoad);
+        Expect(!legacyResp.model.telemetry.has_value(), "Default test response should not set model telemetry");
+        Frame frame;
+        Success(wire::make_response(legacyResp, frame, error), error);
+        Expect(frame.header.payload_json.find("\"telemetry\"") == std::string::npos,
+               "ModelLoad response without telemetry changed legacy wire schema");
+        wire::Response parsed;
+        Success(wire::parse_response(frame, parsed, error), error);
+        Expect(!parsed.model.telemetry.has_value(), "Absent model telemetry unexpectedly appeared");
+    }
+
+    // 2. ModelLoad response with ModelInfo::telemetry round-trips through frame codec.
+    {
+        wire::EngineTelemetryMetadata meta;
+        meta.workerDeviceLuid = "0x00000000:0x00012345";
+        meta.gpuMappings.push_back(wire::EngineTelemetryGpuMapping{0, 0, "0x00000000:0x00012345", true});
+        meta.gpuMappings.push_back(wire::EngineTelemetryGpuMapping{1, 1, "0x00000000:0x0006789a", false});
+        meta.moeStages.push_back(wire::EngineTelemetryStageExperts{0, 12, 4, 1.5});
+        meta.pleHostRam = true;
+        meta.pleRamGib = 2.25;
+        meta.mtpEnabled = true;
+        meta.mtpWidth = 3;
+        meta.mtpDraftSlots = 4;
+        meta.layers = 32;
+        meta.linearLayers = 16;
+        meta.dflash2Enabled = true;
+        meta.dflash2Quant = "q4_0";
+        meta.dflash2BlockSize = 16;
+        meta.dflash2CodebooksOnHost = false;
+        meta.dflash2DraftVramMb = 128.5;
+        meta.dflash2SessionKvMb = 24.0;
+
+        wire::Response resp = Result(wire::Method::ModelLoad);
+        resp.model.telemetry = meta;
+        Frame frame;
+        Success(wire::make_response(resp, frame, error), error);
+        std::vector<std::byte> encoded;
+        Success(wire::encode_frame(frame, encoded, error), error);
+        Frame decoded;
+        Success(wire::decode_frame(encoded, decoded, error), error);
+        wire::Response parsed;
+        Success(wire::parse_response(decoded, parsed, error), error);
+        Expect(parsed.model.telemetry.has_value(), "ModelInfo::telemetry was dropped during round-trip");
+        const auto& out = *parsed.model.telemetry;
+        Expect(out.workerDeviceLuid == meta.workerDeviceLuid &&
+                   out.gpuMappings.size() == 2 &&
+                   out.gpuMappings[0].l0Index == 0 && out.gpuMappings[0].ppStage == 0 && out.gpuMappings[0].scoped &&
+                   out.gpuMappings[1].l0Index == 1 && out.gpuMappings[1].ppStage == 1 && !out.gpuMappings[1].scoped &&
+                   out.moeStages.size() == 1 &&
+                   out.moeStages[0].stageId == 0 && out.moeStages[0].expertsVram == 12 && out.moeStages[0].expertsRam == 4 &&
+                   out.pleHostRam == meta.pleHostRam && out.mtpEnabled == meta.mtpEnabled &&
+                   out.mtpWidth == meta.mtpWidth && out.mtpDraftSlots == meta.mtpDraftSlots &&
+                   out.layers == meta.layers && out.linearLayers == meta.linearLayers &&
+                   out.dflash2Enabled == meta.dflash2Enabled && out.dflash2Quant == meta.dflash2Quant &&
+                   out.dflash2BlockSize == meta.dflash2BlockSize &&
+                   out.dflash2CodebooksOnHost == meta.dflash2CodebooksOnHost,
+               "ModelInfo::telemetry fields changed during wire round-trip");
+    }
+
+    // 3. EventKind::Telemetry round-trips cleanly and rejects invalid payloads.
+    {
+        wire::Event missingPayload;
+        missingPayload.kind = wire::EventKind::Telemetry;
+        missingPayload.epoch = Epoch;
+        missingPayload.eventOrdinal = 1;
+        Frame frame;
+        Expect(!wire::make_event(missingPayload, frame, error) && error.code == wire::ErrorCode::InvalidArgument,
+               "Telemetry event without payload must fail with InvalidArgument");
+
+        wire::Event telemetryEvent;
+        telemetryEvent.kind = wire::EventKind::Telemetry;
+        telemetryEvent.epoch = Epoch;
+        telemetryEvent.eventOrdinal = 42;
+        wire::EngineTelemetryEvent payload;
+        payload.vramHitRate = 94.5;
+        payload.mtpAcceptRate = 71.25;
+        payload.mtpAvgWindow = 2.75;
+        wire::EngineTelemetryMetadata delta;
+        delta.mtpEnabled = true;
+        delta.mtpWidth = 4;
+        payload.metadata = delta;
+        telemetryEvent.telemetry = payload;
+
+        Success(wire::make_event(telemetryEvent, frame, error), error);
+        Expect(frame.header.method == "telemetry" && frame.header.request_id == 0,
+               "Telemetry event header method or request_id was incorrect");
+        std::vector<std::byte> encoded;
+        Success(wire::encode_frame(frame, encoded, error), error);
+        Frame decoded;
+        Success(wire::decode_frame(encoded, decoded, error), error);
+        wire::Event parsed;
+        Success(wire::parse_event(decoded, parsed, error), error);
+        Expect(parsed.kind == wire::EventKind::Telemetry &&
+                   parsed.epoch == Epoch &&
+                   parsed.eventOrdinal == 42 &&
+                   parsed.telemetry.has_value() &&
+                   parsed.telemetry->vramHitRate.has_value() &&
+                   parsed.telemetry->mtpAcceptRate.has_value() &&
+                   parsed.telemetry->mtpAvgWindow.has_value() &&
+                   parsed.telemetry->metadata.has_value() &&
+                   parsed.telemetry->metadata->mtpEnabled == std::optional<bool>{true} &&
+                   parsed.telemetry->metadata->mtpWidth == std::optional<uint32_t>{4},
+               "EventKind::Telemetry values changed during wire round-trip");
+
+        Frame badReqId = decoded;
+        badReqId.header.request_id = 7;
+        wire::Event ignored;
+        Expect(!wire::parse_event(badReqId, ignored, error) && error.code == wire::ErrorCode::ProtocolError,
+               "Telemetry event with non-zero request_id must fail with ProtocolError");
+
+        Frame badField = decoded;
+        Replace(badField.header.payload_json, "}}", ",\"unknownField\":1}}");
+        Expect(!wire::parse_event(badField, ignored, error) && error.code == wire::ErrorCode::ProtocolError,
+               "Telemetry event with unknown field must fail with ProtocolError");
+    }
+}
+
 int main() {
     const std::pair<const char*, void (*)()> tests[]{
         {"versions and stable names", TestVersionsAndNames},
@@ -1669,6 +1798,7 @@ int main() {
         {"optional vision chat encode/apply protocol round-trip", TestVisionChatExtension},
         {"optional state transfer protocol and shm round-trip", TestStateTransferExtension},
         {"optional toolCallGuard and summary stopTokenId protocol round-trip", TestToolCallGuardAndStopTokenIdExtension},
+        {"optional engine telemetry capability, model metadata and event round-trip", TestEngineTelemetryExtension},
         {"direct validation error parity and 10k token benchmark", TestDirectValidationErrorParityAndTokenBenchmark},
     };
     for (const auto& test : tests) {
