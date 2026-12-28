@@ -180,6 +180,18 @@ bool Boolean(Object object, const char* name, bool& output, ValidationError& err
     }
     return true;
 }
+template <typename T>
+bool Signed(Object object, const char* name, T& output, ValidationError& error, ErrorCode code) {
+    static_assert(std::is_signed_v<T> && std::is_integral_v<T>);
+    int64_t value = 0;
+    if (object.at_key(name).get_int64().get(value) != simdjson::SUCCESS ||
+        value < static_cast<int64_t>((std::numeric_limits<T>::min)()) ||
+        value > static_cast<int64_t>((std::numeric_limits<T>::max)())) {
+        return Fail(error, code, std::string(name) + " must be a signed integer in range");
+    }
+    output = static_cast<T>(value);
+    return true;
+}
 bool Number(Object object, const char* name, double& output, ValidationError& error, ErrorCode code) {
     if (object.at_key(name).get_double().get(output) != simdjson::SUCCESS || !FloatRepresentable(output)) {
         return Fail(error, code, std::string(name) + " must be a finite float-representable number");
@@ -217,6 +229,13 @@ public:
     explicit Json(size_t maximum = 64 * 1024) : maximum(maximum) { Raw("{"); }
     void String(const char* key, std::string_view value) { Key(key); Quoted(value); }
     void U64(const char* key, uint64_t value) { Key(key); Integer(value); }
+    void I64(const char* key, int64_t value) {
+        Key(key);
+        char storage[32];
+        const auto result = std::to_chars(storage, storage + sizeof(storage), value);
+        if (result.ec != std::errc{}) { good = false; return; }
+        Raw(std::string_view(storage, static_cast<size_t>(result.ptr - storage)));
+    }
     void Bool(const char* key, bool value) { Key(key); Raw(value ? "true" : "false"); }
     void Null(const char* key) { Key(key); Raw("null"); }
     void Number(const char* key, double value) {
@@ -374,6 +393,236 @@ bool ReadOptionalModelMemory(Object object, std::optional<ModelMemoryInfo>& memo
     if (value.limits.maxDeviceBytes && value.residentDeviceBytes > value.limits.maxDeviceBytes)
         return Fail(error, code, "Model residency exceeds its device allocation limit");
     memory = value;
+    return true;
+}
+
+constexpr size_t MaxTelemetryGpuMappings = 16;
+constexpr size_t MaxTelemetryMoeStages = 16;
+
+bool EngineTelemetryMetadataJson(const EngineTelemetryMetadata& meta, std::string& output, ValidationError& error) {
+    if (!SafeText(meta.workerDeviceLuid, 64) || !SafeText(meta.dflash2Quant, 32)) {
+        return Fail(error, ErrorCode::InvalidArgument, "Engine telemetry string field is invalid");
+    }
+    if (meta.gpuMappings.size() > MaxTelemetryGpuMappings || meta.moeStages.size() > MaxTelemetryMoeStages) {
+        return Fail(error, ErrorCode::InvalidArgument, "Engine telemetry array exceeds bounds");
+    }
+    Json json(8192);
+    if (!meta.workerDeviceLuid.empty()) json.String("workerDeviceLuid", meta.workerDeviceLuid);
+    if (!meta.gpuMappings.empty()) {
+        std::string arr = "[";
+        bool first = true;
+        for (const auto& g : meta.gpuMappings) {
+            if (!SafeText(g.luid, 64)) return Fail(error, ErrorCode::InvalidArgument, "Invalid GPU LUID");
+            Json item(512);
+            item.I64("l0Index", g.l0Index);
+            item.I64("ppStage", g.ppStage);
+            if (!g.luid.empty()) item.String("luid", g.luid);
+            item.Bool("scoped", g.scoped);
+            std::string encoded;
+            if (!item.Finish(encoded, error)) return false;
+            if (!first) arr.push_back(',');
+            first = false;
+            arr.append(encoded);
+        }
+        arr.push_back(']');
+        json.ObjectValue("gpuMappings", arr);
+    }
+    if (!meta.moeStages.empty()) {
+        std::string arr = "[";
+        bool first = true;
+        for (const auto& s : meta.moeStages) {
+            if (!FloatRepresentable(s.expertsRamGib) || s.expertsRamGib < 0.0) {
+                return Fail(error, ErrorCode::InvalidArgument, "Invalid MoE stage expertsRamGib");
+            }
+            Json item(512);
+            item.U64("stageId", s.stageId);
+            item.U64("expertsVram", s.expertsVram);
+            item.U64("expertsRam", s.expertsRam);
+            item.Number("expertsRamGib", s.expertsRamGib);
+            std::string encoded;
+            if (!item.Finish(encoded, error)) return false;
+            if (!first) arr.push_back(',');
+            first = false;
+            arr.append(encoded);
+        }
+        arr.push_back(']');
+        json.ObjectValue("moeStages", arr);
+    }
+    if (meta.pleHostRam) json.Bool("pleHostRam", *meta.pleHostRam);
+    if (meta.pleRamGib) {
+        if (!FloatRepresentable(*meta.pleRamGib) || *meta.pleRamGib < 0.0)
+            return Fail(error, ErrorCode::InvalidArgument, "Invalid pleRamGib");
+        json.Number("pleRamGib", *meta.pleRamGib);
+    }
+    if (meta.mtpEnabled) json.Bool("mtpEnabled", *meta.mtpEnabled);
+    if (meta.mtpWidth) json.U64("mtpWidth", *meta.mtpWidth);
+    if (meta.mtpDraftSlots) json.U64("mtpDraftSlots", *meta.mtpDraftSlots);
+    if (meta.layers) json.U64("layers", *meta.layers);
+    if (meta.linearLayers) json.U64("linearLayers", *meta.linearLayers);
+    if (meta.dflash2Enabled) json.Bool("dflash2Enabled", *meta.dflash2Enabled);
+    if (!meta.dflash2Quant.empty()) json.String("dflash2Quant", meta.dflash2Quant);
+    if (meta.dflash2BlockSize) json.U64("dflash2BlockSize", *meta.dflash2BlockSize);
+    if (meta.dflash2CodebooksOnHost) json.Bool("dflash2CodebooksOnHost", *meta.dflash2CodebooksOnHost);
+    if (meta.dflash2DraftVramMb) {
+        if (!FloatRepresentable(*meta.dflash2DraftVramMb) || *meta.dflash2DraftVramMb < 0.0)
+            return Fail(error, ErrorCode::InvalidArgument, "Invalid dflash2DraftVramMb");
+        json.Number("dflash2DraftVramMb", *meta.dflash2DraftVramMb);
+    }
+    if (meta.dflash2SessionKvMb) {
+        if (!FloatRepresentable(*meta.dflash2SessionKvMb) || *meta.dflash2SessionKvMb < 0.0)
+            return Fail(error, ErrorCode::InvalidArgument, "Invalid dflash2SessionKvMb");
+        json.Number("dflash2SessionKvMb", *meta.dflash2SessionKvMb);
+    }
+    return json.Finish(output, error);
+}
+
+bool ReadEngineTelemetryMetadata(Object child, EngineTelemetryMetadata& value, ValidationError& error, ErrorCode code) {
+    if (!Fields(child, {}, {"workerDeviceLuid", "gpuMappings", "moeStages", "pleHostRam", "pleRamGib",
+                            "mtpEnabled", "mtpWidth", "mtpDraftSlots", "layers", "linearLayers",
+                            "dflash2Enabled", "dflash2Quant", "dflash2BlockSize", "dflash2CodebooksOnHost",
+                            "dflash2DraftVramMb", "dflash2SessionKvMb"}, error, code)) return false;
+    if (child.at_key("workerDeviceLuid").error() != simdjson::NO_SUCH_FIELD) {
+        if (!Text(child, "workerDeviceLuid", value.workerDeviceLuid, 64, error, code)) return false;
+    }
+    if (child.at_key("gpuMappings").error() != simdjson::NO_SUCH_FIELD) {
+        simdjson::dom::array arr;
+        if (child.at_key("gpuMappings").get_array().get(arr) != simdjson::SUCCESS || arr.size() > MaxTelemetryGpuMappings) {
+            return Fail(error, code, "gpuMappings must be a bounded array");
+        }
+        value.gpuMappings.reserve(arr.size());
+        for (const auto el : arr) {
+            Object item;
+            EngineTelemetryGpuMapping g;
+            if (el.get_object().get(item) != simdjson::SUCCESS ||
+                !Fields(item, {"l0Index", "ppStage", "scoped"}, {"luid"}, error, code) ||
+                !Signed(item, "l0Index", g.l0Index, error, code) ||
+                !Signed(item, "ppStage", g.ppStage, error, code) ||
+                !Boolean(item, "scoped", g.scoped, error, code)) return false;
+            if (item.at_key("luid").error() != simdjson::NO_SUCH_FIELD) {
+                if (!Text(item, "luid", g.luid, 64, error, code)) return false;
+            }
+            value.gpuMappings.push_back(std::move(g));
+        }
+    }
+    if (child.at_key("moeStages").error() != simdjson::NO_SUCH_FIELD) {
+        simdjson::dom::array arr;
+        if (child.at_key("moeStages").get_array().get(arr) != simdjson::SUCCESS || arr.size() > MaxTelemetryMoeStages) {
+            return Fail(error, code, "moeStages must be a bounded array");
+        }
+        value.moeStages.reserve(arr.size());
+        for (const auto el : arr) {
+            Object item;
+            EngineTelemetryStageExperts s;
+            if (el.get_object().get(item) != simdjson::SUCCESS ||
+                !Fields(item, {"stageId", "expertsVram", "expertsRam", "expertsRamGib"}, {}, error, code) ||
+                !Unsigned(item, "stageId", s.stageId, error, code) ||
+                !Unsigned(item, "expertsVram", s.expertsVram, error, code) ||
+                !Unsigned(item, "expertsRam", s.expertsRam, error, code) ||
+                !Number(item, "expertsRamGib", s.expertsRamGib, error, code) ||
+                s.expertsRamGib < 0.0) return false;
+            value.moeStages.push_back(s);
+        }
+    }
+    auto optBool = [&](const char* key, std::optional<bool>& dst) -> bool {
+        if (child.at_key(key).error() == simdjson::NO_SUCH_FIELD) return true;
+        bool v = false;
+        if (!Boolean(child, key, v, error, code)) return false;
+        dst = v;
+        return true;
+    };
+    auto optU32 = [&](const char* key, std::optional<uint32_t>& dst) -> bool {
+        if (child.at_key(key).error() == simdjson::NO_SUCH_FIELD) return true;
+        uint32_t v = 0;
+        if (!Unsigned(child, key, v, error, code)) return false;
+        dst = v;
+        return true;
+    };
+    auto optNonNegDouble = [&](const char* key, std::optional<double>& dst) -> bool {
+        if (child.at_key(key).error() == simdjson::NO_SUCH_FIELD) return true;
+        double v = 0.0;
+        if (!Number(child, key, v, error, code) || v < 0.0) {
+            if (error.message.empty()) Fail(error, code, std::string(key) + " must be nonnegative");
+            return false;
+        }
+        dst = v;
+        return true;
+    };
+    if (!optBool("pleHostRam", value.pleHostRam) ||
+        !optNonNegDouble("pleRamGib", value.pleRamGib) ||
+        !optBool("mtpEnabled", value.mtpEnabled) ||
+        !optU32("mtpWidth", value.mtpWidth) ||
+        !optU32("mtpDraftSlots", value.mtpDraftSlots) ||
+        !optU32("layers", value.layers) ||
+        !optU32("linearLayers", value.linearLayers) ||
+        !optBool("dflash2Enabled", value.dflash2Enabled) ||
+        !optU32("dflash2BlockSize", value.dflash2BlockSize) ||
+        !optBool("dflash2CodebooksOnHost", value.dflash2CodebooksOnHost) ||
+        !optNonNegDouble("dflash2DraftVramMb", value.dflash2DraftVramMb) ||
+        !optNonNegDouble("dflash2SessionKvMb", value.dflash2SessionKvMb)) return false;
+    if (child.at_key("dflash2Quant").error() != simdjson::NO_SUCH_FIELD) {
+        if (!Text(child, "dflash2Quant", value.dflash2Quant, 32, error, code)) return false;
+    }
+    return true;
+}
+
+bool ReadOptionalModelTelemetry(Object object, std::optional<EngineTelemetryMetadata>& telemetry,
+                                ValidationError& error, ErrorCode code) {
+    if (object.at_key("telemetry").error() == simdjson::NO_SUCH_FIELD) return true;
+    Object child;
+    EngineTelemetryMetadata value;
+    if (!ChildObject(object, "telemetry", child, error, code) ||
+        !ReadEngineTelemetryMetadata(child, value, error, code)) return false;
+    telemetry = std::move(value);
+    return true;
+}
+
+bool EngineTelemetryEventJson(const EngineTelemetryEvent& ev, std::string& output, ValidationError& error) {
+    Json json(8192);
+    if (ev.vramHitRate) {
+        if (!FloatRepresentable(*ev.vramHitRate) || *ev.vramHitRate < 0.0)
+            return Fail(error, ErrorCode::InvalidArgument, "Invalid vramHitRate");
+        json.Number("vramHitRate", *ev.vramHitRate);
+    }
+    if (ev.mtpAcceptRate) {
+        if (!FloatRepresentable(*ev.mtpAcceptRate) || *ev.mtpAcceptRate < 0.0)
+            return Fail(error, ErrorCode::InvalidArgument, "Invalid mtpAcceptRate");
+        json.Number("mtpAcceptRate", *ev.mtpAcceptRate);
+    }
+    if (ev.mtpAvgWindow) {
+        if (!FloatRepresentable(*ev.mtpAvgWindow) || *ev.mtpAvgWindow < 0.0)
+            return Fail(error, ErrorCode::InvalidArgument, "Invalid mtpAvgWindow");
+        json.Number("mtpAvgWindow", *ev.mtpAvgWindow);
+    }
+    if (ev.metadata) {
+        std::string metaJson;
+        if (!EngineTelemetryMetadataJson(*ev.metadata, metaJson, error)) return false;
+        json.ObjectValue("metadata", metaJson);
+    }
+    return json.Finish(output, error);
+}
+
+bool ReadEngineTelemetryEvent(Object child, EngineTelemetryEvent& ev, ValidationError& error, ErrorCode code) {
+    if (!Fields(child, {}, {"vramHitRate", "mtpAcceptRate", "mtpAvgWindow", "metadata"}, error, code)) return false;
+    auto optNonNegDouble = [&](const char* key, std::optional<double>& dst) -> bool {
+        if (child.at_key(key).error() == simdjson::NO_SUCH_FIELD) return true;
+        double v = 0.0;
+        if (!Number(child, key, v, error, code) || v < 0.0) {
+            if (error.message.empty()) Fail(error, code, std::string(key) + " must be nonnegative");
+            return false;
+        }
+        dst = v;
+        return true;
+    };
+    if (!optNonNegDouble("vramHitRate", ev.vramHitRate) ||
+        !optNonNegDouble("mtpAcceptRate", ev.mtpAcceptRate) ||
+        !optNonNegDouble("mtpAvgWindow", ev.mtpAvgWindow)) return false;
+    if (child.at_key("metadata").error() != simdjson::NO_SUCH_FIELD) {
+        Object metaObj;
+        EngineTelemetryMetadata meta;
+        if (!ChildObject(child, "metadata", metaObj, error, code) ||
+            !ReadEngineTelemetryMetadata(metaObj, meta, error, code)) return false;
+        ev.metadata = std::move(meta);
+    }
     return true;
 }
 
@@ -856,6 +1105,7 @@ std::vector<std::string> supported_capabilities() {
     capabilities.emplace_back("session_state_transfer_v1");
     capabilities.emplace_back("muse_glimmer_mlx4_bf16_kv");
     capabilities.emplace_back("mistral_large5_mxfp4_bf16_kv");
+    capabilities.emplace_back(kEngineTelemetryCapability);
     return capabilities;
 }
 std::string_view model_capability(std::string_view backend, std::string_view kvType) noexcept {
@@ -1769,7 +2019,8 @@ bool make_event(const Event& event, Frame& frame, ValidationError& error, const 
     return Guard(error, [&] {
         constexpr auto code = ErrorCode::ProtocolError;
         const bool requestEvent = event.kind == EventKind::Token || event.kind == EventKind::Terminal;
-        if (!requestEvent && event.kind != EventKind::DomainFault && event.kind != EventKind::Log) {
+        if (!requestEvent && event.kind != EventKind::DomainFault &&
+            event.kind != EventKind::Log && event.kind != EventKind::Telemetry) {
             return Fail(error, ErrorCode::InvalidArgument, "Unknown event kind");
         }
         if (event.kind == EventKind::Token && event.tokenId < 0) {
@@ -1778,6 +2029,9 @@ bool make_event(const Event& event, Frame& frame, ValidationError& error, const 
         if (event.kind == EventKind::Log && event.logLevel < 0) {
             return Fail(error, ErrorCode::InvalidArgument, "Log level cannot be negative");
         }
+        if (event.kind == EventKind::Telemetry && !event.telemetry) {
+            return Fail(error, ErrorCode::InvalidArgument, "Telemetry event requires a telemetry payload");
+        }
         if (!SafeText(event.epoch, 32) || !valid_epoch(event.epoch)) {
             return Fail(error, code, "epoch must contain exactly 32 lowercase hexadecimal digits");
         }
@@ -1785,7 +2039,10 @@ bool make_event(const Event& event, Frame& frame, ValidationError& error, const 
             return Fail(error, code, "Event ordinal must be positive");
         }
 
-        const std::string_view method = requestEvent ? "request.event" : event.kind == EventKind::DomainFault ? "domain.fault" : "log";
+        const std::string_view method = requestEvent ? "request.event"
+            : event.kind == EventKind::DomainFault ? "domain.fault"
+            : event.kind == EventKind::Telemetry ? "telemetry"
+            : "log";
         Frame candidate = BaseFrame("event", method, requestEvent ? event.identity.inferenceId : 0);
         const FrameBounds bounds = frame_bounds(Channel::Event, limits);
         Json json(bounds.maxHeaderBytes);
@@ -1829,6 +2086,10 @@ bool make_event(const Event& event, Frame& frame, ValidationError& error, const 
                 return Fail(error, code, "message must be a bounded UTF-8 string");
             }
             WriteError(json, event.errorCode, event.message);
+        } else if (event.kind == EventKind::Telemetry) {
+            std::string telemetryJson;
+            if (!EngineTelemetryEventJson(*event.telemetry, telemetryJson, error)) return false;
+            json.ObjectValue("telemetry", telemetryJson);
         } else {
             if (event.logLevel > 3) {
                 return Fail(error, code, "Invalid log event identity or level");
@@ -1876,6 +2137,18 @@ bool parse_event(const Frame& frame, Event& event, ValidationError& error, const
                 return false;
             }
             parsed.logLevel = static_cast<int32_t>(level);
+        } else if (frame.header.method == "telemetry") {
+            parsed.kind = EventKind::Telemetry;
+            Object telemetryObj;
+            EngineTelemetryEvent telemetryVal;
+            if (frame.header.request_id != 0 ||
+                !Fields(object, {"epoch", "eventOrdinal", "telemetry"}, {}, error, code) ||
+                !ChildObject(object, "telemetry", telemetryObj, error, code) ||
+                !ReadEngineTelemetryEvent(telemetryObj, telemetryVal, error, code)) {
+                if (error.message.empty()) Fail(error, code, "Invalid telemetry event");
+                return false;
+            }
+            parsed.telemetry = std::move(telemetryVal);
         } else if (frame.header.method == "domain.fault") {
             parsed.kind = EventKind::DomainFault;
             if (frame.header.request_id != 0 ||
@@ -2129,6 +2402,11 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
                     if (!ModelMemoryJson(*response.model.memory, value, error)) return false;
                     json.ObjectValue("memory", value);
                 }
+                if (response.model.telemetry) {
+                    std::string value;
+                    if (!EngineTelemetryMetadataJson(*response.model.telemetry, value, error)) return false;
+                    json.ObjectValue("telemetry", value);
+                }
                 break;
             case Method::SessionCreate:
             case Method::SessionQuery:
@@ -2374,13 +2652,14 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
                 if (parsed.logLevel > 3) return Fail(error, code, "Invalid applied log level");
                 break;
             case Method::ModelLoad:
-                if (!Fields(object, {"epoch", "modelId", "vocabSize", "maxSequenceLength", "sessionReservationBytes", "capabilities"}, {"memory"}, error, code) ||
+                if (!Fields(object, {"epoch", "modelId", "vocabSize", "maxSequenceLength", "sessionReservationBytes", "capabilities"}, {"memory", "telemetry"}, error, code) ||
                     !Id(object, "modelId", parsed.model.modelId, error, code) ||
                     !Unsigned(object, "vocabSize", parsed.model.vocabSize, error, code) ||
                     !Unsigned(object, "maxSequenceLength", parsed.model.maxSequenceLength, error, code) ||
                     !Unsigned(object, "sessionReservationBytes", parsed.model.sessionReservationBytes, error, code) ||
                     !ReadCapabilities(object, "capabilities", parsed.model.capabilities, error, code) ||
                     !ReadOptionalModelMemory(object, parsed.model.memory, error, code) ||
+                    !ReadOptionalModelTelemetry(object, parsed.model.telemetry, error, code) ||
                     !ValidModelInfo(parsed.model, error)) return false;
                 break;
             case Method::SessionCreate:

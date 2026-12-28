@@ -43,7 +43,7 @@ enum class DomainStatus { Starting, Ready, Stopping, Faulted, Closed };
 enum class RuntimeMemoryState { Uninitialized, Busy, Ready };
 enum class ResponseKind { Result, Error, Accepted };
 enum class SubmissionPhase { None, Accepted, Rejected, Completed };
-enum class EventKind { Token, Terminal, DomainFault, Log };
+enum class EventKind { Token, Terminal, DomainFault, Log, Telemetry };
 enum class Channel { Command, Response, Event };
 
 std::string_view to_string(Method value) noexcept;
@@ -127,6 +127,7 @@ Limits extended_context_limits() noexcept;
 // ceilings to 8 (e.g. dual-GPU PP 4+4 micro-batch Ping-Pong) and scales the
 // aggregate outstanding token ceiling accordingly.
 inline constexpr std::string_view kExtendedSessionsCapability = "extended_sessions_v1";
+inline constexpr std::string_view kEngineTelemetryCapability = "engine_telemetry_v1";
 inline constexpr uint32_t kExtendedMaxSessions = 8;
 inline constexpr uint32_t kExtendedMaxActiveRequests = 8;
 inline constexpr uint64_t kExtendedSessionsMaxOutstandingTokens =
@@ -225,6 +226,47 @@ struct ModelMemoryInfo {
     uint64_t sessionHostReservationBytes = 0;
 };
 
+// Optional engine_telemetry_v1 structured metadata and runtime telemetry events.
+struct EngineTelemetryStageExperts {
+    uint32_t stageId = 0;
+    uint32_t expertsVram = 0;
+    uint32_t expertsRam = 0;
+    double expertsRamGib = 0.0;
+};
+
+struct EngineTelemetryGpuMapping {
+    int32_t l0Index = -1;
+    int32_t ppStage = -1;
+    std::string luid;
+    bool scoped = false;
+};
+
+struct EngineTelemetryMetadata {
+    std::string workerDeviceLuid;
+    std::vector<EngineTelemetryGpuMapping> gpuMappings;
+    std::vector<EngineTelemetryStageExperts> moeStages;
+    std::optional<bool> pleHostRam;
+    std::optional<double> pleRamGib;
+    std::optional<bool> mtpEnabled;
+    std::optional<uint32_t> mtpWidth;
+    std::optional<uint32_t> mtpDraftSlots;
+    std::optional<uint32_t> layers;
+    std::optional<uint32_t> linearLayers;
+    std::optional<bool> dflash2Enabled;
+    std::string dflash2Quant;
+    std::optional<uint32_t> dflash2BlockSize;
+    std::optional<bool> dflash2CodebooksOnHost;
+    std::optional<double> dflash2DraftVramMb;
+    std::optional<double> dflash2SessionKvMb;
+};
+
+struct EngineTelemetryEvent {
+    std::optional<double> vramHitRate;
+    std::optional<double> mtpAcceptRate;
+    std::optional<double> mtpAvgWindow;
+    std::optional<EngineTelemetryMetadata> metadata;
+};
+
 // Optional runtime_memory_v1. Explicit Context-owned USM, not RSS/WDDM or
 // library-private allocation. Peaks persist across model unload/limit changes.
 struct RuntimeMemoryUsage {
@@ -304,6 +346,7 @@ struct ModelInfo {
     uint64_t sessionReservationBytes = 0;
     std::vector<std::string> capabilities;
     std::optional<ModelMemoryInfo> memory;
+    std::optional<EngineTelemetryMetadata> telemetry;
 };
 struct SessionInfo {
     uint64_t sessionId = 0;
@@ -391,10 +434,11 @@ struct Event {
     int32_t tokenId = -1;
     Summary summary; // Token progress or terminal summary.
     int32_t logLevel = 0;
-    // DomainFault uses errorCode/message; Log uses message. These do not use
-    // summary or per-request identity/sequence and have header requestId zero.
+    // DomainFault uses errorCode/message; Log uses message; Telemetry uses telemetry.
+    // These do not use summary or per-request identity/sequence and have header requestId zero.
     std::optional<ErrorCode> errorCode;
     std::string message;
+    std::optional<EngineTelemetryEvent> telemetry;
 };
 struct Hello {
     std::string epoch;

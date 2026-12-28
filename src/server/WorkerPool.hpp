@@ -1,0 +1,278 @@
+#pragma once
+
+#include "ipc/InferenceProtocol.hpp"
+#include "runtime/InferenceClient.hpp"
+#include "server/ChatCodec.hpp"
+#include "server/HttpServer.hpp"
+#include "server/HttpServerHelpers.hpp"
+#include "server/ServerLog.hpp"
+#include "server/ServerTelemetryCollector.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace aila::server {
+
+// Drains structured IPC v2 telemetry events from a worker that advertises
+// engine_telemetry_v1 and forwards them to a callback without blocking tokens.
+class WorkerTelemetryCapture final {
+public:
+    WorkerTelemetryCapture(std::shared_ptr<runtime::InferenceClient> client,
+                           std::string source,
+                           std::function<void(const std::string&, const ipc::v2::EngineTelemetryEvent&)> sink)
+        : client_(std::move(client)), source_(std::move(source)), sink_(std::move(sink)) {
+        if (client_ && client_->SupportsEngineTelemetry() && sink_) {
+            thread_ = std::thread([this] { Run(); });
+        }
+    }
+    ~WorkerTelemetryCapture() { Stop(); }
+    WorkerTelemetryCapture(const WorkerTelemetryCapture&) = delete;
+    WorkerTelemetryCapture& operator=(const WorkerTelemetryCapture&) = delete;
+
+    void Stop() noexcept {
+        stop_.store(true);
+        if (client_) client_->CloseTelemetryStream();
+        if (thread_.joinable()) {
+            try { thread_.join(); } catch (...) {}
+        }
+    }
+
+private:
+    void Run() noexcept {
+        try {
+            while (!stop_.load()) {
+                auto result = client_->ReadTelemetry(std::chrono::milliseconds(100));
+                if (result.status == runtime::InferenceReadStatus::Event && result.event) {
+                    sink_(source_, result.event->payload);
+                } else if (result.status == runtime::InferenceReadStatus::Closed) {
+                    break;
+                }
+            }
+        } catch (...) {}
+    }
+
+    std::shared_ptr<runtime::InferenceClient> client_;
+    std::string source_;
+    std::function<void(const std::string&, const ipc::v2::EngineTelemetryEvent&)> sink_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+struct CachedSession {
+    std::shared_ptr<runtime::InferenceSession> session;
+    std::vector<int32_t> tokens;
+    std::vector<VisionTokenSpan> imageSpans;
+    bool locked = false;
+    uint64_t lastUsedSeq = 0;
+};
+
+struct LlmWorkerInstance {
+    size_t index = 0;
+    WorkerRole role = WorkerRole::Unified;
+    uint32_t maxSessions = 4;
+    uint32_t sessionCapacity = 4;
+    uint32_t prefillChunkSize = 512;
+    std::string deviceSelector;
+    std::string logSource = "worker:llm";
+    std::shared_ptr<runtime::InferenceClient> client;
+    std::shared_ptr<runtime::InferenceModel> model;
+    std::unique_ptr<detail::WorkerLogCapture> workerLog;
+    std::unique_ptr<WorkerTelemetryCapture> workerTelemetry;
+    std::vector<CachedSession> cachedSessions;
+    size_t activeSlots = 0;
+    uint64_t totalServed = 0;
+    uint64_t totalFailed = 0;
+    uint64_t prefixHits = 0;
+    uint64_t cachedPromptTokens = 0;
+    std::optional<ipc::v2::RuntimeMemoryInfo> memoryInfo;
+    const char* memoryError = nullptr;
+    uint64_t memorySamples = 0;
+    uint64_t memoryBusySamples = 0;
+    uint64_t memoryFailures = 0;
+};
+
+struct TakeSessionResult {
+    size_t workerIndex = 0;
+    std::shared_ptr<runtime::InferenceModel> model;
+    std::shared_ptr<runtime::InferenceSession> session;
+    std::vector<int32_t> cachedTokenIds;
+    std::vector<VisionTokenSpan> cachedImageSpans;
+    size_t cachedTokens = 0;
+    size_t commonPrefix = 0;
+    bool locked = false;
+    bool slotAcquired = false;
+    bool allWorkersBusy = false;
+    bool noHealthyWorkers = false;
+};
+
+struct WorkerPoolHealthSnap {
+    size_t index = 0;
+    WorkerRole role = WorkerRole::Unified;
+    uint32_t maxSessions = 4;
+    std::string deviceSelector;
+    std::string logSource;
+    std::shared_ptr<runtime::InferenceClient> client;
+    std::shared_ptr<runtime::InferenceModel> model;
+    size_t activeSlots = 0;
+    size_t cachedSessions = 0;
+    size_t lockedCachedSessions = 0;
+    uint64_t prefixHits = 0;
+    uint64_t cachedPromptTokens = 0;
+    uint64_t totalServed = 0;
+    uint64_t totalFailed = 0;
+    std::optional<ipc::v2::RuntimeMemoryInfo> memoryInfo;
+};
+
+struct PdMetricsSnapshot {
+    uint64_t routed = 0;
+    uint64_t bypassed = 0;
+    uint64_t fallback = 0;
+    uint64_t lastTransferBytes = 0;
+    uint64_t lastTransferUs = 0;
+};
+
+struct PoolTelemetryData {
+    size_t workerCount = 0;
+    size_t totalIdleCached = 0;
+    uint64_t totalPrefixHits = 0;
+    uint64_t totalCachedPromptTokens = 0;
+    uint64_t fallbackUsmDeviceBytes = 0;
+    std::vector<std::string> workerLogSources;
+    std::vector<TelemetryCachedSlotSnap> cachedSlots;
+    std::vector<TelemetryWorkerSnap> workers;
+};
+
+// Dedicated LLM worker pool & prefix cache subsystem with its own poolMutex_.
+// Lock ordering: configMutex_ -> poolMutex_ -> telemetryMutex_.
+// InferenceClient::Snapshot() is ALWAYS called outside poolMutex_.
+class WorkerPool final {
+public:
+    struct PdReleaseJob {
+        size_t workerIndex = 0;
+        std::shared_ptr<runtime::InferenceClient> client;
+        std::string key;
+    };
+
+    explicit WorkerPool(bool reuseSessions = true, bool pdMode = false);
+    ~WorkerPool();
+    WorkerPool(const WorkerPool&) = delete;
+    WorkerPool& operator=(const WorkerPool&) = delete;
+
+    void Configure(bool reuseSessions, bool pdMode) noexcept;
+    void SetStopping(bool stopping) noexcept { stopping_.store(stopping); }
+
+    // Replaces the active worker set (used by startup bootstrap and CPU unit tests).
+    // Returns (minContext, hasContext, hasVision, maxVisionImages).
+    struct PublishSummary {
+        uint32_t minContext = 0;
+        bool hasContext = false;
+        bool hasVision = false;
+        uint32_t maxVisionImages = ipc::v2::kLegacyMaxVisionImages;
+    };
+    PublishSummary SetWorkers(std::vector<LlmWorkerInstance> loadedWorkers, uint32_t defaultContext);
+
+    size_t WorkerCount() const;
+    std::vector<std::shared_ptr<runtime::InferenceClient>> SnapshotClients() const;
+    std::vector<std::string> SnapshotLogSources() const;
+    std::vector<WorkerPoolHealthSnap> SnapshotForHealth() const;
+    std::shared_ptr<runtime::InferenceClient> WorkerClientAt(size_t workerIndex) const;
+    uint32_t WorkerPrefillChunkSizeAt(size_t workerIndex, uint32_t fallbackChunkSize) const;
+
+    uint64_t EncodePublicSessionId(size_t workerIndex, uint64_t localSessionId) const;
+    bool LlmDomainDead() const;
+    bool HasHealthyWorkersWithRole(WorkerRole role) const;
+    size_t EstimateBestPrefixLcp(WorkerRole role,
+                                 const std::vector<int32_t>& prompt,
+                                 const std::vector<VisionTokenSpan>& spans) const;
+
+    // Prefix-aware + least-loaded worker & cached session acquisition.
+    TakeSessionResult AcquireWorkerSession(
+        const std::vector<int32_t>& prompt,
+        const std::vector<VisionTokenSpan>& promptSpans = {},
+        bool allowFullMatch = false,
+        bool forceEvict = false,
+        const std::vector<bool>& skipWorkers = {},
+        std::optional<WorkerRole> requiredRole = std::nullopt,
+        bool allowReuse = true);
+
+    void ReleaseWorkerSlot(size_t workerIndex) noexcept;
+    void KeepSession(size_t workerIndex, CachedSession value);
+    bool SetCachedSessionLock(uint64_t publicSessionId, bool locked);
+    bool HasUnlockedCachedSession(std::optional<size_t> workerIndex = std::nullopt) const;
+    bool HasAvailableOrUnlockedSlot(std::optional<size_t> workerIndex, uint32_t defaultSessionCapacity) const;
+
+    void RecordCacheHit(size_t workerIndex, uint64_t reusedTokens);
+    void RecordWorkerOutcome(size_t workerIndex, bool failed);
+    void ApplyMemorySamples(const std::vector<WorkerMemorySampleResult>& perWorker,
+                            std::vector<std::string>& warningsOut);
+
+    // Vision token count cache (bounded LRU/FIFO of 256 hashes).
+    std::vector<std::optional<uint32_t>> LookupVisionTokenCounts(const std::vector<std::string>& hashes) const;
+    void RememberVisionTokenCounts(const std::vector<std::string>& hashes, const std::vector<uint32_t>& counts);
+    void ClearVisionTokenCountCache();
+
+    // PD disaggregation metrics & async SHM transfer release queue.
+    void RecordPdRouted(uint64_t bytes, uint64_t us) noexcept;
+    void RecordPdBypassed() noexcept { pdBypassedRequests_.fetch_add(1); }
+    void RecordPdFallback() noexcept { pdFallbackRequests_.fetch_add(1); }
+    PdMetricsSnapshot SnapshotPdMetrics() const noexcept;
+    std::string NextPdTransferKey();
+    bool EnqueuePdRelease(size_t workerIndex,
+                          std::shared_ptr<runtime::InferenceClient> client,
+                          std::string key) noexcept;
+    void WaitForPendingPdRelease(size_t workerIndex, std::chrono::milliseconds timeout);
+    void StopPdReleaseThread() noexcept;
+
+    // Captures pool-owned telemetry data under poolMutex_ (IPC snapshots passed in from outside).
+    PoolTelemetryData CaptureTelemetryData(
+        const std::vector<runtime::InferenceClientSnapshot>& workerIpcSnaps,
+        const std::vector<TelemetryActiveSnap>& activeSlots) const;
+
+    // Shuts down and clears all workers cleanly (releasing cached sessions outside poolMutex_).
+    void ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout);
+
+private:
+    uint64_t EncodePublicSessionIdLocked(size_t workerIndex, uint64_t localSessionId) const noexcept;
+    void PdReleaseLoop() noexcept;
+
+    mutable std::mutex poolMutex_;
+    std::vector<LlmWorkerInstance> workers_;
+    bool reuseSessions_ = true;
+    bool pdMode_ = false;
+    std::atomic<bool> stopping_{false};
+    size_t rrCursor_ = 0;
+    uint64_t cacheLruSeq_ = 0;
+    uint64_t prefixHits_ = 0;
+    uint64_t cachedPromptTokens_ = 0;
+
+    std::unordered_map<std::string, uint32_t> visionTokenCountCache_;
+    std::deque<std::string> visionTokenCountOrder_;
+
+    std::atomic<uint64_t> pdTransferSeq_{0};
+    std::atomic<uint64_t> pdRoutedRequests_{0};
+    std::atomic<uint64_t> pdBypassedRequests_{0};
+    std::atomic<uint64_t> pdFallbackRequests_{0};
+    std::atomic<uint64_t> pdLastTransferBytes_{0};
+    std::atomic<uint64_t> pdLastTransferUs_{0};
+
+    std::mutex pdReleaseMutex_;
+    std::condition_variable pdReleaseCv_;
+    std::deque<PdReleaseJob> pdReleaseQueue_;
+    std::unordered_map<size_t, size_t> pdPendingReleaseByWorker_;
+    std::thread pdReleaseThread_;
+    bool pdReleaseStop_ = false;
+};
+
+} // namespace aila::server

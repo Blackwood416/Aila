@@ -9,7 +9,7 @@ SOURCES = [
     ("AGENTS.md", 0, 100),
     ("src/inference/Model.cpp", 130, 330),
     ("src/inference/Session.cpp", 0, 210),
-    ("src/server/HttpServer.cpp", 420, 690),
+    ("src/server/WorkerPool.cpp", 200, 470),
     ("src/models/Qwen4ExpAdaptiveCache.cpp", 0, 260),
     ("src/models/Qwen4ExpForward.cpp", 0, 300),
     ("docs/models/Qwen4Exp_A770.md", 0, 180),
