@@ -78,6 +78,37 @@ def extract_public_types(header_text: str) -> tuple[set[str], set[str]]:
     return enum_names, struct_names
 
 
+def extract_enum_enumerators(header_text: str, enum_name: str) -> dict[str, int]:
+    """Extract enumerator names and integer values for a named C enum."""
+    cleaned = strip_c_comments(header_text)
+    no_pp = re.sub(r"^\s*#.*$", "", cleaned, flags=re.MULTILINE)
+    match = re.search(
+        rf"\benum\s+{re.escape(enum_name)}\s*\{{([^}}]*)\}}",
+        no_pp,
+        re.DOTALL,
+    )
+    if not match:
+        raise ValueError(f"Could not find enum {enum_name} in header")
+    body = match.group(1)
+    enumerators: dict[str, int] = {}
+    next_value = 0
+    for raw_entry in body.split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        item_match = re.match(
+            r"^([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*(-?(?:0x[0-9A-Fa-f]+|\d+)))?$",
+            entry,
+        )
+        if not item_match:
+            raise ValueError(f"Unparseable enumerator entry in {enum_name}: {entry!r}")
+        name = item_match.group(1)
+        val = int(item_match.group(2), 0) if item_match.group(2) is not None else next_value
+        enumerators[name] = val
+        next_value = val + 1
+    return enumerators
+
+
 def find_missing_symbols(symbols: set[str], doc_text: str) -> list[str]:
     """Return sorted symbols not appearing as whole identifiers in doc_text."""
     missing: list[str] = []
@@ -156,6 +187,34 @@ class CApiDocsDriftTests(unittest.TestCase):
             f"Undocumented structs from include/aila_inference.h in docs/serving/async-c-api.md: {missing_structs}",
         )
 
+    def test_aila_inference_backend_enumerators_documented_in_async_c_api_md(self) -> None:
+        header = AILA_INFERENCE_H.read_text(encoding="utf-8")
+        doc = ASYNC_C_API_MD.read_text(encoding="utf-8")
+
+        backends = extract_enum_enumerators(header, "AilaInferenceBackend")
+        self.assertGreaterEqual(
+            len(backends),
+            7,
+            f"Expected at least 7 AilaInferenceBackend enumerators, got {len(backends)}",
+        )
+
+        missing_names = find_missing_symbols(set(backends.keys()), doc)
+        self.assertEqual(
+            missing_names,
+            [],
+            f"Undocumented AilaInferenceBackend enumerators in docs/serving/async-c-api.md: {missing_names}",
+        )
+
+        missing_assignments: list[str] = []
+        for name, value in sorted(backends.items(), key=lambda kv: kv[1]):
+            if not re.search(rf"\b{re.escape(name)}\s*=\s*{value}\b", doc):
+                missing_assignments.append(f"{name} = {value}")
+        self.assertEqual(
+            missing_assignments,
+            [],
+            f"AilaInferenceBackend value mismatches in docs/serving/async-c-api.md: {missing_assignments}",
+        )
+
     def test_forbidden_stale_references_absent(self) -> None:
         async_doc = ASYNC_C_API_MD.read_text(encoding="utf-8")
         c_api_doc = C_API_MD.read_text(encoding="utf-8")
@@ -165,6 +224,16 @@ class CApiDocsDriftTests(unittest.TestCase):
             async_doc,
             r"\baila_set_log_level\b",
             "docs/serving/async-c-api.md must not reference aila_set_log_level (use aila_inference_client_set_log_level)",
+        )
+        self.assertNotRegex(
+            async_doc,
+            r"media\s+rejections?[^.\n]*\bAILA_ERR_INVALID_ARGUMENT\b",
+            "docs/serving/async-c-api.md must not claim plain-text media rejections return AILA_ERR_INVALID_ARGUMENT",
+        )
+        self.assertRegex(
+            async_doc,
+            r"media\s+rejections?[^.\n]*\bAILA_ERR_MODEL_CAPABILITY\b",
+            "docs/serving/async-c-api.md must state that plain-text media rejections return AILA_ERR_MODEL_CAPABILITY",
         )
 
         for stale in ("builtin:qwen3.5-fixed", "qwen3.5-hybrid"):
@@ -183,6 +252,19 @@ class CApiDocsDriftTests(unittest.TestCase):
         sample_doc = "Only aila_version is documented here."
         missing = find_missing_symbols({"aila_version", "aila_detect_file"}, sample_doc)
         self.assertEqual(missing, ["aila_detect_file"])
+
+    def test_enum_extractor_ignores_comments(self) -> None:
+        sample_header = """
+        enum DemoBackend {
+            /* DEMO_COMMENTED_OUT = 99, */
+            DEMO_A = 1, // DEMO_LINE_COMMENT = 2
+            DEMO_B = 2
+        };
+        """
+        self.assertEqual(
+            extract_enum_enumerators(sample_header, "DemoBackend"),
+            {"DEMO_A": 1, "DEMO_B": 2},
+        )
 
 
 if __name__ == "__main__":

@@ -111,7 +111,9 @@ enum AilaInferenceBackend {
     AILA_INFERENCE_QWEN35_NF4 = 2,
     AILA_INFERENCE_QWEN35_BF16 = 3,
     AILA_INFERENCE_QWEN4EXP_NF4 = 4,
-    AILA_INFERENCE_QWEN3_BF16 = 5
+    AILA_INFERENCE_QWEN3_BF16 = 5,
+    AILA_INFERENCE_MUSE_GLIMMER_MLX4 = 6,
+    AILA_INFERENCE_MISTRAL_LARGE5_MXFP4 = 7
 };
 ```
 
@@ -764,7 +766,7 @@ Nonblocking release of a Request handle (`0` is a no-op). Immediately asks the p
 When `AILA_LEGACY_TEXT_V2=1` is set, legacy text calls on `AilaShared.dll` route multiple engines through one shared `AilaWorker` process via `AilaInference.dll` (set `AILA_RUNTIME_DLL_DIR` on Windows so host DLLs stay isolated):
 
 - Resource bounds are configurable via `AILA_LEGACY_TEXT_MAX_SESSIONS`, `AILA_LEGACY_TEXT_MAX_DEVICE_BYTES`, `AILA_LEGACY_TEXT_MAX_PINNED_HOST_BYTES`, `AILA_LEGACY_TEXT_MAX_SESSION_HOST_BYTES`, and `AILA_LEGACY_TEXT_MAX_SESSION_CACHE_BYTES`.
-- Plain-text model media rejections return `AILA_ERR_INVALID_ARGUMENT` without disturbing sibling sessions.
+- Plain-text model media rejections return `AILA_ERR_MODEL_CAPABILITY` (`7`) without disturbing sibling sessions.
 - Logs from the shared worker are deduplicated across engines (not guaranteed 1:1 identical to four separate legacy worker processes).
 
 ## 7. Verification

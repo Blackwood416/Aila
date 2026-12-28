@@ -332,15 +332,15 @@ typedef enum AilaChatStreamEventType {
 
 Structured chat streaming splits decoded assistant text into typed events:
 
-- `AILA_CHAT_STREAM_REASONING_DELTA` - text from `<think>...</think>`.
+- `AILA_CHAT_STREAM_REASONING_DELTA` - text from `<think>...</think>`, `[THINK]...[/THINK]`, or `to=self`.
 - `AILA_CHAT_STREAM_CONTENT_DELTA` - visible assistant content.
 - `AILA_CHAT_STREAM_TOOL_CALL_DELTA` - a completed tool-call block with parsed call fields.
 - `AILA_CHAT_STREAM_WARNING` - warning event type for policy/parser warnings.
 - `AILA_CHAT_STREAM_FINAL` - final event with `finish_reason`, warnings, and canonical tool calls when present.
 
 The current parser streams content/reasoning deltas as soon as marker boundaries
-are safe, while tool-call deltas are emitted once the closing `</tool_call>` tag
-arrives.
+are safe, while tool-call deltas are emitted once the closing tool-call tag
+(such as `</tool_call>` or `</atem:function_calls>`) arrives.
 
 #### `AilaChatStreamEvent`
 
@@ -363,7 +363,8 @@ are UTF-8, may be `NULL` when the field is not present, and are valid only for
 the duration of the callback. Copy any field that must outlive the callback.
 
 `text` carries reasoning/content deltas and, for current tool-call events, the
-completed Qwen-style `<tool_call>...</tool_call>` block. Tool-call events also
+completed tool-call block (such as Qwen-style `<tool_call>...</tool_call>` or
+`<atem:function_calls>...</atem:function_calls>`). Tool-call events also
 populate `tool_call_id`, `tool_name`, and `arguments_delta` when parsing
 succeeds. `finish_reason`, `warnings_json`, and `tool_calls_json` are primarily
 set on the final event; `warnings_json` is a JSON array string when present.
@@ -550,7 +551,7 @@ before destroying its originating `AilaEngine` to avoid delaying worker shutdown
 
 ### Text-to-Speech (TTS)
 
-Aila supports Text-to-Speech (TTS) synthesis when loaded with a Qwen3-TTS model, with optional **zero-shot voice cloning**.
+Aila supports Text-to-Speech (TTS) synthesis when loaded with a Qwen3-TTS or VoxCPM2 model, with optional **zero-shot voice cloning**.
 
 #### Quick Start: `aila_synthesize` (Recommended)
 

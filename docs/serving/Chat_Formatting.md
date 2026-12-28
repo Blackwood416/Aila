@@ -125,7 +125,7 @@ Assistant result JSON contains:
 {
   "role": "assistant",
   "content": "visible text",
-  "reasoning_content": "text from <think>...</think>",
+  "reasoning_content": "text from <think>...</think>, [THINK]...[/THINK], or to=self",
   "tool_calls": [],
   "raw_text": "raw decoded assistant text",
   "finish_reason": "stop",
@@ -142,7 +142,7 @@ Assistant result JSON contains:
 }
 ```
 
-Tool calls are parsed from Qwen-style XML blocks:
+Tool calls are parsed from Qwen-style XML blocks (`<tool_call>...</tool_call>`) as well as Muse-Glimmer `<atem:function_calls>` blocks:
 
 ```text
 <tool_call>
@@ -192,9 +192,9 @@ Structured stream event types are:
 
 | Event type | Fields | Meaning |
 |------------|--------|---------|
-| `reasoning_delta` | `text` | Text from `<think>...</think>`. |
+| `reasoning_delta` | `text` | Text from `<think>...</think>`, `[THINK]...[/THINK]`, or `to=self`. |
 | `content_delta` | `text` | Visible assistant content. |
-| `tool_call_delta` | `text`, `tool_call_id`, `tool_name`, `arguments_delta` | Completed Qwen-style tool-call block plus parsed call fields. |
+| `tool_call_delta` | `text`, `tool_call_id`, `tool_name`, `arguments_delta` | Completed tool-call block (`<tool_call>` or `<atem:function_calls>`) plus parsed call fields. |
 | `warning` | `text` or `warnings` | Policy/parser warning event when emitted. |
 | `final` | `finish_reason`, `warnings`, `tool_calls` | End-of-stream status, accumulated warnings, and canonical tool calls. |
 

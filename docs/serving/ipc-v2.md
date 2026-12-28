@@ -14,17 +14,21 @@ IPC v2 connects host processes (`AilaServer`, `AilaShared.dll`, `AilaInference.d
 On launch, host and worker validate protocol version, build identity (`build_info.json`), and capability flags. Core and optional capabilities include:
 
 - **Base & lifecycle**: `token_requests_v1`, `multi_inflight_v1`, `session_lifecycle_v1`, `session_context_v1`, `domain_epoch_v1`, `cumulative_ack_v1`, `worker_log_control_v1`.
-- **Execution & limits**: `continuous_batching_v1`, `allocation_limits_v1`, `runtime_memory_v1`, `extended_context_v1`, `extended_generation_v1`, `host_sampling_v1`.
-- **Reasoning & multimodal**: `thinking_budget_v1`, `thinking_budget_close_once_v1`, `vision_chat_v1`.
+- **Execution, limits & telemetry**: `continuous_batching_v1`, `allocation_limits_v1`, `runtime_memory_v1`, `engine_telemetry_v1`, `extended_context_v1`, `extended_generation_v1`, `extended_generation_v2`, `extended_sessions_v1`, `host_sampling_v1`.
+- **Reasoning & multimodal**: `thinking_budget_v1`, `thinking_budget_close_once_v1`, `vision_chat_v1`, `vision_images_16_v1` (raises per-request vision image cap from 8 to 16).
+- **Model backends**: `qwen3_nf4_bf16_kv`, `qwen3_bf16_bf16_kv`, `qwen35_nf4_bf16_kv`, `qwen35_bf16_bf16_kv`, `qwen4exp_nf4_bf16_kv`, `qwen4exp_nf4_int8_kv`, `muse_glimmer_mlx4_bf16_kv`, `mistral_large5_mxfp4_bf16_kv`.
 - **PD & compatibility**: `prefill_only_v1`, `session_state_transfer_v1`, `legacy_prefill_logits_v1`.
 
 Optional capabilities leave the wire shape unchanged when unused. If a client requests a capability absent on an older worker, it rejects the request locally before sending.
 
 ## 3. Framing, Ownership & Completion
 
-- Every frame carries a length prefix, message type, correlation/request ID, and JSON (or bounded binary) payload.
+- Every frame carries a length prefix, message type, correlation/request ID, and JSON (or bounded binary) payload. Worker events cover `EventKind::Token`, `EventKind::Terminal`, `EventKind::DomainFault`, `EventKind::Log`, and `EventKind::Telemetry` (structured runtime telemetry under `engine_telemetry_v1`; `model.load` also populates optional `ModelInfo.telemetry`).
 - Object ownership is strictly scoped to handle IDs (sessions, requests, epochs). A request completes only once its terminal frame (`completed`, `cancelled`, or `failed`) is emitted.
-- Commands cover handshake, model load, session create/reset/truncate/destroy, request submit/cancel, cumulative credit ACK, runtime memory snapshot, log-level update, and PD state export/import/release.
+- Wire methods (`MethodNames`):
+  - **Worker & model**: `worker.configure`, `worker.query`, `worker.set_log_level`, `worker.memory_query`, `worker.shutdown`, `model.load`, `handle.release`.
+  - **Session**: `session.create`, `session.query`, `session.reset`, `session.truncate`, `session.vision_encode`, `session.vision_apply`, `session.export_state`, `session.import_state`, `session.release_transfer`.
+  - **Request**: `request.submit` (supports optional `thinkingBudget` and `toolCallGuard` fields), `request.cancel`, `request.query`, `request.ack`.
 
 ## 4. Flow Control & Backpressure
 

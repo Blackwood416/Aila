@@ -18,7 +18,7 @@ Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `3
 
 ## CLI Flags & Environment Variables
 
-Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive and are not supported with `diffusion_gemma_nf4`. See [Environment_Variables.md](../internals/Environment_Variables.md) for the full registry.
+Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive and are not supported with `diffusion_gemma_nf4` (PD mode also rejects `muse_glimmer_mlx4` and `mistral_large5_mxfp4`). See [Environment_Variables.md](../internals/Environment_Variables.md) for the full registry.
 
 ### Pipeline Parallelism (`PP`, currently `qwen4exp_nf4` only)
 
@@ -90,7 +90,7 @@ Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive 
 
 - **PD `L-1` handoff & smart hybrid routing**: For cold requests with uncached tokens `>= --pd-min-prefill-tokens` (as well as concurrent short cold prompts with `>= 2` tokens and zero D-Worker prefix hit while D-Worker already has an active decode stream), P-Worker prefills `prompt[0..L-2]` and exports full state (PLE, 30 GDN layers, 10 QSA KV layers) over named shared memory (Windows `Local\<key>` / Linux POSIX `shm_open`). With `kv_stream=1`, KV copies directly between pinned host memory and SHM (**zero GPU KV copy**); device-resident `kvDevJobs` use `2×64 MiB` double-buffered async DMA overlapped with parallel SHM copies, and successful `ReleaseTransfer` RPCs drain asynchronously off the TTFT critical path. D-Worker imports state, runs native forward/sampling on `prompt[L-1]`, and registers the prefix cache so follow-up turns bypass P-Worker (`-80.8%` TTFT at 5.6K, `-94.3%` at 14.4K).
 - **Fault isolation**: If all P-Workers exit unexpectedly, `/health` remains HTTP `200` with `"status": "degraded"` and new requests transparently fall back to D-Workers. In DP mode, a dead worker degrades capacity and triggers automatic failover before headers are sent.
-- **Telemetry**: `GET /health` and `GET /api/telemetry` expose `dp_size`, `pp_*`, `pd_*` (`pd_routed_requests`, `pd_bypassed_requests`, `pd_fallback_requests`, `pd_last_transfer_bytes`, `pd_last_transfer_ms`), and per-worker `workers[]`. Both the **WebUI Monitor** and **Obsidian TUI** automatically render topology badges and per-worker cards when running in multi-GPU mode.
+- **Telemetry**: `GET /health` and `GET /api/telemetry` expose `dp_size`, `pp_*`, and `pd_*` (`pd_routed_requests`, `pd_bypassed_requests`, `pd_fallback_requests`, `pd_last_transfer_bytes`, `pd_last_transfer_ms`); per-worker entries are serialized under `dp_workers[]` in `GET /health` and `workers[]` in `GET /api/telemetry`. Both the **WebUI Monitor** and **Obsidian TUI** automatically render topology badges and per-worker cards when running in multi-GPU mode.
 
 ---
 

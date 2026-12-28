@@ -34,14 +34,14 @@ Precedence: `CLI > Config JSON (--config) > Env` (exception: `restart_required.e
 |---|---|---|
 | `--config` | `<exe_dir>/aila-server.json` | Optional persistent JSON config (CLI flags always override) |
 | `--host` / `--port` | `127.0.0.1` / `8080` | Bind address and port |
-| `--model` / `--model-id` / `--backend` | — | Model directory, OpenAI model ID, and backend (`auto`, `qwen3*`, `qwen35*`, `qwen4exp_nf4`, `diffusion_gemma_nf4`, `qwen3_asr`, `qwen3_forced_aligner`, `qwen3_tts`, `voxcpm2`, `yolo26`) |
+| `--model` / `--model-id` / `--backend` | — | Model directory, OpenAI model ID, and backend (`auto`, `qwen3_nf4`, `qwen3_bf16`, `qwen35_nf4`, `qwen35_bf16`, `qwen4exp_nf4`, `muse_glimmer_mlx4`, `mistral_large5_mxfp4`, `diffusion_gemma_nf4`, `qwen3_asr`, `qwen3_forced_aligner`, `qwen3_tts`, `voxcpm2`, `yolo26`) |
 | `--worker` | `<exe_dir>/AilaWorker[.exe]` | Path to matching `AilaWorker` binary (verified by build identity) |
 | `--context` / `--max-new-tokens` | `4096` / default | Context window and default completion cap |
-| `--sessions` / `--decode-batch-size` | `4` / `4` | Per-worker concurrent slots (CLI `1..8`; `POST /api/config` `restart_required.sessions` capped at `1..4`) and decode batch width (`1..4`, `<= --sessions`) |
+| `--sessions` / `--decode-batch-size` | `4` / `4` | Per-worker concurrent slots (CLI and `POST /api/config` `restart_required.sessions` `1..8`) and decode batch width (`1..4`, `<= --sessions`) |
 | `--reuse-sessions` | `1` | Enable LCP prefix caching and snapshot preservation across turns/cancels |
 | `--kv-type` | `auto` | `auto`, `bf16`, or `int8` (`qwen4exp_nf4` auto-selects INT8 + streaming past 64K) |
 | `--mtp` / `--no-mtp` / `--mtp-max-context` | `auto` / `262144` | Built-in speculative MTP (`on`/`off`/`auto`) |
-| `--dflash2-model` / `--dflash2-quant` | off / `nf4` | External DFlash 2 drafter (`nf4`/`q2`/`q1`/`q3`/`bf16`); `--dflash2-gpu-codebooks` / `--no-dflash2-gpu-codebooks` |
+| `--dflash2-model` / `--dflash2-quant` | off / `nf4` | External DFlash 2 drafter (`nf4`/`bf16`/`q0`/`q1`/`q2`/`q3`/`mlx2`/`mlx3`/`mlx4`/`mlx4-all`/`mlx4-all-linear`/`mlx5`/`mlx6`/`mlx8`); `--dflash2-gpu-codebooks` / `--no-dflash2-gpu-codebooks` |
 | `--ple-host-ram` / `--no-ple-host-ram` | `off` | Offload Qwen4Exp PLE N-gram shards into host RAM (shared across Windows DP/PD workers when `AILA_Q4E_PLE_SHM=1`) |
 | `--cpu-threads` | `clamp(cores/2, 1, 8)` | Cold MoE expert CPU pool threads (`1..18`) |
 | `--log-level` / `--log-file` | `info` / stderr | Log verbosity (`verbose`/`debug`/`info`/`warning`/`error`; hot-updatable via `/api/config`); `--log-file` / `restart_required.log_file` is confined to a regular filename directly inside `<exe_dir>/logs` (no traversal or symlinks) |
