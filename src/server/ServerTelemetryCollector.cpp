@@ -1,5 +1,7 @@
 #include "server/ServerTelemetryCollector.hpp"
 
+#include "runtime/BackendCatalog.hpp"
+
 #include "base/EnvUtils.hpp"
 
 #include <algorithm>
@@ -44,10 +46,8 @@ void ServerTelemetryCollector::InitFromOptions(const ServerOptions& options) {
     std::lock_guard<std::mutex> lock(telemetryMutex_);
     envCopy_ = options.env;
     startedAt_ = Clock::now();
-    engineTelemetry_.isMoe =
-        (options.backend == "qwen4exp_nf4" ||
-         options.backend == "mistral_large5_mxfp4" ||
-         options.backend == "diffusion_gemma_nf4");
+    const auto* backendDesc = runtime::FindBackend(options.backend);
+    engineTelemetry_.isMoe = backendDesc != nullptr && backendDesc->isMoe;
 
     std::string dfModel;
     if (const auto it = options.env.find("AILA_DFLASH2_MODEL"); it != options.env.end()) {

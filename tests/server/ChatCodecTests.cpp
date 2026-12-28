@@ -1,5 +1,6 @@
 #include "../TestEnvUtils.hpp"
 #include "server/ChatCodec.hpp"
+#include "server/ServerJson.hpp"
 #include "utils/Tokenizer.hpp"
 
 #include <json/json.h>
@@ -3552,6 +3553,45 @@ int main() {
                 const auto view = Inspect(done.sseFrames, false, true);
                 Expect(view.roles == 1 && view.finishes == 1 && view.done == 1 && view.content.empty(),
                        "Empty stream did not emit role frame before terminal delta");
+            }},
+            {"server_json_strict_parsing_and_serialization", [&] {
+                // ScalarLength & ValidUtf8
+                Expect(ScalarLength("a", 0) == 1, "ASCII scalar length must be 1");
+                Expect(ScalarLength("\xC3\xA9", 0) == 2, "2-byte UTF-8 scalar length must be 2");
+                Expect(ScalarLength("\xE4\xB8\xAD", 0) == 3, "3-byte UTF-8 scalar length must be 3");
+                Expect(ScalarLength("\xF0\x9F\x98\x80", 0) == 4, "4-byte UTF-8 scalar length must be 4");
+                Expect(ScalarLength("\xE4\xB8", 0) == 0, "Incomplete multi-byte UTF-8 suffix must return 0");
+                Expect(ScalarLength("\xED\xA0\x80", 0) == -1, "UTF-8 surrogate must return -1");
+                Expect(ScalarLength("\xC0\xAF", 0) == -1, "Overlong UTF-8 must return -1");
+                Expect(ValidUtf8("hello \xE4\xB8\xAD \xF0\x9F\x98\x80"), "Valid UTF-8 rejected");
+                Expect(!ValidUtf8(std::string_view("\xED\xA0\x80", 3)), "Surrogate accepted as valid UTF-8");
+
+                // ParseStrictJsonObject: byte limit (413), invalid UTF-8 (400), duplicate keys (400), trailing comma (400), stackLimit
+                StrictJsonParseOptions opts;
+                opts.maxBytes = 32;
+                opts.stackLimit = 4;
+                const auto ok = ParseStrictJsonObject(R"({"a":1,"b":"ok"})", opts);
+                Expect(ok["a"].asInt() == 1 && ok["b"].asString() == "ok", "Strict parse valid object failed");
+
+                ExpectError([&] { (void)ParseStrictJsonObject(std::string(40, ' '), opts); },
+                            413, "request_too_large", "");
+                ExpectError([&] { (void)ParseStrictJsonObject("{\"a\":\"\xFF\"}", opts); },
+                            400, "invalid_json", "");
+                ExpectError([&] { (void)ParseStrictJsonObject(R"({"a":1,"a":2})", opts); },
+                            400, "invalid_json", "");
+                ExpectError([&] { (void)ParseStrictJsonObject(R"({"a":1,})", opts); },
+                            400, "invalid_json", "");
+                ExpectError([&] { (void)ParseStrictJsonObject(R"([1,2,3])", opts); },
+                            400, "invalid_json", "");
+                // Stack limit exceeded (depth > 4)
+                ExpectError([&] { (void)ParseStrictJsonObject(R"({"a":{"b":{"c":{"d":{"e":1}}}}})", opts); },
+                            400, "invalid_json", "");
+
+                // JsonText compact UTF-8 output without indentation
+                Json::Value obj(Json::objectValue);
+                obj["msg"] = "hi \xE4\xB8\xAD";
+                const auto serialized = JsonText(obj);
+                Expect(serialized == "{\"msg\":\"hi \xE4\xB8\xAD\"}", "JsonText unexpected output: " + serialized);
             }}
         };
         size_t failed = 0;

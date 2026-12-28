@@ -28,6 +28,7 @@ set(AILA_HOST_RUNTIME_SOURCES
 )
 
 set(AILA_HOST_INFERENCE_CLIENT_SOURCES
+    src/runtime/BackendCatalog.cpp
     src/runtime/InferenceClient.cpp
     src/runtime/InferencePipeTransport.cpp
 )

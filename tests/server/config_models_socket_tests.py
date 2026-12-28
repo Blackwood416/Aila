@@ -185,6 +185,21 @@ def run_auto_and_config_case(args):
         check(cfg["active"]["restart_required"]["backend"] == "auto", f"config backend should preserve auto: {cfg}")
         check(cfg["limits"]["max_new_tokens_ceiling"] == 511, f"config ceiling mismatch: {cfg}")
         check(cfg["restart_pending"] is False, f"unexpected restart_pending: {cfg}")
+        backend_catalog = cfg.get("backend_catalog")
+        check(isinstance(backend_catalog, list) and len(backend_catalog) >= 13,
+              f"GET /api/config missing backend_catalog array: {backend_catalog}")
+        catalog_by_id = {entry.get("id"): entry for entry in backend_catalog if isinstance(entry, dict)}
+        for expected_backend in ("qwen3_nf4", "qwen35_nf4", "qwen4exp_nf4", "muse_glimmer_mlx4",
+                                 "mistral_large5_mxfp4", "diffusion_gemma_nf4", "voxcpm2", "yolo26"):
+            check(expected_backend in catalog_by_id,
+                  f"backend_catalog missing {expected_backend}: {sorted(catalog_by_id)}")
+        check(catalog_by_id["voxcpm2"].get("modality") == "tts",
+              f"voxcpm2 backend_catalog entry invalid: {catalog_by_id['voxcpm2']}")
+        check(catalog_by_id["qwen4exp_nf4"].get("supports_int8_kv") is True and
+              catalog_by_id["qwen4exp_nf4"].get("supports_continuous_batching") is False,
+              f"qwen4exp_nf4 backend_catalog capabilities invalid: {catalog_by_id['qwen4exp_nf4']}")
+        check(catalog_by_id["qwen3_nf4"].get("supports_continuous_batching") is True,
+              f"qwen3_nf4 backend_catalog capabilities invalid: {catalog_by_id['qwen3_nf4']}")
 
         # Verify --max-new-tokens=192 is enforced on /v1/chat/completions.
         st_ok, chat_ok = http_json(port, "POST", "/v1/chat/completions", {

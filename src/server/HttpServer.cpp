@@ -105,7 +105,9 @@ int RunHttpServer(const ServerOptions& options,
         throw std::invalid_argument("--decode-batch-size must be 1..4 and not exceed --sessions");
     }
 
-    const bool isDiffusionLlm = hasLlm && options.backend == "diffusion_gemma_nf4";
+    const auto* backendDesc = runtime::FindBackend(options.backend);
+    const bool isDiffusionLlm = hasLlm && backendDesc != nullptr &&
+        backendDesc->family == ModelFamily::DiffusionGemma;
     std::string llmCapability;
     if (hasLlm && !isDiffusionLlm) {
         llmCapability = wire::model_capability(options.backend, options.kvType);
@@ -148,7 +150,8 @@ int RunHttpServer(const ServerOptions& options,
         const auto ppEnvIt = options.env.find("AILA_PP_DEVICES");
         const bool hasPpMultiGpu = (ppEnvIt != options.env.end() && ppEnvIt->second.find(',') != std::string::npos) ||
             (std::getenv("AILA_PP_DEVICES") && std::strchr(std::getenv("AILA_PP_DEVICES"), ',') != nullptr);
-        if (hasLlm && options.backend == "qwen4exp_nf4" && options.maxSessions > 1 && !hasPpMultiGpu) {
+        if (hasLlm && backendDesc != nullptr && backendDesc->supportsTwoChatCache &&
+            !backendDesc->supportsContinuousBatching && options.maxSessions > 1 && !hasPpMultiGpu) {
             DefaultServerLog().Warn("server",
                 "qwen4exp_nf4 does not support continuous decode batching: --sessions " +
                 std::to_string(options.maxSessions) +

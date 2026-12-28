@@ -99,6 +99,51 @@
     },
   };
 
+  const FALLBACK_BACKEND_CATALOG = [
+    { id: 'qwen3_nf4', supports_continuous_batching: true },
+    { id: 'qwen3_bf16', supports_continuous_batching: true },
+    { id: 'qwen35_nf4', supports_continuous_batching: true },
+    { id: 'qwen35_bf16', supports_continuous_batching: true },
+    { id: 'qwen4exp_nf4', supports_continuous_batching: false },
+    { id: 'muse_glimmer_mlx4', supports_continuous_batching: false },
+    { id: 'mistral_large5_mxfp4', supports_continuous_batching: false },
+    { id: 'diffusion_gemma_nf4', supports_continuous_batching: false },
+    { id: 'qwen3_asr', supports_continuous_batching: false },
+    { id: 'qwen3_forced_aligner', supports_continuous_batching: false },
+    { id: 'qwen3_tts', supports_continuous_batching: false },
+    { id: 'voxcpm2', supports_continuous_batching: false },
+    { id: 'yolo26', supports_continuous_batching: false },
+  ];
+
+  function getBackendCatalog(cfg) {
+    if (cfg && Array.isArray(cfg.backend_catalog) && cfg.backend_catalog.length > 0) {
+      return cfg.backend_catalog;
+    }
+    return FALLBACK_BACKEND_CATALOG;
+  }
+
+  function getBackendSelectOptions(cfg, activeBackend, savedBackend) {
+    const opts = ['auto'];
+    for (const entry of getBackendCatalog(cfg)) {
+      if (entry && typeof entry.id === 'string' && entry.id && !opts.includes(entry.id)) {
+        opts.push(entry.id);
+      }
+    }
+    for (const cur of [activeBackend, savedBackend]) {
+      if (typeof cur === 'string' && cur && !opts.includes(cur)) {
+        opts.push(cur);
+      }
+    }
+    return opts;
+  }
+
+  function backendSupportsContinuousBatching(backendId, cfg) {
+    if (!backendId) return true;
+    const entry = getBackendCatalog(cfg).find((item) => item && item.id === backendId);
+    if (!entry) return true;
+    return entry.supports_continuous_batching !== false;
+  }
+
   function uid() {
     return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
   }
@@ -1288,7 +1333,7 @@
       batch: state.server.maxDecodeBatchSize,
     });
     const hintEl = $('concurrent-batch-hint');
-    if (state.server.maxDecodeBatchSize <= 1 && state.server.backend !== 'qwen4exp_nf4' && state.server.backend !== 'muse_glimmer_mlx4' && state.server.backend !== 'mistral_large5_mxfp4' && state.server.backend !== 'diffusion_gemma_nf4') {
+    if (state.server.maxDecodeBatchSize <= 1 && backendSupportsContinuousBatching(state.server.backend, state.configData)) {
       hintEl.textContent = t('concurrentBatchHint', { sessions: state.server.maxSessions });
       hintEl.classList.remove('hidden');
     } else {
@@ -2891,7 +2936,7 @@
       '<span class="badge badge-warn">' + esc(t('cfgRestartBadge')) + '</span></div>' +
       '<div class="config-grid">' +
       cfgInputField('restart_required', 'model', 'text', 'cfgModelDir', t('cfgModelDirHint'), actRr.model, savRr.model) +
-      cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: ['auto', 'qwen3_nf4', 'qwen3_bf16', 'qwen35_nf4', 'qwen35_bf16', 'qwen4exp_nf4', 'muse_glimmer_mlx4', 'mistral_large5_mxfp4', 'diffusion_gemma_nf4', 'qwen3_asr', 'qwen3_forced_aligner', 'qwen3_tts', 'voxcpm2', 'yolo26'] }) +
+      cfgInputField('restart_required', 'backend', 'select', 'cfgBackend', t('cfgBackendHint'), actRr.backend, savRr.backend, { options: getBackendSelectOptions(cfg, actRr.backend, savRr.backend) }) +
       cfgInputField('restart_required', 'kv_type', 'select', 'cfgKvType', t('cfgKvTypeHint'), actRr.kv_type, savRr.kv_type, { options: ['auto', 'bf16', 'int8'] }) +
       cfgInputField('restart_required', 'llm_device_selector', 'text', 'cfgLlmDeviceSelector', t('cfgLlmDeviceSelectorHint'), actRr.llm_device_selector || '', savRr.llm_device_selector || '') +
       cfgInputField('restart_required', 'media_device_selector', 'text', 'cfgMediaDeviceSelector', t('cfgMediaDeviceSelectorHint'), actRr.media_device_selector || '', savRr.media_device_selector || '') +
