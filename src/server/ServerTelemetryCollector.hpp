@@ -264,13 +264,14 @@ public:
     void RecordRequestStart(uint64_t promptTokens, uint64_t cachedTokens);
     void RecordFirstToken(double prefillTokPerS, double ttftMs);
     void RecordToken(double liveDecodeTps);
+    void UpdateLastDecodeTokPerS(double tokPerS) noexcept;
     void ObserveTransport(size_t pending, size_t handoff, bool paused) noexcept;
 
     // Background hardware and worker memory sampling threads.
     void StartTelemetrySampling(
         std::function<double()> liveDecodeProvider,
         std::function<std::vector<std::string>()> workerLogSourcesProvider,
-        bool installGlobalLogObserver = true);
+        bool installGlobalLogObserver = false);
     void StopTelemetrySampling();
 
     void StartMemorySampling(

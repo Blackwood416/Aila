@@ -470,36 +470,41 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
     }, {drogon::Post});
 
     if (options.enableWebUi) {
-        const auto serveWebUi = [sharedWebUi](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
-            if (request->path() == "/favicon.ico") {
+        // Pass a prvalue lambda to each registerHandler() call: Drogon 1.9.11
+        // instantiates HttpBinder<FUNCTION> without std::decay_t, so passing an
+        // lvalue stateful lambda binds a dangling reference to the stack local.
+        const auto makeServeWebUi = [sharedWebUi]() {
+            return [sharedWebUi](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
+                if (request->path() == "/favicon.ico") {
+                    auto response = drogon::HttpResponse::newHttpResponse();
+                    response->setStatusCode(drogon::k204NoContent);
+                    response->addHeader("Cache-Control", "no-cache");
+                    reply(response);
+                    return;
+                }
+                const auto asset = (sharedWebUi && sharedWebUi->lookup)
+                    ? sharedWebUi->lookup(request->path())
+                    : std::optional<WebUiAssetView>{};
+                if (!asset) {
+                    reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404));
+                    return;
+                }
                 auto response = drogon::HttpResponse::newHttpResponse();
-                response->setStatusCode(drogon::k204NoContent);
-                response->addHeader("Cache-Control", "no-cache");
+                response->setStatusCode(drogon::k200OK);
+                response->setContentTypeString(std::string(asset->contentType));
+                if (asset->contentType == "font/woff2") {
+                    response->addHeader("Cache-Control", "public, max-age=86400, immutable");
+                } else {
+                    response->addHeader("Cache-Control", "no-cache");
+                }
+                response->setBody(std::string(asset->body));
                 reply(response);
-                return;
-            }
-            const auto asset = (sharedWebUi && sharedWebUi->lookup)
-                ? sharedWebUi->lookup(request->path())
-                : std::optional<WebUiAssetView>{};
-            if (!asset) {
-                reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404));
-                return;
-            }
-            auto response = drogon::HttpResponse::newHttpResponse();
-            response->setStatusCode(drogon::k200OK);
-            response->setContentTypeString(std::string(asset->contentType));
-            if (asset->contentType == "font/woff2") {
-                response->addHeader("Cache-Control", "public, max-age=86400, immutable");
-            } else {
-                response->addHeader("Cache-Control", "no-cache");
-            }
-            response->setBody(std::string(asset->body));
-            reply(response);
+            };
         };
         for (const std::string_view route : sharedWebUi->routes) {
-            app.registerHandler(std::string(route), serveWebUi, {drogon::Get});
+            app.registerHandler(std::string(route), makeServeWebUi(), {drogon::Get});
         }
-        app.registerHandler("/favicon.ico", serveWebUi, {drogon::Get});
+        app.registerHandler("/favicon.ico", makeServeWebUi(), {drogon::Get});
 
         app.registerHandler("/api/telemetry", [runner](const drogon::HttpRequestPtr&, HttpReply&& reply) {
             DefaultServerLog().Verbose("http", "GET /api/telemetry");

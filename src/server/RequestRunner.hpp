@@ -274,6 +274,7 @@ public:
     size_t ActiveInferenceCount() const;
     bool CanPotentiallyAcquireSession(const RequestRun* requester,
                                       std::optional<size_t> workerIndex = std::nullopt) const;
+    void ObserveWorkerBound(const RequestRun* run, size_t workerIndex);
     void ObserveSession(const RequestRun* run, size_t workerIndex, uint64_t localSessionId, bool locked);
     bool SetSessionLock(uint64_t sessionId, bool locked, std::string& stateOut);
     void ObserveCache(const RequestRun* run, uint64_t count);
@@ -393,8 +394,11 @@ private:
     std::atomic<bool> restartRequested_{false};
     std::atomic<bool> restartInitiated_{false};
 
-    WorkerPool workerPool_;
+    // Member destruction order matters: mediaPool_ / pool_ stop first, then
+    // workerPool_ joins WorkerTelemetryCapture threads while telemetry_ is still alive.
+    std::atomic<bool> logObserverInstalled_{false};
     ServerTelemetryCollector telemetry_;
+    WorkerPool workerPool_;
     MediaJobTracker mediaJobs_;
     detail::JobPool pool_;
     detail::JobPool mediaPool_;

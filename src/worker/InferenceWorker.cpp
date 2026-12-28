@@ -1626,6 +1626,8 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     }
 
     void PumpTelemetry() {
+        if (shutdownQueued) return;
+        if (inFlightTelemetry.load(std::memory_order_relaxed) >= MaxQueuedTelemetry) return;
         std::optional<wire::EngineTelemetryEvent> payload;
         {
             std::lock_guard<std::mutex> lock(telemetryMutex);
@@ -1635,10 +1637,33 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
             }
         }
         if (!payload) return;
+        if (lastEventOrdinal == (std::numeric_limits<uint64_t>::max)()) {
+            droppedTelemetry.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         wire::Event event;
+        event.epoch = epoch;
+        event.eventOrdinal = lastEventOrdinal + 1;
         event.kind = wire::EventKind::Telemetry;
         event.telemetry = std::move(*payload);
-        SendEvent(std::move(event), [] {});
+        ipc::Frame frame;
+        wire::ValidationError error;
+        if (!wire::make_event(event, frame, error, limits)) {
+            // Never kill the worker over malformed/non-finite telemetry input.
+            droppedTelemetry.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        ++lastEventOrdinal;
+        ++pendingEvents;
+        inFlightTelemetry.fetch_add(1, std::memory_order_relaxed);
+        auto weak = weak_from_this();
+        events.Push({std::move(frame), [weak] {
+            if (auto self = weak.lock()) {
+                self->inFlightTelemetry.fetch_sub(1, std::memory_order_relaxed);
+                --self->pendingEvents;
+                self->WakeControl();
+            }
+        }});
     }
 
     void FinishShutdown() {
@@ -1650,6 +1675,11 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
             std::lock_guard<std::mutex> lock(logMutex);
             if (logBytes != 0 || !logs.empty()) return;
         }
+        {
+            std::lock_guard<std::mutex> lock(telemetryMutex);
+            if (!telemetryEvents.empty()) return;
+        }
+        if (inFlightTelemetry.load(std::memory_order_relaxed) != 0) return;
         if (pendingEvents.load() != 0) return;
         {
             std::lock_guard<std::mutex> lock(inputMutex);
@@ -1805,6 +1835,8 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     static constexpr size_t MaxQueuedTelemetry = 128;
     std::mutex telemetryMutex;
     std::deque<wire::EngineTelemetryEvent> telemetryEvents;
+    std::atomic<size_t> inFlightTelemetry{0};
+    std::atomic<uint64_t> droppedTelemetry{0};
     std::shared_ptr<Input> shutdownCommand;
     Clock::time_point shutdownDeadline;
     bool schedulerStopped = false, shutdownQueued = false;

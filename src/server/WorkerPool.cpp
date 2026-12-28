@@ -23,7 +23,7 @@ using namespace std::chrono_literals;
 namespace wire = ipc::v2;
 namespace host = runtime;
 
-constexpr uint64_t kSessionReuseMinPercent = 50;
+constexpr uint64_t kSessionReuseMinPercent = 90;
 
 bool PrefixDiagEnabled() noexcept {
     static const bool enabled = aila::env::read_flag("AILA_SERVER_PREFIX_DIAG", false);
@@ -824,16 +824,18 @@ PoolTelemetryData WorkerPool::CaptureTelemetryData(
     return data;
 }
 
-void WorkerPool::ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout) {
+bool WorkerPool::ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout) {
     StopPdReleaseThread();
     std::vector<std::shared_ptr<runtime::InferenceSession>> sessionsToRelease;
     std::vector<std::shared_ptr<runtime::InferenceModel>> modelsToRelease;
-    std::vector<std::shared_ptr<runtime::InferenceClient>> clientsToShutdown;
+    std::vector<std::pair<std::string, std::shared_ptr<runtime::InferenceClient>>> clientsToShutdown;
     std::vector<std::unique_ptr<WorkerTelemetryCapture>> telemetriesToStop;
     std::vector<std::unique_ptr<detail::WorkerLogCapture>> logsToStop;
     {
         std::lock_guard<std::mutex> lock(poolMutex_);
         stopping_.store(true);
+        if (shutdownCompleted_) return true;
+        shutdownCompleted_ = true;
         for (auto& w : workers_) {
             for (auto& cs : w.cachedSessions) {
                 if (cs.session) sessionsToRelease.push_back(std::move(cs.session));
@@ -842,16 +844,29 @@ void WorkerPool::ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout) {
             if (w.workerTelemetry) telemetriesToStop.push_back(std::move(w.workerTelemetry));
             if (w.workerLog) logsToStop.push_back(std::move(w.workerLog));
             if (w.model) modelsToRelease.push_back(w.model);
-            if (w.client) clientsToShutdown.push_back(w.client);
+            if (w.client) {
+                const std::string src = w.logSource.empty() ? std::string("worker:llm") : w.logSource;
+                clientsToShutdown.emplace_back(src, w.client);
+            }
         }
     }
-    for (auto& s : sessionsToRelease) s->Release();
     for (auto& t : telemetriesToStop) t->Stop();
-    logsToStop.clear();
+    for (auto& s : sessionsToRelease) s->Release();
     for (auto& m : modelsToRelease) m->Release();
-    for (auto& c : clientsToShutdown) {
-        try { c->Shutdown(shutdownTimeout); } catch (...) {}
+    bool graceful = true;
+    for (auto& [src, c] : clientsToShutdown) {
+        try {
+            c->Shutdown(shutdownTimeout);
+        } catch (const std::exception& error) {
+            graceful = false;
+            DefaultServerLog().Error(src, std::string("Worker shutdown error: ") + error.what());
+        } catch (...) {
+            graceful = false;
+            DefaultServerLog().Error(src, "Worker shutdown error: unknown exception");
+        }
     }
+    logsToStop.clear();
+    return graceful;
 }
 
 } // namespace aila::server

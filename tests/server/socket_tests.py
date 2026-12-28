@@ -869,6 +869,18 @@ class Runner:
 
     def basics(self):
         healthy = self.health()
+        # Verify built-in WebUI routes serve embedded assets (guards against dangling handler captures).
+        for asset_path, needle in (("/", b"<html"), ("/app.js", b"")):
+            conn = new_connection(self.process.port, 5.0)
+            try:
+                conn.request("GET", asset_path, headers={"Connection": "close"})
+                resp = conn.getresponse()
+                body = resp.read(OUTPUT_LIMIT + 1)
+                check(resp.status == 200 and len(body) > 0, f"WebUI {asset_path} returned HTTP {resp.status}")
+                if needle:
+                    check(needle in body.lower(), f"WebUI {asset_path} response missing {needle!r}")
+            finally:
+                conn.close()
         models, timing = self.json_call("models", "/v1/models")
         check(models.get("object") == "list" and isinstance(models.get("data"), list), "Invalid model list")
         check([item.get("id") for item in models["data"]] == [self.model_id], "Model list does not identify the loaded checkpoint")

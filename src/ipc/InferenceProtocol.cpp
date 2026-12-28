@@ -18,7 +18,7 @@ namespace {
 
 using Object = simdjson::dom::object;
 using Element = simdjson::dom::element;
-constexpr size_t MaxCapabilities = 32;
+constexpr size_t MaxCapabilities = 64;
 constexpr size_t MaxCapabilityBytes = 64;
 constexpr size_t MaxModelPathBytes = 32 * 1024;
 constexpr size_t MaxIdentityPathBytes = 128 * 1024;
@@ -518,8 +518,8 @@ bool ReadEngineTelemetryMetadata(Object child, EngineTelemetryMetadata& value, V
                 !Unsigned(item, "stageId", s.stageId, error, code) ||
                 !Unsigned(item, "expertsVram", s.expertsVram, error, code) ||
                 !Unsigned(item, "expertsRam", s.expertsRam, error, code) ||
-                !Number(item, "expertsRamGib", s.expertsRamGib, error, code) ||
-                s.expertsRamGib < 0.0) return false;
+                !Number(item, "expertsRamGib", s.expertsRamGib, error, code)) return false;
+            if (s.expertsRamGib < 0.0) return Fail(error, code, "expertsRamGib must be non-negative");
             value.moeStages.push_back(s);
         }
     }

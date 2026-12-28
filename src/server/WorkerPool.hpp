@@ -241,7 +241,8 @@ public:
         const std::vector<TelemetryActiveSnap>& activeSlots) const;
 
     // Shuts down and clears all workers cleanly (releasing cached sessions outside poolMutex_).
-    void ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout);
+    // Returns true if every worker client completed graceful shutdown without error.
+    bool ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout);
 
 private:
     uint64_t EncodePublicSessionIdLocked(size_t workerIndex, uint64_t localSessionId) const noexcept;
@@ -252,6 +253,7 @@ private:
     bool reuseSessions_ = true;
     bool pdMode_ = false;
     std::atomic<bool> stopping_{false};
+    bool shutdownCompleted_ = false;
     size_t rrCursor_ = 0;
     uint64_t cacheLruSeq_ = 0;
     uint64_t prefixHits_ = 0;

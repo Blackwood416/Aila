@@ -343,6 +343,12 @@ void ServerTelemetryCollector::RecordToken(double liveDecodeTps) {
     }
 }
 
+void ServerTelemetryCollector::UpdateLastDecodeTokPerS(double tokPerS) noexcept {
+    if (tokPerS > 0.0) {
+        lastDecodeTokPerS_.store(tokPerS, std::memory_order_relaxed);
+    }
+}
+
 void ServerTelemetryCollector::AtomicMax(std::atomic<uint64_t>& target, uint64_t value) noexcept {
     uint64_t current = target.load(std::memory_order_relaxed);
     while (value > current && !target.compare_exchange_weak(current, value, std::memory_order_relaxed)) {}

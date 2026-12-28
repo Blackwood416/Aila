@@ -2582,6 +2582,7 @@ void TestTelemetryMutexDecouplingAndHealthFields() {
         collector.RecordRequestStart(512, 128);
         collector.RecordFirstToken(1250.0, 42.5);
         collector.RecordToken(88.5);
+        collector.UpdateLastDecodeTokPerS(91.25);
 
         const auto eng = collector.SnapshotEngineState();
         Expect(eng.isMoe && eng.expertsVram == 64 && eng.expertsRam == 16 && eng.expertsTotal == 80,
@@ -2606,8 +2607,10 @@ void TestTelemetryMutexDecouplingAndHealthFields() {
         Expect(json["engine"]["dflash2_enabled"].asBool(), "Serialized dflash2_enabled must be true");
         Expect(std::abs(json["engine"]["vram_hit_rate"].asDouble() - 87.5) < 1e-6,
                "Serialized vram_hit_rate mismatch");
-        Expect(std::abs(json["speed"]["last_decode_tok_per_s"].asDouble() - 88.5) < 1e-6,
+        Expect(std::abs(json["speed"]["last_decode_tok_per_s"].asDouble() - 91.25) < 1e-6,
                "Serialized speed.last_decode_tok_per_s mismatch");
+        Expect(json["speed"]["total_tokens_generated"].asUInt64() == 1,
+               "UpdateLastDecodeTokPerS must not inflate total_tokens_generated");
     }
 
     // 2. Legacy fallback log-parsing path (older worker without engine_telemetry_v1).
@@ -2615,16 +2618,50 @@ void TestTelemetryMutexDecouplingAndHealthFields() {
         ServerTelemetryCollector collector;
         ServerLogEntry e1;
         e1.source = "worker:llm";
-        e1.message = "[MoE] Experts: 40 VRAM + 24 RAM = 64 total (8.50 GiB RAM)";
+        e1.message = "Loading native RAM complement: 24 experts, 8.50 GiB, GPU-only experts=40";
         collector.ObserveLogLine(e1);
 
         ServerLogEntry e2;
         e2.source = "worker:llm";
-        e2.message = "[MTP] accept_rate=66.5% avg_window=2.1";
+        e2.message = "[Q4E MTP] enabled=1 width=3 layers=48 linear=12 draft_slots=4";
         collector.ObserveLogLine(e2);
 
+        ServerLogEntry e3;
+        e3.source = "worker:llm";
+        e3.message = "[Q4E] hit_rate=0.875 accept_rate=0.665 em_per_win=2.1";
+        collector.ObserveLogLine(e3);
+
         const auto eng = collector.SnapshotEngineState();
-        Expect(eng.expertsTotal >= 0, "Fallback ObserveLogLine must remain safe and non-throwing");
+        Expect(eng.isMoe && eng.expertsVram == 40 && eng.expertsRam == 24 && eng.expertsTotal == 64,
+               "Fallback ObserveLogLine must parse MoE expert counts");
+        Expect(std::abs(eng.expertsRamGib - 8.5) < 1e-6,
+               "Fallback ObserveLogLine must parse MoE RAM GiB");
+        Expect(eng.mtpEnabled && eng.mtpWidth == 3 && eng.layers == 48 &&
+               eng.linearLayers == 12 && eng.mtpDraftSlots == 4,
+               "Fallback ObserveLogLine must parse [Q4E MTP] metadata");
+        Expect(eng.vramHitRate.has_value() && std::abs(*eng.vramHitRate - 87.5) < 1e-6,
+               "Fallback ObserveLogLine must parse hit_rate");
+        Expect(eng.mtpAcceptRate.has_value() && std::abs(*eng.mtpAcceptRate - 66.5) < 1e-6 &&
+               eng.mtpAvgWindow.has_value() && std::abs(*eng.mtpAvgWindow - 2.1) < 1e-6,
+               "Fallback ObserveLogLine must parse accept_rate and em_per_win");
+    }
+
+    // 2b. RequestRunner::Report() /health contract and safe weak_ptr observer lifecycle.
+    {
+        ServerOptions runnerOpts;
+        runnerOpts.backend = "qwen35_nf4";
+        runnerOpts.kvType = "tq4";
+        runnerOpts.contextTokens = 4096;
+        auto runner = std::make_shared<RequestRunner>(runnerOpts, 1024);
+        runner->StartTelemetrySampling();
+        const Json::Value health = runner->Report();
+        Expect(health.isObject() && health.isMember("model_state") &&
+               health.isMember("queued_requests") && health.isMember("decode_tok_per_s") &&
+               health.isMember("max_sessions") && health.isMember("active_requests"),
+               "RequestRunner::Report() must expose core /health fields");
+        runner.reset();
+        // Logging after RequestRunner destruction must remain safe (no UAF via DefaultServerLog observer).
+        DefaultServerLog().Info("test", "post-destroy log safety check");
     }
 
     // 3. Concurrent writer + reader stress test proving telemetryMutex_ decoupling and lock-free serialization.
@@ -2816,7 +2853,16 @@ void TestWorkerPoolRoutingCacheAndPdRelease() {
         pool.KeepSession(t0.workerIndex, CachedSession{s0, {10, 20, 30, 40}, {}, false, 0});
         pool.ReleaseWorkerSlot(t0.workerIndex);
 
-        // Second request sharing prefix [10, 20, 30, 40, 50] must route to the same worker and reuse s0!
+        // Request sharing only 50% of cached prefix (2 of 4 tokens) must NOT steal the cached session
+        // under kSessionReuseMinPercent = 90%.
+        {
+            auto tWeak = pool.AcquireWorkerSession({10, 20, 99, 98});
+            Expect(tWeak.slotAcquired && !tWeak.session,
+                   "50% prefix overlap must not trigger strong reuse under 90% threshold");
+            pool.ReleaseWorkerSlot(tWeak.workerIndex);
+        }
+
+        // Second request sharing 100% of cached prefix [10, 20, 30, 40] must route to the same worker and reuse s0!
         auto t1 = pool.AcquireWorkerSession({10, 20, 30, 40, 50});
         Expect(t1.slotAcquired && t1.workerIndex == t0.workerIndex && t1.session && t1.commonPrefix == 4,
                "Prefix-aware DP routing must route to cached worker and reuse matching session");
@@ -2905,6 +2951,9 @@ void TestSseStreamPumpBackpressure() {
     Expect(pump.PendingFrameCount() == 2 && pump.PendingBytes() == f1.size() + f2.size(),
            "Pending frame count/bytes mismatch");
     Expect(!pump.CanEnqueue(limit + 1, limit), "CanEnqueue must reject frame exceeding stream limit");
+    Expect(!pump.CanEnqueue(SIZE_MAX, limit), "CanEnqueue must reject SIZE_MAX without unsigned wrap-around");
+    Expect(SseStreamPump::ChunkedFrameBytes(SIZE_MAX) == SIZE_MAX,
+           "ChunkedFrameBytes must saturate instead of wrapping on SIZE_MAX");
 
     // Fail-closed transport limit check (SIZE_MAX and pending > limit).
     {
@@ -2949,6 +2998,16 @@ void TestSseStreamPumpBackpressure() {
         const auto idle = pump.NextStep(0, limit, timeout, t0 + std::chrono::milliseconds(640));
         Expect(idle.action == SseStreamPump::Action::Idle,
                "NextStep after MarkDrainStarted must return Idle");
+    }
+
+    // Single frame larger than streamBufferLimit must fail immediately with TransportLimitExceeded
+    // when socketPendingBytes == 0 instead of stalling for stallTimeout.
+    {
+        SseStreamPump tinyPump;
+        tinyPump.Enqueue(std::string(64, 'x'));
+        const auto tooBig = tinyPump.NextStep(0, 32, timeout, t0);
+        Expect(tooBig.action == SseStreamPump::Action::TransportLimitExceeded,
+               "Oversized frame on empty socket must return TransportLimitExceeded immediately");
     }
 }
 

@@ -96,12 +96,17 @@ ApiError ClientError(const runtime::InferenceClientError& error) {
 size_t SseStreamPump::ChunkedFrameBytes(size_t dataBytes) noexcept {
     size_t digits = 1;
     for (size_t count = dataBytes; count >= 16; count /= 16) ++digits;
-    return dataBytes + digits + 4;
+    const size_t overhead = digits + 4;
+    if (dataBytes > (std::numeric_limits<size_t>::max)() - overhead) {
+        return (std::numeric_limits<size_t>::max)();
+    }
+    return dataBytes + overhead;
 }
 
 bool SseStreamPump::CanEnqueue(size_t frameBytes, size_t streamBufferLimit) const noexcept {
     const size_t highWater = std::min(streamBufferLimit, kMaxFrameBytes);
-    return pendingFrames_.empty() || (pendingFrameBytes_ + frameBytes <= highWater);
+    if (pendingFrames_.empty()) return true;
+    return frameBytes <= highWater && pendingFrameBytes_ <= highWater - frameBytes;
 }
 
 bool SseStreamPump::Enqueue(std::string frame) {
@@ -152,7 +157,14 @@ SseStreamPump::PumpStep SseStreamPump::NextStep(size_t socketPendingBytes,
     }
 
     const size_t frameBytes = pendingFrames_.front().size();
-    const size_t required = ChunkedFrameBytes(frameBytes) + kClosingChunkBytes;
+    const size_t chunked = ChunkedFrameBytes(frameBytes);
+    if (chunked > (std::numeric_limits<size_t>::max)() - kClosingChunkBytes) {
+        return {Action::TransportLimitExceeded, {}, frameBytes};
+    }
+    const size_t required = chunked + kClosingChunkBytes;
+    if (socketPendingBytes == 0 && required > streamBufferLimit) {
+        return {Action::TransportLimitExceeded, {}, frameBytes};
+    }
     if (required > streamBufferLimit - socketPendingBytes) {
         pumpScheduled_ = true;
         if (stalledAt_ == Clock::time_point{}) {
@@ -1174,6 +1186,7 @@ void RequestRun::Execute() noexcept {
                                         continue;
                                     }
                                     boundWorkerIndex = dAcq.workerIndex;
+                                    service->ObserveWorkerBound(this, *boundWorkerIndex);
                                     session = std::move(dAcq.session);
                                     SetSessionLocked(dAcq.locked);
                                     if (!session) {
@@ -1313,6 +1326,7 @@ void RequestRun::Execute() noexcept {
                         continue;
                     }
                     boundWorkerIndex = acquired.workerIndex;
+                    service->ObserveWorkerBound(this, *boundWorkerIndex);
                     session = std::move(acquired.session);
                     if (session) {
                         SetSessionLocked(acquired.locked);
@@ -1702,9 +1716,13 @@ RequestRunner::RequestRunner(ServerOptions options, uint32_t maxNewTokensCeiling
 }
 
 RequestRunner::~RequestRunner() {
+    if (logObserverInstalled_.exchange(false, std::memory_order_acq_rel)) {
+        DefaultServerLog().SetObserver({});
+    }
     workerPool_.StopPdReleaseThread();
     telemetry_.StopTelemetrySampling();
     telemetry_.StopMemorySampling();
+    workerPool_.ShutdownAllWorkers(2s);
 }
 
 void RequestRunner::SetInitProgress(std::string stage, std::string detail) {
@@ -1736,10 +1754,18 @@ double RequestRunner::ComputeLiveDecodeTps() const {
 }
 
 void RequestRunner::StartTelemetrySampling() {
+    if (!logObserverInstalled_.exchange(true, std::memory_order_acq_rel)) {
+        std::weak_ptr<RequestRunner> weak = weak_from_this();
+        DefaultServerLog().SetObserver([weak](const ServerLogEntry& entry) {
+            if (auto self = weak.lock()) {
+                self->telemetry_.ObserveLogLine(entry);
+            }
+        });
+    }
     telemetry_.StartTelemetrySampling(
         [this] { return ComputeLiveDecodeTps(); },
         [this] { return workerPool_.SnapshotLogSources(); },
-        true);
+        false);
 }
 
 void RequestRunner::StartMemorySampling() {
@@ -2140,10 +2166,13 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
                             options.expectedBuildId, wClientOpts);
                     }
                     auto wLog = std::make_unique<WorkerLogCapture>(wClient, pw.logSource, pw.diagSuffix);
+                    std::weak_ptr<RequestRunner> weakRunner = weak_from_this();
                     auto wTelemetry = std::make_unique<WorkerTelemetryCapture>(
                         wClient, pw.logSource,
-                        [this](const std::string& src, const wire::EngineTelemetryEvent& ev) {
-                            telemetry_.ObserveTelemetryEvent(src, ev);
+                        [weakRunner](const std::string& src, const wire::EngineTelemetryEvent& ev) {
+                            if (auto self = weakRunner.lock()) {
+                                self->telemetry_.ObserveTelemetryEvent(src, ev);
+                            }
                         });
                     loadedWorkers[wi].index = wi;
                     loadedWorkers[wi].role = pw.role;
@@ -2266,6 +2295,19 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
             }
             for (size_t wi = 0; wi < numWorkers; ++wi) {
                 if (workerErrors[wi]) std::rethrow_exception(workerErrors[wi]);
+            }
+            if (stopRequested.load() || appEnded.load()) {
+                for (auto& w : loadedWorkers) {
+                    if (w.workerTelemetry) w.workerTelemetry->Stop();
+                    if (w.model) w.model->Release();
+                    if (w.client) {
+                        try { w.client->Shutdown(2s); } catch (...) {}
+                    }
+                    w.workerLog.reset();
+                }
+                SetInitProgress("stopping");
+                finishInitSignal();
+                return;
             }
 
             uint32_t minMaxSeq = options.contextTokens;
@@ -2518,6 +2560,13 @@ bool RequestRunner::CanPotentiallyAcquireSession(const RequestRun* requester,
     return false;
 }
 
+void RequestRunner::ObserveWorkerBound(const RequestRun* run, size_t workerIndex) {
+    std::lock_guard<std::mutex> lock(requestMutex_);
+    const auto found = active_.find(run);
+    if (found == active_.end()) return;
+    found->second.record.workerIndex = workerIndex;
+}
+
 void RequestRunner::ObserveSession(const RequestRun* run, size_t workerIndex,
                                    uint64_t localSessionId, bool locked) {
     const uint64_t publicId = workerPool_.EncodePublicSessionId(workerIndex, localSessionId);
@@ -2531,6 +2580,7 @@ void RequestRunner::ObserveSession(const RequestRun* run, size_t workerIndex,
 
 bool RequestRunner::SetSessionLock(uint64_t sessionId, bool locked, std::string& stateOut) {
     if (sessionId == 0) return false;
+    bool updatedActive = false;
     {
         std::lock_guard<std::mutex> lock(requestMutex_);
         for (auto& entry : active_) {
@@ -2539,9 +2589,15 @@ bool RequestRunner::SetSessionLock(uint64_t sessionId, bool locked, std::string&
                 entry.second.run->SetSessionLocked(locked);
                 rec.sessionLocked = locked;
                 stateOut = rec.hasFirstToken ? "generating" : "reading";
-                return true;
+                updatedActive = true;
+                break;
             }
         }
+    }
+    if (updatedActive) {
+        // Also mirror into WorkerPool in case KeepSession() ran between active_ check and Outcome().
+        (void)workerPool_.SetCachedSessionLock(sessionId, locked);
+        return true;
     }
     if (workerPool_.SetCachedSessionLock(sessionId, locked)) {
         stateOut = "cached";
@@ -2684,7 +2740,7 @@ void RequestRunner::Outcome(const RequestRun* run, std::string status, std::opti
         workerPool_.RecordWorkerOutcome(*workerIdx, recordFailed);
     }
     if (decodeTpsToRecord > 0.0) {
-        telemetry_.RecordToken(decodeTpsToRecord);
+        telemetry_.UpdateLastDecodeTokPerS(decodeTpsToRecord);
     }
 }
 
@@ -3033,23 +3089,13 @@ void RequestRunner::BeginShutdown() {
 }
 
 bool RequestRunner::FinishShutdown() {
+    if (logObserverInstalled_.exchange(false, std::memory_order_acq_rel)) {
+        DefaultServerLog().SetObserver({});
+    }
     workerPool_.StopPdReleaseThread();
     telemetry_.StopTelemetrySampling();
     telemetry_.StopMemorySampling();
-    bool graceful = true;
-    const auto clients = workerPool_.SnapshotClients();
-    const auto logSources = workerPool_.SnapshotLogSources();
-    for (size_t i = 0; i < clients.size(); ++i) {
-        if (clients[i]) {
-            try { clients[i]->Shutdown(30s); }
-            catch (const std::exception& error) {
-                graceful = false;
-                const std::string src = i < logSources.size() ? logSources[i] : "worker:llm";
-                DefaultServerLog().Error(src, std::string("Worker shutdown error: ") + error.what());
-            }
-        }
-    }
-    workerPool_.ShutdownAllWorkers(5s);
+    const bool graceful = workerPool_.ShutdownAllWorkers(30s);
     const auto diffusion = DiffusionWorker();
     const auto asr = AsrWorker();
     const auto align = AlignWorker();
@@ -3620,16 +3666,10 @@ Json::Value RequestRunner::TelemetryReport() const {
         }
     }
 
-    // 5. Populate telemetry-owned fields under telemetryMutex_.
+    // 5. Populate telemetry-owned fields (including per-worker LUIDs) under telemetryMutex_.
     telemetry_.PopulateSnapshot(snap, poolData.workerLogSources, ppDevices, poolData.fallbackUsmDeviceBytes);
 
-    // 6. Resolve per-worker LUIDs using telemetry_.ResolveWorkerLuid (telemetryMutex_).
-    for (size_t wi = 0; wi < snap.workers.size(); ++wi) {
-        const std::string src = wi < poolData.workerLogSources.size() ? poolData.workerLogSources[wi] : std::string{};
-        snap.workers[wi].deviceLuid = telemetry_.ResolveWorkerLuid(src, snap.workers[wi].deviceSelector);
-    }
-
-    // 7. Serialize JSON completely outside all mutexes.
+    // 6. Serialize JSON completely outside all mutexes.
     return ServerTelemetryCollector::SerializeTelemetrySnapshot(snap);
 }
 

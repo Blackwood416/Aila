@@ -271,8 +271,11 @@ int RunHttpServer(const ServerOptions& options,
             if (!appEnded.load()) app.getLoop()->queueInLoop([&app] { app.quit(); });
         });
     } catch (...) {
-        appEnded.store(true);
-        stopRequested.store(true);
+        {
+            std::lock_guard<std::mutex> lock(initSyncMutex);
+            appEnded.store(true);
+            stopRequested.store(true);
+        }
         initSyncCv.notify_all();
         if (initThread.joinable()) initThread.join();
         if (shutdownThread.joinable()) shutdownThread.join();
@@ -282,15 +285,21 @@ int RunHttpServer(const ServerOptions& options,
 
     try { app.run(); }
     catch (...) {
-        appEnded.store(true);
-        stopRequested.store(true);
+        {
+            std::lock_guard<std::mutex> lock(initSyncMutex);
+            appEnded.store(true);
+            stopRequested.store(true);
+        }
         initSyncCv.notify_all();
         if (initThread.joinable()) initThread.join();
         if (shutdownThread.joinable()) shutdownThread.join();
         throw;
     }
-    appEnded.store(true);
-    stopRequested.store(true);
+    {
+        std::lock_guard<std::mutex> lock(initSyncMutex);
+        appEnded.store(true);
+        stopRequested.store(true);
+    }
     initSyncCv.notify_all();
     if (initThread.joinable()) initThread.join();
     if (shutdownThread.joinable()) shutdownThread.join();
