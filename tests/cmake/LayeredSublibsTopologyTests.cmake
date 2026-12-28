@@ -117,6 +117,15 @@ aila_assert_matches("${TESTS_CONTENT}" "aila_define_portable_host_tests\\("
     "tests/CMakeLists.txt must call aila_define_portable_host_tests()")
 aila_assert_matches("${HOST_TARGETS_CONTENT}" "function\\(aila_define_portable_host_tests\\)"
     "cmake/AilaHostTargets.cmake must define aila_define_portable_host_tests()")
+file(READ "${REPO_ROOT}/tools/server/build.ps1" SERVER_BUILD_PS1_CONTENT)
+foreach(portable_host_test IN ITEMS
+    AilaChatTests
+    AilaKvQuantPolicyTests
+    AilaInferenceProtocolTests
+    AilaRuntimeFaultTests)
+    aila_assert_matches("${SERVER_BUILD_PS1_CONTENT}" "'${portable_host_test}'"
+        "tools/server/build.ps1 must build ${portable_host_test} so Assert-ServerHeaderDependencies and CTest succeed")
+endforeach()
 
 # 1. Verify all layered sub-libraries exist with expected ownership.
 aila_extract_target_sources(trace_profile_def LIBRARY AilaTraceProfile)
