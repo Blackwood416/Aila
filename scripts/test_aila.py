@@ -25,6 +25,11 @@ CPU_ABI_TESTS = (
     "AilaProxyAbiTests",
 )
 GPU_ABI_TEST = "AilaInferenceCApiGpuTests"
+GPU_SMOKE_TESTS = {
+    "AilaBnb4BitLinearKernelTests",
+    "AilaInterGpuTransportTests",
+    "AilaConvOpsKernelTests",
+}
 
 
 def parse_cmake_test_labels(cmake_text: str) -> dict[str, tuple[str, ...]]:
@@ -105,6 +110,61 @@ class CTestRunnerFlagsTests(unittest.TestCase):
                 self.assertEqual(cmd[cmd.index("-LE") + 1], "gpu")
                 self.assertNotIn("cpu|abi", cmd)
 
+    def test_gpu_smoke_suite_flags_on_windows_and_linux(self) -> None:
+        for is_win in (False, True):
+            with self.subTest(is_win=is_win):
+                rc, cmds = self._run_cmd_test(["test", "--suite", "gpu-smoke", "--build-dir", "build-x"], is_win=is_win)
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(cmds), 1)
+                cmd = cmds[0]
+                self.assertEqual(cmd[0], "ctest")
+                self.assertEqual(cmd[cmd.index("--test-dir") + 1], "build-x")
+                self.assertEqual(cmd[cmd.index("-L") + 1], "gpu_smoke")
+                self.assertIn("--no-tests=error", cmd)
+                self.assertIn("--output-on-failure", cmd)
+
+    def test_portable_suite_runs_only_zero_build_suites(self) -> None:
+        recorded: list[list[str]] = []
+
+        def fake_run(cmd: list[str], cwd: Path = REPO_ROOT, env: dict[str, str] | None = None) -> int:
+            recorded.append(list(cmd))
+            return 0
+
+        args = aila.build_parser().parse_args(["test", "--suite", "portable"])
+        with (
+            mock.patch.object(aila, "IS_WIN", False),
+            mock.patch.object(aila.shutil, "which", return_value="/usr/bin/node"),
+            mock.patch.object(aila, "run", side_effect=fake_run),
+        ):
+            rc = aila.cmd_test(args)
+
+        self.assertEqual(rc, 0)
+        expected_count = len(aila.PYTHON_TEST_SUITES) + len(aila.CMAKE_SCRIPT_TESTS) + len(aila.WEBUI_TEST_SUITES)
+        self.assertEqual(len(recorded), expected_count)
+        self.assertFalse(any(cmd[0] == "ctest" for cmd in recorded))
+        self.assertFalse(any("socket_tests.py" in " ".join(cmd) for cmd in recorded))
+        self.assertFalse(any("webui_delete_a11y_test.py" in " ".join(cmd) for cmd in recorded))
+
+    def test_server_all_suite_runs_server_and_socket_fake(self) -> None:
+        for is_win in (False, True):
+            with self.subTest(is_win=is_win):
+                rc, cmds = self._run_cmd_test(
+                    ["test", "--suite", "server-all", "--build-dir", "build-x", "--server-dir", "srv-x"],
+                    is_win=is_win,
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(cmds), 1 + len(aila.SOCKET_FAKE_SUITES))
+                ctest_cmd = cmds[0]
+                self.assertEqual(ctest_cmd[0], "ctest")
+                self.assertEqual(ctest_cmd[ctest_cmd.index("--test-dir") + 1], "srv-x")
+                self.assertIn("--no-tests=error", ctest_cmd)
+                if is_win:
+                    self.assertEqual(ctest_cmd[ctest_cmd.index("-C") + 1], "Release")
+                else:
+                    self.assertNotIn("-C", ctest_cmd)
+                for cmd, (_, script, _) in zip(cmds[1:], aila.SOCKET_FAKE_SUITES):
+                    self.assertTrue(cmd[1].endswith(script.replace("/", os.sep)))
+
     def test_qwen4exp_suite_flags(self) -> None:
         rc, cmds = self._run_cmd_test(["test", "--suite", "qwen4exp", "--build-dir", "build-x"], is_win=False)
         self.assertEqual(rc, 0)
@@ -135,7 +195,7 @@ class CTestRunnerFlagsTests(unittest.TestCase):
             self.skipTest("ctest executable not found in PATH")
 
         with tempfile.TemporaryDirectory() as empty_dir:
-            for suite in ("server", "cpu", "qwen4exp"):
+            for suite in ("server", "server-all", "cpu", "gpu-smoke", "qwen4exp"):
                 with self.subTest(suite=suite):
                     res = subprocess.run(
                         [
@@ -169,12 +229,30 @@ class CMakePresetsAndLabelRoutingTests(unittest.TestCase):
             self.presets.get("cmakeMinimumRequired"),
             {"major": 3, "minor": 24, "patch": 0},
         )
-        self.assertGreaterEqual(len(self.test_presets), 3)
-        for name in ("win-cpu", "win-qwen4exp", "linux-cpu"):
+        self.assertGreaterEqual(len(self.test_presets), 4)
+        for name in ("win-cpu", "win-gpu-smoke", "win-qwen4exp", "linux-cpu"):
             self.assertIn(name, self.test_presets)
         for name, preset in self.test_presets.items():
             with self.subTest(preset=name):
                 self.assertEqual(preset.get("execution", {}).get("noTestsAction"), "error")
+
+    def test_gpu_smoke_preset_and_cmake_label_routing(self) -> None:
+        preset = self.test_presets["win-gpu-smoke"]
+        self.assertEqual(preset.get("execution", {}).get("noTestsAction"), "error")
+        self.assertEqual(preset.get("filter", {}).get("include", {}).get("label"), "gpu_smoke")
+
+        cmake_parts = [(REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")]
+        tests_cmake = REPO_ROOT / "tests" / "CMakeLists.txt"
+        if tests_cmake.is_file():
+            cmake_parts.append(tests_cmake.read_text(encoding="utf-8"))
+        test_labels = parse_cmake_test_labels("\n".join(cmake_parts))
+
+        selected = {
+            name
+            for name, labels in test_labels.items()
+            if ctest_label_matches(labels, include_regex="gpu_smoke")
+        }
+        self.assertEqual(selected, GPU_SMOKE_TESTS)
 
     def test_cpu_presets_filter_cpu_and_exclude_gpu(self) -> None:
         for name in ("win-cpu", "linux-cpu"):
@@ -312,6 +390,71 @@ class CleanPathSafetyTests(unittest.TestCase):
                     self.assertNotEqual(res.returncode, 0)
                     self.assertIn("Refusing to --clean", res.stderr)
                     self.assertTrue(sentinel.exists())
+
+
+class ServerOnlyBuildTests(unittest.TestCase):
+    def test_linux_server_only_invokes_build_linux_script(self) -> None:
+        recorded: list[tuple[list[str], dict[str, str] | None]] = []
+
+        def fake_run(cmd: list[str], cwd: Path = REPO_ROOT, env: dict[str, str] | None = None) -> int:
+            recorded.append((list(cmd), env))
+            return 0
+
+        args = aila.build_parser().parse_args([
+            "build",
+            "--server-only",
+            "--server-dir",
+            "build-server",
+            "--deps-dir",
+            "/tmp/deps-prefix",
+            "-j",
+            "8",
+        ])
+        with mock.patch.object(aila, "IS_WIN", False), mock.patch.object(aila, "run", side_effect=fake_run):
+            rc = aila.cmd_build(args)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(recorded), 1)
+        cmd, env = recorded[0]
+        self.assertEqual(
+            cmd,
+            [
+                "bash",
+                str(REPO_ROOT / "tools" / "server" / "build-linux.sh"),
+                "--server-only",
+                "build-server",
+                "/tmp/deps-prefix",
+            ],
+        )
+        self.assertIsNotNone(env)
+        assert env is not None
+        self.assertEqual(env.get("JOBS"), "8")
+
+    def test_server_only_rejects_incompatible_worker_flags(self) -> None:
+        cases = [
+            (["build", "--server-only", "--build-dir", "build-dg2"], "--build-dir"),
+            (["build", "--server-only", "--aurex-dir", "../Aurex"], "--aurex-dir"),
+            (["build", "--server-only", "--with-server"], "--with-server"),
+            (["build", "--server-only", "--targets", "AilaWorker"], "--targets"),
+            (["build", "--server-only", "--clean"], "--clean"),
+        ]
+        for argv, flag in cases:
+            with self.subTest(flag=flag):
+                args = aila.build_parser().parse_args(argv)
+                with (
+                    mock.patch.object(aila, "IS_WIN", False),
+                    mock.patch.object(aila, "run") as mock_run,
+                ):
+                    rc = aila.cmd_build(args)
+                self.assertEqual(rc, 2)
+                mock_run.assert_not_called()
+
+    def test_server_only_rejects_windows(self) -> None:
+        args = aila.build_parser().parse_args(["build", "--server-only", "--server-dir", "build-server"])
+        with mock.patch.object(aila, "IS_WIN", True), mock.patch.object(aila, "run") as mock_run:
+            rc = aila.cmd_build(args)
+        self.assertEqual(rc, 2)
+        mock_run.assert_not_called()
 
 
 if __name__ == "__main__":

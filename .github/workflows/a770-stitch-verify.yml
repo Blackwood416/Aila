@@ -48,6 +48,7 @@ jobs:
       PYTHONUTF8: "1"
       AILA_CI_BUILD_DIR: build-ci-sycl
       AILA_CI_SERVER_DIR: build-ci-server
+      AILA_CI_SERVER_DEPS_DIR: build-refactor-server-deps
     steps:
       - name: Initialize persistent Aurex path
         run: |
@@ -65,7 +66,7 @@ jobs:
       - name: Clean untracked workspace files except build-ci caches
         run: |
           $ErrorActionPreference = "Stop"
-          git clean -fdx -e build-ci-sycl/ -e build-ci-server/
+          git clean -fdx -e build-ci-sycl/ -e build-ci-server/ -e build-refactor-server-deps/
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Sync sibling Aurex (main)
@@ -89,42 +90,34 @@ jobs:
           }
           Write-Host "Aurex HEAD:" (git -C $aurexDir rev-parse --short HEAD)
 
-      - name: Run fast static and script checks
+      - name: Run portable test suites
         timeout-minutes: 5
         run: |
           $ErrorActionPreference = "Stop"
-          python scripts/check_include_graph.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/aila.py test --suite cmake-scripts
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/aila.py test --suite python
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/aila.py test --suite webui
+          python scripts/aila.py test --suite portable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build all Windows SYCL/MSVC targets
-        timeout-minutes: 20
+      - name: Build Windows SYCL/MSVC targets and AilaServer
+        timeout-minutes: 30
         run: |
           $ErrorActionPreference = "Stop"
-          if ("${{ inputs.clean_build }}" -eq "true" -and (Test-Path $env:AILA_CI_BUILD_DIR)) {
-            Remove-Item -Recurse -Force $env:AILA_CI_BUILD_DIR
+          $buildArgs = @(
+            "scripts/aila.py", "build",
+            "--profile", "dev-aot",
+            "--build-dir", $env:AILA_CI_BUILD_DIR,
+            "--server-dir", $env:AILA_CI_SERVER_DIR,
+            "--deps-dir", $env:AILA_CI_SERVER_DEPS_DIR,
+            "--aurex-dir", $env:AILA_CI_AUREX_DIR,
+            "--with-server",
+            "--targets", "all"
+          )
+          if ("${{ inputs.clean_build }}" -eq "true") {
+            $buildArgs += "--clean"
+            if (Test-Path $env:AILA_CI_SERVER_DIR) {
+              Remove-Item -Recurse -Force $env:AILA_CI_SERVER_DIR
+            }
           }
-          pwsh -NoProfile -File .\build.ps1 `
-            -BuildDir $env:AILA_CI_BUILD_DIR `
-            -AurexDir $env:AILA_CI_AUREX_DIR `
-            -Targets all
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build AilaServer (Windows)
-        timeout-minutes: 10
-        run: |
-          $ErrorActionPreference = "Stop"
-          if ("${{ inputs.clean_build }}" -eq "true" -and (Test-Path $env:AILA_CI_SERVER_DIR)) {
-            Remove-Item -Recurse -Force $env:AILA_CI_SERVER_DIR
-          }
-          pwsh -NoProfile -File .\tools\server\build.ps1 `
-            -BuildRoot $env:AILA_CI_SERVER_DIR `
-            -WorkerBuildDir $env:AILA_CI_BUILD_DIR
+          python @buildArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run CPU CTest suite
@@ -134,18 +127,11 @@ jobs:
           python scripts/aila.py test --suite cpu --build-dir $env:AILA_CI_BUILD_DIR
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run AilaServer CTest suite
-        timeout-minutes: 5
+      - name: Run AilaServer CTest and fake-worker socket test suites
+        timeout-minutes: 10
         run: |
           $ErrorActionPreference = "Stop"
-          python scripts/aila.py test --suite server --server-dir $env:AILA_CI_SERVER_DIR
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run fake-worker socket test suites
-        timeout-minutes: 5
-        run: |
-          $ErrorActionPreference = "Stop"
-          python scripts/aila.py test --suite socket-fake `
+          python scripts/aila.py test --suite server-all `
             --build-dir $env:AILA_CI_BUILD_DIR `
             --server-dir $env:AILA_CI_SERVER_DIR
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -155,7 +141,5 @@ jobs:
         timeout-minutes: 5
         run: |
           $ErrorActionPreference = "Stop"
-          ctest --test-dir $env:AILA_CI_BUILD_DIR `
-            -R "^(AilaBnb4BitLinearKernelTests|AilaInterGpuTransportTests|AilaConvOpsKernelTests)$" `
-            --output-on-failure --no-tests=error
+          python scripts/aila.py test --suite gpu-smoke --build-dir $env:AILA_CI_BUILD_DIR
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

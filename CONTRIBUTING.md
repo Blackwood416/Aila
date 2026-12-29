@@ -52,15 +52,17 @@ ctest --test-dir build-server --output-on-failure
 python3 tests/server/socket_tests.py --server build-server/AilaServer --worker build-server/AilaFakeInferenceWorker --mode fake --output tmp/server-sockets-fake
 ```
 
-> Tip: `python scripts/aila.py build --profile dev-aot --with-server` wraps both Windows and Linux build steps. Before opening a PR, run `python scripts/check_include_graph.py` (enforcing acyclic C++ module boundaries, matching `.github/workflows/ci.yml`) and `python scripts/aila.py test --suite <suite>`:
-> - `python` — Python tool unit tests
+> Tip: `python scripts/aila.py build --profile dev-aot --with-server` wraps both Windows and Linux build steps (and `python3 scripts/aila.py build --server-only --server-dir build-server --deps-dir <prefix>` builds host-only `AilaServer` on Linux without requiring a SYCL worker build). Before opening a PR, run `python scripts/aila.py test --suite <suite>` (matching `.github/workflows/ci.yml` and `.github/workflows/a770-stitch-verify.yml`):
+> - `python` — Python tool unit tests (including `scripts/test_check_include_graph.py`, which enforces acyclic C++ module boundaries on the live repository)
 > - `cmake-scripts` — CMake script tests
 > - `webui` — Node.js WebUI unit tests (requires Node.js 22+ / `node` in `PATH`)
 > - `webui-browser` — Headless Chromium WebUI accessibility tests (requires Python `playwright` and system Chrome/Chromium or `python -m playwright install chromium`; intentionally excluded from `portable` and `all`)
-> - `portable` — `python` + `cmake-scripts` + `webui` + `server` + `socket-fake` (runs `webui` and fails without `node`)
+> - `portable` — Zero-build portable suite: `python` + `cmake-scripts` + `webui` (runs on a fresh checkout without any compiled build directory; requires `node`)
 > - `cpu` — Worker CPU CTest (`ctest -L cpu -LE gpu` on all operating systems)
 > - `server` — Full `AilaServer` CTest suite
 > - `socket-fake` — Fake-worker HTTP/SSE socket suite
+> - `server-all` — `server` + `socket-fake` (requires a compiled `build-server` directory)
+> - `gpu-smoke` — Lightweight GPU kernel smoke CTest suite (`ctest -L gpu_smoke --output-on-failure --no-tests=error`; matches the `win-gpu-smoke` CMake preset)
 > - `qwen4exp` — Worker `qwen4_exp` CTest suite
 > - `all` — `python` + `cmake-scripts` + `webui` + `cpu` + `server` + `socket-fake` (runs `webui` and fails without `node`; pass `--build-dir` / `--server-dir` to override directories)
 >

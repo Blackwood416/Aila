@@ -330,7 +330,7 @@ aila_add_gpu_test(AilaBnb4BitLinearKernelTests
     LIBS AilaSyclContext
     LINK_LEVEL_ZERO
     ENABLE_SYCL_PCH
-    LABELS "gpu;ops"
+    LABELS "gpu;ops;gpu_smoke"
     TIMEOUT 180
 )
 add_test(NAME AilaBnb4BitLinearKernelRealFixtureTests
@@ -379,7 +379,7 @@ aila_add_gpu_test(AilaInterGpuTransportTests
     SOURCES "${AILA_REPO_ROOT}/tests/core/InterGpuTransportTests.cpp"
     INCLUDES "${AILA_REPO_ROOT}" "${AILA_REPO_ROOT}/src" "${AILA_REPO_ROOT}/third_party/simdjson"
     LIBS AilaSyclContext
-    LABELS "gpu;core"
+    LABELS "gpu;core;gpu_smoke"
     TIMEOUT 180
 )
 
@@ -398,7 +398,7 @@ aila_add_gpu_test(AilaConvOpsKernelTests
     LIBS AilaSyclContext
     LINK_LEVEL_ZERO
     ENABLE_SYCL_PCH
-    LABELS "gpu;ops"
+    LABELS "gpu;ops;gpu_smoke"
     TIMEOUT 120
 )
 

@@ -169,15 +169,18 @@ pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier ctest
 pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier real
 ```
 
-### 1. Unified Portable & CI Test Coordinator (`scripts/aila.py test` & `scripts/check_include_graph.py`)
-Matches `.github/workflows/ci.yml` across Windows and Linux (`--suite`: `python`, `cmake-scripts`, `webui`, `webui-browser`, `portable`, `cpu`, `server`, `socket-fake`, `qwen4exp`, `all`; `webui` is included in `portable` and `all` and requires `node` (Node.js 22+) in `PATH`, whereas `webui-browser` is opt-in and requires Python `playwright` plus system Chrome/Chromium or `python -m playwright install chromium`; use `--build-dir` / `--server-dir` to override defaults):
+### 1. Unified Portable & CI Test Coordinator (`scripts/aila.py`)
+Matches `.github/workflows/ci.yml` and `.github/workflows/a770-stitch-verify.yml` across Windows and Linux (`--suite`: `python`, `cmake-scripts`, `webui`, `webui-browser`, `portable`, `cpu`, `server`, `socket-fake`, `server-all`, `gpu-smoke`, `qwen4exp`, `all`):
+- `portable` runs zero-build checks (`python` including the live include-graph check in `scripts/test_check_include_graph.py`, `cmake-scripts`, and `webui`) on a fresh checkout without any compiled build directory (`node` 22+ is required in `PATH`).
+- `server-all` runs `server` CTest + `socket-fake` against a compiled server build directory.
+- `gpu-smoke` runs CTest `-L gpu_smoke --output-on-failure --no-tests=error` (`AilaBnb4BitLinearKernelTests`, `AilaInterGpuTransportTests`, `AilaConvOpsKernelTests`, matching the `win-gpu-smoke` CMake test preset).
+- `webui-browser` is opt-in (excluded from `portable` and `all`) and requires Python `playwright` plus system Chrome/Chromium or `python -m playwright install chromium`.
+- On Linux, `python3 scripts/aila.py build --server-only --server-dir build-server --deps-dir <prefix>` builds host-only `AilaServer` via `tools/server/build-linux.sh --server-only` without requiring a SYCL worker build directory.
 ```powershell
-python scripts/aila.py test --suite python
-python scripts/check_include_graph.py
-python scripts/aila.py test --suite cmake-scripts
-python scripts/aila.py test --suite webui
+python scripts/aila.py test --suite portable
+python scripts/aila.py test --suite server-all --build-dir build-refactor --server-dir build-refactor-server
+python scripts/aila.py test --suite gpu-smoke --build-dir build-refactor
 python scripts/aila.py test --suite webui-browser
-python scripts/aila.py test --suite portable --server-dir build-refactor-server --build-dir build-refactor
 python scripts/aila.py test --suite all --build-dir build-refactor --server-dir build-refactor-server
 ```
 
