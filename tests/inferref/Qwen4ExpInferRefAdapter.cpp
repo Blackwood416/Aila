@@ -1,3 +1,4 @@
+#include "src/ops/LoraRuntime.cpp"
 #include "src/ops/Bnb4BitLinear.cpp"
 #include "src/ops/HyperConnectionOps.cpp"
 #include "src/ops/MoeRouterOps.cpp"

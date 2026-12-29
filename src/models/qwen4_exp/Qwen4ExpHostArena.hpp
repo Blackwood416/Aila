@@ -1,5 +1,6 @@
 #pragma once
 #include "core/Context.hpp"
+#include "memory/moe_cache/HostSlotArena.hpp"
 #include "models/qwen4_exp/Qwen4ExpExpertReader.hpp"
 #include "ops/MoeExpertOps.hpp"
 #include "utils/SafeTensors.hpp"
@@ -64,8 +65,8 @@ struct HostArenaLayerTiming {
 #endif
 };
 
-// Native large-page RAM complement of the GPU cache. Native pointers are CPU
-// storage only; all DMA uses small, explicitly owned USM transfer buffers.
+// Native large-page RAM complement of the GPU cache backed by memory::moe_cache::HostSlotArena.
+// Native pointers are CPU storage only; all DMA uses small, explicitly owned USM transfer buffers.
 class Qwen4ExpHostArena {
 public:
     Qwen4ExpHostArena() = default;
@@ -80,10 +81,10 @@ public:
     bool Allocate(sycl::queue& q, const HostArenaConfig& cfg = {}, std::string* error = nullptr,
                   const std::vector<uint8_t*>& gpu_owners = {});
     void Release() noexcept;
-    bool IsAllocated() const noexcept { return total_experts_ && expert_ptrs_.size() == total_experts_; }
-    size_t TotalAllocatedBytes() const noexcept { return allocated_bytes_; }
-    size_t NumChunks() const noexcept { return chunks_.size(); }
-    size_t ResidentExperts() const noexcept { return resident_experts_; }
+    bool IsAllocated() const noexcept { return total_experts_ > 0 && arena_.IsAllocated(); }
+    size_t TotalAllocatedBytes() const noexcept { return arena_.AllocatedBytes(); }
+    size_t NumChunks() const noexcept { return arena_.ChunkCount(); }
+    size_t ResidentExperts() const noexcept { return arena_.ResidentSlots(); }
     const ExpertSlotGeometry& Geometry() const noexcept { return geom_; }
     size_t SlotBytes() const noexcept { return geom_.slot_bytes; }
     int NumLayers() const noexcept { return config_.num_layers; }
@@ -91,9 +92,7 @@ public:
     size_t TotalExperts() const noexcept { return total_experts_; }
 
     uint8_t* GetExpertPointer(int layer, int expert) const noexcept {
-        if (layer < 0 || layer >= config_.num_layers || expert < 0 ||
-            expert >= config_.num_experts_per_layer || expert_ptrs_.empty()) return nullptr;
-        return expert_ptrs_[size_t(layer) * config_.num_experts_per_layer + expert];
+        return arena_.GetSlotPtr(layer, expert);
     }
     uint8_t* GetExpertGateUpPacked(int l, int e) const noexcept { return GetExpertPointer(l,e); }
     uint8_t* GetExpertGateUpAbsmax(int l, int e) const noexcept {
@@ -120,14 +119,11 @@ private:
     sycl::queue& Queue() const { return ctx_ ? ctx_->queue() : *standalone_queue_; }
     HostArenaConfig config_{};
     ExpertSlotGeometry geom_{};
-    size_t total_experts_=0, resident_experts_=0, allocated_bytes_=0;
-    Context* ctx_=nullptr;
+    size_t total_experts_ = 0;
+    Context* ctx_ = nullptr;
     std::unique_ptr<sycl::queue> standalone_queue_;
-    std::vector<uint8_t*> chunks_, expert_ptrs_, initial_gpu_owners_;
-    std::vector<size_t> chunk_sizes_;
-    uint8_t* load_staging_=nullptr;
-    mutable sycl::event load_copy_event_{};
-    mutable bool load_copy_pending_=false;
+    memory::moe_cache::HostSlotArena arena_;
+    std::vector<uint8_t*> initial_gpu_owners_;
     std::vector<LayerNestedMetadata> layer_nested_;
     std::vector<void*> layer_nested_dev_allocs_;
 };

@@ -58,6 +58,12 @@ set(CORE_OPS_SOURCES
     src/ops/MlxAffineCpuOps.cpp
 )
 
+# Shared MoE expert cache & Host Arena storage substrate (zero src/ops or src/models deps)
+set(MOE_CACHE_SOURCES
+    src/memory/moe_cache/HostSlotArena.cpp
+    src/memory/moe_cache/DeviceSlotPool.cpp
+)
+
 # Family-scoped model & engine source lists (acyclic DAG)
 set(MODEL_DENSE_SOURCES
     src/models/qwen3/Qwen3Backend.cpp
@@ -382,10 +388,19 @@ target_include_directories(AilaModelQwen35 PUBLIC
     "${PROJECT_SOURCE_DIR}/src"
 )
 
+add_library(AilaMoeCache STATIC ${MOE_CACHE_SOURCES})
+target_compile_definitions(AilaMoeCache PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaMoeCache PRIVATE AilaSyclKernelOptions)
+target_link_libraries(AilaMoeCache PUBLIC AilaCore AilaSyclContext)
+target_include_directories(AilaMoeCache PUBLIC
+    "${PROJECT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/src"
+)
+
 add_library(AilaModelQwen4ExpArena STATIC ${MODEL_QWEN4EXP_ARENA_SOURCES})
 target_compile_definitions(AilaModelQwen4ExpArena PRIVATE AILA_STATIC_LIB)
 target_link_libraries(AilaModelQwen4ExpArena PRIVATE AilaSyclKernelOptions)
-target_link_libraries(AilaModelQwen4ExpArena PUBLIC AilaCoreOps)
+target_link_libraries(AilaModelQwen4ExpArena PUBLIC AilaCoreOps AilaMoeCache)
 target_include_directories(AilaModelQwen4ExpArena PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
     "${PROJECT_SOURCE_DIR}/src"
@@ -424,7 +439,7 @@ target_include_directories(AilaModelDiffusion PUBLIC
 add_library(AilaModelMistral5 STATIC ${MODEL_MISTRAL5_SOURCES})
 target_compile_definitions(AilaModelMistral5 PRIVATE AILA_STATIC_LIB)
 target_link_libraries(AilaModelMistral5 PRIVATE AilaSyclKernelOptions)
-target_link_libraries(AilaModelMistral5 PUBLIC AilaCoreOps)
+target_link_libraries(AilaModelMistral5 PUBLIC AilaCoreOps AilaMoeCache)
 target_include_directories(AilaModelMistral5 PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
     "${PROJECT_SOURCE_DIR}/src"
@@ -504,6 +519,7 @@ list(REMOVE_ITEM AILA_CORE_OPS_SYCL_PCH_SOURCES
 )
 aila_enable_sycl_pch(AilaCoreOps SOURCES ${AILA_CORE_OPS_SYCL_PCH_SOURCES})
 
+aila_enable_sycl_pch(AilaMoeCache SOURCES ${MOE_CACHE_SOURCES})
 aila_enable_sycl_pch(AilaModelDense SOURCES ${MODEL_DENSE_SOURCES})
 aila_enable_sycl_pch(AilaModelMistral5 SOURCES ${MODEL_MISTRAL5_SOURCES})
 aila_enable_sycl_pch(AilaVisionQwen35 SOURCES ${VISION_QWEN35_SOURCES})
@@ -577,6 +593,7 @@ else()
         AilaChatJinja
         AilaCore
         AilaSyclContext
+        AilaMoeCache
         AilaCoreOps
         AilaInferenceCore
         AilaModelDense

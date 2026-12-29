@@ -29,6 +29,7 @@ GPU_SMOKE_TESTS = {
     "AilaBnb4BitLinearKernelTests",
     "AilaInterGpuTransportTests",
     "AilaConvOpsKernelTests",
+    "AilaMoeCacheGpuTests",
 }
 
 

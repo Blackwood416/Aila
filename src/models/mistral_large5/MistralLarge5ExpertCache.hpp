@@ -1,6 +1,9 @@
 #pragma once
 
 #include "core/Context.hpp"
+#include "memory/moe_cache/DeviceSlotPool.hpp"
+#include "memory/moe_cache/HostSlotArena.hpp"
+#include "memory/moe_cache/ResidencyTable.hpp"
 #include "ops/MistralLarge5CpuExpertOps.hpp"
 #include "utils/SafeTensors.hpp"
 #include <aurex/memory.hpp>
@@ -202,18 +205,18 @@ public:
 
     void Release() noexcept;
 
-    int NumGpuSlots() const noexcept { return num_gpu_slots_; }
-    int TotalExperts() const noexcept { return total_experts_; }
+    int NumGpuSlots() const noexcept { return residency_.NumGpuSlots(); }
+    int TotalExperts() const noexcept { return static_cast<int>(residency_.TotalExperts()); }
     int CpuThreads() const noexcept { return cpu_threads_active_; }
     bool UsingLargePages() const noexcept { return using_large_pages_; }
-    size_t GpuPoolBytes() const noexcept { return gpu_pool_bytes_; }
+    size_t GpuPoolBytes() const noexcept { return dev_pool_.TotalSlotBytes(); }
     size_t StagingVramBytes() const noexcept { return staging_vram_bytes_; }
-    size_t HostArenaBytes() const noexcept { return host_arena_bytes_; }
+    size_t HostArenaBytes() const noexcept { return w1_host_arena_.AllocatedBytes() + w2_host_arena_.AllocatedBytes(); }
     int32_t GetSlot(int moe_idx, int expert_id) const noexcept;
-    const int32_t* SlotTableDevicePtr() const noexcept { return slot_table_dev_; }
-    const int32_t* SlotTableHostPtr() const noexcept { return slot_table_.data(); }
-    size_t SlotTableBytes() const noexcept { return slot_table_.size() * sizeof(int32_t); }
-    uint64_t SlotTableGen() const noexcept { return slot_table_gen_; }
+    const int32_t* SlotTableDevicePtr() const noexcept { return dev_pool_.DeviceSlotTable(); }
+    const int32_t* SlotTableHostPtr() const noexcept { return residency_.HostSlotTable(); }
+    size_t SlotTableBytes() const noexcept { return residency_.TotalExperts() * sizeof(int32_t); }
+    uint64_t SlotTableGen() const noexcept { return residency_.ResidencyGeneration(); }
     const aurex::MoeMxfp4SlotDesc* ResidentDescsDevicePtr() const noexcept { return resident_descs_dev_; }
     bf16* DispatchHDevicePtr() const noexcept { return disp_h_dev_; }
     const Mxfp4SlotGeometry& Geometry() const noexcept { return geom_; }
@@ -223,11 +226,6 @@ public:
     static bool ValidateNoE8m0NaN(const uint8_t* scales, size_t bytes);
 
 private:
-    struct ResidentEntry {
-        int32_t moe_idx = -1;
-        int32_t expert_id = -1;
-    };
-
     bool AllocatePools(Context& ctx, int num_gpu_slots, std::string* error_message);
     void StartCpuCoordinator();
     void StopCpuCoordinator() noexcept;
@@ -253,46 +251,27 @@ private:
     aurex::MoeMxfp4SlotDesc MakeW2Desc(uint8_t* w2_base) const noexcept;
     uint8_t* HostW1Ptr(int moe_idx, int expert_id) const noexcept;
     uint8_t* HostW2Ptr(int moe_idx, int expert_id) const noexcept;
-    void ExchangeHostW1Owner(int moe_idx, int incoming_expert, int outgoing_expert) noexcept;
+    void ExchangeHostW1Owner(int moe_idx, int incoming_expert, int outgoing_expert);
     void PackHostExpertToRowMajor(uint8_t* dst_full_slot, const uint8_t* src_w1, const uint8_t* src_w2_col) const;
     void PackHostExpertToColMajorStaging(uint8_t* dst_full_slot, const uint8_t* src_w1, const uint8_t* src_w2_col) const;
 
     Context* ctx_ = nullptr;
     MistralLarge5CacheConfig cfg_{};
     Mxfp4SlotGeometry geom_{};
-    int total_experts_ = 0;
-    int num_gpu_slots_ = 0;
-    size_t gpu_pool_bytes_ = 0;
     size_t staging_vram_bytes_ = 0;
-    size_t host_arena_bytes_ = 0;
     bool using_large_pages_ = false;
     bool adaptive_enabled_ = true;
     bool cpu_overlap_active_ = false;
     int cpu_threads_active_ = 0;
-
-    // Flat table [num_moe_layers * num_experts_per_layer]: >= 0 GPU slot, -1 host arena
-    std::vector<int32_t> slot_table_;
-    int32_t* slot_table_dev_ = nullptr;
-    uint64_t slot_table_gen_ = 1;
-    std::vector<ResidentEntry> slot_to_expert_;
-    std::vector<int> layer_slot_begin_;
-    std::vector<int> layer_slot_end_;
-    std::vector<float> usage_;
-    std::vector<uint64_t> access_count_;
     int swap_step_counter_ = 0;
 
-    // GPU resident pool (chunked allocations <= 64 slots)
-    std::vector<uint8_t*> gpu_chunks_;
-    std::vector<uint8_t*> gpu_slot_ptrs_;
+    // Unified residency mapping, usage/policy table, GPU W1 slot pool, and dual Host RAM arenas.
+    memory::moe_cache::ResidencyTable residency_;
+    memory::moe_cache::DeviceSlotPool dev_pool_;
     std::vector<aurex::MoeMxfp4SlotDesc> resident_descs_h_;
     aurex::MoeMxfp4SlotDesc* resident_descs_dev_ = nullptr;
-
-    // Complementary Host RAM arena (2MB large pages preferred, fallback _aligned_malloc)
-    // w1_host_ptrs_: nullptr for GPU-resident W1 slots; w2_host_ptrs_: always valid col-major W2_col.
-    std::vector<uint8_t*> host_chunks_;
-    std::vector<bool> host_chunk_large_;
-    std::vector<uint8_t*> w1_host_ptrs_;
-    std::vector<uint8_t*> w2_host_ptrs_;
+    memory::moe_cache::HostSlotArena w1_host_arena_; // complementary W1 slots
+    memory::moe_cache::HostSlotArena w2_host_arena_; // full col-major W2_col slots
 
     // Double-buffered staging (2 banks) + dedicated in-order copy queue + L0 Copy Engine events
     std::unique_ptr<sycl::queue> copy_q_;

@@ -55,6 +55,21 @@ aila_add_host_test(AilaSessionMemoryTests
     TIMEOUT 30
 )
 
+aila_add_host_test(AilaMoeCachePolicyTests
+    SOURCES "${AILA_REPO_ROOT}/tests/memory/MoeCachePolicyTests.cpp"
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LABELS "cpu;memory;moe_cache"
+    TIMEOUT 30
+)
+
+aila_add_gpu_test(AilaMoeCacheGpuTests
+    SOURCES "${AILA_REPO_ROOT}/tests/memory/MoeCacheGpuTests.cpp"
+    DEFINES AILA_STATIC_LIB
+    LIBS AilaMoeCache
+    LABELS "gpu;memory;moe_cache;gpu_smoke"
+    TIMEOUT 60
+)
+
 aila_add_host_test(AilaDeferredLoggingTests
     SOURCES "${AILA_REPO_ROOT}/tests/inference/DeferredLoggingTests.cpp"
     INCLUDES "${AILA_REPO_ROOT}/src"
