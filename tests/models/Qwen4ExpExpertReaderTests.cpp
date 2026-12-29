@@ -1,6 +1,6 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "../TestCommon.hpp"
-#include "models/Qwen4ExpExpertReader.hpp"
+#include "models/qwen4_exp/Qwen4ExpExpertReader.hpp"
 #include "utils/SafeTensors.hpp"
 
 #include <chrono>

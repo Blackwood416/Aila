@@ -193,6 +193,6 @@ Cold reference encoding was RTF 0.718 for the short clone and 0.630 for the cont
 
 ## Files
 
-- Engine: `src/models/VoxCPM2Engine.*`, `src/models/VoxCPM2Layers.*`, `src/models/VoxCPM2DiT.*`, `src/models/VoxCPM2LocEnc.*`, `src/models/VoxCPM2FSQ.*`, `src/audio/VoxCPM2AudioVAE.*`, `src/ops/VoxCPM2Ops.*`.
+- Engine: `src/models/audio/voxcpm2/VoxCPM2Engine.*`, `src/models/audio/voxcpm2/VoxCPM2Layers.*`, `src/models/audio/voxcpm2/VoxCPM2DiT.*`, `src/models/audio/voxcpm2/VoxCPM2LocEnc.*`, `src/models/audio/voxcpm2/VoxCPM2FSQ.*`, `src/audio/VoxCPM2AudioVAE.*`, `src/ops/VoxCPM2Ops.*`.
 - CLI: `tools/voxcpm2/voxcpm2_tts.cpp`; VAE converter: `tools/voxcpm2/convert_vae_weights.py`.
 - Tests: `tests/models/VoxCPM2LayerTests.cpp`, `tests/models/VoxCPM2EngineTests.cpp`.

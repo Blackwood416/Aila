@@ -2,8 +2,8 @@
 #include "core/Tensor.hpp"
 #include "ops/Ops.hpp"
 #include "utils/SafeTensors.hpp"
-#include "models/VoxCPM2DiT.hpp"
-#include "models/VoxCPM2Layers.hpp"
+#include "models/audio/voxcpm2/VoxCPM2DiT.hpp"
+#include "models/audio/voxcpm2/VoxCPM2Layers.hpp"
 
 #include <cmath>
 #include <cstdint>

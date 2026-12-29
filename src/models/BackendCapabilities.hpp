@@ -621,7 +621,7 @@ public:
     }
 };
 
-// 6. Auxiliary model hooks (weight loading, Mimi vocoder, block diffusion, warmup, family metadata).
+// 6. Auxiliary model hooks (weight loading, Mimi vocoder, warmup, family metadata).
 class IAuxiliaryModelCapability {
 public:
     virtual ~IAuxiliaryModelCapability() = default;
@@ -687,15 +687,47 @@ public:
         return "unknown";
     }
 
-    // Block-diffusion warmup & metadata hooks (DiffusionGemma).
-    virtual bool SupportsBlockDiffusion() const noexcept { return false; }
-    virtual int DiffusionHiddenSize() const noexcept { return 0; }
-    virtual void DiffusionLastSoftEmbedTiming(double& softmaxSubmitMs, double& gemmSubmitMs) const noexcept {
+};
+
+// 7. Block-diffusion generation capability (DiffusionGemma).
+class IDiffusionCapability {
+public:
+    virtual ~IDiffusionCapability() = default;
+
+    // Causal encoder prefill/decode: embeds tokens, runs all layers, appends
+    // K/V to the internal cache. No logits are produced.
+    virtual bool DiffusionEncode(
+        Context& ctx,
+        const int* tokenIdsDevice,
+        int seqLen,
+        std::string* errorMessage) = 0;
+
+    // Bidirectional canvas decode over [cached KV + canvas KV]. Reads the KV
+    // cache without writing; returns softcapped fp32 logits [canvas_len, vocab].
+    virtual Tensor& DiffusionDecodeCanvas(
+        Context& ctx,
+        const int* canvasIdsDevice,
+        const sycl::ext::oneapi::bfloat16* scEmbedsDevice,
+        int canvasLen,
+        float temperature = 1.0f) = 0;
+
+    // Optional device buffers computed during fused post-logits decode.
+    virtual int* DiffusionArgmaxDevice() noexcept { return nullptr; }
+    virtual float* DiffusionEntropyDevice() noexcept { return nullptr; }
+
+    // Computes soft embeddings = softmax(logits) @ embed^T * embed_scale (bf16).
+    // logits: [canvas_len, vocab] fp32; out: [canvas_len, hidden] bf16.
+    virtual Tensor& DiffusionComputeSoftEmbeds(
+        Context& ctx,
+        Tensor& logitsF32,
+        int canvasLen) = 0;
+
+    virtual int DiffusionHiddenSize() const noexcept = 0;
+    virtual void DiffusionLastSoftEmbedTiming(
+        double& softmaxSubmitMs,
+        double& gemmSubmitMs) const noexcept {
         softmaxSubmitMs = 0.0;
         gemmSubmitMs = 0.0;
     }
-    virtual void RunBlockDiffusionWarmup(Context& ctx, const ModelSpec& spec) {
-        (void)ctx;
-        (void)spec;
-    }
+    virtual void RunBlockDiffusionWarmup(Context& ctx, const ModelSpec& spec) = 0;
 };

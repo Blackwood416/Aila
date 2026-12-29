@@ -86,10 +86,14 @@ bool DiffusionGemmaGenerator::generate(
         output_ids.clear();
         return true;
     }
-    const auto* aux = backend.AsAuxiliaryModelCapability();
+    auto* diff = backend.AsDiffusionCapability();
+    if (!diff) {
+        if (error_message) *error_message = "block diffusion is not supported by this backend";
+        return false;
+    }
     const int canvas_len = cfg.canvas_length;
     const int vocab = backend.vocab_size();
-    const int hidden = aux ? aux->DiffusionHiddenSize() : 0;
+    const int hidden = diff->DiffusionHiddenSize();
     if (canvas_len <= 0 || vocab <= 0 || hidden <= 0) {
         if (error_message) *error_message = "invalid DiffusionGemma config";
         return false;
@@ -113,7 +117,7 @@ bool DiffusionGemmaGenerator::generate(
         ctx.memcpy_h2d(prompt_device, prompt_ids.data(),
                        prompt_ids.size() * sizeof(int));
         std::string encode_error;
-        const bool ok = backend.diffusion_encode(
+        const bool ok = diff->DiffusionEncode(
             ctx, prompt_device, static_cast<int>(prompt_ids.size()),
             &encode_error);
         ctx.free_device(prompt_device);
@@ -249,14 +253,14 @@ bool DiffusionGemmaGenerator::generate(
                 cfg.t_min + (cfg.t_max - cfg.t_min) *
                                 (static_cast<float>(cur_step) /
                                  static_cast<float>(cfg.max_denoising_steps));
-            Tensor& logits = backend.diffusion_decode_canvas(
+            Tensor& logits = diff->DiffusionDecodeCanvas(
                 ctx, canvas_device, sc_device, canvas_len, temperature);
             const auto decoder_submit_done = std::chrono::steady_clock::now();
 
             if (use_gpu_sampling && !debug_probes && !profile) {
                 float* logits_ptr = static_cast<float*>(logits.data());
-                int* d_argmax_ptr = backend.diffusion_argmax_device();
-                float* d_entropy_ptr = backend.diffusion_entropy_device();
+                int* d_argmax_ptr = diff->DiffusionArgmaxDevice();
+                float* d_entropy_ptr = diff->DiffusionEntropyDevice();
 
                 // If fused post logits is disabled, compute argmax/entropy on demand
                 static const bool fused_post_logits =
@@ -370,7 +374,7 @@ bool DiffusionGemmaGenerator::generate(
                 if (finished_denoising) break;
 
                 const auto soft_start = std::chrono::steady_clock::now();
-                Tensor& soft = backend.diffusion_compute_soft_embeds(
+                Tensor& soft = diff->DiffusionComputeSoftEmbeds(
                     ctx, logits, canvas_len);
                 ctx.queue().memcpy(sc_device, soft.data(),
                                    static_cast<size_t>(canvas_len) * hidden *
@@ -381,11 +385,9 @@ bool DiffusionGemmaGenerator::generate(
                     double softmax_submit_ms = 0.0;
                     double gemm_submit_ms = 0.0;
                 } soft_timing{};
-                if (aux) {
-                    aux->DiffusionLastSoftEmbedTiming(
-                        soft_timing.softmax_submit_ms,
-                        soft_timing.gemm_submit_ms);
-                }
+                diff->DiffusionLastSoftEmbedTiming(
+                    soft_timing.softmax_submit_ms,
+                    soft_timing.gemm_submit_ms);
                 const auto soft_done = soft_submit_done;
 
                 if (step_timing) {
@@ -542,18 +544,16 @@ bool DiffusionGemmaGenerator::generate(
                 const auto soft_start = std::chrono::steady_clock::now();
                 ctx.memcpy_h2d(logits.data(), processed_host.data(),
                                processed_host.size() * sizeof(float));
-                Tensor& soft = backend.diffusion_compute_soft_embeds(
+                Tensor& soft = diff->DiffusionComputeSoftEmbeds(
                     ctx, logits, canvas_len);
                 const auto soft_submit_done = std::chrono::steady_clock::now();
                 struct SoftTiming {
                     double softmax_submit_ms = 0.0;
                     double gemm_submit_ms = 0.0;
                 } soft_timing{};
-                if (aux) {
-                    aux->DiffusionLastSoftEmbedTiming(
-                        soft_timing.softmax_submit_ms,
-                        soft_timing.gemm_submit_ms);
-                }
+                diff->DiffusionLastSoftEmbedTiming(
+                    soft_timing.softmax_submit_ms,
+                    soft_timing.gemm_submit_ms);
                 ctx.memcpy_d2h(sc_embeds.data(), soft.data(),
                                sc_embeds.size() * sizeof(bf16));
                 ctx.synchronize();
@@ -662,7 +662,7 @@ bool DiffusionGemmaGenerator::generate(
             ctx.memcpy_h2d(canvas_device, padded.data(),
                            static_cast<size_t>(canvas_len) * sizeof(int));
             std::string encode_error;
-            if (!backend.diffusion_encode(ctx, canvas_device, canvas_len,
+            if (!diff->DiffusionEncode(ctx, canvas_device, canvas_len,
                                           &encode_error)) {
                 if (error_message) *error_message = encode_error;
                 ctx.free_device(canvas_device);

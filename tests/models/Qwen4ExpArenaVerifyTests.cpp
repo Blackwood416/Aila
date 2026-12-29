@@ -8,8 +8,8 @@
 // the original synthetic weights, and against a single multi-row batch of the
 // same tasks. rows=2/3/4 plus partial/empty tail rows are covered.
 #include "core/Context.hpp"
-#include "models/Qwen4ExpExpertExecutor.hpp"
-#include "models/Qwen4ExpHostArena.hpp"
+#include "models/qwen4_exp/Qwen4ExpExpertExecutor.hpp"
+#include "models/qwen4_exp/Qwen4ExpHostArena.hpp"
 #include <array>
 #include <cstdlib>
 #include <cstring>

@@ -1,7 +1,7 @@
 #include "../TestCommon.hpp"
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
-#include "models/MistralLarge5ExpertCache.hpp"
+#include "models/mistral_large5/MistralLarge5ExpertCache.hpp"
 #include "ops/MistralLarge5CpuExpertOps.hpp"
 #include "ops/MistralLarge5L0Ops.hpp"
 #include "ops/MistralLarge5Ops.hpp"

@@ -171,8 +171,8 @@ aila_assert_matches("${HOST_TARGETS_CONTENT}" "src/runtime/V1MediaRpc\\.cpp"
     "AilaHostTargets must own src/runtime/V1MediaRpc.cpp")
 
 aila_extract_target_sources(dflash_draft_def LIBRARY AilaDFlash2Draft)
-aila_assert_matches("${dflash_draft_def}" "src/models/DFlash2DraftModel\\.cpp"
-    "AilaDFlash2Draft must own src/models/DFlash2DraftModel.cpp")
+aila_assert_matches("${dflash_draft_def}" "src/models/speculative/DFlash2DraftModel\\.cpp"
+    "AilaDFlash2Draft must own src/models/speculative/DFlash2DraftModel.cpp")
 
 # 2. Verify CORE_OPS_SOURCES contains zero files under src/models/.
 string(REGEX MATCH "set\\(CORE_OPS_SOURCES[^)]*\\)" core_ops_block "${LIBRARIES_CONTENT}")
@@ -314,7 +314,7 @@ foreach(owned_src IN ITEMS
     src/inference/Session.cpp
     src/inference/Request.cpp
     src/inference/Scheduler.cpp
-    src/models/DFlash2DraftModel.cpp
+    src/models/speculative/DFlash2DraftModel.cpp
     src/api/aila_api.cpp)
     string(REPLACE "." "\\." owned_regex "${owned_src}")
     string(REGEX MATCHALL "${owned_regex}" hits "${ALL_TARGET_DEFS}")

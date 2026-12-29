@@ -827,7 +827,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             ? std::min(gen_config.max_new_tokens, available_decode_tokens)
             : available_decode_tokens;
 
-        if (aux_cap && aux_cap->SupportsBlockDiffusion()) {
+        if (impl_->backend_->AsDiffusionCapability() != nullptr) {
             if (total_audio_tokens > 0) {
                 set_error(EngineErrorCode::ModelCapability,
                           "DiffusionGemma does not support audio prompts");

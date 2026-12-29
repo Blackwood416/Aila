@@ -1,5 +1,5 @@
 #include "core/Context.hpp"
-#include "models/VoxCPM2Engine.hpp"
+#include "models/audio/voxcpm2/VoxCPM2Engine.hpp"
 
 #include <cmath>
 #include <cstdio>

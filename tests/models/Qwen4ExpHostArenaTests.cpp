@@ -1,4 +1,4 @@
-#include "models/Qwen4ExpHostArena.hpp"
+#include "models/qwen4_exp/Qwen4ExpHostArena.hpp"
 #include "base/EnvUtils.hpp"
 #include "base/LargePages.hpp"
 #include <cstring>

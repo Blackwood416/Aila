@@ -3,7 +3,7 @@
 #include "inference/Request.hpp"
 #include "inference/Scheduler.hpp"
 #include "inference/Session.hpp"
-#include "models/Qwen35HybridBackend.hpp"
+#include "models/qwen35/Qwen35HybridBackend.hpp"
 #include "base/Profiling.hpp"
 #include "base/EnvUtils.hpp"
 #include "utils/ModelSpec.hpp"

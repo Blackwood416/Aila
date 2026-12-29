@@ -356,14 +356,14 @@ class ModelGuidesDocDriftTests(unittest.TestCase):
             )
 
     def test_qwen4exp_vram_reserve_default_matches_code(self) -> None:
-        loader_src = (REPO_ROOT / "src/models/Qwen4ExpLoader.cpp").read_text(encoding="utf-8")
+        loader_src = (REPO_ROOT / "src/models/qwen4_exp/Qwen4ExpLoader.cpp").read_text(encoding="utf-8")
         expected_reserve = parse_cpp_env_int_default(loader_src, "AILA_Q4E_VRAM_RESERVE_MB")
         guide_md = (REPO_ROOT / "docs/models/Qwen4Exp_A770.md").read_text(encoding="utf-8")
         errors = validate_qwen4exp_vram_reserve_doc(guide_md, expected_reserve)
         self.assertEqual(errors, [], "\n".join(errors))
 
     def test_muse_glimmer_defaults_match_code(self) -> None:
-        backend_src = (REPO_ROOT / "src/models/MuseGlimmerBackend.cpp").read_text(encoding="utf-8")
+        backend_src = (REPO_ROOT / "src/models/muse_glimmer/MuseGlimmerBackend.cpp").read_text(encoding="utf-8")
         expected_reserve = parse_cpp_env_int_default(backend_src, "AILA_MG_VRAM_RESERVE_MB")
         expected_threads_cap = parse_muse_glimmer_cpu_threads_cap(backend_src)
         guide_md = (REPO_ROOT / "docs/models/MuseGlimmer_A770.md").read_text(encoding="utf-8")
@@ -383,7 +383,7 @@ class ModelGuidesDocDriftTests(unittest.TestCase):
         guide_md = (REPO_ROOT / "docs/models/DiffusionGemma_A770.md").read_text(encoding="utf-8")
         env_vars_md = (REPO_ROOT / "docs/internals/Environment_Variables.md").read_text(encoding="utf-8")
 
-        moe_src = (REPO_ROOT / "src/models/DiffusionGemmaBnb4Backend.cpp").read_text(
+        moe_src = (REPO_ROOT / "src/models/diffusion_gemma/DiffusionGemmaBnb4Backend.cpp").read_text(
             encoding="utf-8"
         )
         moe_default = parse_cpp_env_flag_default(moe_src, "AILA_DG_MOE_GPU")
@@ -403,7 +403,7 @@ class ModelGuidesDocDriftTests(unittest.TestCase):
 
     def test_voxcpm2_namespace_and_cli_flags_match_code(self) -> None:
         guide_md = (REPO_ROOT / "docs/models/VoxCPM2_A770.md").read_text(encoding="utf-8")
-        engine_hpp = (REPO_ROOT / "src/models/VoxCPM2Engine.hpp").read_text(encoding="utf-8")
+        engine_hpp = (REPO_ROOT / "src/models/audio/voxcpm2/VoxCPM2Engine.hpp").read_text(encoding="utf-8")
         cli_cpp = (REPO_ROOT / "src/cli/CLI.cpp").read_text(encoding="utf-8")
         tts_cpp = (REPO_ROOT / "tools/voxcpm2/voxcpm2_tts.cpp").read_text(encoding="utf-8")
 

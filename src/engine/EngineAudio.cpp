@@ -1,7 +1,7 @@
 #include "engine/EngineImpl.hpp"
-#include "models/Qwen3ASRBackend.hpp"
-#include "models/Qwen3ForceAlignerBackend.hpp"
-#include "models/Qwen3TTSBackend.hpp"
+#include "models/audio/Qwen3ASRBackend.hpp"
+#include "models/audio/Qwen3ForceAlignerBackend.hpp"
+#include "models/audio/Qwen3TTSBackend.hpp"
 #include "utils/Sha256.hpp"
 
 #include <atomic>

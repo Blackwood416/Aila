@@ -7,7 +7,7 @@
 #include "models/BackendFactory.hpp"
 #include "models/IModelBackend.hpp"
 #include "generation/DiffusionGemmaGenerator.hpp"
-#include "models/VoxCPM2Engine.hpp"
+#include "models/audio/voxcpm2/VoxCPM2Engine.hpp"
 #include "vision/IVisionEncoder.hpp"
 #include "vision/Yolo26Detector.hpp"
 #include "audio/Qwen3ASRAudioEncoder.hpp"

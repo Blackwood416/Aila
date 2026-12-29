@@ -1,6 +1,6 @@
 #include "core/Context.hpp"
 #include "audio/AudioPreprocessor.hpp"
-#include "models/VoxCPM2Engine.hpp"
+#include "models/audio/voxcpm2/VoxCPM2Engine.hpp"
 
 #include <chrono>
 #include <filesystem>

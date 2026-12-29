@@ -58,13 +58,13 @@ set(CORE_OPS_SOURCES
 
 # Family-scoped model & engine source lists (acyclic DAG)
 set(MODEL_DENSE_SOURCES
-    src/models/Qwen3Backend.cpp
-    src/models/MuseGlimmerBackend.cpp
+    src/models/qwen3/Qwen3Backend.cpp
+    src/models/muse_glimmer/MuseGlimmerBackend.cpp
 )
 
 set(MODEL_MISTRAL5_SOURCES
-    src/models/MistralLarge5ExpertCache.cpp
-    src/models/MistralLarge5Backend.cpp
+    src/models/mistral_large5/MistralLarge5ExpertCache.cpp
+    src/models/mistral_large5/MistralLarge5Backend.cpp
 )
 
 set(VISION_QWEN35_SOURCES
@@ -72,47 +72,47 @@ set(VISION_QWEN35_SOURCES
 )
 
 set(MODEL_QWEN35_SOURCES
-    src/models/Qwen35HybridBackend.cpp
+    src/models/qwen35/Qwen35HybridBackend.cpp
 )
 
 set(MODEL_QWEN4EXP_ARENA_SOURCES
-    src/models/Qwen4ExpExpertExecutor.cpp
-    src/models/Qwen4ExpExpertReader.cpp
-    src/models/Qwen4ExpHostArena.cpp
-    src/models/Qwen4ExpAdaptiveCache.cpp
+    src/models/qwen4_exp/Qwen4ExpExpertExecutor.cpp
+    src/models/qwen4_exp/Qwen4ExpExpertReader.cpp
+    src/models/qwen4_exp/Qwen4ExpHostArena.cpp
+    src/models/qwen4_exp/Qwen4ExpAdaptiveCache.cpp
 )
 
 set(MODEL_QWEN4EXP_SOURCES
-    src/models/Qwen4ExpPle.cpp
-    src/models/Qwen4ExpLoader.cpp
-    src/models/Qwen4ExpSession.cpp
-    src/models/Qwen4ExpMoeDispatch.cpp
-    src/models/Qwen4ExpForward.cpp
-    src/models/Qwen4ExpL0Decode.cpp
-    src/models/Qwen4ExpMtpDraft.cpp
-    src/models/Qwen4ExpMtpRuntime.cpp
-    src/models/Qwen4ExpPrefill.cpp
+    src/models/qwen4_exp/Qwen4ExpPle.cpp
+    src/models/qwen4_exp/Qwen4ExpLoader.cpp
+    src/models/qwen4_exp/Qwen4ExpSession.cpp
+    src/models/qwen4_exp/Qwen4ExpMoeDispatch.cpp
+    src/models/qwen4_exp/Qwen4ExpForward.cpp
+    src/models/qwen4_exp/Qwen4ExpL0Decode.cpp
+    src/models/qwen4_exp/Qwen4ExpMtpDraft.cpp
+    src/models/qwen4_exp/Qwen4ExpMtpRuntime.cpp
+    src/models/qwen4_exp/Qwen4ExpPrefill.cpp
 )
 
 set(MODEL_AUDIO_SOURCES
-    src/models/Qwen3ASRBackend.cpp
-    src/models/Qwen3ForceAlignerBackend.cpp
-    src/models/Qwen3TTSBackend.cpp
+    src/models/audio/Qwen3ASRBackend.cpp
+    src/models/audio/Qwen3ForceAlignerBackend.cpp
+    src/models/audio/Qwen3TTSBackend.cpp
     src/audio/Qwen3ASRAudioEncoder.cpp
     src/audio/SpeakerEncoder.cpp
     src/audio/GpuSpeakerEncoder.cpp
     src/audio/MimiEncoder.cpp
     src/ops/VoxCPM2Ops.cpp
-    src/models/VoxCPM2Layers.cpp
-    src/models/VoxCPM2DiT.cpp
-    src/models/VoxCPM2LocEnc.cpp
-    src/models/VoxCPM2FSQ.cpp
+    src/models/audio/voxcpm2/VoxCPM2Layers.cpp
+    src/models/audio/voxcpm2/VoxCPM2DiT.cpp
+    src/models/audio/voxcpm2/VoxCPM2LocEnc.cpp
+    src/models/audio/voxcpm2/VoxCPM2FSQ.cpp
     src/audio/VoxCPM2AudioVAE.cpp
-    src/models/VoxCPM2Engine.cpp
+    src/models/audio/voxcpm2/VoxCPM2Engine.cpp
 )
 
 set(MODEL_DIFFUSION_SOURCES
-    src/models/DiffusionGemmaBnb4Backend.cpp
+    src/models/diffusion_gemma/DiffusionGemmaBnb4Backend.cpp
     src/generation/DiffusionGemmaGenerator.cpp
     src/vision/Gemma4VisionEncoder.cpp
     src/vision/Yolo26Detector.cpp
@@ -429,7 +429,7 @@ target_include_directories(AilaModelMistral5 PUBLIC
 )
 
 add_library(AilaDFlash2Draft STATIC
-    src/models/DFlash2DraftModel.cpp
+    src/models/speculative/DFlash2DraftModel.cpp
 )
 target_compile_definitions(AilaDFlash2Draft PRIVATE AILA_STATIC_LIB)
 target_link_libraries(AilaDFlash2Draft PRIVATE AilaSyclKernelOptions)
@@ -440,7 +440,7 @@ target_include_directories(AilaDFlash2Draft PUBLIC
 )
 
 add_library(AilaDFlash2Runtime STATIC
-    src/models/DFlash2Runtime.cpp
+    src/models/speculative/DFlash2Runtime.cpp
 )
 target_compile_definitions(AilaDFlash2Runtime PRIVATE AILA_STATIC_LIB)
 target_link_libraries(AilaDFlash2Runtime PRIVATE AilaSyclKernelOptions)
@@ -509,14 +509,14 @@ aila_enable_sycl_pch(AilaModelQwen35 SOURCES ${MODEL_QWEN35_SOURCES})
 
 set(AILA_QWEN4EXP_ARENA_SYCL_PCH_SOURCES ${MODEL_QWEN4EXP_ARENA_SOURCES})
 list(REMOVE_ITEM AILA_QWEN4EXP_ARENA_SYCL_PCH_SOURCES
-    src/models/Qwen4ExpExpertReader.cpp
+    src/models/qwen4_exp/Qwen4ExpExpertReader.cpp
 )
 aila_enable_sycl_pch(AilaModelQwen4ExpArena SOURCES ${AILA_QWEN4EXP_ARENA_SYCL_PCH_SOURCES})
 
 aila_enable_sycl_pch(AilaModelQwen4Exp SOURCES ${MODEL_QWEN4EXP_SOURCES})
 aila_enable_sycl_pch(AilaModelAudio SOURCES ${MODEL_AUDIO_SOURCES})
 aila_enable_sycl_pch(AilaModelDiffusion SOURCES ${MODEL_DIFFUSION_SOURCES})
-aila_enable_sycl_pch(AilaDFlash2Draft SOURCES src/models/DFlash2DraftModel.cpp)
+aila_enable_sycl_pch(AilaDFlash2Draft SOURCES src/models/speculative/DFlash2DraftModel.cpp)
 aila_enable_sycl_pch(AilaEngine SOURCES ${ENGINE_SOURCES})
 
 # ============================================================

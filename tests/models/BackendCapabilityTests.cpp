@@ -147,6 +147,59 @@ void test_default_capability_accessors_return_null() {
     expect(cbackend.AsVisionCapability() == nullptr, "const default AsVisionCapability must be null");
     expect(backend.AsAuxiliaryModelCapability() == nullptr, "default AsAuxiliaryModelCapability must be null");
     expect(cbackend.AsAuxiliaryModelCapability() == nullptr, "const default AsAuxiliaryModelCapability must be null");
+    expect(backend.AsDiffusionCapability() == nullptr, "default AsDiffusionCapability must be null");
+    expect(cbackend.AsDiffusionCapability() == nullptr, "const default AsDiffusionCapability must be null");
+}
+
+class DiffusionMockBackend final : public IModelBackend, public IDiffusionCapability {
+public:
+    IDiffusionCapability* AsDiffusionCapability() noexcept override { return this; }
+    const IDiffusionCapability* AsDiffusionCapability() const noexcept override { return this; }
+
+    bool load(Context&, ModelWeights&, const ModelSpec&, int, std::string*) override { return true; }
+    Tensor& forward(Context&, const int*, int) override { throw std::runtime_error("ar unused"); }
+    void reset() override {}
+    bool truncate_kv_cache(int) override { return false; }
+    int max_seq_len() const override { return 4096; }
+    int vocab_size() const override { return 32000; }
+    ModelFamily family() const override { return ModelFamily::DiffusionGemma; }
+
+    bool DiffusionEncode(Context&, const int*, int seqLen, std::string*) override {
+        encoded_tokens_ += seqLen;
+        return true;
+    }
+    Tensor& DiffusionDecodeCanvas(
+        Context&, const int*, const sycl::ext::oneapi::bfloat16*, int, float) override {
+        throw std::runtime_error("unused");
+    }
+    Tensor& DiffusionComputeSoftEmbeds(Context&, Tensor&, int) override {
+        throw std::runtime_error("unused");
+    }
+    int DiffusionHiddenSize() const noexcept override { return 2048; }
+    void DiffusionLastSoftEmbedTiming(double& softmaxSubmitMs, double& gemmSubmitMs) const noexcept override {
+        softmaxSubmitMs = 1.25;
+        gemmSubmitMs = 2.5;
+    }
+    void RunBlockDiffusionWarmup(Context&, const ModelSpec&) override {}
+
+    int encoded_tokens() const noexcept { return encoded_tokens_; }
+
+private:
+    int encoded_tokens_ = 0;
+};
+
+void test_diffusion_capability_opt_in() {
+    DiffusionMockBackend backend;
+    const IModelBackend& cbackend = backend;
+    expect(backend.AsDiffusionCapability() == &backend, "AsDiffusionCapability must return backend");
+    expect(cbackend.AsDiffusionCapability() == &backend, "const AsDiffusionCapability must return backend");
+    expect(backend.AsDiffusionCapability()->DiffusionHiddenSize() == 2048, "DiffusionHiddenSize mismatch");
+    expect(backend.AsDiffusionCapability()->DiffusionArgmaxDevice() == nullptr, "default argmax device must be null");
+    expect(backend.AsDiffusionCapability()->DiffusionEntropyDevice() == nullptr, "default entropy device must be null");
+    double softmax_ms = 0.0;
+    double gemm_ms = 0.0;
+    cbackend.AsDiffusionCapability()->DiffusionLastSoftEmbedTiming(softmax_ms, gemm_ms);
+    expect(softmax_ms == 1.25 && gemm_ms == 2.5, "DiffusionLastSoftEmbedTiming mismatch");
 }
 
 void test_policy_and_reverse_teardown_order() {
@@ -196,6 +249,7 @@ void test_policy_and_reverse_teardown_order() {
 int main() {
     try {
         test_default_capability_accessors_return_null();
+        test_diffusion_capability_opt_in();
         test_policy_and_reverse_teardown_order();
         std::cout << "AilaBackendCapabilityTests: passed\n";
         return 0;

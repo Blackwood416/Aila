@@ -7,7 +7,7 @@
 // logs; briefing number 53.7 us). Prefill rows are grouped: one expert can
 // receive ~80-100 rows per 4096-token layer. This bench measures, on the real
 // production entry point ops::cpu::cpu_expert_batch_forward (the only caller
-// of the Q8/A64 kernels, src/models/Qwen4ExpExpertExecutor.cpp:488):
+// of the Q8/A64 kernels, src/models/qwen4_exp/Qwen4ExpExpertExecutor.cpp:488):
 //   1. decode16   16 tasks x 1 row, tokens=1   (production decode granularity)
 //   2. flat40     40 tasks x 1 row, tokens=1   (max task parallelism, no reuse)
 //   3. quad10x4   10 experts x 4 rows, tokens=4, one call (MTP-verify shape)

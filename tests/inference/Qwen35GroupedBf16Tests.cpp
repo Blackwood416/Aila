@@ -1,4 +1,4 @@
-#include "models/Qwen35HybridBackend.hpp"
+#include "models/qwen35/Qwen35HybridBackend.hpp"
 #include "base/Profiling.hpp"
 #include "base/EnvUtils.hpp"
 #include "utils/SafeTensors.hpp"

@@ -592,9 +592,10 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
         }
 
         if (run_init_warmup) {
+            auto* diff_cap = impl_->backend_->AsDiffusionCapability();
             if (init_warmup_mode == 1) {
                 AILA_LOG_INFO("[Warmup] Running init warmup (forced via AILA_INIT_WARMUP=1)");
-            } else if (aux_cap && aux_cap->SupportsBlockDiffusion()) {
+            } else if (diff_cap != nullptr) {
                 AILA_LOG_INFO("[Warmup] Running DiffusionGemma canvas warmup");
             } else if (impl_->model_spec_.family == ModelFamily::Qwen35Hybrid) {
                 AILA_LOG_INFO("[Warmup] Running init warmup for Qwen3.5 hybrid spec (hidden=%d layers=%d)",
@@ -608,8 +609,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
             auto t_warmup_start = std::chrono::high_resolution_clock::now();
             auto t_warmup_end = t_warmup_start;
-            if (aux_cap && aux_cap->SupportsBlockDiffusion()) {
-                aux_cap->RunBlockDiffusionWarmup(*impl_->ctx_, impl_->model_spec_);
+            if (diff_cap != nullptr) {
+                diff_cap->RunBlockDiffusionWarmup(*impl_->ctx_, impl_->model_spec_);
                 t_warmup_end = std::chrono::high_resolution_clock::now();
             } else {
                 int warmup_token_id = (impl_->config_.bos_token_id >= 0) ? impl_->config_.bos_token_id : 0;

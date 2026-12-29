@@ -16,7 +16,7 @@
 // the same runtime path as the committed queue-overlap probe
 // (tests/ops/Qwen4ExpKernelTests.cpp:4542-4591). Sources are allocated as N
 // blocks of --block-mib (default 256 MiB, mirroring Qwen4ExpHostArena's
-// per_chunk cap at src/models/Qwen4ExpHostArena.cpp:134) so the multi-block
+// per_chunk cap at src/models/qwen4_exp/Qwen4ExpHostArena.cpp:134) so the multi-block
 // pinned-allocation pattern of AILA_Q4E_HOST_ARENA_PINNED=1 is exercised.
 //
 // Guards: the two sources carry different deterministic patterns; every arm is

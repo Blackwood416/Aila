@@ -7,7 +7,7 @@ Enforces the layered acyclic module architecture across `include/` and `src/`:
 3. Zero outgoing internal module edges and zero SYCL/oneDNN includes in `src/base/`.
 4. Zero `src/ops/` or `src/generation/` includes in `src/ipc/` (only `src/base/`
    is permitted among internal modules).
-5. Zero `src/inference/Session.hpp` include in `src/models/Qwen4ExpMtpRuntime.hpp`.
+5. Zero `src/inference/Session.hpp` include in `src/models/qwen4_exp/Qwen4ExpMtpRuntime.hpp`.
 """
 
 from __future__ import annotations
@@ -211,7 +211,7 @@ def check_repo(root: Path) -> CheckReport:
                 if not any(f"{rel_from}:{line_no}" in v for v in violations):
                     violations.append(msg)
 
-            if rel_from == "src/models/Qwen4ExpMtpRuntime.hpp" and rel_to == "src/inference/Session.hpp":
+            if rel_from == "src/models/qwen4_exp/Qwen4ExpMtpRuntime.hpp" and rel_to == "src/inference/Session.hpp":
                 violations.append(
                     f"Forbidden back-edge: {rel_from}:{line_no} includes \"{inc}\" -> {rel_to}"
                 )

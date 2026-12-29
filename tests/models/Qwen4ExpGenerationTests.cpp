@@ -1,5 +1,5 @@
 #include "engine/EngineTestAccess.hpp"
-#include "models/Qwen4ExpBnb4Backend.hpp"
+#include "models/qwen4_exp/Qwen4ExpBnb4Backend.hpp"
 
 #include <array>
 #include <cstring>

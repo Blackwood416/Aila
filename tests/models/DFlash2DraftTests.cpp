@@ -1,6 +1,6 @@
 #include "../TestCommon.hpp"
 #include "core/Context.hpp"
-#include "models/DFlash2DraftModel.hpp"
+#include "models/speculative/DFlash2DraftModel.hpp"
 #include "ops/DFlash2Ops.hpp"
 #include "simdjson.h"
 #include <algorithm>

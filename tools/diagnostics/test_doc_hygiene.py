@@ -208,7 +208,7 @@ def find_flat_docs_labels(
 
 def qwen4exp_supports_decode_batch(repo_root: Path = REPO_ROOT) -> bool:
     """Read Qwen4ExpBnb4Backend::SupportsDecodeBatch() return value from C++ header."""
-    header_path = repo_root / "src" / "models" / "Qwen4ExpBnb4Backend.hpp"
+    header_path = repo_root / "src" / "models" / "qwen4_exp" / "Qwen4ExpBnb4Backend.hpp"
     header_text = header_path.read_text(encoding="utf-8")
     match = SUPPORTS_DECODE_BATCH_IMPL_RE.search(header_text)
     if not match:
