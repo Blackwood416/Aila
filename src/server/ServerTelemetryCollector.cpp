@@ -495,6 +495,9 @@ void ServerTelemetryCollector::StartTelemetrySampling(
             ObserveLogLine(entry);
         });
     }
+    // Prewarm process-global telemetry backends (Linux Level Zero Sysman) on the
+    // caller thread before spawning background I/O or sampling threads.
+    PrewarmSystemTelemetry();
     telemetryThread_ = std::thread([this,
                                     liveDecode = std::move(liveDecodeProvider),
                                     logSources = std::move(workerLogSourcesProvider)] {

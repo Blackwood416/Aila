@@ -5,6 +5,7 @@
 #include "aila_api.h"
 #include "ipc/IpcProtocol.hpp"
 #include "ipc/Win32Pipe.hpp"
+#include "base/DxgiMemory.hpp"
 #include "base/EnvUtils.hpp"
 #include "worker/CApiWorkerEngine.hpp"
 #include "worker/WorkerDispatcher.hpp"
@@ -601,6 +602,10 @@ int main(int argc, char** argv) {
     }
     try {
         const Descriptors fds = parse_arguments(argc, argv);
+        // Prewarm Linux Level Zero Sysman while single-threaded (before worker I/O
+        // threads start and before SYCL UR calls zeInitDrivers) so a known
+        // intel-compute-runtime zesInit(0) double-close cannot race with live fds.
+        aila::EnsureLocalVramMonitorInitialized();
         const fs::path executable = fs::read_symlink("/proc/self/exe").lexically_normal();
         aila::ipc::v2::Hello hello;
         hello.buildId = AILA_BUILD_ID;

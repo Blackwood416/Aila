@@ -411,4 +411,11 @@ inline HardwareSnapshot FilterAndOrderHardwareGpus(
 // Host physical core count (Windows RelationProcessorCore / Linux sysfs topology).
 int QueryHostPhysicalCoreCount();
 
+// Prewarm process-global telemetry backends while the process is single-threaded.
+// On Linux, some intel-compute-runtime builds double-close a transient DRM render
+// descriptor inside zesInit(0)'s one-time initialization; running it before I/O
+// and worker threads start prevents that second close from closing another
+// thread's newly allocated epoll, socket, or file descriptor.
+void PrewarmSystemTelemetry() noexcept;
+
 } // namespace aila::server

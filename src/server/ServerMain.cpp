@@ -2,6 +2,7 @@
 #include "server/EnvCatalog.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerLog.hpp"
+#include "server/SystemTelemetry.hpp"
 #include "server/TuiDashboard.hpp"
 #include "server/TuiHttpClient.hpp"
 
@@ -214,6 +215,9 @@ int RunTopSubcommand(int argc, char** argv) {
 }
 
 int RunHttpServerWithOptionalTui(const aila::server::ServerOptions& options, bool* restartRequested) {
+    // Warm up Linux Level Zero Sysman while single-threaded, before --tui
+    // spawns serverThread or Drogon starts its event-loop threads.
+    aila::server::PrewarmSystemTelemetry();
     if (!options.tui) {
         return aila::server::RunHttpServer(options, stopRequested, restartRequested);
     }

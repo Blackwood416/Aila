@@ -469,6 +469,8 @@ HardwareSnapshot SystemTelemetrySampler::Sample() {
 
 int QueryHostPhysicalCoreCount() { return QueryPhysicalCoreCount(); }
 
+void PrewarmSystemTelemetry() noexcept {}
+
 } // namespace aila::server
 #else // Linux
 
@@ -560,6 +562,22 @@ using FnZesDevicePciGetProperties = ZeResult (*)(ZesHandle, ZesPciProperties*);
 using FnZesDeviceEnumMemoryModules = ZeResult (*)(ZesHandle, uint32_t*, ZesHandle*);
 using FnZesMemoryGetProperties = ZeResult (*)(ZesHandle, ZesMemProperties*);
 using FnZesMemoryGetState = ZeResult (*)(ZesHandle, ZesMemState*);
+
+// Load libze_loader.so.1 and run zesInit(0) once per process.
+// Keep the loader resident: unloading a Sysman driver at exit is not reliably
+// supported, and running zesInit(0) once via PrewarmSystemTelemetry() while
+// single-threaded avoids a known intel-compute-runtime double-close race on
+// transient DRM render descriptors during concurrent server startup.
+void* AcquireLinuxLevelZeroSysman() noexcept {
+    static void* const module = []() -> void* {
+        void* handle = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!handle) return nullptr;
+        const auto init = reinterpret_cast<FnZesInit>(dlsym(handle, "zesInit"));
+        if (!init || init(0) != 0) return nullptr;
+        return handle;
+    }();
+    return module;
+}
 
 struct GpuCandidate {
     std::string pciAddress; // dddd:bb:dd.f
@@ -705,17 +723,15 @@ struct SystemTelemetrySampler::Impl {
     }
 
     void InitGpu() {
-        zeModule = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_LOCAL);
+        zeModule = AcquireLinuxLevelZeroSysman();
         if (!zeModule) return;
-        const auto init = reinterpret_cast<FnZesInit>(dlsym(zeModule, "zesInit"));
         const auto driverGet = reinterpret_cast<FnZesDriverGet>(dlsym(zeModule, "zesDriverGet"));
         const auto deviceGet = reinterpret_cast<FnZesDeviceGet>(dlsym(zeModule, "zesDeviceGet"));
         const auto pciGet = reinterpret_cast<FnZesDevicePciGetProperties>(dlsym(zeModule, "zesDevicePciGetProperties"));
         const auto memoryEnum = reinterpret_cast<FnZesDeviceEnumMemoryModules>(dlsym(zeModule, "zesDeviceEnumMemoryModules"));
         const auto memoryProperties = reinterpret_cast<FnZesMemoryGetProperties>(dlsym(zeModule, "zesMemoryGetProperties"));
         memoryGetState = reinterpret_cast<FnZesMemoryGetState>(dlsym(zeModule, "zesMemoryGetState"));
-        if (!init || !driverGet || !deviceGet || !pciGet || !memoryEnum || !memoryProperties || !memoryGetState) return;
-        if (init(0) != 0) return;
+        if (!driverGet || !deviceGet || !pciGet || !memoryEnum || !memoryProperties || !memoryGetState) return;
 
         uint32_t driverCount = 0;
         if (driverGet(&driverCount, nullptr) != 0 || driverCount == 0) return;
@@ -934,6 +950,10 @@ HardwareSnapshot SystemTelemetrySampler::Sample() {
 }
 
 int QueryHostPhysicalCoreCount() { return QueryPhysicalCoreCount(); }
+
+void PrewarmSystemTelemetry() noexcept {
+    (void)AcquireLinuxLevelZeroSysman();
+}
 
 } // namespace aila::server
 
