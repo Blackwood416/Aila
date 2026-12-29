@@ -101,9 +101,10 @@ Qwen4ExpBnb4Backend::~Qwen4ExpBnb4Backend() {
         export_enabled_ = false;
         export_path_.clear();
     }
-    if (pp_transport_) {
-        pp_transport_->Abort("Qwen4ExpBnb4Backend shutting down");
-        pp_transport_.reset();
+    pp_tail_sampled_id_ = Tensor{};
+    if (pp_channel_) {
+        pp_channel_->Abort("Qwen4ExpBnb4Backend shutting down");
+        pp_channel_.reset();
     }
     pp_peers_.clear();
     expert_executor_.AbortResidentCold();
@@ -265,116 +266,46 @@ bool Qwen4ExpBnb4Backend::load(
     max_seq_len_ = max_seq_len;
 
     // Pipeline Parallelism (PP) discovery on the head stage (stage_id == 0, default config).
-    std::vector<int> pp_device_indices;
-    std::vector<int> pp_layer_splits;
     if (!stage_cfg_.is_pipeline()) {
-        const std::string pp_devs_raw = aila::env::read_string("AILA_PP_DEVICES", "");
-        if (!pp_devs_raw.empty()) {
-            size_t pos = 0;
-            while (pos < pp_devs_raw.size()) {
-                size_t comma = pp_devs_raw.find(',', pos);
-                std::string tok = pp_devs_raw.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
-                while (!tok.empty() && (tok.front() == ' ' || tok.front() == '	')) tok.erase(tok.begin());
-                while (!tok.empty() && (tok.back() == ' ' || tok.back() == '	')) tok.pop_back();
-                if (!tok.empty()) {
-                    pp_device_indices.push_back(std::stoi(tok));
-                }
-                if (comma == std::string::npos) break;
-                pos = comma + 1;
+        std::string pp_parse_err;
+        const aila::pipeline::PipelineConfig pp_cfg = pp_config_override_.has_value()
+            ? *pp_config_override_
+            : aila::pipeline::PipelineConfig::FromEnv(&pp_parse_err);
+        if (!pp_parse_err.empty()) {
+            if (error_message) *error_message = pp_parse_err;
+            return false;
+        }
+        if (pp_cfg.IsMultiStageRequested()) {
+            const auto all_gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
+            const auto all_profiles = Context::to_profiles(all_gpus);
+            const bool auto_dflash2 = !aila::env::read_string("AILA_DFLASH2_MODEL", "").empty();
+            const bool auto_mtp = !auto_dflash2 &&
+                (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
+                 aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
+            const bool heavy_spec_tail = auto_dflash2 ||
+                (auto_mtp && cfg_.num_experts <= 256);
+
+            auto plan_res = aila::pipeline::BuildPipelinePlan(
+                pp_cfg, cfg_.num_hidden_layers, PreferredLayerAlignment(),
+                heavy_spec_tail, all_profiles);
+            if (!plan_res.ok) {
+                if (error_message) *error_message = plan_res.error;
+                return false;
             }
-            if (pp_device_indices.size() >= 2) {
-                const auto all_gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
-                const auto all_profiles = Context::to_profiles(all_gpus);
-                const auto topo = aila::multigpu::ValidatePpTopology(
-                    pp_device_indices,
-                    all_profiles,
-                    aila::env::read_flag("AILA_ALLOW_UNSUPPORTED_GPU", false),
-                    aila::env::read_flag("AILA_ALLOW_IGPU", false),
-                    aila::env::read_flag("AILA_ALLOW_VIRTUAL_PP", false));
-                if (!topo.ok) {
-                    if (error_message) *error_message = topo.error;
-                    return false;
-                }
-                for (const auto& w : topo.warnings) {
-                    AILA_LOG_WARN("[Qwen4Exp PP] %s", w.c_str());
-                }
-                const int stages = static_cast<int>(pp_device_indices.size());
-                const std::string pp_split_raw = aila::env::read_string("AILA_PP_SPLIT", "");
-                if (!pp_split_raw.empty()) {
-                    size_t spos = 0;
-                    while (spos < pp_split_raw.size()) {
-                        size_t comma = pp_split_raw.find(',', spos);
-                        std::string tok = pp_split_raw.substr(spos, comma == std::string::npos ? std::string::npos : comma - spos);
-                        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '	')) tok.erase(tok.begin());
-                        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '	')) tok.pop_back();
-                        if (!tok.empty()) pp_layer_splits.push_back(std::stoi(tok));
-                        if (comma == std::string::npos) break;
-                        spos = comma + 1;
-                    }
-                }
-                if (static_cast<int>(pp_layer_splits.size()) != stages) {
-                    std::vector<uint64_t> stage_vram(static_cast<size_t>(stages), 0);
-                    for (int s = 0; s < stages; ++s) {
-                        const int d = pp_device_indices[static_cast<size_t>(s)];
-                        if (d >= 0 && static_cast<size_t>(d) < all_profiles.size()) {
-                            stage_vram[static_cast<size_t>(s)] = all_profiles[static_cast<size_t>(d)].vram_bytes;
-                        }
-                    }
-                    const bool auto_dflash2 = !aila::env::read_string("AILA_DFLASH2_MODEL", "").empty();
-                    const bool auto_mtp = !auto_dflash2 &&
-                        (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
-                         aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
-                    const bool heavy_spec_tail = auto_dflash2 ||
-                        (auto_mtp && cfg_.num_experts <= 256);
-                    pp_layer_splits = aila::multigpu::ComputeVramWeightedPpSplit(
-                        cfg_.num_hidden_layers, stage_vram, heavy_spec_tail);
-                    std::string split_str;
-                    for (size_t s = 0; s < pp_layer_splits.size(); ++s) {
-                        if (s > 0) split_str += ", ";
-                        split_str += std::to_string(pp_layer_splits[s]);
-                    }
-                    AILA_LOG_INFO("[Qwen4Exp PP] Auto layer split (spec_tail=%s): [%s]",
-                                  auto_dflash2 ? "DFlash2" : (auto_mtp ? "MTP" : "none"),
-                                  split_str.c_str());
-                }
-                int sum_layers = 0;
-                for (int n : pp_layer_splits) {
-                    if (n <= 0) {
-                        if (error_message) *error_message = "AILA_PP_SPLIT entries must be positive";
-                        return false;
-                    }
-                    sum_layers += n;
-                }
-                if (sum_layers != cfg_.num_hidden_layers) {
-                    if (error_message) {
-                        *error_message = "AILA_PP_SPLIT sum (" + std::to_string(sum_layers) +
-                                         ") does not match num_hidden_layers (" +
-                                         std::to_string(cfg_.num_hidden_layers) + ")";
-                    }
-                    return false;
-                }
-                int share_count_0 = 0;
-                for (int d : pp_device_indices) {
-                    if (d == pp_device_indices[0]) ++share_count_0;
-                }
-                stage_cfg_.stage_id = 0;
-                stage_cfg_.stage_count = stages;
-                stage_cfg_.layer_begin = 0;
-                stage_cfg_.layer_end = pp_layer_splits[0];
-                stage_cfg_.vram_share_divisor = std::max(1, share_count_0);
-                AILA_LOG_INFO("[Qwen4Exp PP] Head Stage 0/%d configured: layers=[%d,%d) dev=%d vram_divisor=%d",
-                              stages, stage_cfg_.layer_begin, stage_cfg_.layer_end,
-                              pp_device_indices[0], stage_cfg_.vram_share_divisor);
-                for (int s = 0; s < stages; ++s) {
-                    const int dev_idx = pp_device_indices[static_cast<size_t>(s)];
-                    if (dev_idx >= 0 && static_cast<size_t>(dev_idx) < all_gpus.size() &&
-                        all_gpus[static_cast<size_t>(dev_idx)].has_luid) {
-                        AILA_LOG_INFO("[GpuTelemetry] pp_stage stage=%d l0_index=%d luid=%s",
-                                      s, dev_idx,
-                                      Context::format_luid_text(all_gpus[static_cast<size_t>(dev_idx)].luid).c_str());
-                    }
-                }
+            for (const auto& w : plan_res.plan.warnings) {
+                AILA_LOG_WARN("[Qwen4Exp PP] %s", w.c_str());
             }
+            if (plan_res.plan.auto_split_used) {
+                AILA_LOG_INFO("[Qwen4Exp PP] Auto layer split (spec_tail=%s): [%s]",
+                              auto_dflash2 ? "DFlash2" : (auto_mtp ? "MTP" : "none"),
+                              plan_res.plan.FormatSplit().c_str());
+            }
+            pp_plan_ = std::move(plan_res.plan);
+            stage_cfg_ = pp_plan_->Head();
+            AILA_LOG_INFO("[Qwen4Exp PP] Head Stage 0/%d configured: layers=[%d,%d) dev=%d vram_divisor=%d",
+                          stage_cfg_.stage_count, stage_cfg_.layer_begin, stage_cfg_.layer_end,
+                          stage_cfg_.device_index, stage_cfg_.vram_share_divisor);
+            aila::pipeline::StageChannel::LogStageTelemetry(*pp_plan_);
         }
     }
     const int stage_l_begin = stage_layer_begin();
@@ -1517,67 +1448,39 @@ bool Qwen4ExpBnb4Backend::load(
         int(s_dense_xmx), int(s_direct_io), int(aila::env::read_flag("AILA_Q4E_PHASE_SCRATCH", true)),
         adaptive_cache_.StagingSlotsPerBuffer(),
         aila::env::read_string("AILA_Q4E_INLINE_CHECKPOINT", "1").c_str(), prefill_attention_tile_, moe_compact_tile_);
-    // If this is the pipeline head, initialize follower stages (1..S-1) and InterGpuTransport.
-    if (stage_cfg_.stage_id == 0 && pp_device_indices.size() >= 2) {
+    // If this is the pipeline head, initialize follower stages (1..S-1) and StageChannel.
+    if (stage_cfg_.stage_id == 0 && pp_plan_.has_value() && pp_plan_->Enabled()) {
         auto gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
         if (gpus.empty()) {
             if (error_message) *error_message = "Qwen4Exp PP: no Level Zero GPU devices found";
             return false;
         }
         std::vector<sycl::device> stage_devs;
-        stage_devs.reserve(pp_device_indices.size());
-        for (int dev_idx : pp_device_indices) {
-            if (dev_idx < 0 || dev_idx >= static_cast<int>(gpus.size())) {
+        stage_devs.reserve(pp_plan_->stages.size());
+        for (const auto& s : pp_plan_->stages) {
+            if (s.device_index < 0 || s.device_index >= static_cast<int>(gpus.size())) {
                 if (error_message) {
-                    *error_message = "Qwen4Exp PP: requested device index " + std::to_string(dev_idx) +
+                    *error_message = "Qwen4Exp PP: requested device index " + std::to_string(s.device_index) +
                                      " out of range (detected " + std::to_string(gpus.size()) + " GPU(s))";
                 }
                 return false;
             }
-            stage_devs.push_back(gpus[static_cast<size_t>(dev_idx)].device);
+            stage_devs.push_back(gpus[static_cast<size_t>(s.device_index)].device);
         }
 
-        // Reuse Stage 0's sycl::context whenever target_dev is already a member of
-        // stage0_sycl_ctx (both single-card Virtual PP and real same-driver dual-GPU
-        // created via Context::create_primary_context); fall back to peer contexts otherwise.
-        const sycl::context stage0_sycl_ctx = ctx.queue().get_context();
-        const auto stage0_ctx_devs = stage0_sycl_ctx.get_devices();
-        std::vector<sycl::device> peer_devs(stage_devs.begin() + 1, stage_devs.end());
-        auto peer_sycl_ctxs = Context::build_stage_sycl_contexts(peer_devs);
+        const auto peer_sycl_ctxs = aila::pipeline::StageChannel::BuildPeerStageContexts(
+            ctx, stage_devs, pp_plan_->config.allow_shared_context);
 
         pp_peers_.clear();
-        pp_peers_.reserve(pp_device_indices.size() - 1);
-        int cursor = pp_layer_splits[0];
-        for (size_t s = 1; s < pp_device_indices.size(); ++s) {
+        pp_peers_.reserve(pp_plan_->stages.size() - 1);
+        for (size_t s = 1; s < pp_plan_->stages.size(); ++s) {
+            const auto& pcfg = pp_plan_->stages[s];
             PeerStage peer;
-            peer.device_index = pp_device_indices[s];
-            const sycl::device& target_dev = stage_devs[s];
-#ifdef _WIN32
-            constexpr bool kDefaultSharedCtx = false;
-#else
-            constexpr bool kDefaultSharedCtx = true;
-#endif
-            const bool allow_shared_ctx = aila::env::read_flag("AILA_PP_SHARED_CTX", kDefaultSharedCtx);
-            const bool in_stage0_ctx = allow_shared_ctx &&
-                std::find(stage0_ctx_devs.begin(), stage0_ctx_devs.end(), target_dev) != stage0_ctx_devs.end();
-            const sycl::context& target_sycl_ctx =
-                in_stage0_ctx ? stage0_sycl_ctx : peer_sycl_ctxs[s - 1];
-            peer.ctx = std::make_unique<Context>(target_sycl_ctx, target_dev);
+            peer.device_index = pcfg.device_index;
+            peer.ctx = std::make_unique<Context>(peer_sycl_ctxs[s - 1], stage_devs[s]);
             peer.weights.borrow_host_index_from(weights, peer.ctx.get());
             peer.backend = std::make_unique<Qwen4ExpBnb4Backend>();
             peer.worker = std::make_unique<StageWorker>();
-
-            int share_div = 0;
-            for (size_t k = s; k < pp_device_indices.size(); ++k) {
-                if (pp_device_indices[k] == pp_device_indices[s]) ++share_div;
-            }
-            PipelineStageConfig pcfg{};
-            pcfg.stage_id = static_cast<int>(s);
-            pcfg.stage_count = static_cast<int>(pp_device_indices.size());
-            pcfg.layer_begin = cursor;
-            pcfg.layer_end = cursor + pp_layer_splits[s];
-            pcfg.vram_share_divisor = std::max(1, share_div);
-            cursor += pp_layer_splits[s];
             peer.backend->SetPipelineStageConfig(pcfg);
             peer.backend->SetRequestedResidentSessions(requested_resident_sessions_);
             if (has_explicit_policy_) {
@@ -1628,42 +1531,20 @@ bool Qwen4ExpBnb4Backend::load(
         }
 
         std::vector<Context*> all_ctxs;
+        std::vector<StageWorker*> peer_workers;
         all_ctxs.reserve(1 + pp_peers_.size());
+        peer_workers.reserve(pp_peers_.size());
         all_ctxs.push_back(&ctx);
-        for (auto& p : pp_peers_) all_ctxs.push_back(p.ctx.get());
+        for (auto& p : pp_peers_) {
+            all_ctxs.push_back(p.ctx.get());
+            peer_workers.push_back(p.worker.get());
+        }
         // Pre-allocate 256 KiB per slot (covers decode batch=4 hidden4 + aux; grows on demand for prefill)
-        pp_transport_ = aila::multigpu::CreateHostPinnedTransport(all_ctxs, 256ull * 1024ull);
+        pp_channel_ = aila::pipeline::StageChannel::Create(all_ctxs, peer_workers, 256ull * 1024ull);
         AILA_LOG_INFO("[Qwen4Exp PP] Pipeline ready: stages=%zu transport=%s boundary0_shared_ctx=%d",
-                      1 + pp_peers_.size(), pp_transport_->Name(),
-                      pp_transport_->UsesSharedContext(0) ? 1 : 0);
-        bool distinct_pp_devs = true;
-        for (size_t i = 0; i < pp_device_indices.size(); ++i) {
-            for (size_t j = i + 1; j < pp_device_indices.size(); ++j) {
-                if (pp_device_indices[i] == pp_device_indices[j]) distinct_pp_devs = false;
-            }
-        }
-        if (distinct_pp_devs && !aila::env::read_flag("AILA_SKIP_PCIE_PROBE", false)) {
-            std::vector<aila::multigpu::PcieBandwidthSample> samples;
-            samples.reserve(1 + pp_peers_.size());
-            auto record_stage = [&](int dev_idx, Context& stage_ctx) {
-                const auto& g = gpus[static_cast<size_t>(dev_idx)];
-                const auto bw = stage_ctx.measure_host_bandwidth_gbps();
-                AILA_LOG_INFO("[Qwen4Exp PP] PCIe probe GPU[%d] '%s' %s (%s) VRAM=%s H2D=%.2f GB/s D2H=%.2f GB/s",
-                              dev_idx, g.name.c_str(),
-                              aila::multigpu::FormatPciId(g.vendor_id, g.device_id).c_str(),
-                              aila::multigpu::GpuArchName(g.arch),
-                              aila::multigpu::FormatGiB(g.global_mem_bytes).c_str(),
-                              bw.first, bw.second);
-                samples.push_back({dev_idx, g.name, bw.first, bw.second});
-            };
-            record_stage(pp_device_indices[0], ctx);
-            for (auto& peer : pp_peers_) {
-                record_stage(peer.device_index, *peer.ctx);
-            }
-            for (const auto& w : aila::multigpu::EvaluatePcieAsymmetry(samples, "pp")) {
-                AILA_LOG_WARN("[Qwen4Exp PP] %s", w.c_str());
-            }
-        }
+                      1 + pp_peers_.size(), pp_channel_->Name(),
+                      pp_channel_->UsesSharedContext(0) ? 1 : 0);
+        aila::pipeline::StageChannel::ProbePcieTopology(*pp_plan_, all_ctxs, "Qwen4Exp PP");
     }
     return true;
 }

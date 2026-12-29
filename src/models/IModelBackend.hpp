@@ -49,6 +49,9 @@ public:
     virtual IDiffusionCapability* AsDiffusionCapability() noexcept { return nullptr; }
     virtual const IDiffusionCapability* AsDiffusionCapability() const noexcept { return nullptr; }
 
+    virtual IPipelineParallelCapability* AsPipelineParallelCapability() noexcept { return nullptr; }
+    virtual const IPipelineParallelCapability* AsPipelineParallelCapability() const noexcept { return nullptr; }
+
     // Attaches a factory-created speculative capability adapter (DFlash2 / MTP / PP ping-pong).
     void AttachSpeculativeCapability(std::unique_ptr<ISpeculativeCapability> spec) noexcept {
         if (attached_speculative_) {

@@ -13,6 +13,7 @@
 #include "ops/QsaKvStreamOps.hpp"
 #include "core/Tensor.hpp"
 #include "core/InterGpuTransport.hpp"
+#include "core/pipeline/StageChannel.hpp"
 #include "utils/SafeTensors.hpp"
 #include "Qwen4ExpExpertExecutor.hpp"
 #include "Qwen4ExpHostArena.hpp"
@@ -269,7 +270,8 @@ class Qwen4ExpBnb4Backend : public IModelBackend,
                             public IBatchDecodeCapability,
                             public IResidencyCapability,
                             public IVisionCapability,
-                            public IAuxiliaryModelCapability {
+                            public IAuxiliaryModelCapability,
+                            public IPipelineParallelCapability {
     struct SessionOwner {};
 
     struct LayerStateSnapshot {
@@ -408,16 +410,8 @@ public:
         std::vector<std::unique_ptr<Session>> peer_sessions_;
     };
 
-    struct PipelineStageConfig {
-        int stage_id = 0;
-        int stage_count = 1;
-        int layer_begin = 0;
-        int layer_end = -1; // -1 => cfg_.num_hidden_layers
-        int vram_share_divisor = 1; // >1 when multiple virtual stages share 1 physical GPU
-        bool is_first_stage() const noexcept { return stage_id == 0; }
-        bool is_last_stage() const noexcept { return stage_id + 1 >= stage_count; }
-        bool is_pipeline() const noexcept { return stage_count > 1; }
-    };
+    using PipelineStageConfig = aila::pipeline::PipelineStageSpec;
+    using StageWorker = aila::pipeline::StageWorker;
 
     void SetPipelineStageConfig(const PipelineStageConfig& cfg) { stage_cfg_ = cfg; }
     void SetSharedEmbedHost(const HostTensorView& view) noexcept { embed_host_ = view; }
@@ -426,10 +420,34 @@ public:
     }
     const PipelineStageConfig& pipeline_stage_config() const noexcept { return stage_cfg_; }
     bool is_pipeline_head() const noexcept { return !pp_peers_.empty(); }
-    bool SupportsPipelinePingPong() const noexcept { return pp_peers_.size() == 1 && pp_transport_ != nullptr; }
+    aila::pipeline::StageChannel* PipelineChannel() noexcept { return pp_channel_.get(); }
+    const aila::pipeline::StageChannel* PipelineChannel() const noexcept { return pp_channel_.get(); }
     Context& PipelineTailContext() { return *pp_peers_.back().ctx; }
     void SubmitPipelineTailTask(std::function<void()> fn) { pp_peers_.back().worker->Submit(std::move(fn)); }
     std::exception_ptr WaitPipelineTailTask() { return pp_peers_.back().worker->Wait(); }
+
+    // IPipelineParallelCapability
+    void ConfigurePipeline(const aila::pipeline::PipelineConfig& config) override {
+        pp_config_override_ = config;
+    }
+    int PreferredLayerAlignment() const noexcept override { return 4; }
+    bool IsPipelineEnabled() const noexcept override { return stage_cfg_.is_pipeline(); }
+    const aila::pipeline::PipelineStageSpec& StageSpec() const noexcept override { return stage_cfg_; }
+    const aila::pipeline::PipelinePlan* ActivePipelinePlan() const noexcept override {
+        return pp_plan_.has_value() ? &(*pp_plan_) : nullptr;
+    }
+    bool SupportsPipelinePingPong() const noexcept override {
+        return pp_peers_.size() == 1 && pp_channel_ != nullptr;
+    }
+    void ExecutePipelinePingPongStep(
+        Context& headCtx,
+        const std::vector<SpecDecodeRowInput>& stage0Rows,
+        uint32_t stage0Slot,
+        const std::vector<SpecDecodeRowInput>& tailRows,
+        uint32_t tailSlot,
+        int vocabSize,
+        int* headTokenIdsDevice,
+        std::vector<SpecDecodeRowOutput>& tailResults) override;
     void ForwardDecodeStage0(Context& ctx, const std::vector<Session*>& sessions,
                              const int* tokenIdsDevice, const int* hostTokenIds, uint32_t slot);
     Tensor& ForwardDecodeStageTail(const std::vector<Session*>& sessions, uint32_t slot,
@@ -446,15 +464,13 @@ public:
     bool is_pipeline_stage() const noexcept { return stage_cfg_.is_pipeline(); }
     int pipeline_stage_count() const noexcept { return stage_cfg_.stage_count; }
     int stage_layer_begin() const noexcept {
-        return std::clamp(stage_cfg_.layer_begin, 0, cfg_.num_hidden_layers);
+        return stage_cfg_.eff_layer_begin(cfg_.num_hidden_layers);
     }
     int stage_layer_end() const noexcept {
-        return stage_cfg_.layer_end < 0
-            ? cfg_.num_hidden_layers
-            : std::clamp(stage_cfg_.layer_end, stage_layer_begin(), cfg_.num_hidden_layers);
+        return stage_cfg_.eff_layer_end(cfg_.num_hidden_layers);
     }
     bool owns_layer(int layer_idx) const noexcept {
-        return layer_idx >= stage_layer_begin() && layer_idx < stage_layer_end();
+        return stage_cfg_.owns_layer(layer_idx, cfg_.num_hidden_layers);
     }
 
     Qwen4ExpBnb4Backend();
@@ -519,6 +535,8 @@ public:
     const IVisionCapability* AsVisionCapability() const noexcept override { return this; }
     IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
     const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
+    IPipelineParallelCapability* AsPipelineParallelCapability() noexcept override { return this; }
+    const IPipelineParallelCapability* AsPipelineParallelCapability() const noexcept override { return this; }
 
     // ISessionCapability
     bool ValidateAndEstimateSessionMemory(
@@ -1121,72 +1139,10 @@ private:
     bool mtp_sycl_idle_for_l0_ = false;
 
     // Pipeline Parallelism (PP) stage configuration & head-stage peer orchestration.
-    // Declaration order guarantees destruction: pp_transport_ -> pp_peers_ (worker -> backend -> weights -> ctx).
+    // Declaration order guarantees destruction: pp_tail_sampled_id_ -> pp_channel_ -> pp_peers_ (worker -> backend -> weights -> ctx).
     PipelineStageConfig stage_cfg_{};
-    struct StageWorker {
-        std::mutex mu;
-        std::condition_variable cv_work;
-        std::condition_variable cv_done;
-        std::function<void()> task;
-        std::exception_ptr error;
-        bool busy = false;
-        bool stop = false;
-        std::thread th;
-
-        StageWorker() : th([this] { RunLoop(); }) {}
-        StageWorker(const StageWorker&) = delete;
-        StageWorker& operator=(const StageWorker&) = delete;
-        ~StageWorker() {
-            {
-                std::lock_guard<std::mutex> lock(mu);
-                stop = true;
-            }
-            cv_work.notify_one();
-            if (th.joinable()) th.join();
-        }
-
-        void RunLoop() {
-            for (;;) {
-                std::function<void()> fn;
-                {
-                    std::unique_lock<std::mutex> lock(mu);
-                    cv_work.wait(lock, [this] { return stop || busy; });
-                    if (stop && !busy) return;
-                    fn = std::move(task);
-                }
-                std::exception_ptr caught;
-                try {
-                    if (fn) fn();
-                } catch (...) {
-                    caught = std::current_exception();
-                }
-                {
-                    std::lock_guard<std::mutex> lock(mu);
-                    error = caught;
-                    busy = false;
-                }
-                cv_done.notify_one();
-            }
-        }
-
-        void Submit(std::function<void()> fn) {
-            {
-                std::lock_guard<std::mutex> lock(mu);
-                task = std::move(fn);
-                error = nullptr;
-                busy = true;
-            }
-            cv_work.notify_one();
-        }
-
-        std::exception_ptr Wait() {
-            std::unique_lock<std::mutex> lock(mu);
-            cv_done.wait(lock, [this] { return !busy; });
-            std::exception_ptr out = error;
-            error = nullptr;
-            return out;
-        }
-    };
+    std::optional<aila::pipeline::PipelineConfig> pp_config_override_;
+    std::optional<aila::pipeline::PipelinePlan> pp_plan_;
     struct PeerStage {
         std::unique_ptr<Context> ctx;
         ModelWeights weights;
@@ -1195,7 +1151,8 @@ private:
         int device_index = 0;
     };
     std::vector<PeerStage> pp_peers_;
-    std::unique_ptr<aila::multigpu::InterGpuTransport> pp_transport_;
+    std::unique_ptr<aila::pipeline::StageChannel> pp_channel_;
+    Tensor pp_tail_sampled_id_;
     std::function<void(int, int, bool)> pp_tail_hidden4_hook_;
 
     Tensor* embed_weight_ = nullptr; // resident copy, only when AILA_Q4E_HOST_EMBED=0

@@ -1358,7 +1358,7 @@ Qwen4ExpBnb4Backend::Session& DFlash2Runtime::Q4StageSession(
 
 void DFlash2Runtime::MergePeerAuxTapsToTail(
     Qwen4ExpBnb4Backend& head_target, bf16* tail_dst_dev, int rows, bool use_l0_decode_path) {
-    if (rows <= 0 || q4_stages_.size() <= 1 || !head_target.pp_transport_) return;
+    if (rows <= 0 || q4_stages_.size() <= 1 || !head_target.PipelineChannel()) return;
     const auto& cfg = draft_.Config();
     const int H = cfg.hidden_size;
     const int total_taps = cfg.num_taps();
@@ -1377,7 +1377,7 @@ void DFlash2Runtime::MergePeerAuxTapsToTail(
 
         if (use_l0_decode_path && rows <= 8 && !st.stage_aux_tmp.valid() &&
             tail_dst_dev == aux_capture_buf_.data_as<bf16>()) {
-            head_target.pp_transport_->CopyDeviceToDevice(
+            head_target.PipelineChannel()->CopyDeviceToDevice(
                 *st.ctx, src_stage, dctx, st.tail_aux_recv_buf.data(), copy_bytes);
 
             auto& actx = dctx.aurex();
@@ -1428,7 +1428,7 @@ void DFlash2Runtime::MergePeerAuxTapsToTail(
             st.tail_aux_recv_tmp = Tensor::allocate(dctx, {rows, local_taps * H}, aila::DType::bf16);
             recv_ptr = st.tail_aux_recv_tmp.data_as<bf16>();
         }
-        head_target.pp_transport_->CopyDeviceToDevice(*st.ctx, src_stage, dctx, recv_ptr, copy_bytes);
+        head_target.PipelineChannel()->CopyDeviceToDevice(*st.ctx, src_stage, dctx, recv_ptr, copy_bytes);
 
         std::array<int, 16> slot_map{};
         for (int lt = 0; lt < local_taps && lt < 16; ++lt) {
@@ -2480,8 +2480,8 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
                 target.embed_h2d_event_.wait_and_throw();
                 target.embed_h2d_event_ = sycl::event{};
             }
-            if (target.is_pipeline_head() && target.pp_transport_) {
-                target.pp_transport_->CopyDeviceToDevice(
+            if (target.is_pipeline_head() && target.PipelineChannel()) {
+                target.PipelineChannel()->CopyDeviceToDevice(
                     ctx, target.buf_.x.data(), dctx, block_embeds_dev_.data(),
                     static_cast<size_t>(B) * static_cast<size_t>(H) * sizeof(bf16));
                 draft_input_embeds = block_embeds_dev_.data_as<bf16>();

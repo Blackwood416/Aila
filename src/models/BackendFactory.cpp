@@ -819,156 +819,9 @@ public:
         const std::vector<SpecDecodeRowInput>& tailRows, uint32_t tailSlot,
         int vocabSize, int* headTokenIdsDevice,
         std::vector<SpecDecodeRowOutput>& tailResults) override {
-        tailResults.clear();
-        if (stage0Rows.empty() && tailRows.empty()) return;
-        if (!backend_.SupportsPipelinePingPong()) {
-            throw std::runtime_error("Qwen4Exp PP ping-pong is not enabled");
-        }
-        std::vector<Qwen4ExpBnb4Backend::Session*> stage0Caches, tailCaches;
-        std::vector<int> stage0Tokens;
-        stage0Caches.reserve(stage0Rows.size());
-        stage0Tokens.reserve(stage0Rows.size());
-        for (const auto& row : stage0Rows) {
-            stage0Caches.push_back(static_cast<Qwen4ExpBnb4Backend::Session*>(row.session));
-            stage0Tokens.push_back(row.tokenId);
-        }
-        tailCaches.reserve(tailRows.size());
-        for (const auto& row : tailRows) {
-            tailCaches.push_back(static_cast<Qwen4ExpBnb4Backend::Session*>(row.session));
-        }
-
-        auto& tailCtx = backend_.PipelineTailContext();
-        if (!tailRows.empty() && !tailSampledId_.valid()) {
-            tailSampledId_ = Tensor::allocate(
-                tailCtx, {static_cast<int64_t>(kMaxDecodeBatchSize)}, aila::DType::s32);
-        }
-        tailResults.resize(tailRows.size());
-        const bool runTail = !tailRows.empty();
-        const bool runStage0 = !stage0Rows.empty();
-
-        auto run_tail_fn = [&]() {
-            int tailArgmaxRows = 0;
-            std::array<aurex::ArgmaxMarginResult, 4> tailArgmax{};
-            Tensor& tailLogits = backend_.ForwardDecodeStageTail(
-                tailCaches, tailSlot, &tailArgmaxRows, &tailArgmax);
-            const size_t batchCount = tailRows.size();
-            bool allGreedyNoCapture = true;
-            for (size_t i = 0; i < batchCount; ++i) {
-                const auto* s = tailRows[i].sampling;
-                const bool hasBanned = s && s->bannedTokenIds && !s->bannedTokenIds->empty();
-                if (!s || s->config.do_sample || hasBanned || tailRows[i].captureLogits) {
-                    allGreedyNoCapture = false;
-                    break;
-                }
-            }
-            if (allGreedyNoCapture && tailArgmaxRows == static_cast<int>(batchCount)) {
-                for (size_t i = 0; i < batchCount; ++i) {
-                    if (tailArgmax[i].nonfinite || tailArgmax[i].index < 0 ||
-                        tailArgmax[i].index >= vocabSize) {
-                        throw std::runtime_error("PP ping-pong tail L0 argmax nonfinite/invalid");
-                    }
-                    tailResults[i].tokenId = tailArgmax[i].index;
-                }
-                return;
-            }
-            std::array<bool, kMaxDecodeBatchSize> deviceSampled{};
-            bool anyDeviceSampled = false;
-            for (size_t i = 0; i < batchCount; ++i) {
-                const auto* sampling = tailRows[i].sampling;
-                if (!sampling) continue;
-                if (!sampling->config.do_sample ||
-                    (!sampling->forceHost && ops::can_use_device_sampling(vocabSize, sampling->config))) {
-                    Tensor rowLogits = Tensor::view(tailCtx,
-                        tailLogits.data_as<bf16>() + i * static_cast<size_t>(vocabSize),
-                        {1, static_cast<int64_t>(vocabSize)}, tailLogits.dtype());
-                    if (sampling->bannedTokenIds && !sampling->bannedTokenIds->empty()) {
-                        ops::mask_banned_logits_bf16(tailCtx, rowLogits, 1, vocabSize, *sampling->bannedTokenIds);
-                    }
-                    if (!sampling->config.do_sample) {
-                        ops::argmax(tailCtx, rowLogits, vocabSize, tailSampledId_.data_as<int>() + i);
-                    } else {
-                        std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
-                        ops::sample_with_config_device(tailCtx, rowLogits, vocabSize, sampling->config,
-                                                       uniform(sampling->rng), tailSampledId_.data_as<int>() + i);
-                    }
-                    deviceSampled[i] = true;
-                    anyDeviceSampled = true;
-                }
-            }
-            bool queueDrained = false;
-            if (anyDeviceSampled) {
-                std::array<int, kMaxDecodeBatchSize> sampledIds{};
-                tailCtx.memcpy_d2h(sampledIds.data(), tailSampledId_.data(), batchCount * sizeof(int));
-                queueDrained = true;
-                for (size_t i = 0; i < batchCount; ++i) {
-                    if (deviceSampled[i]) {
-                        if (sampledIds[i] < 0 || sampledIds[i] >= vocabSize) {
-                            Tensor rowLogits = Tensor::view(tailCtx,
-                                tailLogits.data_as<bf16>() + i * static_cast<size_t>(vocabSize),
-                                {1, static_cast<int64_t>(vocabSize)}, tailLogits.dtype());
-                            ThrowNonfiniteSampledLogits(tailCtx, rowLogits, vocabSize, -1,
-                                                        "pp_tail_device_sample", sampledIds[i]);
-                        }
-                        tailResults[i].tokenId = sampledIds[i];
-                    }
-                }
-            }
-            for (size_t i = 0; i < batchCount; ++i) {
-                const bool needHostSample = tailRows[i].sampling && !deviceSampled[i];
-                if (!needHostSample && !tailRows[i].captureLogits) continue;
-                Tensor rowLogits = Tensor::view(tailCtx,
-                    tailLogits.data_as<bf16>() + i * static_cast<size_t>(vocabSize),
-                    {1, static_cast<int64_t>(vocabSize)}, tailLogits.dtype());
-                if (needHostSample) {
-                    tailResults[i].tokenId = tailRows[i].sampling->tokenFrequencies
-                        ? ops::sample_with_config(
-                            tailCtx, rowLogits, vocabSize,
-                            tailRows[i].sampling->config, *tailRows[i].sampling->tokenFrequencies,
-                            tailRows[i].sampling->rng, tailRows[i].sampling->bannedTokenIds)
-                        : ops::sample_with_config(
-                            tailCtx, rowLogits, vocabSize,
-                            tailRows[i].sampling->config, tailRows[i].sampling->generatedIds,
-                            tailRows[i].sampling->rng, tailRows[i].sampling->bannedTokenIds);
-                    if (tailResults[i].tokenId < 0 || tailResults[i].tokenId >= vocabSize) {
-                        ThrowNonfiniteSampledLogits(tailCtx, rowLogits, vocabSize, -1,
-                                                    "pp_tail_host_sample", tailResults[i].tokenId);
-                    }
-                    queueDrained = true;
-                }
-                if (tailRows[i].captureLogits) {
-                    std::vector<bf16> hostLogits(static_cast<size_t>(vocabSize));
-                    tailCtx.memcpy_d2h(hostLogits.data(), rowLogits.data(), hostLogits.size() * sizeof(bf16));
-                    tailResults[i].logits.resize(hostLogits.size());
-                    std::transform(hostLogits.begin(), hostLogits.end(), tailResults[i].logits.begin(),
-                                   [](bf16 v) { return static_cast<float>(v); });
-                    queueDrained = true;
-                }
-            }
-            if (!queueDrained) {
-                tailCtx.synchronize();
-            }
-        };
-
-        if (runTail && runStage0) {
-            backend_.SubmitPipelineTailTask(run_tail_fn);
-            std::exception_ptr stage0Err;
-            try {
-                backend_.ForwardDecodeStage0(headCtx, stage0Caches, headTokenIdsDevice,
-                                             stage0Tokens.data(), stage0Slot);
-            } catch (...) {
-                stage0Err = std::current_exception();
-            }
-            std::exception_ptr tailErr = backend_.WaitPipelineTailTask();
-            if (stage0Err) std::rethrow_exception(stage0Err);
-            if (tailErr) std::rethrow_exception(tailErr);
-        } else if (runStage0) {
-            backend_.ForwardDecodeStage0(headCtx, stage0Caches, headTokenIdsDevice,
-                                         stage0Tokens.data(), stage0Slot);
-        } else if (runTail) {
-            backend_.SubmitPipelineTailTask(run_tail_fn);
-            std::exception_ptr tailErr = backend_.WaitPipelineTailTask();
-            if (tailErr) std::rethrow_exception(tailErr);
-        }
+        backend_.ExecutePipelinePingPongStep(
+            headCtx, stage0Rows, stage0Slot, tailRows, tailSlot,
+            vocabSize, headTokenIdsDevice, tailResults);
     }
 
     bool SupportsPipelineSpecPingPong() const noexcept override {
@@ -1126,32 +979,20 @@ public:
                 };
 
                 const bool runTailWorker = (tailSess != nullptr || !preludeDrafts.empty());
-                if (runTailWorker && s0Sess) {
-                    backend_.SubmitPipelineTailTask(runTailFn);
-                    std::exception_ptr s0Err;
-                    try {
+                const bool runStage0 = (s0Sess != nullptr);
+                const bool tailOnly = (!runStage0 && tailSess != nullptr);
+                backend_.PipelineChannel()->RunTwoStageBeat(
+                    runStage0, runStage0 ? runTailWorker : tailOnly,
+                    [&]() {
                         auto& s0Ctx = pool->dfCtxs[s0Sess];
                         df.RunQwen4ExpSpecStage0(
                             headCtx, backend_, s0Ctx, s0Chunk, stage0Slot,
                             &pool->pendingDfRb[stage0Slot]);
                         pool->pendingDfRb[stage0Slot].valid = false;
-                    } catch (...) {
-                        s0Err = std::current_exception();
-                    }
-                    std::exception_ptr tailErr = backend_.WaitPipelineTailTask();
-                    if (s0Err) std::rethrow_exception(s0Err);
-                    if (tailErr) std::rethrow_exception(tailErr);
-                } else if (s0Sess) {
-                    auto& s0Ctx = pool->dfCtxs[s0Sess];
-                    df.RunQwen4ExpSpecStage0(
-                        headCtx, backend_, s0Ctx, s0Chunk, stage0Slot,
-                        &pool->pendingDfRb[stage0Slot]);
-                    pool->pendingDfRb[stage0Slot].valid = false;
-                } else if (tailSess) {
-                    backend_.SubmitPipelineTailTask(runTailFn);
-                    std::exception_ptr tailErr = backend_.WaitPipelineTailTask();
+                    },
+                    runTailFn);
+                if (tailOnly) {
                     pool->FlushAllStage0Rollbacks();
-                    if (tailErr) std::rethrow_exception(tailErr);
                 }
                 return tailResult;
             } else {
@@ -1201,30 +1042,19 @@ public:
                 };
 
                 const bool runTailWorker = (tailSess != nullptr || !preludeDrafts.empty());
-                if (runTailWorker && s0Sess) {
-                    backend_.SubmitPipelineTailTask(runTailFn);
-                    std::exception_ptr s0Err;
-                    try {
+                const bool runStage0 = (s0Sess != nullptr);
+                const bool tailOnly = (!runStage0 && tailSess != nullptr);
+                backend_.PipelineChannel()->RunTwoStageBeat(
+                    runStage0, runStage0 ? runTailWorker : tailOnly,
+                    [&]() {
                         auto& q4eS0 = static_cast<Qwen4ExpBnb4Backend::Session&>(*s0Sess);
                         auto& s0Ctx = pool->mtpCtxs[s0Sess];
                         mtp.RunSpecStage0(q4eS0, s0Ctx, stage0Slot, &pool->pendingMtpRb[stage0Slot]);
                         pool->pendingMtpRb[stage0Slot].valid = false;
-                    } catch (...) {
-                        s0Err = std::current_exception();
-                    }
-                    std::exception_ptr tailErr = backend_.WaitPipelineTailTask();
-                    if (s0Err) std::rethrow_exception(s0Err);
-                    if (tailErr) std::rethrow_exception(tailErr);
-                } else if (s0Sess) {
-                    auto& q4eS0 = static_cast<Qwen4ExpBnb4Backend::Session&>(*s0Sess);
-                    auto& s0Ctx = pool->mtpCtxs[s0Sess];
-                    mtp.RunSpecStage0(q4eS0, s0Ctx, stage0Slot, &pool->pendingMtpRb[stage0Slot]);
-                    pool->pendingMtpRb[stage0Slot].valid = false;
-                } else if (tailSess) {
-                    backend_.SubmitPipelineTailTask(runTailFn);
-                    std::exception_ptr tailErr = backend_.WaitPipelineTailTask();
+                    },
+                    runTailFn);
+                if (tailOnly) {
                     pool->FlushAllStage0Rollbacks();
-                    if (tailErr) std::rethrow_exception(tailErr);
                 }
                 return tailResult;
             }
@@ -1608,7 +1438,7 @@ SpeculativeSetupResult AttachSpeculativeRuntime(
 
     if (family == ModelFamily::Qwen4Exp) {
         auto& q4e = static_cast<Qwen4ExpBnb4Backend&>(backend);
-        if (mtp || dflash2 || q4e.SupportsPipelinePingPong()) {
+        if (mtp || dflash2) {
             auto adapter = std::make_unique<Qwen4ExpSpeculativeAdapter>(
                 ctx, q4e, std::move(mtp), std::move(dflash2), maxSeqLen, dfSessionKvBytes);
             if (options.requireMtpWeightsCheck && result.hasMtp) {

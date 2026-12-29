@@ -243,7 +243,8 @@ public:
           batchCap(model->backend ? model->backend->AsBatchDecodeCapability() : nullptr),
           specCap(model->backend ? model->backend->AsSpeculativeCapability() : nullptr),
           residencyCap(model->backend ? model->backend->AsResidencyCapability() : nullptr),
-          visionCap(model->backend ? model->backend->AsVisionCapability() : nullptr) {}
+          visionCap(model->backend ? model->backend->AsVisionCapability() : nullptr),
+          ppCap(model->backend ? model->backend->AsPipelineParallelCapability() : nullptr) {}
 
     ~PolymorphicSessionBackend() override {
         if (!cache) return;
@@ -846,7 +847,9 @@ public:
 
     bool SupportsPipelinePingPong() const noexcept override {
         static const bool s_pingpong = aila::env::read_flag("AILA_PP_PINGPONG", true);
-        return s_pingpong && specCap != nullptr && specCap->SupportsPipelinePingPong();
+        if (!s_pingpong) return false;
+        if (ppCap != nullptr && ppCap->SupportsPipelinePingPong()) return true;
+        return specCap != nullptr && specCap->SupportsPipelinePingPong();
     }
 
     bool SupportsPipelineSpecPingPong() const noexcept override {
@@ -959,7 +962,9 @@ public:
         const std::vector<BackendDecodeInput>& stage0Rows, uint32_t stage0Slot,
         const std::vector<BackendDecodeInput>& tailRows, uint32_t tailSlot,
         std::vector<ExecutionResult>& tailResults) override {
-        if (!specCap || !specCap->SupportsPipelinePingPong()) {
+        const bool usePpCap = (ppCap != nullptr && ppCap->SupportsPipelinePingPong());
+        const bool useSpecCap = (!usePpCap && specCap != nullptr && specCap->SupportsPipelinePingPong());
+        if (!usePpCap && !useSpecCap) {
             throw Error(ErrorCode::UnsupportedModel, "Model does not support PP ping-pong");
         }
         tailResults.clear();
@@ -1002,11 +1007,19 @@ public:
                 slot.Ensure(context, stage0Rows.size());
             }
             std::vector<SpecDecodeRowOutput> specOutputs;
-            specCap->ExecutePipelinePingPongStep(
-                context, s0Inputs, stage0Slot, tailInputs, tailSlot,
-                VocabSize(),
-                stage0Rows.empty() ? nullptr : slot.tokenIds.data_as<int>(),
-                specOutputs);
+            if (usePpCap) {
+                ppCap->ExecutePipelinePingPongStep(
+                    context, s0Inputs, stage0Slot, tailInputs, tailSlot,
+                    VocabSize(),
+                    stage0Rows.empty() ? nullptr : slot.tokenIds.data_as<int>(),
+                    specOutputs);
+            } else {
+                specCap->ExecutePipelinePingPongStep(
+                    context, s0Inputs, stage0Slot, tailInputs, tailSlot,
+                    VocabSize(),
+                    stage0Rows.empty() ? nullptr : slot.tokenIds.data_as<int>(),
+                    specOutputs);
+            }
             tailResults.resize(specOutputs.size());
             for (size_t i = 0; i < specOutputs.size(); ++i) {
                 tailResults[i].tokenId = specOutputs[i].tokenId;
@@ -1532,6 +1545,7 @@ private:
     ISpeculativeCapability* specCap = nullptr;
     IResidencyCapability* residencyCap = nullptr;
     IVisionCapability* visionCap = nullptr;
+    IPipelineParallelCapability* ppCap = nullptr;
     std::unique_ptr<IBackendSession> cache;
     std::unique_ptr<ISpeculativeSessionState> specState;
     std::atomic<bool> leased{false};

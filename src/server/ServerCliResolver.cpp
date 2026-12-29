@@ -2,6 +2,7 @@
 #include "server/ServerConfigInternal.hpp"
 
 #include "core/GpuTopologyGuard.hpp"
+#include "core/pipeline/PipelineConfig.hpp"
 #include "ipc/InferenceProtocol.hpp"
 #include "runtime/BackendCatalog.hpp"
 #include "server/EnvCatalog.hpp"
@@ -576,22 +577,12 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             if (value.empty()) {
                 throw std::invalid_argument("--pp-devices must not be empty (e.g. 0,1)");
             }
-            size_t count = 0;
-            size_t pos = 0;
-            while (pos < value.size()) {
-                size_t sep = value.find(',', pos);
-                std::string_view tok = (sep == std::string_view::npos) ? value.substr(pos) : value.substr(pos, sep - pos);
-                while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
-                while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
-                if (tok.empty()) {
-                    throw std::invalid_argument("Invalid --pp-devices list: " + std::string(value));
-                }
-                (void)ParseCliUnsigned(tok, 0, 64, name);
-                ++count;
-                if (sep == std::string_view::npos) break;
-                pos = sep + 1;
+            std::vector<int> parsed;
+            std::string err;
+            if (!aila::pipeline::PipelineConfig::ParseDeviceList(value, parsed, &err)) {
+                throw std::invalid_argument("Invalid --pp-devices list: " + std::string(value) + " (" + err + ")");
             }
-            if (count < 2) {
+            if (parsed.size() < 2) {
                 throw std::invalid_argument("--pp-devices requires at least 2 comma-separated GPU indices (e.g. 0,1)");
             }
             result.cliEnvOverrides["AILA_PP_DEVICES"] = std::string(value);
@@ -600,22 +591,12 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             if (value.empty()) {
                 throw std::invalid_argument("--pp-split must not be empty (e.g. 20,20)");
             }
-            size_t count = 0;
-            size_t pos = 0;
-            while (pos < value.size()) {
-                size_t sep = value.find(',', pos);
-                std::string_view tok = (sep == std::string_view::npos) ? value.substr(pos) : value.substr(pos, sep - pos);
-                while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
-                while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
-                if (tok.empty()) {
-                    throw std::invalid_argument("Invalid --pp-split list: " + std::string(value));
-                }
-                (void)ParseCliUnsigned(tok, 1, 1024, name);
-                ++count;
-                if (sep == std::string_view::npos) break;
-                pos = sep + 1;
+            std::vector<int> parsed;
+            std::string err;
+            if (!aila::pipeline::PipelineConfig::ParseSplitList(value, parsed, &err)) {
+                throw std::invalid_argument("Invalid --pp-split list: " + std::string(value) + " (" + err + ")");
             }
-            if (count < 2) {
+            if (parsed.size() < 2) {
                 throw std::invalid_argument("--pp-split requires at least 2 comma-separated positive layer counts (e.g. 20,20)");
             }
             result.cliEnvOverrides["AILA_PP_SPLIT"] = std::string(value);

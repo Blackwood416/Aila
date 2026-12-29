@@ -1,4 +1,5 @@
 #include "Qwen4ExpBnb4Backend.hpp"
+#include <random>
 #include "Qwen4ExpL0Decode.hpp"
 #include "Qwen4ExpBackendInternal.hpp"
 #include "ops/CpuTilePool.hpp"
@@ -3529,37 +3530,30 @@ bool Qwen4ExpBnb4Backend::TryForwardL0DecodeStage(
     if (!TryForwardL0Decode(ctx, session, tokenIdsDevice, options, count)) {
         return false;
     }
-    Context* cur_ctx = &ctx;
-    void* cur_hidden4 = buf_.hidden4.data();
     const size_t h4_bytes = StageHidden4Bytes(count);
-    for (size_t p = 0; p < pp_peers_.size(); ++p) {
-        auto& peer = pp_peers_[p];
-        auto& peer_sess = *session.peer_sessions_[p];
-        peer.backend->EnsureStageHidden4Capacity(*peer.ctx, count);
-
-        aila::multigpu::TransferMeta meta{};
-        meta.rows = count;
-        meta.start_pos = peer_sess.currentLength_;
-        meta.hidden_bytes = h4_bytes;
-        meta.sequence_id = static_cast<uint64_t>(peer_sess.currentLength_);
-        pp_transport_->Send(static_cast<int>(p), 0u, *cur_ctx,
-                            cur_hidden4, h4_bytes, nullptr, 0, meta);
-        (void)pp_transport_->Recv(static_cast<int>(p), 0u, *peer.ctx,
-                                  peer.backend->StageHidden4Data(), h4_bytes, nullptr, 0);
-
-        ForwardOptions peer_opts = options;
-        peer_opts.host_token_ids = nullptr;
-        peer_opts.next_prefill_tokens = nullptr;
-        peer_opts.next_prefill_count = 0;
-        peer_opts.need_logits = options.need_logits && peer.backend->pipeline_stage_config().is_last_stage();
-
-        if (!peer.backend->TryForwardL0Decode(*peer.ctx, peer_sess, nullptr, peer_opts, count)) {
-            const bool peer_last_only = (count == 1 && !options.decode_verification);
-            (void)peer.backend->ForwardFollowerStage(*peer.ctx, peer_sess, count, peer_last_only, peer_opts);
-        }
-        cur_ctx = peer.ctx.get();
-        cur_hidden4 = peer.backend->StageHidden4Data();
-    }
+    pp_channel_->RelaySync(
+        buf_.hidden4.data(), h4_bytes, count, 0,
+        [&](int p) -> void* {
+            auto& peer = pp_peers_[static_cast<size_t>(p)];
+            peer.backend->EnsureStageHidden4Capacity(*peer.ctx, count);
+            return peer.backend->StageHidden4Data();
+        },
+        [&](int p) {
+            auto& peer = pp_peers_[static_cast<size_t>(p)];
+            auto& peer_sess = *session.peer_sessions_[static_cast<size_t>(p)];
+            ForwardOptions peer_opts = options;
+            peer_opts.host_token_ids = nullptr;
+            peer_opts.next_prefill_tokens = nullptr;
+            peer_opts.next_prefill_count = 0;
+            peer_opts.need_logits = options.need_logits && peer.backend->pipeline_stage_config().is_last_stage();
+            if (!peer.backend->TryForwardL0Decode(*peer.ctx, peer_sess, nullptr, peer_opts, count)) {
+                const bool peer_last_only = (count == 1 && !options.decode_verification);
+                (void)peer.backend->ForwardFollowerStage(*peer.ctx, peer_sess, count, peer_last_only, peer_opts);
+            }
+        },
+        [&](int p) -> int {
+            return session.peer_sessions_[static_cast<size_t>(p)]->currentLength_;
+        });
 
     auto& tail = pp_peers_.back();
     last_l0_argmax_ = tail.backend->last_l0_argmax_;
@@ -3572,9 +3566,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0DecodeStage(
                 buf_.logits = Tensor::allocate(ctx, {std::max(4, count), cfg_.vocab_size}, aila::DType::bf16);
             }
             const size_t logit_bytes = static_cast<size_t>(count) * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
-            pp_transport_->CopyDeviceToDevice(
-                *tail.ctx, tail.backend->lastTokenLogits_.data(),
-                ctx, buf_.logits.data(), logit_bytes);
+            pp_channel_->FetchFromTail(tail.backend->lastTokenLogits_.data(), buf_.logits.data(), logit_bytes);
             lastTokenLogits_ = Tensor::view(
                 ctx, buf_.logits.data(),
                 {static_cast<int64_t>(count), static_cast<int64_t>(cfg_.vocab_size)}, buf_.logits.dtype());
@@ -3610,32 +3602,25 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecodeStage(
     if (!TryForwardL0BatchDecode(ctx, sessions, tokenIdsDevice, hostTokenIds)) {
         return false;
     }
-    Context* cur_ctx = &ctx;
-    void* cur_hidden4 = buf_.hidden4.data();
     const size_t h4_bytes = StageHidden4Bytes(count);
-    for (size_t p = 0; p < pp_peers_.size(); ++p) {
-        auto& peer = pp_peers_[p];
-        std::vector<Session*> peer_sessions;
-        peer_sessions.reserve(sessions.size());
-        for (auto* s : sessions) {
-            peer_sessions.push_back(s->peer_sessions_[p].get());
-        }
-        peer.backend->EnsureStageHidden4Capacity(*peer.ctx, count);
-
-        aila::multigpu::TransferMeta meta{};
-        meta.rows = count;
-        meta.hidden_bytes = h4_bytes;
-        pp_transport_->Send(static_cast<int>(p), 0u, *cur_ctx,
-                            cur_hidden4, h4_bytes, nullptr, 0, meta);
-        (void)pp_transport_->Recv(static_cast<int>(p), 0u, *peer.ctx,
-                                  peer.backend->StageHidden4Data(), h4_bytes, nullptr, 0);
-
-        if (!peer.backend->TryForwardL0BatchDecode(*peer.ctx, peer_sessions, nullptr, nullptr)) {
-            (void)peer.backend->ForwardDecodeBatchFollowerStage(*peer.ctx, peer_sessions);
-        }
-        cur_ctx = peer.ctx.get();
-        cur_hidden4 = peer.backend->StageHidden4Data();
-    }
+    pp_channel_->RelaySync(
+        buf_.hidden4.data(), h4_bytes, count, 0,
+        [&](int p) -> void* {
+            auto& peer = pp_peers_[static_cast<size_t>(p)];
+            peer.backend->EnsureStageHidden4Capacity(*peer.ctx, count);
+            return peer.backend->StageHidden4Data();
+        },
+        [&](int p) {
+            auto& peer = pp_peers_[static_cast<size_t>(p)];
+            std::vector<Session*> peer_sessions;
+            peer_sessions.reserve(sessions.size());
+            for (auto* s : sessions) {
+                peer_sessions.push_back(s->peer_sessions_[static_cast<size_t>(p)].get());
+            }
+            if (!peer.backend->TryForwardL0BatchDecode(*peer.ctx, peer_sessions, nullptr, nullptr)) {
+                (void)peer.backend->ForwardDecodeBatchFollowerStage(*peer.ctx, peer_sessions);
+            }
+        });
 
     auto& tail = pp_peers_.back();
     last_l0_argmax_ = tail.backend->last_l0_argmax_;
@@ -3646,9 +3631,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecodeStage(
     const bool skip_d2d = skipLogitsD2DIfL0Argmax && (last_l0_argmax_rows_ == count);
     if (!skip_d2d) {
         const size_t logit_bytes = static_cast<size_t>(count) * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
-        pp_transport_->CopyDeviceToDevice(
-            *tail.ctx, tail.backend->lastTokenLogits_.data(),
-            ctx, buf_.logits.data(), logit_bytes);
+        pp_channel_->FetchFromTail(tail.backend->lastTokenLogits_.data(), buf_.logits.data(), logit_bytes);
     }
     lastTokenLogits_ = Tensor::view(
         ctx, buf_.logits.data(),
@@ -3757,7 +3740,7 @@ void Qwen4ExpBnb4Backend::ForwardDecodeStage0(
     aila::multigpu::TransferMeta meta{};
     meta.rows = count;
     meta.hidden_bytes = h4_bytes;
-    pp_transport_->Send(0, slot, ctx, buf_.hidden4.data(), h4_bytes, nullptr, 0, meta);
+    pp_channel_->SendActivation(0, slot, buf_.hidden4.data(), h4_bytes, nullptr, 0, meta);
 }
 
 Tensor& Qwen4ExpBnb4Backend::ForwardDecodeStageTail(
@@ -3781,7 +3764,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardDecodeStageTail(
     }
     const size_t h4_bytes = StageHidden4Bytes(count);
     tail.backend->EnsureStageHidden4Capacity(*tail.ctx, count);
-    (void)pp_transport_->Recv(0, slot, *tail.ctx, tail.backend->StageHidden4Data(), h4_bytes, nullptr, 0);
+    (void)pp_channel_->RecvActivation(0, slot, tail.backend->StageHidden4Data(), h4_bytes, nullptr, 0);
 
     if (count == 1) {
         ForwardOptions peer_opts;
@@ -3827,8 +3810,8 @@ void Qwen4ExpBnb4Backend::ForwardVerifyStage0(
     meta.start_pos = session.currentLength_ - count;
     meta.hidden_bytes = h4_bytes;
     meta.aux_bytes = stageAuxBytes;
-    pp_transport_->Send(0, slot, ctx, buf_.hidden4.data(), h4_bytes,
-                        stageAuxSrcDev, stageAuxBytes, meta);
+    pp_channel_->SendActivation(0, slot, buf_.hidden4.data(), h4_bytes,
+                                stageAuxSrcDev, stageAuxBytes, meta);
 }
 
 Tensor& Qwen4ExpBnb4Backend::ForwardVerifyStageTail(
@@ -3848,8 +3831,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardVerifyStageTail(
     auto& peer_sess = *headSession.peer_sessions_.back();
     const size_t h4_bytes = StageHidden4Bytes(count);
     tail.backend->EnsureStageHidden4Capacity(*tail.ctx, count);
-    (void)pp_transport_->Recv(0, slot, *tail.ctx, tail.backend->StageHidden4Data(), h4_bytes,
-                              tailAuxDstDev, tailAuxCap);
+    (void)pp_channel_->RecvActivation(0, slot, tail.backend->StageHidden4Data(), h4_bytes,
+                                      tailAuxDstDev, tailAuxCap);
 
     ForwardOptions peer_opts{SnapshotPolicy::None, true};
     peer_opts.decode_verification = true;
@@ -3863,4 +3846,149 @@ Tensor& Qwen4ExpBnb4Backend::ForwardVerifyStageTail(
     if (outL0ArgmaxRows) *outL0ArgmaxRows = tail.backend->last_l0_argmax_rows_;
     if (outL0Argmax) *outL0Argmax = tail.backend->last_l0_argmax_;
     return tail.backend->lastTokenLogits_;
+}
+
+
+void Qwen4ExpBnb4Backend::ExecutePipelinePingPongStep(
+    Context& headCtx,
+    const std::vector<SpecDecodeRowInput>& stage0Rows,
+    uint32_t stage0Slot,
+    const std::vector<SpecDecodeRowInput>& tailRows,
+    uint32_t tailSlot,
+    int vocabSize,
+    int* headTokenIdsDevice,
+    std::vector<SpecDecodeRowOutput>& tailResults) {
+    constexpr size_t kMaxBatch = 4;
+    tailResults.clear();
+    if (stage0Rows.empty() && tailRows.empty()) return;
+    if (!SupportsPipelinePingPong()) {
+        throw std::runtime_error("Qwen4Exp PP ping-pong is not enabled");
+    }
+    std::vector<Session*> stage0Caches, tailCaches;
+    std::vector<int> stage0Tokens;
+    stage0Caches.reserve(stage0Rows.size());
+    stage0Tokens.reserve(stage0Rows.size());
+    for (const auto& row : stage0Rows) {
+        stage0Caches.push_back(static_cast<Session*>(row.session));
+        stage0Tokens.push_back(row.tokenId);
+    }
+    tailCaches.reserve(tailRows.size());
+    for (const auto& row : tailRows) {
+        tailCaches.push_back(static_cast<Session*>(row.session));
+    }
+
+    auto& tailCtx = PipelineTailContext();
+    if (!tailRows.empty() && !pp_tail_sampled_id_.valid()) {
+        pp_tail_sampled_id_ = Tensor::allocate(
+            tailCtx, {static_cast<int64_t>(kMaxBatch)}, aila::DType::s32);
+    }
+    tailResults.resize(tailRows.size());
+    const bool runTail = !tailRows.empty();
+    const bool runStage0 = !stage0Rows.empty();
+
+    auto run_tail_fn = [&]() {
+        int tailArgmaxRows = 0;
+        std::array<aurex::ArgmaxMarginResult, 4> tailArgmax{};
+        Tensor& tailLogits = ForwardDecodeStageTail(
+            tailCaches, tailSlot, &tailArgmaxRows, &tailArgmax);
+        const size_t batchCount = tailRows.size();
+        bool allGreedyNoCapture = true;
+        for (size_t i = 0; i < batchCount; ++i) {
+            const auto* s = tailRows[i].sampling;
+            const bool hasBanned = s && s->bannedTokenIds && !s->bannedTokenIds->empty();
+            if (!s || s->config.do_sample || hasBanned || tailRows[i].captureLogits) {
+                allGreedyNoCapture = false;
+                break;
+            }
+        }
+        if (allGreedyNoCapture && tailArgmaxRows == static_cast<int>(batchCount)) {
+            for (size_t i = 0; i < batchCount; ++i) {
+                if (tailArgmax[i].nonfinite || tailArgmax[i].index < 0 ||
+                    tailArgmax[i].index >= vocabSize) {
+                    throw std::runtime_error("PP ping-pong tail L0 argmax nonfinite/invalid");
+                }
+                tailResults[i].tokenId = tailArgmax[i].index;
+            }
+            return;
+        }
+        std::array<bool, kMaxBatch> deviceSampled{};
+        bool anyDeviceSampled = false;
+        for (size_t i = 0; i < batchCount; ++i) {
+            const auto* sampling = tailRows[i].sampling;
+            if (!sampling) continue;
+            if (!sampling->config.do_sample ||
+                (!sampling->forceHost && ops::can_use_device_sampling(vocabSize, sampling->config))) {
+                Tensor rowLogits = Tensor::view(tailCtx,
+                    tailLogits.data_as<bf16>() + i * static_cast<size_t>(vocabSize),
+                    {1, static_cast<int64_t>(vocabSize)}, tailLogits.dtype());
+                if (sampling->bannedTokenIds && !sampling->bannedTokenIds->empty()) {
+                    ops::mask_banned_logits_bf16(tailCtx, rowLogits, 1, vocabSize, *sampling->bannedTokenIds);
+                }
+                if (!sampling->config.do_sample) {
+                    ops::argmax(tailCtx, rowLogits, vocabSize, pp_tail_sampled_id_.data_as<int>() + i);
+                } else {
+                    std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+                    ops::sample_with_config_device(tailCtx, rowLogits, vocabSize, sampling->config,
+                                                   uniform(sampling->rng), pp_tail_sampled_id_.data_as<int>() + i);
+                }
+                deviceSampled[i] = true;
+                anyDeviceSampled = true;
+            }
+        }
+        bool queueDrained = false;
+        if (anyDeviceSampled) {
+            std::array<int, kMaxBatch> sampledIds{};
+            tailCtx.memcpy_d2h(sampledIds.data(), pp_tail_sampled_id_.data(), batchCount * sizeof(int));
+            queueDrained = true;
+            for (size_t i = 0; i < batchCount; ++i) {
+                if (deviceSampled[i]) {
+                    if (sampledIds[i] < 0 || sampledIds[i] >= vocabSize) {
+                        throw std::runtime_error("PP ping-pong tail device sample produced invalid/nonfinite token");
+                    }
+                    tailResults[i].tokenId = sampledIds[i];
+                }
+            }
+        }
+        for (size_t i = 0; i < batchCount; ++i) {
+            const bool needHostSample = tailRows[i].sampling && !deviceSampled[i];
+            if (!needHostSample && !tailRows[i].captureLogits) continue;
+            Tensor rowLogits = Tensor::view(tailCtx,
+                tailLogits.data_as<bf16>() + i * static_cast<size_t>(vocabSize),
+                {1, static_cast<int64_t>(vocabSize)}, tailLogits.dtype());
+            if (needHostSample) {
+                tailResults[i].tokenId = tailRows[i].sampling->tokenFrequencies
+                    ? ops::sample_with_config(
+                        tailCtx, rowLogits, vocabSize,
+                        tailRows[i].sampling->config, *tailRows[i].sampling->tokenFrequencies,
+                        tailRows[i].sampling->rng, tailRows[i].sampling->bannedTokenIds)
+                    : ops::sample_with_config(
+                        tailCtx, rowLogits, vocabSize,
+                        tailRows[i].sampling->config, tailRows[i].sampling->generatedIds,
+                        tailRows[i].sampling->rng, tailRows[i].sampling->bannedTokenIds);
+                if (tailResults[i].tokenId < 0 || tailResults[i].tokenId >= vocabSize) {
+                    throw std::runtime_error("PP ping-pong tail host sample produced invalid/nonfinite token");
+                }
+                queueDrained = true;
+            }
+            if (tailRows[i].captureLogits) {
+                std::vector<bf16> hostLogits(static_cast<size_t>(vocabSize));
+                tailCtx.memcpy_d2h(hostLogits.data(), rowLogits.data(), hostLogits.size() * sizeof(bf16));
+                tailResults[i].logits.resize(hostLogits.size());
+                std::transform(hostLogits.begin(), hostLogits.end(), tailResults[i].logits.begin(),
+                               [](bf16 v) { return static_cast<float>(v); });
+                queueDrained = true;
+            }
+        }
+        if (!queueDrained) {
+            tailCtx.synchronize();
+        }
+    };
+
+    pp_channel_->RunTwoStageBeat(
+        runStage0, runTail,
+        [&]() {
+            ForwardDecodeStage0(headCtx, stage0Caches, headTokenIdsDevice,
+                                stage0Tokens.data(), stage0Slot);
+        },
+        run_tail_fn);
 }

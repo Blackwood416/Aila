@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DecodeWindowTypes.hpp"
+#include "../core/pipeline/PipelinePlan.hpp"
 #include "../core/Context.hpp"
 #include "../core/Tensor.hpp"
 #include "../memory/SessionMemory.hpp"
@@ -484,6 +485,43 @@ public:
 };
 
 // 4. GPU session residency, idle offload, and PD state transfer capability.
+// ============================================================================
+// Pipeline Parallelism capability (multi-GPU layer staging & non-spec ping-pong)
+// ============================================================================
+
+class IPipelineParallelCapability {
+public:
+    virtual ~IPipelineParallelCapability() = default;
+
+    virtual void ConfigurePipeline(const aila::pipeline::PipelineConfig& config) { (void)config; }
+    virtual int PreferredLayerAlignment() const noexcept { return 1; }
+    virtual bool IsPipelineEnabled() const noexcept = 0;
+    virtual const aila::pipeline::PipelineStageSpec& StageSpec() const noexcept = 0;
+    virtual const aila::pipeline::PipelinePlan* ActivePipelinePlan() const noexcept = 0;
+
+    // Non-speculative 2-stage decode ping-pong (decoupled from ISpeculativeCapability).
+    virtual bool SupportsPipelinePingPong() const noexcept { return false; }
+    virtual void ExecutePipelinePingPongStep(
+        Context& headCtx,
+        const std::vector<SpecDecodeRowInput>& stage0Rows,
+        uint32_t stage0Slot,
+        const std::vector<SpecDecodeRowInput>& tailRows,
+        uint32_t tailSlot,
+        int vocabSize,
+        int* headTokenIdsDevice,
+        std::vector<SpecDecodeRowOutput>& tailResults) {
+        (void)headCtx;
+        (void)stage0Rows;
+        (void)stage0Slot;
+        (void)tailRows;
+        (void)tailSlot;
+        (void)vocabSize;
+        (void)headTokenIdsDevice;
+        (void)tailResults;
+        throw std::runtime_error("Backend does not support pipeline ping-pong");
+    }
+};
+
 class IResidencyCapability {
 public:
     virtual ~IResidencyCapability() = default;

@@ -19,6 +19,7 @@
 #include "base/LargePages.hpp"
 #include "core/AsyncErrorState.hpp"
 #include "core/GpuTopologyGuard.hpp"
+#include "core/pipeline/PipelineConfig.hpp"
 #include "core/ExecutionTrace.hpp"
 #include "core/UncachedHostAllocation.hpp"
 #ifdef __linux__
@@ -337,19 +338,7 @@ public:
     static std::vector<int> parse_pp_device_indices() {
         const std::string raw = aila::env::read_string("AILA_PP_DEVICES", "");
         if (raw.empty()) return {};
-        std::vector<int> out;
-        size_t pos = 0;
-        while (pos < raw.size()) {
-            size_t sep = raw.find_first_of(", ", pos);
-            std::string tok = (sep == std::string::npos) ? raw.substr(pos) : raw.substr(pos, sep - pos);
-            while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
-            while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
-            if (!tok.empty()) {
-                out.push_back(std::stoi(tok));
-            }
-            if (sep == std::string::npos) break;
-            pos = sep + 1;
-        }
+        auto out = aila::pipeline::PipelineConfig::ParseDeviceListLenient(raw);
         if (out.size() < 2) return {};
         return out;
     }

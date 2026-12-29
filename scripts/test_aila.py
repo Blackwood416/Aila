@@ -30,6 +30,7 @@ GPU_SMOKE_TESTS = {
     "AilaInterGpuTransportTests",
     "AilaConvOpsKernelTests",
     "AilaMoeCacheGpuTests",
+    "AilaStageChannelTests",
 }
 
 

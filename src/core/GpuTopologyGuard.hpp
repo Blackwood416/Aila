@@ -355,7 +355,8 @@ inline TopologyCheckResult ValidatePpTopology(
 inline std::vector<int> ComputeVramWeightedPpSplit(
     int total_layers,
     const std::vector<uint64_t>& stage_vram_bytes,
-    bool has_speculative_tail) {
+    bool has_speculative_tail,
+    int layer_alignment = 4) {
     const int stages = static_cast<int>(stage_vram_bytes.size());
     std::vector<int> split(static_cast<size_t>(std::max(0, stages)), 0);
     if (stages <= 0 || total_layers <= 0) return split;
@@ -378,8 +379,9 @@ inline std::vector<int> ComputeVramWeightedPpSplit(
     const bool heterogeneous = all_valid && min_vram > 0 &&
         (static_cast<double>(max_vram) / static_cast<double>(min_vram) > kHeterogeneousVramRatio);
 
-    const bool use_blocks = (total_layers % 4 == 0) && ((total_layers / 4) >= stages);
-    const int granularity = use_blocks ? 4 : 1;
+    const int align = (layer_alignment > 1) ? layer_alignment : 1;
+    const bool use_blocks = (align > 1) && (total_layers % align == 0) && ((total_layers / align) >= stages);
+    const int granularity = use_blocks ? align : 1;
     const int total_units = total_layers / granularity;
 
     if (!heterogeneous) {
@@ -389,8 +391,8 @@ inline std::vector<int> ComputeVramWeightedPpSplit(
             split[static_cast<size_t>(s)] = (base + (s < rem ? 1 : 0)) * granularity;
         }
         if (use_blocks && stages == 2 && has_speculative_tail && total_units >= 6 && rem == 0) {
-            split[0] += 4;
-            split[1] -= 4;
+            split[0] += align;
+            split[1] -= align;
         }
         return split;
     }

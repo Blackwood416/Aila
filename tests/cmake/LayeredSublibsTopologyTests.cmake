@@ -142,6 +142,8 @@ aila_assert_matches("${sycl_ctx_def}" "src/core/ContextAurex\\.cpp"
     "AilaSyclContext must own src/core/ContextAurex.cpp")
 aila_assert_matches("${sycl_ctx_def}" "src/core/InterGpuTransport\\.cpp"
     "AilaSyclContext must own src/core/InterGpuTransport.cpp")
+aila_assert_matches("${sycl_ctx_def}" "src/core/pipeline/StageChannel\\.cpp"
+    "AilaSyclContext must own src/core/pipeline/StageChannel.cpp")
 
 aila_extract_target_sources(inf_core_def LIBRARY AilaInferenceCore)
 aila_assert_matches("${inf_core_def}" "src/inference/Session\\.cpp"
@@ -217,6 +219,7 @@ foreach(gpu_target IN ITEMS
     AilaQsaAttentionProbe
     AilaH2DBandwidthProbe
     AilaInterGpuTransportTests
+    AilaStageChannelTests
     AilaKernelSubmitProbe
     AilaConvOpsKernelTests
     AilaDiffusionGemmaNf4InferRefAdapter
@@ -311,6 +314,7 @@ foreach(owned_src IN ITEMS
     src/base/LargePages.cpp
     src/core/ContextAurex.cpp
     src/core/InterGpuTransport.cpp
+    src/core/pipeline/StageChannel.cpp
     src/inference/Session.cpp
     src/inference/Request.cpp
     src/inference/Scheduler.cpp

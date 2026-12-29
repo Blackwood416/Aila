@@ -55,6 +55,13 @@ aila_add_host_test(AilaSessionMemoryTests
     TIMEOUT 30
 )
 
+aila_add_host_test(AilaPipelinePlanTests
+    SOURCES "${AILA_REPO_ROOT}/tests/core/PipelinePlanTests.cpp"
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LABELS "cpu;core;pipeline"
+    TIMEOUT 30
+)
+
 aila_add_host_test(AilaMoeCachePolicyTests
     SOURCES "${AILA_REPO_ROOT}/tests/memory/MoeCachePolicyTests.cpp"
     INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
@@ -395,6 +402,14 @@ aila_add_gpu_test(AilaInterGpuTransportTests
     INCLUDES "${AILA_REPO_ROOT}" "${AILA_REPO_ROOT}/src" "${AILA_REPO_ROOT}/third_party/simdjson"
     LIBS AilaSyclContext
     LABELS "gpu;core;gpu_smoke"
+    TIMEOUT 180
+)
+
+aila_add_gpu_test(AilaStageChannelTests
+    SOURCES "${AILA_REPO_ROOT}/tests/core/StageChannelTests.cpp"
+    INCLUDES "${AILA_REPO_ROOT}" "${AILA_REPO_ROOT}/src" "${AILA_REPO_ROOT}/third_party/simdjson"
+    LIBS AilaSyclContext
+    LABELS "gpu;core;pipeline;gpu_smoke"
     TIMEOUT 180
 )
 

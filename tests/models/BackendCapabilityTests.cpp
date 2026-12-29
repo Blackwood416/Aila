@@ -149,6 +149,8 @@ void test_default_capability_accessors_return_null() {
     expect(cbackend.AsAuxiliaryModelCapability() == nullptr, "const default AsAuxiliaryModelCapability must be null");
     expect(backend.AsDiffusionCapability() == nullptr, "default AsDiffusionCapability must be null");
     expect(cbackend.AsDiffusionCapability() == nullptr, "const default AsDiffusionCapability must be null");
+    expect(backend.AsPipelineParallelCapability() == nullptr, "default AsPipelineParallelCapability must be null");
+    expect(cbackend.AsPipelineParallelCapability() == nullptr, "const default AsPipelineParallelCapability must be null");
 }
 
 class DiffusionMockBackend final : public IModelBackend, public IDiffusionCapability {
@@ -244,12 +246,62 @@ void test_policy_and_reverse_teardown_order() {
     expect(log[4] == "release:vision", "event 4 must release vision after speculative teardown");
 }
 
+class PipelineMockBackend final : public IModelBackend, public IPipelineParallelCapability {
+public:
+    PipelineMockBackend() {
+        plan_ = aila::pipeline::PipelinePlan::SingleStage(40, 0);
+        spec_ = plan_.Head();
+    }
+    IPipelineParallelCapability* AsPipelineParallelCapability() noexcept override { return this; }
+    const IPipelineParallelCapability* AsPipelineParallelCapability() const noexcept override { return this; }
+
+    bool load(Context&, ModelWeights&, const ModelSpec&, int, std::string*) override { return true; }
+    Tensor& forward(Context&, const int*, int) override { throw std::runtime_error("unused"); }
+    void reset() override {}
+    bool truncate_kv_cache(int) override { return true; }
+    int max_seq_len() const override { return 4096; }
+    int vocab_size() const override { return 32000; }
+    ModelFamily family() const override { return ModelFamily::Qwen4Exp; }
+
+    void ConfigurePipeline(const aila::pipeline::PipelineConfig& config) override {
+        configured_ = config;
+    }
+    int PreferredLayerAlignment() const noexcept override { return 4; }
+    bool IsPipelineEnabled() const noexcept override { return plan_.Enabled(); }
+    const aila::pipeline::PipelineStageSpec& StageSpec() const noexcept override { return spec_; }
+    const aila::pipeline::PipelinePlan* ActivePipelinePlan() const noexcept override { return &plan_; }
+    bool SupportsPipelinePingPong() const noexcept override { return true; }
+
+    const aila::pipeline::PipelineConfig& configured() const noexcept { return configured_; }
+
+private:
+    aila::pipeline::PipelineConfig configured_{};
+    aila::pipeline::PipelinePlan plan_{};
+    aila::pipeline::PipelineStageSpec spec_{};
+};
+
+void test_pipeline_parallel_capability_opt_in() {
+    PipelineMockBackend backend;
+    const IModelBackend& cbackend = backend;
+    expect(backend.AsPipelineParallelCapability() == &backend, "AsPipelineParallelCapability must return backend");
+    expect(cbackend.AsPipelineParallelCapability() == &backend, "const AsPipelineParallelCapability must return backend");
+    expect(backend.PreferredLayerAlignment() == 4, "PreferredLayerAlignment mismatch");
+    expect(backend.SupportsPipelinePingPong(), "SupportsPipelinePingPong mismatch");
+    expect(backend.ActivePipelinePlan() != nullptr && backend.ActivePipelinePlan()->total_layers == 40,
+           "ActivePipelinePlan mismatch");
+    aila::pipeline::PipelineConfig cfg{};
+    cfg.device_indices = {0, 1};
+    backend.AsPipelineParallelCapability()->ConfigurePipeline(cfg);
+    expect(backend.configured().device_indices == std::vector<int>({0, 1}), "ConfigurePipeline mismatch");
+}
+
 }  // namespace
 
 int main() {
     try {
         test_default_capability_accessors_return_null();
         test_diffusion_capability_opt_in();
+        test_pipeline_parallel_capability_opt_in();
         test_policy_and_reverse_teardown_order();
         std::cout << "AilaBackendCapabilityTests: passed\n";
         return 0;

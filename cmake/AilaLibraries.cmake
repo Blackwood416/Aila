@@ -315,6 +315,7 @@ target_include_directories(AilaCore SYSTEM PRIVATE
 add_library(AilaSyclContext STATIC
     src/core/ContextAurex.cpp
     src/core/InterGpuTransport.cpp
+    src/core/pipeline/StageChannel.cpp
 )
 target_compile_definitions(AilaSyclContext PRIVATE AILA_STATIC_LIB)
 target_link_libraries(AilaSyclContext PUBLIC AilaTraceProfile Aurex::aurex AilaSyclOptions)
