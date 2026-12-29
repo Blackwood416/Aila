@@ -32,6 +32,7 @@ public:
     virtual int Capacity() const = 0;
     virtual size_t CacheBytes() const = 0;
     virtual uint64_t SessionInstanceId() const noexcept { return 0; }
+    virtual uint32_t BatchSlotId() const noexcept { return 0xFFFFFFFFu; }
     virtual size_t MaxSnapshots() const noexcept { return 0; }
     virtual bool HasSnapshotAt(int length) const noexcept {
         (void)length;
@@ -172,6 +173,7 @@ public:
     virtual ~IBatchDecodeCapability() = default;
 
     virtual bool SupportsDecodeBatch() const noexcept = 0;
+    virtual int MaxBatchSize() const noexcept { return 4; }
     // Whether the caller must copy token IDs to device staging before ForwardDecodeBatch.
     virtual bool NeedsDeviceTokenIdsH2D() const noexcept { return true; }
 

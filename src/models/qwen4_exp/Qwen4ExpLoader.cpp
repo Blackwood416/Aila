@@ -54,12 +54,43 @@ constexpr int kMaxXmxPlanChunks = 256;
 // ============================================================================
 
 Qwen4ExpBnb4Backend::Qwen4ExpBnb4Backend()
-    : sessionOwner_(std::make_shared<SessionOwner>()) {}
+    : sessionOwner_(std::make_shared<SessionOwner>()) {
+    ConfigureSlotManager();
+}
+
+void Qwen4ExpBnb4Backend::ConfigureSlotManager() {
+    aila::memory::BatchSlotManager::Config cfg{};
+    cfg.max_batch_size = static_cast<int>(aila::memory::kMaxBatchDecodeRows);
+    cfg.max_slots = 256;
+    cfg.vocab_size = cfg_.vocab_size > 0 ? cfg_.vocab_size : 1;
+    cfg.conv_ring_size = 3;
+    const int compress_ratio = cfg_.indexer_compress_ratio > 0 ? cfg_.indexer_compress_ratio : 4;
+    const int block_topk = (cfg_.indexer_budget > 0 ? cfg_.indexer_budget : 2048) / compress_ratio;
+    // Matches (pos + 1) / compress_ratio > block_topk  <=>  pos >= (block_topk + 1) * compress_ratio - 1
+    cfg.sparse_threshold = (block_topk + 1) * compress_ratio - 1;
+    std::vector<aila::memory::KvLayerSpec> specs;
+    specs.reserve(layers_.size());
+    for (const auto& lw : layers_) {
+        aila::memory::KvLayerSpec ls{};
+        if (lw.is_linear) {
+            ls.kind = aila::memory::KvLayerKind::RecurrentLinear;
+            ls.conv_ring_size = 3;
+        } else {
+            ls.kind = aila::memory::KvLayerKind::SparseFull;
+            ls.kv_cap = max_seq_len_;
+        }
+        specs.push_back(ls);
+    }
+    cfg.layout = aila::memory::KvSlotLayout(std::move(specs), cfg.sparse_threshold);
+    if (!slot_manager_ || slot_manager_->ActiveSlotCount() == 0) {
+        slot_manager_ = std::make_shared<aila::memory::BatchSlotManager>(std::move(cfg));
+    }
+}
 
 Qwen4ExpBnb4Backend::~Qwen4ExpBnb4Backend() {
     ReleaseAttachedCapabilities();
     if (context_) (void)context_->drain_noexcept();
-    for (auto& p : l0_batch_decode_plans_) p.reset();
+    batch_l0_plan_cache_.Clear();
     defaultSession_.reset();
     if (context_ && xmx_scratch_.impl) ops::moe_expert_xmx_scratch_destroy(*context_, xmx_scratch_);
     if (context_) {
@@ -1546,6 +1577,7 @@ bool Qwen4ExpBnb4Backend::load(
                       pp_channel_->UsesSharedContext(0) ? 1 : 0);
         aila::pipeline::StageChannel::ProbePcieTopology(*pp_plan_, all_ctxs, "Qwen4Exp PP");
     }
+    ConfigureSlotManager();
     return true;
 }
 
@@ -2263,9 +2295,7 @@ bool Qwen4ExpBnb4Backend::apply_lora(Context& ctx,
     if (defaultSession_) {
         for (auto& row_plans : defaultSession_->l0_decode_plans_) { for (auto& p_l0 : row_plans) { p_l0.reset(); } }
     }
-    for (auto& plan : l0_batch_decode_plans_) {
-        plan.reset();
-    }
+    batch_l0_plan_cache_.Clear();
     if (error_message) *error_message = "";
     return true;
 }

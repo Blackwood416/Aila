@@ -502,7 +502,7 @@ Qwen35HybridBackend::~Qwen35HybridBackend() {
     if (kv_copy_queue_) {
         try { kv_copy_queue_->wait_and_throw(); } catch (...) {}
     }
-    for (auto& bg : batchDecodeGraphs_) bg.reset();
+    batchDecodeGraphCache_.Clear();
     defaultSession_.reset();
     buf_.decode_graph_workspace.reset();
     ReleaseHostResources();
@@ -560,6 +560,9 @@ Qwen35HybridBackend::Session::~Session() {
     // Covers asynchronous forward/reset as well as partially allocated sessions.
     // Context must outlive the Session, including when construction fails.
     InvalidateDecodeGraph();
+    if (auto mgr = slotManager_.lock()) {
+        mgr->ReleaseSlot(slotHandle_);
+    }
     if (kvCopyQueue_) {
         try { kvCopyQueue_->wait_and_throw(); } catch (...) {}
     }
@@ -604,9 +607,11 @@ Qwen35HybridBackend::CreateSessionImpl(
 
     // Own the Session before allocating any tensors: its destructor drains
     // queued initialization writes if a later allocation fails.
+    if (!slotManager_) {
+        throw std::logic_error("Qwen35HybridBackend::CreateSession: model is not loaded");
+    }
     auto session = std::unique_ptr<Session>(
         new Session(ctx, max_seq_len_, sessionOwner_, boundedSnapshots, maxSnapshots));
-    session->sessionInstanceId_ = nextSessionInstanceId_++;
     session->kvCopyQueue_ = kv_copy_queue_;
     session->layerCaches_.resize(layers_.size());
     const auto kvType = quantizedKv
@@ -663,6 +668,18 @@ Qwen35HybridBackend::CreateSessionImpl(
     session->cacheBytes_ = actualCacheBytes;
     session->hostReservationBytes_ =
         (decoderPlan_->hasRecurrentLayers || useHostKv) ? reservation.hostBytes : 0;
+    aila::memory::KvSlotBinding binding{};
+    binding.backend_tag = static_cast<uint64_t>(max_seq_len_);
+    for (const auto& plan : decoderPlan_->layers) {
+        const auto& c = session->layerCaches_[static_cast<size_t>(plan.cacheIndex)];
+        if (plan.kind == LayerKind::FullAttention && binding.device_ptrs[0] == nullptr) {
+            binding.device_ptrs[0] = c.k.data();
+        } else if (plan.kind == LayerKind::DeltaNet && binding.device_ptrs[1] == nullptr) {
+            binding.device_ptrs[1] = c.linear_state.data();
+        }
+    }
+    session->slotHandle_ = slotManager_->AcquireSlot(max_seq_len_, binding);
+    session->slotManager_ = slotManager_;
     return session;
 }
 
@@ -697,13 +714,38 @@ Qwen35HybridBackend::DefaultSession(Context& ctx) {
 }
 
 void Qwen35HybridBackend::ValidateSession(const Session& session) const {
-    if (!sessionOwner_ || !decoderPlan_) {
+    if (!sessionOwner_ || !decoderPlan_ || !slotManager_) {
         throw std::logic_error("Qwen35HybridBackend: model is not loaded");
     }
-    if (session.owner_ != sessionOwner_ || session.context_ != context_) {
+    if (session.owner_ != sessionOwner_ || session.context_ != context_ ||
+        !slotManager_->IsValid(session.slotHandle_)) {
         throw std::invalid_argument(
             "Qwen35HybridBackend: session does not belong to this loaded model");
     }
+}
+
+void Qwen35HybridBackend::OnSessionDestroy(uint64_t sessionId) noexcept {
+    if (sessionId == 0) return;
+    try {
+        // Returned stale BatchDecodeGraph objects sync_compute() and destroy
+        // native Level Zero command lists safely on scope exit.
+        auto stale = batchDecodeGraphCache_.InvalidateSession(sessionId);
+        (void)stale;
+    } catch (...) {}
+}
+
+int Qwen35HybridBackend::FirstLinearConvHead(const Session& session) const noexcept {
+    if (!decoderPlan_) return 0;
+    for (const auto& plan : decoderPlan_->layers) {
+        if (plan.kind == LayerKind::DeltaNet) {
+            const auto idx = static_cast<size_t>(plan.cacheIndex);
+            if (idx < session.layerCaches_.size()) {
+                return session.layerCaches_[idx].linear_conv_head;
+            }
+            break;
+        }
+    }
+    return 0;
 }
 
 bool Qwen35HybridBackend::apply_lora(Context& ctx, const aila::lora::LoraAdapter& adapter,
@@ -780,9 +822,7 @@ bool Qwen35HybridBackend::apply_lora(Context& ctx, const aila::lora::LoraAdapter
     if (defaultSession_) {
         defaultSession_->InvalidateDecodeGraph();
     }
-    for (auto& bg : batchDecodeGraphs_) {
-        bg.reset();
-    }
+    batchDecodeGraphCache_.Clear();
     if (error_message) *error_message = "";
     return true;
 }
@@ -837,13 +877,14 @@ bool Qwen35HybridBackend::load(Context& ctx,
     }
 
     if (context_) context_->synchronize();
-    for (auto& bg : batchDecodeGraphs_) bg.reset();
+    batchDecodeGraphCache_.Clear();
     has_any_lora_ = false;
     defaultSession_.reset();
     buf_.decode_graph_workspace.reset();
     ReleaseHostResources();
     decoderPlan_.reset();
     sessionOwner_.reset();
+    slotManager_.reset();
     buf_ = Buffers();
     linear_scratch_ = ProjectionScratch();
     lm_head_ = Linear();
@@ -1839,6 +1880,30 @@ bool Qwen35HybridBackend::load(Context& ctx,
         layer.down_proj.ApplyPolicy(policy_);
     }
     lm_head_.set_enable_bf16_gemv(policy_.bf16_gemv);
+    {
+        aila::memory::BatchSlotManager::Config slotCfg{};
+        slotCfg.max_batch_size = static_cast<int>(aila::memory::kMaxBatchDecodeRows);
+        slotCfg.max_slots = 256;
+        slotCfg.vocab_size = cfg_.vocab_size;
+        slotCfg.conv_ring_size = std::max(0, linear_conv_kernel_dim_ - 1);
+        std::vector<aila::memory::KvLayerSpec> specs;
+        if (decoderPlan_) {
+            specs.reserve(decoderPlan_->layers.size());
+            for (const auto& plan : decoderPlan_->layers) {
+                aila::memory::KvLayerSpec ls{};
+                if (plan.kind == LayerKind::FullAttention) {
+                    ls.kind = aila::memory::KvLayerKind::FullAttention;
+                    ls.kv_cap = max_seq_len_;
+                } else {
+                    ls.kind = aila::memory::KvLayerKind::RecurrentLinear;
+                    ls.conv_ring_size = std::max(0, linear_conv_kernel_dim_ - 1);
+                }
+                specs.push_back(ls);
+            }
+        }
+        slotCfg.layout = aila::memory::KvSlotLayout(std::move(specs));
+        slotManager_ = std::make_shared<aila::memory::BatchSlotManager>(std::move(slotCfg));
+    }
     sessionOwner_ = std::make_shared<const SessionOwner>();
     return true;
 }
@@ -1873,6 +1938,7 @@ void Qwen35HybridBackend::SetExecutionPolicy(const aila::ExecutionPolicy& policy
     if (defaultSession_) {
         defaultSession_->InvalidateDecodeGraph();
     }
+    batchDecodeGraphCache_.Clear();
 }
 
 bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
@@ -3107,11 +3173,7 @@ struct Qwen35HybridBackend::BatchDecodeGraph {
     };
 
     int rows = 0;
-    uint64_t lru_tick = 0;
     const void* logits_ptr = nullptr;
-    std::array<uint64_t, 4> session_ids{};
-    std::array<const void*, 4> k_ptr0{};
-    std::array<const void*, 4> lin_ptr0{};
     std::shared_ptr<aurex::Context> aurex_ctx;
     std::shared_ptr<aila::aurex_bridge::DecodeGraphWorkspace> workspace;
     std::unique_ptr<aurex::ExecutableGraph> graph;
@@ -3141,24 +3203,18 @@ struct Qwen35HybridBackend::BatchDecodeGraph {
 };
 
 bool Qwen35HybridBackend::ConsumeLastBatchGraphArgmax(int expectedRows, int32_t* outTokens) {
-    if (lastBatchGraphArgmaxRows_ == expectedRows && expectedRows >= 1 && expectedRows <= 4) {
-        for (int r = 0; r < expectedRows; ++r) {
-            if (outTokens) outTokens[r] = lastBatchGraphArgmax_[static_cast<size_t>(r)];
-        }
-        lastBatchGraphArgmaxRows_ = 0;
-        return true;
-    }
-    return false;
+    return slotManager_ && slotManager_->Argmax().Consume(expectedRows, outTokens);
 }
 
 bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
     Context& ctx, const std::vector<Session*>& sessions,
+    const aila::memory::PreparedBatch& prepared,
     const int* tokenIdsDevice, const int* hostTokenIds) {
 #if !defined(AILA_HAS_LEVEL_ZERO)
-    (void)ctx; (void)sessions; (void)tokenIdsDevice; (void)hostTokenIds;
+    (void)ctx; (void)sessions; (void)prepared; (void)tokenIdsDevice; (void)hostTokenIds;
     return false;
 #else
-    const int count = static_cast<int>(sessions.size());
+    const int count = prepared.batch_size;
     if (count < 2 || count > 4) return false;
     static const bool s_q35_batch_graph = aila::env::read_flag("AILA_Q35_BATCH_DECODE_GRAPH", true);
     if (!s_q35_batch_graph || kv_offload_enabled_ || !embed_host_.valid() || !decoderPlan_) return false;
@@ -3185,73 +3241,34 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
     }
 
     int first_lin_cache = -1;
-    int first_full_cache = -1;
     for (const auto& plan : decoderPlan_->layers) {
-        if (plan.kind == LayerKind::DeltaNet && first_lin_cache < 0) first_lin_cache = plan.cacheIndex;
-        if (plan.kind == LayerKind::FullAttention && first_full_cache < 0) first_full_cache = plan.cacheIndex;
-    }
-
-    size_t matched_idx = kMaxBatchDecodeGraphs;
-    size_t evict_idx = 0;
-    uint64_t oldest_tick = UINT64_MAX;
-    for (size_t i = 0; i < kMaxBatchDecodeGraphs; ++i) {
-        const auto& g = batchDecodeGraphs_[i];
-        if (!g) {
-            if (oldest_tick != 0) {
-                oldest_tick = 0;
-                evict_idx = i;
-            }
-            continue;
-        }
-        if (g->lru_tick < oldest_tick) {
-            oldest_tick = g->lru_tick;
-            evict_idx = i;
-        }
-        if (g->rows != count || g->aurex_ctx.get() != aurex_ctx.get() ||
-            g->logits_ptr != batchLogits_.data() || !g->graph || !g->ctrl_cl) {
-            continue;
-        }
-        bool match = true;
-        for (int r = 0; r < count; ++r) {
-            const auto& s = *sessions[static_cast<size_t>(r)];
-            if (g->session_ids[static_cast<size_t>(r)] != s.session_instance_id()) {
-                match = false;
-                break;
-            }
-            if (first_lin_cache >= 0 &&
-                g->lin_ptr0[static_cast<size_t>(r)] != s.layerCaches_[static_cast<size_t>(first_lin_cache)].linear_state.data()) {
-                match = false;
-                break;
-            }
-            if (first_full_cache >= 0 &&
-                g->k_ptr0[static_cast<size_t>(r)] != s.layerCaches_[static_cast<size_t>(first_full_cache)].k.data()) {
-                match = false;
-                break;
-            }
-        }
-        if (match) {
-            matched_idx = i;
+        if (plan.kind == LayerKind::DeltaNet && first_lin_cache < 0) {
+            first_lin_cache = plan.cacheIndex;
             break;
         }
     }
 
-    if (matched_idx == kMaxBatchDecodeGraphs) {
+    aila::memory::BatchIdentityKey cacheKey = prepared.identity_key;
+    cacheKey.backend_extra =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(aurex_ctx.get())) ^
+        (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(batchLogits_.data())) * 0x9e3779b97f4a7c15ULL);
+
+    auto lookup = batchDecodeGraphCache_.LookupOrPrepareInstall(cacheKey);
+    BatchDecodeGraph* bg_ptr = lookup.hit;
+    if (bg_ptr && (bg_ptr->aurex_ctx.get() != aurex_ctx.get() ||
+                   bg_ptr->logits_ptr != batchLogits_.data() ||
+                   !bg_ptr->graph || !bg_ptr->ctrl_cl)) {
+        bg_ptr = nullptr;
+    }
+
+    if (!bg_ptr) {
+        // Evict stale graph (its destructor syncs compute & destroys L0 ctrl_cl) before compiling a new one.
+        lookup.evicted.reset();
         try {
-            batchDecodeGraphs_[evict_idx].reset();
             auto bg = std::make_unique<BatchDecodeGraph>();
             bg->rows = count;
             bg->aurex_ctx = aurex_ctx;
             bg->logits_ptr = batchLogits_.data();
-            for (int r = 0; r < count; ++r) {
-                const auto& s = *sessions[static_cast<size_t>(r)];
-                bg->session_ids[static_cast<size_t>(r)] = s.session_instance_id();
-                if (first_lin_cache >= 0) {
-                    bg->lin_ptr0[static_cast<size_t>(r)] = s.layerCaches_[static_cast<size_t>(first_lin_cache)].linear_state.data();
-                }
-                if (first_full_cache >= 0) {
-                    bg->k_ptr0[static_cast<size_t>(r)] = s.layerCaches_[static_cast<size_t>(first_full_cache)].k.data();
-                }
-            }
 
             const int H = hidden_size_;
             const size_t max_dim = static_cast<size_t>(std::max({
@@ -3606,17 +3623,15 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
             bg->d_hidden = d_hidden;
             bg->host_block = host_block;
             bg->host_hidden = host_hidden;
-            bg->lru_tick = ++batchDecodeGraphTick_;
-            batchDecodeGraphs_[evict_idx] = std::move(bg);
-            matched_idx = evict_idx;
+            bg_ptr = bg.get();
+            batchDecodeGraphCache_.Install(lookup.target_slot, cacheKey, std::move(bg));
         } catch (const std::exception& e) {
             AILA_LOG_WARN("[Qwen3.5] Cross-session L0 decode batch graph build failed (falling back to SYCL): %s", e.what());
             return false;
         }
     }
 
-    auto& bg = *batchDecodeGraphs_[matched_idx];
-    bg.lru_tick = ++batchDecodeGraphTick_;
+    auto& bg = *bg_ptr;
 
     std::array<int, 4> tokenIds{};
     bool drained_sycl = false;
@@ -3662,16 +3677,13 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
     }
     bg.aurex_ctx->sync_compute();
 
-    bool argmax_ok = true;
+    std::array<aila::memory::BatchArgmaxEntry, aila::memory::kMaxBatchDecodeRows> argmaxEntries{};
     for (int r = 0; r < count; ++r) {
         const auto& ar = bg.host_block->argmax_out[r];
-        if (ar.nonfinite || ar.index < 0 || ar.index >= cfg_.vocab_size) {
-            argmax_ok = false;
-            break;
-        }
-        lastBatchGraphArgmax_[static_cast<size_t>(r)] = ar.index;
+        argmaxEntries[static_cast<size_t>(r)].token_id = ar.index;
+        argmaxEntries[static_cast<size_t>(r)].nonfinite = (ar.nonfinite != 0);
     }
-    lastBatchGraphArgmaxRows_ = argmax_ok ? count : 0;
+    slotManager_->Argmax().Publish(count, argmaxEntries.data(), cfg_.vocab_size);
 
     ctx.clear_precomputed_argmax();
     ctx.clear_cached_device_token();
@@ -3688,6 +3700,7 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
         CaptureSnapshot(ctx, s, s.currentLength_ + 1, 1);
         ++s.currentLength_;
     }
+    slotManager_->CommitBatch(prepared);
 
     batchLogitsView_ = Tensor::view(ctx, batchLogits_.data(),
                                     {count, static_cast<int64_t>(cfg_.vocab_size)},
@@ -3699,8 +3712,28 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
 Tensor& Qwen35HybridBackend::ForwardDecodeBatch(
     Context& ctx, const std::vector<Session*>& sessions,
     const int* tokenIdsDevice, const int* hostTokenIds) {
-    lastBatchGraphArgmaxRows_ = 0;
-    if (sessions.size() >= 2 && TryForwardBatchDecodeGraph(ctx, sessions, tokenIdsDevice, hostTokenIds)) {
+    if (!sessionOwner_ || !decoderPlan_ || !slotManager_) {
+        throw std::logic_error("Qwen35HybridBackend::ForwardDecodeBatch: model is not loaded");
+    }
+    slotManager_->Argmax().Clear();
+    const int count = static_cast<int>(sessions.size());
+    if (count < 1 || count > static_cast<int>(aila::memory::kMaxBatchDecodeRows) ||
+        !tokenIdsDevice || &ctx != context_) {
+        throw std::invalid_argument("Hybrid decode batch requires the model context, token IDs and one to four rows");
+    }
+    std::array<aila::memory::BatchSlotHandle, aila::memory::kMaxBatchDecodeRows> handles{};
+    for (int i = 0; i < count; ++i) {
+        if (!sessions[static_cast<size_t>(i)]) {
+            throw std::invalid_argument("Hybrid decode batch requires distinct non-null sessions");
+        }
+        ValidateSession(*sessions[static_cast<size_t>(i)]);
+        handles[static_cast<size_t>(i)] = sessions[static_cast<size_t>(i)]->slotHandle_;
+    }
+    const auto prepared = slotManager_->PrepareBatch(handles.data(), static_cast<size_t>(count));
+    if (count == 1) {
+        return Forward(ctx, *sessions[0], tokenIdsDevice, 1);
+    }
+    if (TryForwardBatchDecodeGraph(ctx, sessions, prepared, tokenIdsDevice, hostTokenIds)) {
         return batchLogitsView_;
     }
     const bool grouped = linear_kv_heads_ > linear_q_heads_;
@@ -3711,7 +3744,7 @@ Tensor& Qwen35HybridBackend::ForwardDecodeBatch(
     const bool forceHost = policy_.q35_force_host_grouped_linear;
     const bool useHost = grouped && (forceHost || (!defaultFastpath && !experimental));
     return aila::models::HybridDecodeBatchExecutor::Execute(
-        *this, ctx, sessions, tokenIdsDevice, ProjectionPolicy{*this, linear_scratch_}, useHost);
+        *this, ctx, sessions, prepared, tokenIdsDevice, ProjectionPolicy{*this, linear_scratch_}, useHost);
 }
 
 Tensor& Qwen35HybridBackend::forward(Context& ctx, const int* token_ids_device, int seq_len) {
@@ -3973,6 +4006,7 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
             CaptureSnapshot(ctx, session, cached_len, 1, forceSnapshot);
         }
         session.currentLength_ = cached_len;
+        slotManager_->SyncPosition(session.slotHandle_, cached_len, FirstLinearConvHead(session));
         if (lastTokenOnly) {
             lastTokenLogits_ = Tensor::view(
                 ctx, buf_.decode_logits.data(), {1, static_cast<int64_t>(cfg_.vocab_size)}, buf_.decode_logits.dtype());
@@ -4214,6 +4248,7 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
         CaptureSnapshot(ctx, session, cached_len, seq_len, forceSnapshot);
     }
     session.currentLength_ = cached_len;
+    slotManager_->SyncPosition(session.slotHandle_, cached_len, FirstLinearConvHead(session));
     if (lastTokenOnly) {
         auto* last = static_cast<bf16*>(buf_.logits.data()) +
             static_cast<size_t>(output_rows - 1) * static_cast<size_t>(cfg_.vocab_size);
@@ -4358,6 +4393,7 @@ void Qwen35HybridBackend::Reset(Session& session) {
     }
     session.graphNeedsSyclSync_ = true;
     session.currentLength_ = 0;
+    slotManager_->ResetSlot(session.slotHandle_);
 }
 
 int Qwen35HybridBackend::Truncate(Session& session, int newLength) {
@@ -4373,6 +4409,7 @@ int Qwen35HybridBackend::Truncate(Session& session, int newLength) {
     }
     if (!decoderPlan_->hasRecurrentLayers) {
         session.currentLength_ = newLength;
+        slotManager_->TruncateSlot(session.slotHandle_, newLength, 0);
         return newLength;
     }
 
@@ -4418,6 +4455,7 @@ int Qwen35HybridBackend::Truncate(Session& session, int newLength) {
     // Returning only after the host borrows end makes immediate reset/destruction safe.
     session.context_->synchronize();
     session.currentLength_ = bestCheckpoint;
+    slotManager_->TruncateSlot(session.slotHandle_, bestCheckpoint, FirstLinearConvHead(session));
     for (auto it = session.snapshots_.begin(); it != session.snapshots_.end();) {
         if (it->first > bestCheckpoint) it = session.snapshots_.erase(it);
         else ++it;

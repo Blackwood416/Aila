@@ -6,6 +6,7 @@
 #include "ops/Ops.hpp"
 #include "core/Tensor.hpp"
 #include "memory/KVCache.hpp"
+#include "memory/BatchSlotManager.hpp"
 #include "types/Types.hpp"
 #include <aurex/graph.hpp>
 #include <aurex/memory.hpp>
@@ -57,6 +58,8 @@ public:
         int CurrentLength() const override { return cache_.current_length(); }
         int Capacity() const override { return cache_.max_length(); }
         std::size_t CacheBytes() const override { return cacheBytes_; }
+        uint64_t SessionInstanceId() const noexcept override { return slotHandle_.session_id; }
+        uint32_t BatchSlotId() const noexcept override { return slotHandle_.slot_id; }
         bool GraphNeedsSyclSync() const noexcept { return graphNeedsSyclSync_; }
 
     private:
@@ -73,6 +76,8 @@ public:
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
+        std::weak_ptr<aila::memory::BatchSlotManager> slotManager_;
+        aila::memory::BatchSlotHandle slotHandle_{};
         KVCache cache_;
         std::size_t cacheBytes_ = 0;
         // Declared before decodeGraphWorkspace_ and decodeGraph_ so aurex::Context
@@ -217,6 +222,7 @@ private:
 
     Context* context_ = nullptr;
     std::shared_ptr<const SessionOwner> sessionOwner_;
+    std::shared_ptr<aila::memory::BatchSlotManager> slotManager_;
     std::unique_ptr<Session> defaultSession_;
     bool explicitSessionsCreated_ = false;
 

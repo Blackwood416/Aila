@@ -1636,6 +1636,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         }
     }
     session.currentLength_ = cached_len;
+    SyncSessionSlot(session);
     if (options.prefill_remaining == 0 && !options.defer_decode_trim) TrimDecodeRuntimeBuffers(ctx);
 
     if (expert_histogram_enabled_ && count > 1) {

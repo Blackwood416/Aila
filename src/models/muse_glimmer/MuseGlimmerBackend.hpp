@@ -2,6 +2,7 @@
 
 #include "models/IModelBackend.hpp"
 #include "models/speculative/DFlash2DraftModel.hpp"
+#include "memory/BatchSlotManager.hpp"
 #include "core/ExecutionPolicy.hpp"
 #include "core/Tensor.hpp"
 #include "ops/MlxAffineCpuOps.hpp"
@@ -32,6 +33,7 @@ class DFlash2Runtime;
 
 class MuseGlimmerBackend : public IModelBackend,
                            public ISessionCapability,
+                           public IBatchDecodeCapability,
                            public IAuxiliaryModelCapability {
     struct SessionOwner {};
 
@@ -47,6 +49,8 @@ public:
         int CurrentLength() const noexcept override { return current_len_; }
         int Capacity() const noexcept override { return max_seq_len_; }
         std::size_t CacheBytes() const noexcept override { return cache_bytes_; }
+        uint64_t SessionInstanceId() const noexcept override { return session_id_; }
+        uint32_t BatchSlotId() const noexcept override { return slot_handle_.slot_id; }
 
     private:
         friend class MuseGlimmerBackend;
@@ -64,6 +68,8 @@ public:
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
+        std::weak_ptr<aila::memory::BatchSlotManager> slot_manager_;
+        aila::memory::BatchSlotHandle slot_handle_{};
         std::vector<LayerKv> layers_;
         uint64_t session_id_ = 0;
         uint64_t buffer_gen_ = 1;
@@ -96,6 +102,10 @@ public:
     Tensor& Forward(Context& ctx, Session& session,
                     const int* token_ids_device, int count,
                     const ForwardOptions& options = {});
+    Tensor& ForwardDecodeBatch(Context& ctx,
+                               const std::vector<Session*>& sessions,
+                               const int* token_ids_device,
+                               const int* host_token_ids = nullptr);
     void Reset(Session& session);
     int Truncate(Session& session, int new_length);
 
@@ -105,6 +115,8 @@ public:
     // Capability accessors
     ISessionCapability* AsSessionCapability() noexcept override { return this; }
     const ISessionCapability* AsSessionCapability() const noexcept override { return this; }
+    IBatchDecodeCapability* AsBatchDecodeCapability() noexcept override { return this; }
+    const IBatchDecodeCapability* AsBatchDecodeCapability() const noexcept override { return this; }
     IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
     const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
 
@@ -130,6 +142,22 @@ public:
     int TruncateSession(IBackendSession& session, int newLength) override {
         return Truncate(static_cast<Session&>(session), newLength);
     }
+    void OnSessionDestroy(uint64_t sessionId) noexcept override;
+
+    // IBatchDecodeCapability
+    bool SupportsDecodeBatch() const noexcept override {
+        return !layers_.empty() && embed_host_.valid() && lm_head_mlx_.valid() && slot_manager_ != nullptr;
+    }
+    bool NeedsDeviceTokenIdsH2D() const noexcept override { return false; }
+    int MaxBatchSize() const noexcept override {
+        return static_cast<int>(aila::memory::kMaxBatchDecodeRows);
+    }
+    Tensor& ForwardDecodeBatchSessions(
+        Context& ctx,
+        const std::vector<IBackendSession*>& sessions,
+        const int* tokenIdsDevice,
+        const int* hostTokenIds,
+        bool skipLogitsD2DIfL0Argmax) override;
 
     // IAuxiliaryModelCapability
     bool PrefersLazyWeights(const ModelSpec& spec, bool hasLora) const noexcept override {
@@ -267,6 +295,11 @@ private:
     void RunHostChunksOnGpu(Context& ctx, const LayerWeights& lw, int count,
                             bool accumulate_into_proj_out,
                             double& copy_wait_ms, double& slot_wait_ms);
+    void ExecuteMlpAndResidual(Context& ctx, LayerWeights& lw, int count,
+                               bool prof_enabled,
+                               double& d2h_wait_ms, double& cpu_mlp_ms,
+                               double& copy_wait_ms, double& slot_wait_ms);
+    void ValidateSession(const Session& session) const;
     void DestroyOffloadResources() noexcept;
     void DestroyL0Plans() noexcept;
     bool CanUseL0Segmented(int count) const noexcept;
@@ -362,6 +395,7 @@ private:
     Tensor sdpa_splitk_scratch_;
     Tensor logits_;
     Tensor logits_single_;
+    Tensor batch_logits_view_;
     int* host_ids_scratch_ = nullptr;
     bf16* host_embed_scratch_ = nullptr;
     int host_embed_cap_ = 0;
@@ -378,5 +412,6 @@ private:
     std::vector<ops::cpu::Mlx4CpuChunkDesc> cpu_descs_tmp_;
 
     std::shared_ptr<SessionOwner> session_owner_;
+    std::shared_ptr<aila::memory::BatchSlotManager> slot_manager_;
     std::unique_ptr<Session> default_session_;
 };

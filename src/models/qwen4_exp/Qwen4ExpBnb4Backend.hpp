@@ -14,6 +14,7 @@
 #include "core/Tensor.hpp"
 #include "core/InterGpuTransport.hpp"
 #include "core/pipeline/StageChannel.hpp"
+#include "memory/BatchSlotManager.hpp"
 #include "utils/SafeTensors.hpp"
 #include "Qwen4ExpExpertExecutor.hpp"
 #include "Qwen4ExpHostArena.hpp"
@@ -301,6 +302,7 @@ public:
         int Capacity() const override { return capacity_; }
         uint64_t session_instance_id() const { return session_instance_id_; }
         uint64_t SessionInstanceId() const noexcept override { return session_instance_id_; }
+        uint32_t BatchSlotId() const noexcept override { return slot_handle_.slot_id; }
         uint64_t generation() const { return generation_; }
         uint64_t buffer_generation() const noexcept { return buffer_generation_; }
         uint64_t ple_ticket_epoch() const { return ple_ticket_epoch_; }
@@ -372,6 +374,8 @@ public:
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
+        std::weak_ptr<aila::memory::BatchSlotManager> slot_manager_;
+        aila::memory::BatchSlotHandle slot_handle_{};
         uint64_t session_instance_id_ = 0;
         int currentLength_ = 0;
         int capacity_ = 0;
@@ -774,6 +778,7 @@ public:
         for (int i = 0; i < num_layers; ++i) {
             layers_[i].is_linear = ((i + 1) % 4 != 0);
         }
+        ConfigureSlotManager();
     }
     void capture_snapshot_for_testing(Context& ctx, Session& session, int nextLength, int count = 1,
                                       bool force = false) {
@@ -1067,9 +1072,11 @@ private:
 
     Context* context_ = nullptr;
     std::shared_ptr<const SessionOwner> sessionOwner_;
-    // CreateSession() and graph orchestration share the backend thread.
-    uint64_t next_session_instance_id_ = 1;
+    std::shared_ptr<aila::memory::BatchSlotManager> slot_manager_;
     std::unique_ptr<Session> defaultSession_;
+    void ConfigureSlotManager();
+    aila::memory::KvSlotBinding MakeSessionSlotBinding(const Session& session) const noexcept;
+    void SyncSessionSlot(const Session& session) noexcept;
 
     std::vector<Qwen4ExpLayer> layers_;
     Qwen4ExpHyperConnectionLayer mixer_;
@@ -1123,13 +1130,13 @@ private:
     bool BuildL0DecodePlan(Context& ctx, Session& session, int rows = 1, bool sparse_phase = false, int plan_way = 0);
     bool TryForwardL0Decode(Context& ctx, Session& session, const int* tokenIdsDevice,
                             const ForwardOptions& options, int count = 1);
-    bool BuildL0BatchDecodePlan(Context& ctx, const std::vector<Session*>& sessions,
-                                uint32_t sparse_mask, size_t slot_idx);
+    std::unique_ptr<Qwen4ExpL0DecodePlan> BuildL0BatchDecodePlan(
+        Context& ctx, const std::vector<Session*>& sessions,
+        uint32_t sparse_mask);
     bool TryForwardL0BatchDecode(Context& ctx, const std::vector<Session*>& sessions,
                                  const int* tokenIdsDevice, const int* hostTokenIds);
     static constexpr size_t kMaxBatchL0Plans = 8;
-    std::array<std::unique_ptr<Qwen4ExpL0DecodePlan>, kMaxBatchL0Plans> l0_batch_decode_plans_;
-    uint64_t l0_batch_plan_tick_ = 0;
+    aila::memory::BatchPlanCache<Qwen4ExpL0DecodePlan, kMaxBatchL0Plans> batch_l0_plan_cache_;
     Tensor batchLogits_;
 
     bool last_forward_was_l0_ = false;

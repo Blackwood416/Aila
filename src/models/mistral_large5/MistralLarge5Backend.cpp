@@ -223,6 +223,9 @@ MistralLarge5Backend::Session::Session(Context& ctx,
 }
 
 MistralLarge5Backend::Session::~Session() {
+    if (auto mgr = slot_manager_.lock()) {
+        mgr->ReleaseSlot(slot_handle_);
+    }
     if (context_) {
         try { context_->synchronize(); } catch (...) {}
     }
@@ -693,6 +696,31 @@ bool MistralLarge5Backend::load(Context& ctx,
                       ccfg.adaptive_swap_min_pos,
                       ccfg.adaptive_swap_decay);
 
+        // Initialize unified BatchSlotManager & KvSlotLayout (GDP RecurrentLinear + DSA SparseFull).
+        {
+            aila::memory::BatchSlotManager::Config slot_cfg{};
+            slot_cfg.max_batch_size = 1;
+            slot_cfg.max_slots = 64;
+            slot_cfg.vocab_size = cfg_.vocab_size;
+            slot_cfg.conv_ring_size = std::max(0, cfg_.linear_conv_kernel_dim - 1);
+            slot_cfg.sparse_threshold = cfg_.index_topk;
+            std::vector<aila::memory::KvLayerSpec> specs;
+            specs.reserve(cfg_.blocks.size());
+            for (const auto& blk : cfg_.blocks) {
+                aila::memory::KvLayerSpec ls{};
+                if (blk.mixer_type == "linear_attention") {
+                    ls.kind = aila::memory::KvLayerKind::RecurrentLinear;
+                    ls.conv_ring_size = std::max(0, cfg_.linear_conv_kernel_dim - 1);
+                } else {
+                    ls.kind = aila::memory::KvLayerKind::SparseFull;
+                    ls.kv_cap = max_seq_len_;
+                }
+                specs.push_back(ls);
+            }
+            slot_cfg.layout = aila::memory::KvSlotLayout(std::move(specs), slot_cfg.sparse_threshold);
+            slot_manager_ = std::make_shared<aila::memory::BatchSlotManager>(std::move(slot_cfg));
+        }
+
         // Allocate default session and initial scratch.
         default_session_ = CreateSession(ctx);
         EnsureScratch(ctx, std::min(prefill_chunk_, max_seq_len_));
@@ -704,7 +732,35 @@ bool MistralLarge5Backend::load(Context& ctx,
 }
 
 std::unique_ptr<MistralLarge5Backend::Session> MistralLarge5Backend::CreateSession(Context& ctx) {
-    return std::unique_ptr<Session>(new Session(ctx, cfg_, max_seq_len_, session_owner_));
+    auto session = std::unique_ptr<Session>(new Session(ctx, cfg_, max_seq_len_, session_owner_));
+    if (slot_manager_) {
+        aila::memory::KvSlotBinding binding{};
+        binding.backend_tag = static_cast<uint64_t>(max_seq_len_);
+        for (const auto& ls : session->layers_) {
+            if (!ls.is_linear && binding.device_ptrs[0] == nullptr) {
+                binding.device_ptrs[0] = ls.k_cache.data();
+                binding.device_ptrs[1] = ls.v_cache.data();
+            } else if (ls.is_linear && binding.device_ptrs[2] == nullptr) {
+                binding.device_ptrs[2] = ls.ssm_state.data();
+            }
+        }
+        session->slot_handle_ = slot_manager_->AcquireSlot(max_seq_len_, binding);
+        session->slot_manager_ = slot_manager_;
+        session->session_id_ = session->slot_handle_.session_id;
+    }
+    return session;
+}
+
+void MistralLarge5Backend::OnSessionDestroy(uint64_t sessionId) noexcept {
+    if (sessionId == 0) return;
+    if (l0_plan_ && l0_plan_->session_id == sessionId) {
+        if (l0_plan_->actx) {
+            try { l0_plan_->actx->sync_compute(); } catch (...) {}
+        }
+        l0_plan_.reset();
+        last_step_was_l0_ = false;
+        last_l0_argmax_valid_ = false;
+    }
 }
 
 MistralLarge5Backend::Session& MistralLarge5Backend::DefaultSession(Context& ctx) {
@@ -1516,6 +1572,9 @@ void MistralLarge5Backend::ExecuteL0Decode(Context& ctx, Session& session,
     last_l0_argmax_ = *plan.h_argmax_out;
     last_l0_argmax_valid_ = true;
     session.current_len_ += 1;
+    if (slot_manager_ && slot_manager_->IsValid(session.slot_handle_)) {
+        slot_manager_->SyncPosition(session.slot_handle_, session.current_len_);
+    }
     last_step_was_l0_ = true;
     expert_cache_.AdaptiveSwapIfDue(session.current_len_, nullptr);
 
@@ -1545,6 +1604,9 @@ Tensor& MistralLarge5Backend::Forward(Context& ctx,
                                       const int* token_ids_device,
                                       int count,
                                       const ForwardOptions& options) {
+    if (slot_manager_ && session.slot_handle_.Valid()) {
+        slot_manager_->ValidateHandle(session.slot_handle_, "MistralLarge5Backend::Forward");
+    }
     if (count <= 0) return logits_;
     if (session.current_len_ + count > session.max_seq_len_) {
         throw std::out_of_range("MistralLarge5Backend: context length exceeded");
@@ -1859,6 +1921,9 @@ Tensor& MistralLarge5Backend::Forward(Context& ctx,
         }
 
         session.current_len_ += T;
+        if (slot_manager_ && slot_manager_->IsValid(session.slot_handle_)) {
+            slot_manager_->SyncPosition(session.slot_handle_, session.current_len_);
+        }
         offset += T;
 
         if (offset == count && options.need_logits) {
@@ -1904,6 +1969,9 @@ bool MistralLarge5Backend::ConsumeLastL0Argmax(int* out_token) {
 }
 
 void MistralLarge5Backend::Reset(Session& session) {
+    if (slot_manager_ && session.slot_handle_.Valid()) {
+        slot_manager_->ValidateHandle(session.slot_handle_, "MistralLarge5Backend::Reset");
+    }
     expert_cache_.CompletePendingSwaps();
     if (l0_plan_ && l0_plan_->actx) {
         try { l0_plan_->actx->sync_compute(); } catch (...) {}
@@ -1921,6 +1989,9 @@ void MistralLarge5Backend::Reset(Session& session) {
     }
     if (ctx_) ctx_->synchronize();
     session.current_len_ = 0;
+    if (slot_manager_ && slot_manager_->IsValid(session.slot_handle_)) {
+        slot_manager_->ResetSlot(session.slot_handle_);
+    }
 }
 
 int MistralLarge5Backend::Truncate(Session& session, int new_length) {

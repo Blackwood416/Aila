@@ -1956,6 +1956,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
     }
 
     session.currentLength_ = cached_len;
+    SyncSessionSlot(session);
     last_forward_was_l0_ = !used_sycl_tail;
 
     if (s_work_summary) {
@@ -1990,28 +1991,23 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
 // ============================================================================
 
 void Qwen4ExpBnb4Backend::InvalidateBatchL0PlansForSession(uint64_t session_id) noexcept {
-    for (auto& slot : l0_batch_decode_plans_) {
-        if (!slot) continue;
-        bool match = false;
-        for (int r = 0; r < slot->rows && r < 4; ++r) {
-            if (slot->batch_session_ids[static_cast<size_t>(r)] == session_id) {
-                match = true;
-                break;
-            }
-        }
-        if (match) slot.reset();
+    if (session_id != 0) {
+        try {
+            auto stale = batch_l0_plan_cache_.InvalidateSession(session_id);
+            (void)stale;
+        } catch (...) {}
     }
     for (auto& peer : pp_peers_) {
         if (peer.backend) peer.backend->InvalidateBatchL0PlansForSession(session_id);
     }
 }
 
-bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
+std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
     Context& ctx, const std::vector<Session*>& sessions,
-    uint32_t sparse_mask, size_t slot_idx) {
-    if (is_mlx_) return false;
+    uint32_t sparse_mask) {
+    if (is_mlx_) return nullptr;
     const int rows = static_cast<int>(sessions.size());
-    if (rows < 2 || rows > 4 || slot_idx >= kMaxBatchL0Plans) return false;
+    if (rows < 2 || rows > 4) return nullptr;
     const bool any_sparse = (sparse_mask != 0);
 
     const bool dims_ok =
@@ -2044,14 +2040,14 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
         (is_first && (!embed_ready || !embed_host_rows_)) || !router_host_ids_ ||
         !router_host_weights_ || !esimd_moe_slots_host_ || !esimd_moe_ranks_host_ ||
         !esimd_moe_tokens_host_ || !esimd_moe_r2r_host_ || !esimd_moe_weights_host_) {
-        return false;
+        return nullptr;
     }
-    if (!verify_down_.valid() || (is_last && buf_.logits.shape(0) < rows)) return false;
-    if (is_last && !hc_l0_ready(mixer_, false)) return false;
+    if (!verify_down_.valid() || (is_last && buf_.logits.shape(0) < rows)) return nullptr;
+    if (is_last && !hc_l0_ready(mixer_, false)) return nullptr;
 
     int max_session_cap = 0;
     for (int r = 0; r < rows; ++r) {
-        if (!sessions[static_cast<size_t>(r)]) return false;
+        if (!sessions[static_cast<size_t>(r)]) return nullptr;
         max_session_cap = std::max(max_session_cap, sessions[static_cast<size_t>(r)]->Capacity());
     }
     if (any_sparse) {
@@ -2061,7 +2057,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
             !buf_.qsa_tile_active_blocks.valid() ||
             buf_.qsa_tile_active_blocks.shape(0) < rows ||
             buf_.qsa_tile_active_blocks.shape(1) < block_topk + 4) {
-            return false;
+            return nullptr;
         }
     }
 
@@ -2083,7 +2079,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
             !quant_l0_eligible(layer.shared_down_proj) ||
             !nested_meta.valid || !nested_meta.gu_nested_quant_map_dev ||
             !nested_meta.dn_nested_quant_map_dev) {
-            return false;
+            return nullptr;
         }
         if (layer.is_linear) {
             if (first_lin_L < 0) first_lin_L = L;
@@ -2095,29 +2091,29 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
                     layer.geom.q_heads, layer.geom.v_heads,
                     layer.geom.head_k_dim, layer.geom.head_v_dim,
                     layer.geom.kernel, layer.geom.conv_rows)) {
-                return false;
+                return nullptr;
             }
         } else {
-            if (num_full >= Qwen4ExpL0DecodePlan::kMaxFullLayers) return false;
+            if (num_full >= Qwen4ExpL0DecodePlan::kMaxFullLayers) return nullptr;
             if (!quant_l0_eligible(layer.qkv_proj) || !quant_l0_eligible(layer.o_proj) ||
                 !layer.q_norm_weight || !layer.k_norm_weight ||
                 !layer.index_k_weight.valid() || !layer.index_k_norm_weight) {
-                return false;
+                return nullptr;
             }
-            if (any_sparse && (!layer.index_qk_weight || !layer.index_q_norm_weight)) return false;
+            if (any_sparse && (!layer.index_qk_weight || !layer.index_q_norm_weight)) return nullptr;
 
             for (int r = 0; r < rows; ++r) {
                 const auto& cache = sessions[static_cast<size_t>(r)]->layerCaches_[L];
                 const bool is_i8 = (cache.k.dtype() == aila::DType::s8);
                 const bool is_bf16 = (cache.k.dtype() == aila::DType::bf16);
-                if ((!is_bf16 && !is_i8) || cache.v.dtype() != cache.k.dtype()) return false;
-                if (is_i8 && (!cache.k_scale.valid() || !cache.v_scale.valid())) return false;
-                if (!cache.indexer_k.valid() || !cache.indexer_compressed_k.valid()) return false;
+                if ((!is_bf16 && !is_i8) || cache.v.dtype() != cache.k.dtype()) return nullptr;
+                if (is_i8 && (!cache.k_scale.valid() || !cache.v_scale.valid())) return nullptr;
+                if (!cache.indexer_k.valid() || !cache.indexer_compressed_k.valid()) return nullptr;
                 if (cache.kv_stream_enabled) {
                     if (!cache.kv_stream_map.valid() || !buf_.qsa_resolved_blocks.valid() ||
                         buf_.qsa_resolved_blocks.shape(0) < rows ||
                         buf_.qsa_resolved_blocks.shape(1) < block_topk + 4) {
-                        return false;
+                        return nullptr;
                     }
                 }
                 if (first_full_L < 0 && r == 0) {
@@ -2128,7 +2124,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
                     if (cache.kv_stream_enabled != any_kv_stream ||
                         is_i8 != any_kv_int8 ||
                         cache.indexer_k_tail_only != any_tail_only) {
-                        return false;
+                        return nullptr;
                     }
                 }
             }
@@ -2138,7 +2134,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
     }
 
     auto& actx = ctx.aurex();
-    if (!actx.ze_compute_queue() || !actx.ze_context() || !actx.ze_device()) return false;
+    if (!actx.ze_compute_queue() || !actx.ze_context() || !actx.ze_device()) return nullptr;
 
     if (is_first) {
         bool ple_l0_ok = ple_.is_initialized() &&
@@ -2158,7 +2154,7 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
                 ple_l0_ok = false;
             }
         }
-        if (!ple_l0_ok) return false;
+        if (!ple_l0_ok) return nullptr;
         ple_.ensure_l0_compute_capacity(ctx, rows);
     }
 
@@ -2781,14 +2777,12 @@ bool Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
     }
 
     plan->compiled = true;
-    plan->lru_tick = ++l0_batch_plan_tick_;
     const bool dbg_mono = plan->monolithic_enabled;
-    l0_batch_decode_plans_[slot_idx] = std::move(plan);
     AILA_LOG_DEBUG("[Q4E L0BatchDecode] compiled %d-layer cross-session rows=%d native L0 plan "
                    "(monolithic=%d, sparse_mask=0x%x, kv_stream=%d, kv_i8=%d)",
                    cfg_.num_hidden_layers, rows, dbg_mono ? 1 : 0, sparse_mask,
                    any_kv_stream ? 1 : 0, any_kv_int8 ? 1 : 0);
-    return true;
+    return plan;
 }
 
 bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
@@ -2873,24 +2867,27 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
     const void* expected_qsa_resolved = (cur_kv_stream && buf_.qsa_resolved_blocks.valid())
         ? buf_.qsa_resolved_blocks.data() : nullptr;
 
-    // Look up matching cached cross-session L0 plan (or select LRU slot to compile).
-    size_t matched_idx = kMaxBatchL0Plans;
-    size_t evict_idx = 0;
-    uint64_t oldest_tick = UINT64_MAX;
-    for (size_t i = 0; i < kMaxBatchL0Plans; ++i) {
-        const auto& p = l0_batch_decode_plans_[i];
-        if (!p) {
-            if (oldest_tick != 0) {
-                oldest_tick = 0;
-                evict_idx = i;
-            }
-            continue;
-        }
-        if (p->lru_tick < oldest_tick) {
-            oldest_tick = p->lru_tick;
-            evict_idx = i;
-        }
-        if (!p->compiled || !p->cross_session_batch ||
+    // Build canonical BatchIdentityKey via BatchSlotManager + runtime fingerprint.
+    std::array<aila::memory::BatchSlotHandle, aila::memory::kMaxBatchDecodeRows> handles{};
+    for (int r = 0; r < count; ++r) {
+        auto& s = *sessions[static_cast<size_t>(r)];
+        SyncSessionSlot(s);
+        handles[static_cast<size_t>(r)] = s.slot_handle_;
+    }
+    uint64_t rt_hash = runtime_generation_ ^ (topology_generation_ * 0x9e3779b97f4a7c15ULL);
+    rt_hash ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf_.hidden4.data())) * 0xbf58476d1ce4e5b9ULL;
+    rt_hash ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf_.logits.data())) * 0x94d049bb133111ebULL;
+    rt_hash ^= static_cast<uint64_t>(adaptive_cache_.NumGpuSlots()) << 40;
+    if (cur_kv_stream) rt_hash ^= 0x101ULL;
+    if (cur_kv_i8) rt_hash ^= 0x202ULL;
+    if (cur_tail_only) rt_hash ^= 0x404ULL;
+
+    const auto prepared = slot_manager_->PrepareBatch(handles.data(), static_cast<size_t>(count), rt_hash);
+    aila::memory::BatchIdentityKey cacheKey = prepared.identity_key;
+    cacheKey.sparse_mask = sparse_mask;
+
+    auto plan_matches = [&](const Qwen4ExpL0DecodePlan* p) -> bool {
+        if (!p || !p->compiled || !p->cross_session_batch ||
             p->rows != count || p->sparse_mask != sparse_mask ||
             p->kv_stream_enabled != cur_kv_stream || p->kv_int8 != cur_kv_i8 ||
             p->tail_only != cur_tail_only ||
@@ -2909,7 +2906,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
             p->qsa_scores_ptr != expected_qsa_scores ||
             p->qsa_active_ptr != expected_qsa_active ||
             p->qsa_resolved_ptr != expected_qsa_resolved) {
-            continue;
+            return false;
         }
         if (p->monolithic_enabled &&
             !(expert_executor_.cpu_overlap_enabled() &&
@@ -2917,9 +2914,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
               count * cfg_.num_experts_per_tok <= ops::cpu::kMaxExpertBatchTasks &&
               cold_split_num_ == 0 &&
               expert_executor_.CanExecuteArenaColdRows(count))) {
-            continue;
+            return false;
         }
-        bool sessions_match = true;
         for (int r = 0; r < count; ++r) {
             const auto& s = *sessions[static_cast<size_t>(r)];
             if (p->batch_session_ids[static_cast<size_t>(r)] != s.session_instance_id() ||
@@ -2927,13 +2923,11 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
                 p->batch_session_caps[static_cast<size_t>(r)] != s.Capacity() ||
                 (is_first && (p->batch_ple_conv_ptr[static_cast<size_t>(r)] != s.ple_state_.conv_state.data() ||
                               s.ple_state_.conv_head_dev.valid()))) {
-                sessions_match = false;
-                break;
+                return false;
             }
             if (first_lin_L >= 0 &&
                 p->batch_lin_ptr0[static_cast<size_t>(r)] != s.layerCaches_[first_lin_L].linear_state.data()) {
-                sessions_match = false;
-                break;
+                return false;
             }
             if (first_full_L >= 0) {
                 const auto& rc = s.layerCaches_[first_full_L];
@@ -2944,27 +2938,26 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
                     p->batch_indexer_k_ptr0[static_cast<size_t>(r)] != rc.indexer_k.data() ||
                     p->batch_compressed_k_ptr0[static_cast<size_t>(r)] != rc.indexer_compressed_k.data() ||
                     p->batch_page_table_ptr0[static_cast<size_t>(r)] != (cur_kv_stream ? rc.kv_stream_map.page_table.data() : nullptr)) {
-                    sessions_match = false;
-                    break;
+                    return false;
                 }
             }
         }
-        if (sessions_match) {
-            matched_idx = i;
-            break;
-        }
-    }
+        return true;
+    };
 
-    if (matched_idx == kMaxBatchL0Plans) {
-        l0_batch_decode_plans_[evict_idx].reset();
-        if (!BuildL0BatchDecodePlan(ctx, sessions, sparse_mask, evict_idx)) {
+    auto lookup = batch_l0_plan_cache_.LookupOrPrepareInstall(cacheKey);
+    Qwen4ExpL0DecodePlan* plan_ptr = (lookup.hit && plan_matches(lookup.hit)) ? lookup.hit : nullptr;
+    if (!plan_ptr) {
+        lookup.evicted.reset();
+        auto built = BuildL0BatchDecodePlan(ctx, sessions, sparse_mask);
+        if (!built) {
             return false;
         }
-        matched_idx = evict_idx;
+        plan_ptr = built.get();
+        batch_l0_plan_cache_.Install(lookup.target_slot, cacheKey, std::move(built));
     }
 
-    auto& plan = *l0_batch_decode_plans_[matched_idx];
-    plan.lru_tick = ++l0_batch_plan_tick_;
+    auto& plan = *plan_ptr;
     auto& actx = *plan.actx;
 
     using prof_clock = std::chrono::steady_clock;
@@ -3383,6 +3376,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
         s.currentLength_ = next_len;
         s.consecutive_no_miss_layers_ = 0;
     }
+    slot_manager_->CommitBatch(prepared);
 
     l0_check(zeEventHostSynchronize(plan.ev_head_done(), UINT64_MAX), "batch sync ev_head_done");
     mono_guard.active = false;
@@ -3461,23 +3455,20 @@ Tensor& Qwen4ExpBnb4Backend::ForwardDecodeBatch(
     const int* tokenIdsDevice, const int* hostTokenIds,
     bool skipLogitsD2DIfL0Argmax) {
     const int count = static_cast<int>(sessions.size());
-    if (count < 1 || count > 4 || (!tokenIdsDevice && !hostTokenIds) || &ctx != context_) {
+    if (count < 1 || count > static_cast<int>(aila::memory::kMaxBatchDecodeRows) ||
+        (!tokenIdsDevice && !hostTokenIds) || &ctx != context_) {
         throw std::invalid_argument("Qwen4ExpBnb4Backend::ForwardDecodeBatch requires 1..4 sessions and model context");
     }
+    std::array<aila::memory::BatchSlotHandle, aila::memory::kMaxBatchDecodeRows> handles{};
     for (int i = 0; i < count; ++i) {
         if (!sessions[static_cast<size_t>(i)]) {
             throw std::invalid_argument("Qwen4ExpBnb4Backend::ForwardDecodeBatch: null session");
         }
-        for (int j = 0; j < i; ++j) {
-            if (sessions[static_cast<size_t>(i)] == sessions[static_cast<size_t>(j)]) {
-                throw std::invalid_argument("Qwen4ExpBnb4Backend::ForwardDecodeBatch: duplicate session");
-            }
-        }
         ValidateSession(*sessions[static_cast<size_t>(i)]);
-        if (sessions[static_cast<size_t>(i)]->currentLength_ >= sessions[static_cast<size_t>(i)]->Capacity()) {
-            throw std::invalid_argument("Qwen4ExpBnb4Backend::ForwardDecodeBatch: context window exceeded");
-        }
+        SyncSessionSlot(*sessions[static_cast<size_t>(i)]);
+        handles[static_cast<size_t>(i)] = sessions[static_cast<size_t>(i)]->slot_handle_;
     }
+    (void)slot_manager_->PrepareBatch(handles.data(), static_cast<size_t>(count));
     if (count == 1) {
         ForwardOptions opts;
         opts.need_logits = true;

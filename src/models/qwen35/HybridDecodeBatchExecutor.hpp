@@ -35,23 +35,12 @@ struct HybridDecodeBatchExecutor {
     template <typename Backend, typename Projection>
     static Tensor& Execute(Backend& model, Context& ctx,
                            const std::vector<typename Backend::Session*>& sessions,
+                           const aila::memory::PreparedBatch& prepared,
                            const int* tokenIdsDevice, const Projection& projection,
                            bool useHostGroupedLinear) {
         using bf16 = sycl::ext::oneapi::bfloat16;
         using Slot = HybridProjectionSlot;
-        const int count = static_cast<int>(sessions.size());
-        if (count < 1 || count > 4 || !tokenIdsDevice || &ctx != model.context_) {
-            throw std::invalid_argument("Hybrid decode batch requires the model context, token IDs and one to four rows");
-        }
-        for (size_t i = 0; i < sessions.size(); ++i) {
-            if (!sessions[i] || std::find(sessions.begin(), sessions.begin() + i, sessions[i]) != sessions.begin() + i) {
-                throw std::invalid_argument("Hybrid decode batch requires distinct non-null sessions");
-            }
-            model.ValidateSession(*sessions[i]);
-            if (sessions[i]->currentLength_ >= sessions[i]->Capacity()) {
-                throw std::invalid_argument("Hybrid decode batch exceeds session capacity");
-            }
-        }
+        const int count = prepared.batch_size;
         if (count == 1) return model.Forward(ctx, *sessions[0], tokenIdsDevice, 1);
         if (!Supported(model)) throw std::invalid_argument("Hybrid model/debug configuration does not support decode batching");
 
@@ -478,6 +467,9 @@ struct HybridDecodeBatchExecutor {
             model.CaptureSnapshot(ctx, *session, session->currentLength_ + 1, 1);
         }
         for (auto* session : sessions) ++session->currentLength_;
+        if (model.slotManager_) {
+            model.slotManager_->CommitBatch(prepared);
+        }
         return model.batchLogitsView_;
     }
 };

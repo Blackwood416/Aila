@@ -227,6 +227,9 @@ Qwen4ExpBnb4Backend::Session::~Session() {
         (void)context_->drain_noexcept();
     }
     for (auto& ways : l0_decode_plans_) { for (auto& p : ways) p.reset(); }
+    if (auto mgr = slot_manager_.lock()) {
+        mgr->ReleaseSlot(slot_handle_);
+    }
 }
 
 bool Qwen4ExpBnb4Backend::GdnDeviceHeadReadable(
@@ -765,6 +768,7 @@ bool Qwen4ExpBnb4Backend::SuspendSession(Context& ctx, Session& session) {
     InvalidateBatchL0PlansForSession(session.session_instance_id_);
     session.bump_buffer_generation();
     session.gpu_suspended_ = true;
+    SyncSessionSlot(session);
     ple_ticket_.valid = false;
     ple_next_ticket_.valid = false;
     const size_t after_bytes = ctx.current_allocated_bytes();
@@ -929,6 +933,10 @@ void Qwen4ExpBnb4Backend::ResumeSession(Context& ctx, Session& session) {
     session.bump_generation();
     session.bump_buffer_generation();
     session.gpu_suspended_ = false;
+    if (slot_manager_ && slot_manager_->IsValid(session.slot_handle_)) {
+        slot_manager_->UpdateBinding(session.slot_handle_, MakeSessionSlotBinding(session));
+    }
+    SyncSessionSlot(session);
     if (is_pipeline_head()) {
         for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
             if (session.peer_sessions_[p]) {
@@ -1942,6 +1950,10 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
     session.currentLength_ = valid_toks;
     session.bump_generation();
     session.bump_buffer_generation();
+    if (slot_manager_ && slot_manager_->IsValid(session.slot_handle_)) {
+        slot_manager_->UpdateBinding(session.slot_handle_, MakeSessionSlotBinding(session));
+    }
+    SyncSessionSlot(session);
 
     if (!session.snapshots_.empty()) {
         auto& snap = session.snapshots_[0];
@@ -1989,17 +2001,55 @@ void Qwen4ExpBnb4Backend::reset() {
     if (defaultSession_) Reset(*defaultSession_);
 }
 
+aila::memory::KvSlotBinding Qwen4ExpBnb4Backend::MakeSessionSlotBinding(const Session& session) const noexcept {
+    aila::memory::KvSlotBinding b{};
+    b.backend_tag = static_cast<uint64_t>(session.Capacity());
+    if (stage_cfg_.is_first_stage()) {
+        b.device_ptrs[0] = session.ple_state_.conv_state.data();
+    }
+    const int l_begin = stage_layer_begin();
+    const int l_end = stage_layer_end();
+    for (int L = l_begin; L < l_end && L < static_cast<int>(layers_.size()) && L < static_cast<int>(session.layerCaches_.size()); ++L) {
+        const auto& c = session.layerCaches_[static_cast<size_t>(L)];
+        if (layers_[static_cast<size_t>(L)].is_linear) {
+            if (!b.device_ptrs[1]) b.device_ptrs[1] = c.linear_state.data();
+        } else {
+            if (!b.device_ptrs[2]) {
+                b.device_ptrs[2] = c.k.data();
+                b.device_ptrs[3] = c.v.data();
+                b.device_ptrs[4] = c.indexer_k.data();
+                b.device_ptrs[5] = c.indexer_compressed_k.data();
+                b.device_ptrs[6] = c.kv_stream_enabled ? c.kv_stream_map.page_table.data() : nullptr;
+                b.device_ptrs[7] = c.k_scale.valid() ? c.k_scale.data() : nullptr;
+            }
+        }
+    }
+    return b;
+}
+
+void Qwen4ExpBnb4Backend::SyncSessionSlot(const Session& session) noexcept {
+    if (!slot_manager_ || !slot_manager_->IsValid(session.slot_handle_)) return;
+    try {
+        slot_manager_->SetSuspended(session.slot_handle_, session.gpu_suspended_);
+        const int clamped = std::clamp(session.currentLength_, 0, session.capacity_);
+        slot_manager_->SyncPosition(session.slot_handle_, clamped);
+    } catch (...) {}
+}
+
 std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession(
     Context& ctx, std::size_t maxSnapshots) {
-    if (next_session_instance_id_ == 0) {
-        throw std::overflow_error("Qwen4Exp session instance id overflow");
+    if (!slot_manager_) {
+        ConfigureSlotManager();
     }
-    const uint64_t instanceId = next_session_instance_id_++;
+    auto handle = slot_manager_->AcquireSlot(max_seq_len_);
+    const uint64_t instanceId = handle.session_id;
     auto session = std::unique_ptr<Session>(
         new Session(ctx, max_seq_len_, sessionOwner_, maxSnapshots, instanceId,
                     resolved_kv_resident_tokens_,
                     cfg_.num_hidden_layers, linear_kv_heads_, linear_qkv_dim_,
                     stage_layer_begin(), stage_layer_end(), KvQuantInt8()));
+    session->slot_handle_ = handle;
+    session->slot_manager_ = slot_manager_;
     if (stage_cfg_.is_first_stage()) {
         ple_.init_state(ctx, session->ple_state_);
     }
@@ -2052,6 +2102,7 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
             snapshot.layers[i].linear_conv_state_host.resize(cache.host_linear_conv_state.size());
         }
     }
+    slot_manager_->UpdateBinding(session->slot_handle_, MakeSessionSlotBinding(*session));
     if (is_pipeline_head()) {
         session->peer_sessions_.reserve(pp_peers_.size());
         for (auto& peer : pp_peers_) {
@@ -2097,7 +2148,8 @@ Qwen4ExpBnb4Backend::Session& Qwen4ExpBnb4Backend::DefaultSession(Context& ctx) 
 }
 
 void Qwen4ExpBnb4Backend::ValidateSession(const Session& session) const {
-    if (session.owner_ != sessionOwner_) {
+    if (session.owner_ != sessionOwner_ ||
+        (slot_manager_ && session.slot_handle_.Valid() && !slot_manager_->IsValid(session.slot_handle_))) {
         throw std::invalid_argument("Qwen4ExpBnb4Backend: session belongs to another backend");
     }
 }

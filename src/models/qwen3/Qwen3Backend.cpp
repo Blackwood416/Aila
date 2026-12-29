@@ -100,6 +100,9 @@ Qwen3Backend::Session::Session(Context& ctx, const Qwen3Config& config,
 
 Qwen3Backend::Session::~Session() {
     InvalidateDecodeGraph();
+    if (auto mgr = slotManager_.lock()) {
+        mgr->ReleaseSlot(slotHandle_);
+    }
     if (context_) {
         try { context_->synchronize(); } catch (...) {}
     }
@@ -138,7 +141,7 @@ Qwen3Backend::~Qwen3Backend() {
 
 std::unique_ptr<Qwen3Backend::Session>
 Qwen3Backend::CreateSessionImpl(Context& ctx) {
-    if (!sessionOwner_) {
+    if (!sessionOwner_ || !slotManager_) {
         throw std::logic_error("Qwen3Backend::CreateSession: model is not loaded");
     }
     if (&ctx != context_) {
@@ -146,7 +149,16 @@ Qwen3Backend::CreateSessionImpl(Context& ctx) {
     }
     const bool kv_quant = policy_.kv_quant ||
         (!has_explicit_policy_ && aila::env::read_flag("AILA_KV_QUANT", false));
-    return std::unique_ptr<Session>(new Session(ctx, cfg_, max_seq_len_, kv_quant, sessionOwner_));
+    auto session = std::unique_ptr<Session>(new Session(ctx, cfg_, max_seq_len_, kv_quant, sessionOwner_));
+    aila::memory::KvSlotBinding binding{};
+    if (cfg_.num_hidden_layers > 0) {
+        binding.device_ptrs[0] = session->cache_.k_cache(0).data();
+        binding.device_ptrs[1] = session->cache_.v_cache(0).data();
+    }
+    binding.backend_tag = static_cast<uint64_t>(max_seq_len_);
+    session->slotHandle_ = slotManager_->AcquireSlot(max_seq_len_, binding);
+    session->slotManager_ = slotManager_;
+    return session;
 }
 
 std::unique_ptr<Qwen3Backend::Session>
@@ -167,10 +179,11 @@ Qwen3Backend::CreateSession(Context& ctx) {
 }
 
 void Qwen3Backend::ValidateSession(const Session& session) const {
-    if (!sessionOwner_) {
+    if (!sessionOwner_ || !slotManager_) {
         throw std::logic_error("Qwen3Backend: model is not loaded");
     }
-    if (session.owner_ != sessionOwner_ || session.context_ != context_) {
+    if (session.owner_ != sessionOwner_ || session.context_ != context_ ||
+        !slotManager_->IsValid(session.slotHandle_)) {
         throw std::invalid_argument("Qwen3Backend: session does not belong to this loaded model");
     }
 }
@@ -319,6 +332,7 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
     if (context_) context_->synchronize();
     defaultSession_.reset();
     sessionOwner_.reset();
+    slotManager_.reset();
     decoderPlan_.reset();
     layers_.clear();
     fused_weights_.clear();
@@ -693,6 +707,22 @@ bool Qwen3Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
         layer.down_proj.ApplyPolicy(policy_);
     }
     lm_head_.ApplyPolicy(policy_);
+    {
+        aila::memory::BatchSlotManager::Config slotCfg{};
+        slotCfg.max_batch_size = static_cast<int>(aila::memory::kMaxBatchDecodeRows);
+        slotCfg.max_slots = 256;
+        slotCfg.vocab_size = cfg_.vocab_size;
+        std::vector<aila::memory::KvLayerSpec> specs;
+        specs.reserve(static_cast<size_t>(cfg_.num_hidden_layers));
+        for (int i = 0; i < cfg_.num_hidden_layers; ++i) {
+            aila::memory::KvLayerSpec ls{};
+            ls.kind = aila::memory::KvLayerKind::FullAttention;
+            ls.kv_cap = max_seq_len_;
+            specs.push_back(ls);
+        }
+        slotCfg.layout = aila::memory::KvSlotLayout(std::move(specs));
+        slotManager_ = std::make_shared<aila::memory::BatchSlotManager>(std::move(slotCfg));
+    }
     sessionOwner_ = std::make_shared<const SessionOwner>();
     AILA_LOG_INFO("[Qwen3] Model fully loaded and initialized (%s)", weight_tag);
     return true;
@@ -1186,7 +1216,10 @@ bool Qwen3Backend::SupportsDecodeBatch() const noexcept {
 
 Tensor& Qwen3Backend::ForwardDecodeBatch(
     Context& ctx, const std::vector<Session*>& sessions, const int* deviceTokenIds) {
-    if (sessions.empty() || sessions.size() > 4) {
+    if (!sessionOwner_ || !slotManager_) {
+        throw std::logic_error("Qwen3Backend::ForwardDecodeBatch: model is not loaded");
+    }
+    if (sessions.empty() || sessions.size() > aila::memory::kMaxBatchDecodeRows) {
         throw std::invalid_argument("Qwen3Backend::ForwardDecodeBatch: batch size must be 1..4");
     }
     if (!deviceTokenIds) {
@@ -1197,22 +1230,15 @@ Tensor& Qwen3Backend::ForwardDecodeBatch(
     }
 
     const int batchSize = static_cast<int>(sessions.size());
-    std::array<int, 4> positions{};
+    std::array<aila::memory::BatchSlotHandle, aila::memory::kMaxBatchDecodeRows> handles{};
     for (int row = 0; row < batchSize; ++row) {
         if (!sessions[row]) {
             throw std::invalid_argument("Qwen3Backend::ForwardDecodeBatch: Session must be non-null");
         }
         ValidateSession(*sessions[row]);
-        for (int earlier = 0; earlier < row; ++earlier) {
-            if (sessions[earlier] == sessions[row]) {
-                throw std::invalid_argument("Qwen3Backend::ForwardDecodeBatch: duplicate Session");
-            }
-        }
-        positions[row] = sessions[row]->CurrentLength();
-        if (positions[row] >= sessions[row]->Capacity()) {
-            throw std::invalid_argument("Qwen3Backend::ForwardDecodeBatch: context window exceeded");
-        }
+        handles[static_cast<size_t>(row)] = sessions[row]->slotHandle_;
     }
+    const auto prepared = slotManager_->PrepareBatch(handles.data(), static_cast<size_t>(batchSize));
     if (batchSize == 1) {
         return Forward(ctx, *sessions.front(), deviceTokenIds, 1);
     }
@@ -1258,18 +1284,18 @@ Tensor& Qwen3Backend::ForwardDecodeBatch(
         layer.qkv_proj.ForwardDecodeRows(ctx, linear_scratch_, buf_.normed, buf_.qkv, batchSize);
         ops::DecodePrepareQkvRow prepareRows[4];
         ops::DecodeRowGeometry attentionRows[4];
-        int maxAttentionLen = 0;
+        const int maxAttentionLen = prepared.max_attention_len;
         for (int row = 0; row < batchSize; ++row) {
+            const auto& rowMeta = prepared.rows[static_cast<size_t>(row)];
             auto& cache = sessions[row]->cache_;
             auto& keyCache = cache.k_cache(plan.cacheIndex);
             auto& valueCache = cache.v_cache(plan.cacheIndex);
             prepareRows[row].k_cache = &keyCache;
             prepareRows[row].v_cache = &valueCache;
-            prepareRows[row].start_pos = positions[row];
+            prepareRows[row].start_pos = rowMeta.position;
             attentionRows[row].k_cache = &keyCache;
             attentionRows[row].v_cache = &valueCache;
-            attentionRows[row].cached_len = positions[row] + 1;
-            maxAttentionLen = std::max(maxAttentionLen, positions[row] + 1);
+            attentionRows[row].cached_len = rowMeta.next_position;
         }
         bool allRowsUseAurex = true;
         for (int row = 0; row < batchSize; ++row) {
@@ -1303,14 +1329,15 @@ Tensor& Qwen3Backend::ForwardDecodeBatch(
                     cfg_.head_dim, aurex::DType::BF16);
                 const auto o_view = aurex::TensorView::make_2d(
                     o_ptr, 1, q_dim_, aurex::DType::BF16);
+                const auto& rowMeta = prepared.rows[static_cast<size_t>(row)];
                 aurex::decode_prepare_qkv_bf16(
                     ctx.aurex(), qkv_view, qn_view, kn_view, rf_view,
-                    k_view, v_view, q_view, positions[row],
+                    k_view, v_view, q_view, rowMeta.position,
                     cfg_.num_attention_heads, cfg_.num_key_value_heads,
                     cfg_.head_dim, cfg_.rms_norm_eps);
                 aurex::sdpa_decode_bf16(ctx.aurex(), q_view, k_view, v_view, o_view,
                                         cfg_.num_attention_heads, cfg_.num_key_value_heads,
-                                        positions[row] + 1, cache.max_length());
+                                        rowMeta.next_position, cache.max_length());
             }
         } else {
             ops::decode_prepare_qkv_rows(ctx, buf_.qkv, fused_qkv_dim_, buf_.rope_freq,
@@ -1349,6 +1376,7 @@ Tensor& Qwen3Backend::ForwardDecodeBatch(
     // Publish logical lengths only after every row's complete forward has
     // been submitted. The caller drains/handles asynchronous device failures.
     for (auto* session : sessions) session->cache_.advance(1);
+    slotManager_->CommitBatch(prepared);
     return decodeBatchLogitsView_;
 }
 
@@ -1463,6 +1491,7 @@ Tensor& Qwen3Backend::Forward(Context& ctx, Session& session,
             }
         }
         kvCache.advance(1);
+        slotManager_->SyncPosition(session.slotHandle_, kvCache.current_length());
         return buf_.logits;
     }
 
@@ -1524,6 +1553,7 @@ Tensor& Qwen3Backend::Forward(Context& ctx, Session& session,
     });
 
     kvCache.advance(seq_len);
+    slotManager_->SyncPosition(session.slotHandle_, kvCache.current_length());
 
     if (profile_enabled) {
         static StageProfileTotals decode_totals;
@@ -1586,6 +1616,7 @@ bool Qwen3Backend::truncate_kv_cache(int new_len) {
 void Qwen3Backend::Reset(Session& session) {
     ValidateSession(session);
     session.cache_.reset();
+    slotManager_->ResetSlot(session.slotHandle_);
     session.graphNeedsSyclSync_ = true;
 }
 
@@ -1595,6 +1626,7 @@ int Qwen3Backend::Truncate(Session& session, int newLength) {
         throw std::invalid_argument("Qwen3Backend::Truncate: length must be between zero and the current length");
     }
     session.cache_.truncate(newLength);
+    slotManager_->TruncateSlot(session.slotHandle_, session.CurrentLength());
     session.graphNeedsSyclSync_ = true;
     return session.CurrentLength();
 }

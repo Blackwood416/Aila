@@ -5,8 +5,10 @@
 #include "ops/MlxAffineLinear.hpp"
 #include "ops/MuseGlimmerL0Ops.hpp"
 #include "ops/MuseGlimmerOps.hpp"
+#include "models/muse_glimmer/MuseGlimmerBackend.hpp"
 #include "ops/Ops.hpp"
 #include "utils/ModelSpec.hpp"
+#include "utils/SafeTensors.hpp"
 #include "utils/Tokenizer.hpp"
 
 #include <aurex/memory.hpp>
@@ -16,7 +18,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <string>
@@ -848,6 +852,326 @@ void test_decode_attention_splitk_l0_and_eager(Context& ctx) {
     sycl::free(d_start_pos, ctx.queue());
 }
 
+// ============================================================================
+// Test 8: End-to-End MuseGlimmerBackend Continuous Batch Decode (B=1..4)
+//   - Synthetic 4-layer 4-bit MLX model (3 Sliding W=16 kv_cap=48 + 1 Full)
+//   - Full-GPU mode + Host-Split CPU+GPU MLP mode
+//   - Heterogeneous lengths crossing sliding-window wrap-around boundary
+//   - Rejected batches leave session lengths & device allocations untouched
+//   - Session destruction (OnSessionDestroy) & ABA slot reuse
+// ============================================================================
+void write_synthetic_muse_glimmer_safetensors(const fs::path& file_path,
+                                              const MuseGlimmerTextConfig& cfg) {
+    struct Entry {
+        std::string name;
+        std::string dtype;
+        std::vector<int64_t> shape;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<Entry> entries;
+    std::mt19937 rng(20261229);
+    std::normal_distribution<float> norm_dist(0.0f, 0.05f);
+
+    auto add_bf16 = [&](const std::string& name, const std::vector<int64_t>& shape, float base_val, float noise) {
+        size_t n = 1;
+        for (auto d : shape) n *= static_cast<size_t>(d);
+        std::vector<bf16> vals(n);
+        for (size_t i = 0; i < n; ++i) {
+            vals[i] = bf16(base_val + noise * norm_dist(rng));
+        }
+        Entry e{name, "BF16", shape, std::vector<uint8_t>(n * sizeof(bf16))};
+        std::memcpy(e.bytes.data(), vals.data(), e.bytes.size());
+        entries.push_back(std::move(e));
+    };
+
+    auto add_mlx4 = [&](const std::string& base, int out_f, int in_f) {
+        std::vector<float> w_f32(static_cast<size_t>(out_f) * static_cast<size_t>(in_f));
+        for (auto& v : w_f32) v = norm_dist(rng);
+        std::vector<uint32_t> wp;
+        std::vector<float> sf, bf;
+        aurex::quantize_mlx_affine_host(w_f32.data(), out_f, in_f, 4, 64, wp, sf, bf);
+        const int64_t packed_in = in_f / 8;
+        const int64_t ng = in_f / 64;
+        {
+            Entry ew{base + ".weight", "U32", {out_f, packed_in},
+                     std::vector<uint8_t>(wp.size() * sizeof(uint32_t))};
+            std::memcpy(ew.bytes.data(), wp.data(), ew.bytes.size());
+            entries.push_back(std::move(ew));
+        }
+        std::vector<bf16> sb(sf.size()), bb(bf.size());
+        for (size_t i = 0; i < sf.size(); ++i) {
+            sb[i] = bf16(sf[i]);
+            bb[i] = bf16(bf[i]);
+        }
+        {
+            Entry es{base + ".scales", "BF16", {out_f, ng},
+                     std::vector<uint8_t>(sb.size() * sizeof(bf16))};
+            std::memcpy(es.bytes.data(), sb.data(), es.bytes.size());
+            entries.push_back(std::move(es));
+        }
+        {
+            Entry eb{base + ".biases", "BF16", {out_f, ng},
+                     std::vector<uint8_t>(bb.size() * sizeof(bf16))};
+            std::memcpy(eb.bytes.data(), bb.data(), eb.bytes.size());
+            entries.push_back(std::move(eb));
+        }
+    };
+
+    const int H = cfg.hidden_size;
+    const int I = cfg.intermediate_size;
+    const int q_dim = cfg.num_attention_heads * cfg.head_dim;
+    const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+
+    add_mlx4("model.embed_tokens", cfg.vocab_size, H);
+    add_bf16("model.norm.weight", {H}, 1.0f, 0.1f);
+    add_mlx4("lm_head", cfg.vocab_size, H);
+
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        const std::string p = "model.layers." + std::to_string(l) + ".";
+        add_bf16(p + "input_layernorm.weight", {H}, 0.0f, 0.2f);
+        add_bf16(p + "post_attention_layernorm.weight", {H}, 0.0f, 0.2f);
+        add_bf16(p + "pre_feedforward_layernorm.weight", {H}, 0.0f, 0.2f);
+        add_bf16(p + "post_feedforward_layernorm.weight", {H}, 0.0f, 0.2f);
+
+        add_mlx4(p + "self_attn.q_proj", q_dim, H);
+        add_mlx4(p + "self_attn.gate_proj", q_dim, H);
+        add_mlx4(p + "self_attn.k_proj", kv_dim, H);
+        add_mlx4(p + "self_attn.v_proj", kv_dim, H);
+        add_mlx4(p + "self_attn.o_proj", H, q_dim);
+
+        add_mlx4(p + "mlp.gate_proj", I, H);
+        add_mlx4(p + "mlp.up_proj", I, H);
+        add_mlx4(p + "mlp.down_proj", H, I);
+    }
+
+    size_t offset = 0;
+    std::string header = "{";
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        if (i > 0) header += ",";
+        header += "\"" + e.name + "\":{\"dtype\":\"" + e.dtype + "\",\"shape\":[";
+        for (size_t d = 0; d < e.shape.size(); ++d) {
+            if (d > 0) header += ",";
+            header += std::to_string(e.shape[d]);
+        }
+        const size_t end_off = offset + e.bytes.size();
+        header += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(end_off) + "]}";
+        offset = end_off;
+    }
+    header += "}";
+    while ((header.size() % 8) != 0) header.push_back(' ');
+
+    const uint64_t hdr_len = static_cast<uint64_t>(header.size());
+    std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) throw std::runtime_error("Failed to open synthetic safetensors file for write");
+    ofs.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+    ofs.write(header.data(), static_cast<std::streamsize>(header.size()));
+    for (const auto& e : entries) {
+        ofs.write(reinterpret_cast<const char*>(e.bytes.data()), static_cast<std::streamsize>(e.bytes.size()));
+    }
+    ofs.flush();
+    if (!ofs) throw std::runtime_error("Failed to write synthetic safetensors payload");
+}
+
+void run_muse_glimmer_batch_suite(Context& ctx, const fs::path& model_dir,
+                                  const ModelSpec& spec, const char* mode_tag) {
+    constexpr int kMaxSeqLen = 64;
+    auto weights = LoadModelWeightsLazy(model_dir.string(), ctx, false);
+    MuseGlimmerBackend backend;
+    std::string err;
+    const bool loaded = backend.load(ctx, weights, spec, kMaxSeqLen, &err);
+    check(loaded, std::string(mode_tag) + ": load synthetic MuseGlimmer failed: " + err);
+    if (!loaded) return;
+
+    check(backend.AsBatchDecodeCapability() != nullptr, std::string(mode_tag) + ": AsBatchDecodeCapability non-null");
+    check(backend.SupportsDecodeBatch(), std::string(mode_tag) + ": SupportsDecodeBatch must be true");
+    check(!backend.NeedsDeviceTokenIdsH2D(), std::string(mode_tag) + ": NeedsDeviceTokenIdsH2D must be false");
+    check(backend.MaxBatchSize() == 4, std::string(mode_tag) + ": MaxBatchSize must be 4");
+
+    // 4 heterogeneous prompt lengths crossing W=16 and kv_cap=min(64, 16+32)=48 wrap boundary
+    const std::array<int, 4> init_lens = {3, 12, 22, 49};
+    std::vector<std::unique_ptr<MuseGlimmerBackend::Session>> batch_sessions(4);
+    std::vector<std::unique_ptr<MuseGlimmerBackend::Session>> ref_sessions(4);
+    for (int r = 0; r < 4; ++r) {
+        batch_sessions[static_cast<size_t>(r)] = backend.CreateSession(ctx);
+        ref_sessions[static_cast<size_t>(r)] = backend.CreateSession(ctx);
+        check(batch_sessions[static_cast<size_t>(r)]->SessionInstanceId() != 0,
+              std::string(mode_tag) + ": SessionInstanceId non-zero");
+        check(batch_sessions[static_cast<size_t>(r)]->BatchSlotId() != aila::memory::kInvalidBatchSlot,
+              std::string(mode_tag) + ": BatchSlotId valid");
+
+        std::vector<int> prompt(static_cast<size_t>(init_lens[static_cast<size_t>(r)]));
+        for (int t = 0; t < init_lens[static_cast<size_t>(r)]; ++t) {
+            prompt[static_cast<size_t>(t)] = (r * 19 + t * 7 + 3) % spec.muse_glimmer.vocab_size;
+        }
+        ForwardOptions opts{};
+        opts.need_logits = false;
+        opts.host_token_ids = prompt.data();
+        backend.Forward(ctx, *batch_sessions[static_cast<size_t>(r)], nullptr, static_cast<int>(prompt.size()), opts);
+        backend.Forward(ctx, *ref_sessions[static_cast<size_t>(r)], nullptr, static_cast<int>(prompt.size()), opts);
+    }
+    ctx.synchronize();
+
+    const int V = spec.muse_glimmer.vocab_size;
+    std::vector<bf16> got_batch(static_cast<size_t>(4 * V));
+    std::vector<bf16> got_ref(static_cast<size_t>(V));
+
+    auto compare_row = [&](const bf16* b_row, const bf16* r_row, const std::string& label) {
+        double dot = 0.0, n1 = 0.0, n2 = 0.0, max_abs = 0.0;
+        int argmax_b = 0, argmax_r = 0;
+        float best_b = -1e30f, best_r = -1e30f;
+        for (int v = 0; v < V; ++v) {
+            const float fb = static_cast<float>(b_row[v]);
+            const float fr = static_cast<float>(r_row[v]);
+            if (fb > best_b) { best_b = fb; argmax_b = v; }
+            if (fr > best_r) { best_r = fr; argmax_r = v; }
+            max_abs = std::max(max_abs, static_cast<double>(std::abs(fb - fr)));
+            dot += static_cast<double>(fb) * fr;
+            n1 += static_cast<double>(fb) * fb;
+            n2 += static_cast<double>(fr) * fr;
+        }
+        const double cos_sim = (n1 > 0.0 && n2 > 0.0) ? (dot / (std::sqrt(n1) * std::sqrt(n2))) : 0.0;
+        check(cos_sim > 0.999 && max_abs <= 0.15 && argmax_b == argmax_r,
+              label + " cos=" + std::to_string(cos_sim) + " max_abs=" + std::to_string(max_abs) +
+              " argmax_b=" + std::to_string(argmax_b) + " argmax_r=" + std::to_string(argmax_r));
+    };
+
+    // 4 continuous decode steps: mix B=2 then B=4 across sliding-window wrap boundary (49 -> 50 -> 51 -> 52 -> 53)
+    for (int step = 0; step < 4; ++step) {
+        const int B = (step == 0) ? 2 : 4;
+        std::vector<MuseGlimmerBackend::Session*> b_ptrs(static_cast<size_t>(B));
+        std::array<int, 4> step_toks{};
+        for (int r = 0; r < B; ++r) {
+            b_ptrs[static_cast<size_t>(r)] = batch_sessions[static_cast<size_t>(r)].get();
+            step_toks[static_cast<size_t>(r)] = (step * 23 + r * 11 + 5) % V;
+        }
+        Tensor& out = backend.ForwardDecodeBatch(ctx, b_ptrs, nullptr, step_toks.data());
+        ctx.memcpy_d2h(got_batch.data(), out.data(), static_cast<size_t>(B * V) * sizeof(bf16));
+
+        for (int r = 0; r < B; ++r) {
+            ForwardOptions opts{};
+            opts.need_logits = true;
+            opts.host_token_ids = &step_toks[static_cast<size_t>(r)];
+            Tensor& ref_out = backend.Forward(ctx, *ref_sessions[static_cast<size_t>(r)], nullptr, 1, opts);
+            ctx.memcpy_d2h(got_ref.data(), ref_out.data(), static_cast<size_t>(V) * sizeof(bf16));
+            compare_row(got_batch.data() + static_cast<size_t>(r) * V, got_ref.data(),
+                        std::string(mode_tag) + " step=" + std::to_string(step) + " B=" + std::to_string(B) + " row=" + std::to_string(r));
+        }
+    }
+
+    // Rejected groups: empty, >4, null, duplicate, capacity overflow must throw invalid_argument with zero side effects
+    {
+        auto full_sess = backend.CreateSession(ctx);
+        std::vector<int> full_prompt(kMaxSeqLen, 1);
+        ForwardOptions fopts{};
+        fopts.need_logits = false;
+        fopts.host_token_ids = full_prompt.data();
+        backend.Forward(ctx, *full_sess, nullptr, kMaxSeqLen, fopts);
+        ctx.synchronize();
+
+        const int dummy_toks[5] = {1, 2, 3, 4, 5};
+        auto expect_rejected = [&](const std::vector<MuseGlimmerBackend::Session*>& grp, const char* why) {
+            const int before0 = batch_sessions[0]->CurrentLength();
+            const size_t bytes_before = ctx.current_allocated_bytes();
+            bool caught = false;
+            try {
+                (void)backend.ForwardDecodeBatch(ctx, grp, nullptr, dummy_toks);
+            } catch (const std::invalid_argument&) {
+                caught = true;
+            }
+            check(caught, std::string(mode_tag) + ": expected invalid_argument for " + why);
+            check(batch_sessions[0]->CurrentLength() == before0,
+                  std::string(mode_tag) + ": rejected batch mutated length (" + why + ")");
+            check(ctx.current_allocated_bytes() == bytes_before,
+                  std::string(mode_tag) + ": rejected batch allocated device memory (" + why + ")");
+        };
+        expect_rejected({}, "empty");
+        expect_rejected({batch_sessions[0].get(), batch_sessions[1].get(), batch_sessions[2].get(),
+                         batch_sessions[3].get(), full_sess.get()}, "B=5");
+        expect_rejected({batch_sessions[0].get(), nullptr}, "null session");
+        expect_rejected({batch_sessions[0].get(), batch_sessions[0].get()}, "duplicate session");
+        expect_rejected({batch_sessions[0].get(), full_sess.get()}, "capacity exceeded");
+    }
+
+    // Destroy session 1, invoke OnSessionDestroy (L0 plan cleanup), recreate and verify slot ABA reuse
+    {
+        const uint64_t old_sid = batch_sessions[1]->SessionInstanceId();
+        const uint32_t old_slot = batch_sessions[1]->BatchSlotId();
+        batch_sessions[1].reset();
+        backend.OnSessionDestroy(old_sid);
+        auto fresh = backend.CreateSession(ctx);
+        check(fresh->SessionInstanceId() > old_sid,
+              std::string(mode_tag) + ": recreated session must have strictly larger SessionInstanceId");
+        check(fresh->BatchSlotId() == old_slot,
+              std::string(mode_tag) + ": freed slot must be reused (ABA-safe)");
+        std::vector<MuseGlimmerBackend::Session*> pair = {batch_sessions[0].get(), fresh.get()};
+        const int pair_toks[2] = {7, 9};
+        Tensor& out2 = backend.ForwardDecodeBatch(ctx, pair, nullptr, pair_toks);
+        ctx.synchronize();
+        check(out2.shape(0) == 2 && out2.shape(1) == V,
+              std::string(mode_tag) + ": post-recreate B=2 logits shape mismatch");
+    }
+    std::cout << "  [PASS] MuseGlimmer continuous batch decode (" << mode_tag
+              << "): gpu_layers=" << backend.NumGpuLayers()
+              << " split_layers=" << backend.NumSplitLayers() << "\n";
+}
+
+void test_muse_glimmer_batch_decode(Context& ctx) {
+    std::cout << "\n=== Test 8: MuseGlimmerBackend Continuous Batch Decode (Full-GPU + Host-Split) ===\n";
+    ModelSpec spec{};
+    spec.family = ModelFamily::MuseGlimmer;
+    spec.quantization.quant_method = "mlx_affine";
+    spec.quantization.mode = "affine";
+    spec.quantization.bits = 4;
+    spec.quantization.group_size = 64;
+    auto& cfg = spec.muse_glimmer;
+    cfg.hidden_size = 256;
+    cfg.intermediate_size = 256;
+    cfg.num_hidden_layers = 4;
+    cfg.num_attention_heads = 4;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 128;
+    cfg.vocab_size = 128;
+    cfg.max_position_embeddings = 1024;
+    cfg.sliding_window = 16;
+    cfg.rms_norm_eps = 1e-5f;
+    cfg.post_norm_eps = 1e-8f;
+    cfg.qk_scale_factor = 1.0f;
+    cfg.rope_theta = 500000.0f;
+    cfg.output_multiplier = 1.0f;
+    cfg.final_logit_softcapping = 20.0f;
+    cfg.layer_types = {"sliding_attention", "sliding_attention", "sliding_attention", "full_attention"};
+    cfg.layer_rope_theta = {500000.0f, 500000.0f, 500000.0f, 0.0f};
+
+    const fs::path tmp_dir = fs::temp_directory_path() / "aila_mg_synth_batch_test";
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    const fs::path st_path = tmp_dir / "model.safetensors";
+    write_synthetic_muse_glimmer_safetensors(st_path, cfg);
+
+    auto set_env = [](const char* k, const char* v) {
+#if defined(_WIN32)
+        _putenv_s(k, v ? v : "");
+#else
+        if (v && v[0] != '\0') setenv(k, v, 1);
+        else unsetenv(k);
+#endif
+    };
+
+    try {
+        set_env("AILA_GPU_LAYERS", "4");
+        run_muse_glimmer_batch_suite(ctx, tmp_dir, spec, "full_gpu");
+
+        set_env("AILA_GPU_LAYERS", "2");
+        run_muse_glimmer_batch_suite(ctx, tmp_dir, spec, "host_split");
+    } catch (...) {
+        set_env("AILA_GPU_LAYERS", "");
+        fs::remove_all(tmp_dir, ec);
+        throw;
+    }
+    set_env("AILA_GPU_LAYERS", "");
+    fs::remove_all(tmp_dir, ec);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -881,6 +1205,7 @@ int main(int argc, char** argv) {
     (void)test_modelspec_and_tokenizer(cli_model_dir);
     test_mlx4_gate_up_swiglu_rows(ctx);
     test_mlx4_cpu_mlp_and_split(ctx, run_bench);
+    test_muse_glimmer_batch_decode(ctx);
     if (g_failures > 0) {
         std::cerr << "\nMuseGlimmerTests FAILED (" << g_failures << ")\n";
         return 1;

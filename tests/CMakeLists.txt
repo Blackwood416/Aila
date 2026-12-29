@@ -69,6 +69,13 @@ aila_add_host_test(AilaMoeCachePolicyTests
     TIMEOUT 30
 )
 
+aila_add_host_test(AilaBatchSlotManagerTests
+    SOURCES "${AILA_REPO_ROOT}/tests/memory/BatchSlotManagerTests.cpp"
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LABELS "cpu;memory;batch"
+    TIMEOUT 30
+)
+
 aila_add_gpu_test(AilaMoeCacheGpuTests
     SOURCES "${AILA_REPO_ROOT}/tests/memory/MoeCacheGpuTests.cpp"
     DEFINES AILA_STATIC_LIB

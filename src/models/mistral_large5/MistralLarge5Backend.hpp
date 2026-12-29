@@ -2,6 +2,7 @@
 
 #include "models/IModelBackend.hpp"
 #include "MistralLarge5ExpertCache.hpp"
+#include "memory/BatchSlotManager.hpp"
 #include "core/ExecutionPolicy.hpp"
 #include "core/Tensor.hpp"
 #include "ops/MlxAffineLinear.hpp"
@@ -36,6 +37,8 @@ public:
         int CurrentLength() const noexcept override { return current_len_; }
         int Capacity() const noexcept override { return max_seq_len_; }
         std::size_t CacheBytes() const noexcept override { return cache_bytes_; }
+        uint64_t SessionInstanceId() const noexcept override { return session_id_; }
+        uint32_t BatchSlotId() const noexcept override { return slot_handle_.slot_id; }
 
     private:
         friend class MistralLarge5Backend;
@@ -58,6 +61,8 @@ public:
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
+        std::weak_ptr<aila::memory::BatchSlotManager> slot_manager_;
+        aila::memory::BatchSlotHandle slot_handle_{};
         std::vector<LayerState> layers_;
         uint64_t session_id_ = 0;
         uint64_t buffer_gen_ = 1;
@@ -128,6 +133,7 @@ public:
     bool ConsumeLastSingleL0Argmax(int* outToken) override {
         return ConsumeLastL0Argmax(outToken);
     }
+    void OnSessionDestroy(uint64_t sessionId) noexcept override;
 
     // IAuxiliaryModelCapability
     bool PrefersLazyWeights(const ModelSpec& spec, bool hasLora) const noexcept override {
@@ -343,5 +349,6 @@ private:
     void LogProfileSummary(const char* tag) const;
 
     std::shared_ptr<SessionOwner> session_owner_;
+    std::shared_ptr<aila::memory::BatchSlotManager> slot_manager_;
     std::unique_ptr<Session> default_session_;
 };

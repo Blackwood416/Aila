@@ -157,6 +157,9 @@ MuseGlimmerBackend::Session::Session(Context& ctx,
 }
 
 MuseGlimmerBackend::Session::~Session() {
+    if (auto mgr = slot_manager_.lock()) {
+        mgr->ReleaseSlot(slot_handle_);
+    }
     if (context_) {
         try { context_->synchronize(); } catch (...) {}
     }
@@ -269,6 +272,7 @@ bool MuseGlimmerBackend::load(Context& ctx,
 
     DestroyOffloadResources();
     default_session_.reset();
+    slot_manager_.reset();
     layers_.clear();
     session_owner_ = std::make_shared<SessionOwner>();
     offload_ctx_ = &ctx;
@@ -838,6 +842,26 @@ bool MuseGlimmerBackend::load(Context& ctx,
     last_forward_was_eager_ = false;
     scratch_gen_ = 1;
 
+    {
+        aila::memory::BatchSlotManager::Config slot_cfg{};
+        slot_cfg.max_batch_size = static_cast<int>(aila::memory::kMaxBatchDecodeRows);
+        slot_cfg.max_slots = 256;
+        slot_cfg.vocab_size = cfg_.vocab_size;
+        std::vector<aila::memory::KvLayerSpec> specs;
+        specs.reserve(static_cast<size_t>(L));
+        for (int l = 0; l < L; ++l) {
+            aila::memory::KvLayerSpec ls{};
+            const bool sliding = cfg_.is_sliding_layer(l) && cfg_.sliding_window > 0;
+            ls.kind = sliding ? aila::memory::KvLayerKind::SlidingWindow
+                              : aila::memory::KvLayerKind::FullAttention;
+            ls.kv_cap = kv_cap_for_layer(cfg_, max_seq_len, l);
+            ls.sliding_window = sliding ? cfg_.sliding_window : 0;
+            specs.push_back(ls);
+        }
+        slot_cfg.layout = aila::memory::KvSlotLayout(std::move(specs));
+        slot_manager_ = std::make_shared<aila::memory::BatchSlotManager>(std::move(slot_cfg));
+    }
+
     default_session_ = CreateSession(ctx);
     ctx.synchronize();
 
@@ -865,7 +889,63 @@ bool MuseGlimmerBackend::load(Context& ctx,
 }
 
 std::unique_ptr<MuseGlimmerBackend::Session> MuseGlimmerBackend::CreateSession(Context& ctx) {
-    return std::unique_ptr<Session>(new Session(ctx, cfg_, max_seq_len_, session_owner_));
+    if (!session_owner_ || !slot_manager_) {
+        throw std::logic_error("MuseGlimmerBackend::CreateSession: model is not loaded");
+    }
+    if (&ctx != offload_ctx_) {
+        throw std::invalid_argument("MuseGlimmerBackend::CreateSession: context does not match loaded model");
+    }
+    auto session = std::unique_ptr<Session>(new Session(ctx, cfg_, max_seq_len_, session_owner_));
+    aila::memory::KvSlotBinding binding{};
+    binding.backend_tag = static_cast<uint64_t>(max_seq_len_);
+    if (!session->layers_.empty()) {
+        binding.device_ptrs[0] = session->layers_[0].k.data();
+        binding.device_ptrs[1] = session->layers_[0].v.data();
+    }
+    session->slot_handle_ = slot_manager_->AcquireSlot(max_seq_len_, binding);
+    session->slot_manager_ = slot_manager_;
+    session->session_id_ = session->slot_handle_.session_id;
+    return session;
+}
+
+void MuseGlimmerBackend::ValidateSession(const Session& session) const {
+    if (!session_owner_ || !slot_manager_) {
+        throw std::logic_error("MuseGlimmerBackend: model is not loaded");
+    }
+    if (session.owner_ != session_owner_ || session.context_ != offload_ctx_ ||
+        !slot_manager_->IsValid(session.slot_handle_)) {
+        throw std::invalid_argument("MuseGlimmerBackend: session does not belong to this loaded model");
+    }
+}
+
+void MuseGlimmerBackend::OnSessionDestroy(uint64_t sessionId) noexcept {
+    if (sessionId == 0 || l0_plans_.empty()) return;
+    bool any = false;
+    for (const auto& plan : l0_plans_) {
+        if (plan && plan->key.session_id == sessionId) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) return;
+    if (offload_ctx_) {
+        try { offload_ctx_->aurex().sync_all(); } catch (...) {}
+        try { offload_ctx_->synchronize(); } catch (...) {}
+    }
+    for (auto it = l0_plans_.begin(); it != l0_plans_.end(); ) {
+        if (*it && (*it)->key.session_id == sessionId) {
+            for (ze_command_list_handle_t cl : (*it)->segments) {
+                if (cl) {
+                    (void)zeCommandListDestroy(cl);
+                }
+            }
+            (*it)->segments.clear();
+            (*it)->events.reset();
+            it = l0_plans_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 MuseGlimmerBackend::Session& MuseGlimmerBackend::DefaultSession(Context& ctx) {
@@ -878,6 +958,7 @@ void MuseGlimmerBackend::reset() {
 }
 
 void MuseGlimmerBackend::Reset(Session& session) {
+    ValidateSession(session);
     for (int i = 0; i < 2; ++i) {
         if (cpu_out_h2d_pending_[i]) {
             try { cpu_out_h2d_ev_[i].wait(); } catch (...) {}
@@ -890,6 +971,7 @@ void MuseGlimmerBackend::Reset(Session& session) {
     if (session.context_) session.context_->synchronize();
     last_forward_was_eager_ = false;
     session.current_len_ = 0;
+    slot_manager_->ResetSlot(session.slot_handle_);
 }
 
 bool MuseGlimmerBackend::truncate_kv_cache(int new_len) {
@@ -898,13 +980,16 @@ bool MuseGlimmerBackend::truncate_kv_cache(int new_len) {
 }
 
 int MuseGlimmerBackend::Truncate(Session& session, int new_length) {
+    ValidateSession(session);
     if (new_length < 0) new_length = 0;
     if (new_length > session.current_len_) return session.current_len_;
     if (session.current_len_ - new_length > 32 && new_length > 0 && cfg_.sliding_window > 0) {
         session.current_len_ = 0;
+        slot_manager_->ResetSlot(session.slot_handle_);
         return 0;
     }
     session.current_len_ = new_length;
+    slot_manager_->TruncateSlot(session.slot_handle_, new_length);
     return new_length;
 }
 
@@ -1729,8 +1814,88 @@ bool MuseGlimmerBackend::TryForwardL0Segmented(Context& ctx,
     }
 
     session.current_len_ += count;
+    slot_manager_->SyncPosition(session.slot_handle_, session.current_len_);
     out_logits = (!options.need_logits || logit_rows == 1) ? &logits_single_ : &logits_;
     return true;
+}
+
+void MuseGlimmerBackend::ExecuteMlpAndResidual(Context& ctx, LayerWeights& lw, int count,
+                                               bool prof_enabled,
+                                               double& d2h_wait_ms, double& cpu_mlp_ms,
+                                               double& copy_wait_ms, double& slot_wait_ms) {
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point a, Clock::time_point b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const int H = cfg_.hidden_size;
+
+    // 5. Pre-FFN zero-centered RMSNorm
+    ops::rms_norm_unit_offset(ctx, hidden_, lw.pre_ffn_ln_w, cfg_.rms_norm_eps, normed_, count, H);
+
+    const bool use_cpu_host = (lw.host_inter > 0 && count <= 16);
+    const size_t act_bytes = static_cast<size_t>(count) * static_cast<size_t>(H) * sizeof(bf16);
+    sycl::event d2h_ev{};
+    if (use_cpu_host) {
+        // Issue D2H of normed_ BEFORE launching GPU partial MLP so CPU waits while GPU starts.
+        d2h_ev = ctx.queue().memcpy(cpu_x_h_, normed_.data(), act_bytes);
+    }
+
+    // 6a. Launch GPU-resident MLP slice [0 .. lw.gpu_inter)
+    if (lw.gpu_inter > 0) {
+        bool did_fused_swiglu = MlxAffineLinear::try_forward_decode_gate_up_swiglu(
+            ctx, lw.gate_up_proj, normed_, mlp_act_, lw.gpu_inter, count);
+        if (!did_fused_swiglu) {
+            EnsureUnfusedMlpBuffers(ctx, count);
+            lw.gate_up_proj.forward(ctx, normed_, mlp_hidden_, count);
+            ops::split_gate_up(ctx, mlp_hidden_, mlp_gate_, mlp_up_, count, lw.gpu_inter);
+            ops::swiglu(ctx, mlp_gate_, mlp_up_, mlp_act_, count * lw.gpu_inter);
+        }
+        lw.down_proj.forward(ctx, mlp_act_, proj_out_, count);
+    }
+
+    // 6b. Host MLP chunks [lw.gpu_inter .. I): CPU AVX2 (overlaps GPU 6a!) or GPU Copy Engine chunks
+    if (lw.host_inter > 0) {
+        if (use_cpu_host) {
+            const auto td0 = prof_enabled ? Clock::now() : Clock::time_point{};
+            d2h_ev.wait();
+            if (prof_enabled) d2h_wait_ms += ms_since(td0, Clock::now());
+
+            const int buf_idx = cpu_buf_toggle_ & 1;
+            if (cpu_out_h2d_pending_[buf_idx]) {
+                cpu_out_h2d_ev_[buf_idx].wait();
+                cpu_out_h2d_pending_[buf_idx] = false;
+            }
+
+            cpu_descs_tmp_.resize(lw.host_chunks.size());
+            for (size_t ci = 0; ci < lw.host_chunks.size(); ++ci) {
+                cpu_descs_tmp_[ci] = lw.host_chunks[ci].cpu_desc;
+            }
+            const auto tc0 = prof_enabled ? Clock::now() : Clock::time_point{};
+            ops::cpu::mlx4_cpu_mlp_chunks_forward(
+                cpu_descs_tmp_.data(), static_cast<int>(cpu_descs_tmp_.size()),
+                cpu_x_h_, count, cpu_out_h_[buf_idx], cpu_scratch_,
+                cpu_pool_.get(), cpu_exact_f32_);
+            if (prof_enabled) cpu_mlp_ms += ms_since(tc0, Clock::now());
+
+            if (lw.gpu_inter == 0) {
+                cpu_out_h2d_ev_[buf_idx] = ctx.queue().memcpy(
+                    proj_out_.data(), cpu_out_h_[buf_idx], act_bytes);
+            } else {
+                cpu_out_h2d_ev_[buf_idx] = ctx.queue().memcpy(
+                    partial_mlp_out_.data(), cpu_out_h_[buf_idx], act_bytes);
+                ops::residual_add(ctx, proj_out_, partial_mlp_out_, count * H);
+            }
+            cpu_out_h2d_pending_[buf_idx] = true;
+            ++cpu_buf_toggle_;
+        } else {
+            RunHostChunksOnGpu(ctx, lw, count, /*accumulate=*/(lw.gpu_inter > 0),
+                               copy_wait_ms, slot_wait_ms);
+        }
+    }
+
+    // 7. Post-FFN zero-centered RMSNorm (eps = post_norm_eps) + residual
+    ops::rms_norm_unit_offset(ctx, proj_out_, lw.post_ffn_ln_w, cfg_.post_norm_eps, proj_out_, count, H);
+    ops::residual_add(ctx, hidden_, proj_out_, count * H);
 }
 
 Tensor& MuseGlimmerBackend::Forward(Context& ctx,
@@ -1738,12 +1903,40 @@ Tensor& MuseGlimmerBackend::Forward(Context& ctx,
                                     const int* token_ids_device,
                                     int count,
                                     const ForwardOptions& options) {
+    ValidateSession(session);
+    if (&ctx != offload_ctx_) {
+        throw std::invalid_argument("MuseGlimmerBackend::Forward: context does not match loaded model");
+    }
     if (count <= 0) {
         throw std::invalid_argument("MuseGlimmerBackend::Forward: count must be > 0");
     }
     const int start_pos = session.current_len_;
     if (start_pos + count > session.max_seq_len_) {
         throw std::out_of_range("MuseGlimmerBackend::Forward: context exceeds max_seq_len");
+    }
+
+    // Sliding-window KV ring buffers cannot safely accept count > kv_cap in one
+    // parallel launch (pos and pos + kv_cap would race on the same ring slot).
+    if (cfg_.sliding_window > 0 && !options.decode_verification &&
+        dflash2_capture_.capture_layer_indices == nullptr) {
+        int min_sliding_cap = session.max_seq_len_;
+        for (const auto& lkv : session.layers_) {
+            if (lkv.is_sliding && lkv.kv_cap > 0) {
+                min_sliding_cap = std::min(min_sliding_cap, lkv.kv_cap);
+            }
+        }
+        if (count > min_sliding_cap) {
+            Tensor* result = &logits_single_;
+            for (int off = 0; off < count; off += min_sliding_cap) {
+                const int sub = std::min(min_sliding_cap, count - off);
+                ForwardOptions sub_opts = options;
+                sub_opts.need_logits = options.need_logits && (off + sub == count);
+                sub_opts.host_token_ids = options.host_token_ids ? (options.host_token_ids + off) : nullptr;
+                const int* dev_ptr = token_ids_device ? (token_ids_device + off) : nullptr;
+                result = &Forward(ctx, session, dev_ptr, sub, sub_opts);
+            }
+            return *result;
+        }
     }
 
     Tensor* l0_out = nullptr;
@@ -1824,77 +2017,12 @@ Tensor& MuseGlimmerBackend::Forward(Context& ctx,
         ops::rms_norm_unit_offset(ctx, proj_out_, lw.post_attn_ln_w, cfg_.post_norm_eps, proj_out_, count, H);
         ops::residual_add(ctx, hidden_, proj_out_, count * H);
 
-        // 5. Pre-FFN zero-centered RMSNorm
-        ops::rms_norm_unit_offset(ctx, hidden_, lw.pre_ffn_ln_w, cfg_.rms_norm_eps, normed_, count, H);
-
-        const bool use_cpu_host = (lw.host_inter > 0 && count <= 16);
-        const size_t act_bytes = static_cast<size_t>(count) * static_cast<size_t>(H) * sizeof(bf16);
-        sycl::event d2h_ev{};
-        if (use_cpu_host) {
-            // Issue D2H of normed_ BEFORE launching GPU partial MLP so CPU waits while GPU starts.
-            d2h_ev = ctx.queue().memcpy(cpu_x_h_, normed_.data(), act_bytes);
-        }
-
-        // 6a. Launch GPU-resident MLP slice [0 .. lw.gpu_inter)
-        if (lw.gpu_inter > 0) {
-            bool did_fused_swiglu = MlxAffineLinear::try_forward_decode_gate_up_swiglu(
-                ctx, lw.gate_up_proj, normed_, mlp_act_, lw.gpu_inter, count);
-            if (!did_fused_swiglu) {
-                EnsureUnfusedMlpBuffers(ctx, count);
-                lw.gate_up_proj.forward(ctx, normed_, mlp_hidden_, count);
-                ops::split_gate_up(ctx, mlp_hidden_, mlp_gate_, mlp_up_, count, lw.gpu_inter);
-                ops::swiglu(ctx, mlp_gate_, mlp_up_, mlp_act_, count * lw.gpu_inter);
-            }
-            lw.down_proj.forward(ctx, mlp_act_, proj_out_, count);
-        }
-
-        // 6b. Host MLP chunks [lw.gpu_inter .. I): CPU AVX2 (overlaps GPU 6a!) or GPU Copy Engine chunks
-        if (lw.host_inter > 0) {
-            if (use_cpu_host) {
-                const auto td0 = s_mg_prof ? Clock::now() : Clock::time_point{};
-                d2h_ev.wait();
-                if (s_mg_prof) d2h_wait_ms += ms_since(td0, Clock::now());
-
-                const int buf_idx = cpu_buf_toggle_ & 1;
-                if (cpu_out_h2d_pending_[buf_idx]) {
-                    cpu_out_h2d_ev_[buf_idx].wait();
-                    cpu_out_h2d_pending_[buf_idx] = false;
-                }
-
-                thread_local std::vector<ops::cpu::Mlx4CpuChunkDesc> s_descs;
-                s_descs.resize(lw.host_chunks.size());
-                for (size_t ci = 0; ci < lw.host_chunks.size(); ++ci) {
-                    s_descs[ci] = lw.host_chunks[ci].cpu_desc;
-                }
-                const auto tc0 = s_mg_prof ? Clock::now() : Clock::time_point{};
-                ops::cpu::mlx4_cpu_mlp_chunks_forward(
-                    s_descs.data(), static_cast<int>(s_descs.size()),
-                    cpu_x_h_, count, cpu_out_h_[buf_idx], cpu_scratch_,
-                    cpu_pool_.get(), cpu_exact_f32_);
-                if (s_mg_prof) cpu_mlp_ms += ms_since(tc0, Clock::now());
-
-                if (lw.gpu_inter == 0) {
-                    cpu_out_h2d_ev_[buf_idx] = ctx.queue().memcpy(
-                        proj_out_.data(), cpu_out_h_[buf_idx], act_bytes);
-                } else {
-                    cpu_out_h2d_ev_[buf_idx] = ctx.queue().memcpy(
-                        partial_mlp_out_.data(), cpu_out_h_[buf_idx], act_bytes);
-                    ops::residual_add(ctx, proj_out_, partial_mlp_out_, count * H);
-                }
-                cpu_out_h2d_pending_[buf_idx] = true;
-                ++cpu_buf_toggle_;
-            } else {
-                RunHostChunksOnGpu(ctx, lw, count, /*accumulate=*/(lw.gpu_inter > 0),
-                                   copy_wait_ms, slot_wait_ms);
-            }
-        }
-
-        // 7. Post-FFN zero-centered RMSNorm (eps = post_norm_eps) + residual
-        ops::rms_norm_unit_offset(ctx, proj_out_, lw.post_ffn_ln_w, cfg_.post_norm_eps, proj_out_, count, H);
-        ops::residual_add(ctx, hidden_, proj_out_, count * H);
+        ExecuteMlpAndResidual(ctx, lw, count, s_mg_prof,
+                              d2h_wait_ms, cpu_mlp_ms, copy_wait_ms, slot_wait_ms);
     }
 
     session.current_len_ += count;
+    slot_manager_->SyncPosition(session.slot_handle_, session.current_len_);
 
     if (!options.need_logits) {
         if (s_mg_prof) {
@@ -1945,6 +2073,159 @@ Tensor& MuseGlimmerBackend::Forward(Context& ctx,
                       ms_since(t_lm0, t_end), ms_since(tf0, t_end));
     }
     return logits_;
+}
+
+Tensor& MuseGlimmerBackend::ForwardDecodeBatch(
+    Context& ctx,
+    const std::vector<Session*>& sessions,
+    const int* token_ids_device,
+    const int* host_token_ids) {
+    if (!session_owner_ || !slot_manager_) {
+        throw std::logic_error("MuseGlimmerBackend::ForwardDecodeBatch: model is not loaded");
+    }
+    if (&ctx != offload_ctx_) {
+        throw std::invalid_argument("MuseGlimmerBackend::ForwardDecodeBatch: context does not match loaded model");
+    }
+    const int count = static_cast<int>(sessions.size());
+    if (count < 1 || count > static_cast<int>(aila::memory::kMaxBatchDecodeRows)) {
+        throw std::invalid_argument("MuseGlimmerBackend::ForwardDecodeBatch: batch size must be 1..4");
+    }
+    if (!token_ids_device && !host_token_ids) {
+        throw std::invalid_argument("MuseGlimmerBackend::ForwardDecodeBatch: token IDs must be non-null");
+    }
+
+    std::array<aila::memory::BatchSlotHandle, aila::memory::kMaxBatchDecodeRows> handles{};
+    for (int r = 0; r < count; ++r) {
+        if (!sessions[static_cast<size_t>(r)]) {
+            throw std::invalid_argument("MuseGlimmerBackend::ForwardDecodeBatch: null session");
+        }
+        ValidateSession(*sessions[static_cast<size_t>(r)]);
+        handles[static_cast<size_t>(r)] = sessions[static_cast<size_t>(r)]->slot_handle_;
+    }
+    const auto prepared = slot_manager_->PrepareBatch(handles.data(), static_cast<size_t>(count));
+
+    if (count == 1) {
+        ForwardOptions opts{};
+        opts.need_logits = true;
+        opts.host_token_ids = host_token_ids;
+        return Forward(ctx, *sessions[0], token_ids_device, 1, opts);
+    }
+
+    // Drain previous native L0 segmented queue before switching to SYCL batched eager kernels.
+    if (!last_forward_was_eager_) {
+        ctx.aurex().sync_all();
+        last_forward_was_eager_ = true;
+    }
+
+    static const bool s_mg_prof = aila::env::read_flag("AILA_MG_PROFILE", false);
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point a, Clock::time_point b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto tf0 = s_mg_prof ? Clock::now() : Clock::time_point{};
+    double copy_wait_ms = 0.0;
+    double slot_wait_ms = 0.0;
+    double cpu_mlp_ms = 0.0;
+    double d2h_wait_ms = 0.0;
+
+    EnsureRuntimeBuffers(ctx, count);
+    if (!logits_.valid() || logits_.shape(0) < count) {
+        ++scratch_gen_;
+        logits_ = Tensor::allocate(ctx, {std::max(count, 16), cfg_.vocab_size}, aila::DType::bf16);
+    }
+    batch_logits_view_ = Tensor::view(
+        ctx, logits_.data_as<bf16>(), {count, cfg_.vocab_size}, aila::DType::bf16);
+
+    const int H = cfg_.hidden_size;
+    const int L = cfg_.num_hidden_layers;
+
+    EmbedTokensNormalized(ctx, token_ids_device, count, host_token_ids, hidden_);
+    const auto t_embed_end = s_mg_prof ? Clock::now() : Clock::time_point{};
+    const double embed_ms = s_mg_prof ? ms_since(tf0, t_embed_end) : 0.0;
+
+    for (int l = 0; l < L; ++l) {
+        auto& lw = layers_[static_cast<size_t>(l)];
+
+        // 1. Batched pre-attention norm + fused Q/Gate/K/V projection (amortizes weight reads across B rows)
+        ops::rms_norm_unit_offset(ctx, hidden_, lw.input_ln_w, cfg_.rms_norm_eps, normed_, count, H);
+        lw.qkvg_proj.forward(ctx, normed_, qkvg_, count);
+
+        // 2 & 3. Per-session QK-norm + RoPE + KV cache write + gated causal GQA attention
+        for (int r = 0; r < count; ++r) {
+            const auto& rowMeta = prepared.rows[static_cast<size_t>(r)];
+            auto& lkv = sessions[static_cast<size_t>(r)]->layers_[static_cast<size_t>(l)];
+            Tensor qkvg_r = Tensor::view(
+                ctx, qkvg_.data_as<bf16>() + static_cast<size_t>(r) * qkvg_dim_,
+                {1, qkvg_dim_}, aila::DType::bf16);
+            Tensor q_r = Tensor::view(
+                ctx, q_buf_.data_as<bf16>() + static_cast<size_t>(r) * q_dim_,
+                {1, q_dim_}, aila::DType::bf16);
+            Tensor gate_r = Tensor::view(
+                ctx, gate_buf_.data_as<bf16>() + static_cast<size_t>(r) * q_dim_,
+                {1, q_dim_}, aila::DType::bf16);
+            Tensor attn_r = Tensor::view(
+                ctx, attn_out_.data_as<bf16>() + static_cast<size_t>(r) * q_dim_,
+                {1, q_dim_}, aila::DType::bf16);
+
+            ops::muse_glimmer_qk_norm_rope_kv_write(
+                ctx, qkvg_r, q_r, gate_r, lkv.k, lkv.v,
+                /*seq_len=*/1, rowMeta.position, lkv.kv_cap,
+                cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
+                cfg_.rms_norm_eps, cfg_.qk_scale_factor, lw.rope_theta, lkv.is_sliding);
+            ops::muse_glimmer_attention(
+                ctx, q_r, gate_r, lkv.k, lkv.v, attn_r,
+                /*seq_len=*/1, rowMeta.position, lkv.kv_cap,
+                cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
+                lkv.is_sliding ? cfg_.sliding_window : 0);
+        }
+
+        // 4. Batched O projection + post-attention norm + residual
+        lw.o_proj.forward(ctx, attn_out_, proj_out_, count);
+        ops::rms_norm_unit_offset(ctx, proj_out_, lw.post_attn_ln_w, cfg_.post_norm_eps, proj_out_, count, H);
+        ops::residual_add(ctx, hidden_, proj_out_, count * H);
+
+        // 5-7. Batched GPU + Host-Split MLP (amortizes host RAM & GPU MLP bandwidth across B rows)
+        ExecuteMlpAndResidual(ctx, lw, count, s_mg_prof,
+                              d2h_wait_ms, cpu_mlp_ms, copy_wait_ms, slot_wait_ms);
+    }
+
+    // Final RMSNorm + batched LM head + softcapping
+    const auto t_lm0 = s_mg_prof ? Clock::now() : Clock::time_point{};
+    Tensor final_in = Tensor::view(ctx, hidden_.data_as<bf16>(), {count, H}, aila::DType::bf16);
+    Tensor final_normed = Tensor::view(ctx, normed_.data_as<bf16>(), {count, H}, aila::DType::bf16);
+    ops::rms_norm(ctx, final_in, final_norm_w_, cfg_.rms_norm_eps, final_normed, count, H);
+    lm_head_mlx_.forward(ctx, final_normed, batch_logits_view_, count);
+    ops::muse_glimmer_scale_softcap_bf16(
+        ctx, batch_logits_view_, cfg_.output_multiplier, cfg_.final_logit_softcapping, count * cfg_.vocab_size);
+
+    for (auto* s : sessions) {
+        s->current_len_ += 1;
+    }
+    slot_manager_->CommitBatch(prepared);
+
+    if (s_mg_prof) {
+        ctx.synchronize();
+        const auto t_end = Clock::now();
+        AILA_LOG_INFO("[MG BatchProf] B=%d max_len=%d embed=%.2f d2h=%.2f cpu_mlp=%.2f copy_wait=%.2f slot_wait=%.2f lmhead=%.2f total=%.2f ms",
+                      count, prepared.max_attention_len, embed_ms, d2h_wait_ms, cpu_mlp_ms,
+                      copy_wait_ms, slot_wait_ms, ms_since(t_lm0, t_end), ms_since(tf0, t_end));
+    }
+    return batch_logits_view_;
+}
+
+Tensor& MuseGlimmerBackend::ForwardDecodeBatchSessions(
+    Context& ctx,
+    const std::vector<IBackendSession*>& sessions,
+    const int* tokenIdsDevice,
+    const int* hostTokenIds,
+    bool skipLogitsD2DIfL0Argmax) {
+    (void)skipLogitsD2DIfL0Argmax;
+    std::vector<Session*> typed;
+    typed.reserve(sessions.size());
+    for (auto* s : sessions) {
+        typed.push_back(static_cast<Session*>(s));
+    }
+    return ForwardDecodeBatch(ctx, typed, tokenIdsDevice, hostTokenIds);
 }
 
 bool MuseGlimmerBackend::ValidateAndEstimateSessionMemory(

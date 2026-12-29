@@ -2,6 +2,7 @@
 
 #include "models/IModelBackend.hpp"
 #include "HybridLayerExecution.hpp"
+#include "memory/BatchSlotManager.hpp"
 #include "core/ExecutionPolicy.hpp"
 #include "core/Tensor.hpp"
 #include "ops/GdnChunkOps.hpp"
@@ -69,8 +70,9 @@ public:
         Session& operator=(Session&&) = delete;
 
         int CurrentLength() const override { return currentLength_; }
-        uint64_t session_instance_id() const noexcept { return sessionInstanceId_; }
-        uint64_t SessionInstanceId() const noexcept override { return sessionInstanceId_; }
+        uint64_t session_instance_id() const noexcept { return slotHandle_.session_id; }
+        uint64_t SessionInstanceId() const noexcept override { return slotHandle_.session_id; }
+        uint32_t BatchSlotId() const noexcept override { return slotHandle_.slot_id; }
         int Capacity() const override { return capacity_; }
         std::size_t CacheBytes() const override { return cacheBytes_; }
         // Float payload reservation: persistent host mirrors plus the maximum
@@ -90,6 +92,8 @@ public:
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
+        std::weak_ptr<aila::memory::BatchSlotManager> slotManager_;
+        aila::memory::BatchSlotHandle slotHandle_{};
         int currentLength_ = 0;
         int capacity_ = 0;
         std::size_t cacheBytes_ = 0;
@@ -132,7 +136,6 @@ public:
         bool graphNeedsSyclSync_ = true;
         const void* graphLogitsPtr_ = nullptr;
         std::shared_ptr<sycl::queue> kvCopyQueue_;
-        uint64_t sessionInstanceId_ = 0;
     };
 
     Qwen35HybridBackend();
@@ -237,6 +240,7 @@ public:
         return PrepareDecodeGraph(ctx, static_cast<Session&>(session));
     }
     bool SupportsRecurrentPrefillSplit() const noexcept override { return true; }
+    void OnSessionDestroy(uint64_t sessionId) noexcept override;
 
     // IBatchDecodeCapability
     bool NeedsDeviceTokenIdsH2D() const noexcept override { return true; }
@@ -408,13 +412,12 @@ private:
     bool EnsureDecodeGraph(Context& ctx, Session& session);
     struct BatchDecodeGraph;
     bool TryForwardBatchDecodeGraph(Context& ctx, const std::vector<Session*>& sessions,
+                                    const aila::memory::PreparedBatch& prepared,
                                     const int* tokenIdsDevice, const int* hostTokenIds);
+    int FirstLinearConvHead(const Session& session) const noexcept;
     static constexpr size_t kMaxBatchDecodeGraphs = 4;
-    std::array<std::unique_ptr<BatchDecodeGraph>, kMaxBatchDecodeGraphs> batchDecodeGraphs_;
-    uint64_t batchDecodeGraphTick_ = 0;
-    uint64_t nextSessionInstanceId_ = 1;
-    std::array<int32_t, 4> lastBatchGraphArgmax_{};
-    int lastBatchGraphArgmaxRows_ = 0;
+    std::shared_ptr<aila::memory::BatchSlotManager> slotManager_;
+    aila::memory::BatchPlanCache<BatchDecodeGraph, kMaxBatchDecodeGraphs> batchDecodeGraphCache_;
     void ExecuteLayer(const LayerPlan& plan, const LayerExecution& execution);
     Tensor& ForwardImpl(Context& ctx, Session& session, const int* tokenIdsDevice,
                         int count, bool lastTokenOnly, const int* hostTokenIds = nullptr,
