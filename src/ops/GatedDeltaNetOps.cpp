@@ -997,9 +997,7 @@ void run_linear_delta_prefill_gpu_batched(
     // Opt-in software-pipelined state walk. Default off keeps the historical
     // kernel unchanged; the explicit parameter lets one process compare both
     // variants bit-for-bit.
-    static const bool s_mlp_prefetch_cached =
-        aila::env::read_flag("AILA_Q4E_GDN_MLP_PREFETCH", false);
-    const bool use_prefetch = force_prefetch || s_mlp_prefetch_cached;
+    const bool use_prefetch = force_prefetch;
     if (geom.gate_act == GateActivation::Sigmoid) {
         if (use_prefetch) {
             run_linear_delta_prefill_gpu_batched_impl<GateActivation::Sigmoid, true>(

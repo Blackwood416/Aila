@@ -57,9 +57,8 @@ inline bool is_supported_cpu_geometry(int hidden, int intermediate) {
            (hidden == 2048 && intermediate == 512);
 }
 void compute_expert(const ops::MoeExpertSlotHost& slot, const bf16* x, bf16* h, float* out, int hidden, int intermediate) {
-    static const bool gpu_order = aila::env::read_flag("AILA_Q4E_CPU_GPU_ORDER", false);
     ops::cpu::cpu_expert_forward(slot, x, out, 1, h, nullptr, 1.0f, false, hidden, intermediate, hidden, 64,
-        gpu_order ? ops::cpu::CpuKernelBackend::GpuOrderAvx2 : ops::cpu::CpuKernelBackend::Auto);
+        ops::cpu::CpuKernelBackend::Auto);
 }
 }
 
@@ -139,9 +138,6 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
     tbb::task_arena arena;
     ops::cpu::CpuCorePartition partition;
     std::unique_ptr<ops::cpu::CpuTilePool> tilePool;
-    bool batched;
-    bool mmap_prefetch;
-    bool mmap_touch;
     bool diagnostic;
     bool verify_q8;
     bool verify_a64;
@@ -169,9 +165,7 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
     std::thread thread;
 
     explicit CpuWorker(int threads, const ops::cpu::CpuCorePartition& cpu_partition)
-        : arena(threads), partition(cpu_partition), batched(aila::env::read_flag("AILA_Q4E_CPU_BATCH", false)),
-        mmap_prefetch(aila::env::read_flag("AILA_Q4E_CPU_MMAP_PREFETCH", false)),
-        mmap_touch(aila::env::read_flag("AILA_Q4E_CPU_MMAP_TOUCH", false)),
+        : arena(threads), partition(cpu_partition),
         diagnostic(aila::env::read_flag("AILA_Q4E_CPU_DIAGNOSTIC", false)),
         verify_q8(aila::env::read_flag("AILA_Q4E_CPU_Q8_VERIFY", false)),
         verify_a64(aila::env::read_flag("AILA_Q4E_CPU_A64_VERIFY", false)),
@@ -387,79 +381,6 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
         }
         completed.scale_cache_prepare_ns = steady_ns() - completed.scale_cache_begin_ns;
     }
-    void prepare_mapped_sources(const Job& current, Result& completed) {
-#ifdef _WIN32
-        if ((!mmap_prefetch && !mmap_touch) || !current.resident_prepared || current.count <= 0 ||
-            current.count > ops::cpu::kMaxExpertBatchTasks ||
-            !is_supported_cpu_geometry(current.hidden, current.intermediate)) return;
-        // Only this layer's admitted immutable sources. The worker can block in
-        // the OS while the coordinator submits GPU work. Neither mode pins pages.
-        WIN32_MEMORY_RANGE_ENTRY ranges[ops::cpu::kMaxExpertBatchTasks * 8];
-        ULONG_PTR range_count = 0;
-        uint64_t bytes = 0;
-        auto append = [&](const void* address, size_t length) {
-            if (!address || !length) return;
-            for (ULONG_PTR i = 0; i < range_count; ++i)
-                if (ranges[i].VirtualAddress == address && ranges[i].NumberOfBytes == length) return;
-            ranges[range_count++] = {const_cast<void*>(address), length};
-            bytes += length;
-        };
-        auto matrix = [&](const uint8_t* packed, const float* absmax,
-                          const ops::MoeNestedScaleHost& nested, int rows, int columns) {
-            append(packed, size_t(rows) * columns / 2);
-            const size_t scales = size_t(rows) * columns / 64;
-            if (nested.codes) {
-                append(nested.codes, scales);
-                const size_t blocksize = nested.blocksize > 0 ? size_t(nested.blocksize) : 256;
-                append(nested.nested_absmax, ((scales + blocksize - 1) / blocksize) * sizeof(float));
-                append(nested.nested_quant_map, 256 * sizeof(float));
-            } else append(absmax, scales * sizeof(float));
-        };
-        for (int c = 0; c < current.count; ++c) {
-            if (!current.mapped_tasks[c]) continue;
-            const auto& source = current.tasks[c].slot;
-            matrix(source.gate_up_packed, source.gate_up_absmax, source.gate_up_nested,
-                2 * current.intermediate, current.hidden);
-            matrix(source.down_packed, source.down_absmax, source.down_nested,
-                current.hidden, current.intermediate);
-        }
-        if (!range_count) return;
-        if (mmap_prefetch) {
-            // Advisory physical-cache hint; failures leave ordinary reads intact.
-            completed.prefetch_begin_ns = steady_ns();
-            const BOOL accepted = PrefetchVirtualMemory(GetCurrentProcess(), range_count, ranges, 0);
-            completed.prefetch_ns = steady_ns() - completed.prefetch_begin_ns;
-            completed.prefetch_calls = 1;
-            completed.prefetch_ranges = range_count;
-            completed.prefetch_bytes = bytes;
-            completed.prefetch_failures = accepted ? 0 : 1;
-        }
-        if (mmap_touch) {
-            completed.touch_begin_ns = steady_ns();
-            static const size_t page_size = [] {
-                SYSTEM_INFO info{};
-                GetSystemInfo(&info);
-                return info.dwPageSize ? size_t(info.dwPageSize) : size_t(4096);
-            }();
-            for (ULONG_PTR i = 0; i < range_count; ++i) {
-                const auto* start = static_cast<const uint8_t*>(ranges[i].VirtualAddress);
-                const size_t length = ranges[i].NumberOfBytes;
-                // Touch the leading page at the actual span start, never at its
-                // rounded-down address (which may be outside short metadata).
-                (void)*static_cast<const volatile uint8_t*>(start);
-                ++completed.touch_pages;
-                const size_t next_page = page_size - (reinterpret_cast<uintptr_t>(start) % page_size);
-                for (size_t offset = next_page; offset < length; offset += page_size) {
-                    (void)*static_cast<const volatile uint8_t*>(start + offset);
-                    ++completed.touch_pages;
-                }
-            }
-            completed.touch_ns = steady_ns() - completed.touch_begin_ns;
-        }
-#else
-        (void)current; (void)completed;
-#endif
-    }
     void execute_compute(Job& current, Result& completed) {
         std::array<ops::cpu::CpuExpertTask, ops::cpu::kMaxExpertBatchTasks>
             original_tasks;
@@ -471,33 +392,28 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
             if (!current.count) return;
             if (verify_a64 && !current.resident_prepared)
                 throw std::invalid_argument("CPU A64 verification requires resident Activation64 tasks");
-            if (batched || current.resident_prepared) {
+            if (current.resident_prepared) {
                 if (!is_supported_cpu_geometry(current.hidden, current.intermediate))
                     throw std::invalid_argument("CPU batch requires real Q4E geometry");
-                static const bool gpu_order = aila::env::read_flag("AILA_Q4E_CPU_GPU_ORDER", false);
-                static const bool prepared = aila::env::read_flag("AILA_Q4E_CPU_PREPARED_INPUT", false);
                 static const bool nf4_q8 = aila::env::read_flag("AILA_Q4E_CPU_NF4_Q8", true);
-                static const bool nf4_q8_block64 = aila::env::read_flag("AILA_Q4E_CPU_NF4_Q8_BLOCK64", false);
-                static const bool nf4_q8_row4 = aila::env::read_flag("AILA_Q4E_CPU_NF4_Q8_ROW4", false);
                 static const bool nf4_scale_shift = aila::env::read_flag("AILA_Q4E_CPU_SCALE_SHIFT", true);
                 static const bool nf4_q8_activation64 = aila::env::read_flag("AILA_Q4E_CPU_Q8_ACTIVATION64", true);
-                if (current.resident_prepared && nf4_q8 && nf4_q8_activation64 && verify_q8)
+                if (nf4_q8 && nf4_q8_activation64 && verify_q8)
                     throw std::invalid_argument("Activation64 uses different Q8 arithmetic; H8 bitwise verification is incompatible");
                 if (verify_a64 && (!nf4_q8 || !nf4_q8_activation64))
                     throw std::invalid_argument("CPU A64 verification requires the NF4Q8 Activation64 primary backend");
-                if (current.resident_prepared && nf4_q8 && nf4_q8_activation64 && !activation64_logged) {
+                if (nf4_q8 && nf4_q8_activation64 && !activation64_logged) {
                     AILA_LOG_DEBUG("[Q4E CpuActivation64Enabled] activation_block=64 merged_integer_halves=1");
                     activation64_logged = true;
                 }
-                if (current.resident_prepared && nf4_q8 && nf4_scale_shift && !scale_shift_logged) {
+                if (nf4_q8 && nf4_scale_shift && !scale_shift_logged) {
                     AILA_LOG_DEBUG("[Q4E CpuScaleShiftEnabled] nested_block256=shift8 other_blocks=division");
                     scale_shift_logged = true;
                 }
-                const auto batch_backend = current.resident_prepared
-                    ? (nf4_q8 ? (nf4_q8_activation64 ? ops::cpu::CpuKernelBackend::Nf4Q8Activation64Avx2 : nf4_q8_block64 ? ops::cpu::CpuKernelBackend::Nf4Q8Block64Avx2 : nf4_q8_row4 ? ops::cpu::CpuKernelBackend::Nf4Q8Row4Avx2 : ops::cpu::CpuKernelBackend::Nf4Q8Avx2)
-                              : ops::cpu::CpuKernelBackend::GpuOrderPreparedAvx2)
-                    : (gpu_order ? (prepared ? ops::cpu::CpuKernelBackend::GpuOrderPreparedAvx2 : ops::cpu::CpuKernelBackend::GpuOrderAvx2)
-                                 : ops::cpu::CpuKernelBackend::Avx2);
+                const auto batch_backend = nf4_q8
+                    ? (nf4_q8_activation64 ? ops::cpu::CpuKernelBackend::Nf4Q8Activation64Avx2
+                                           : ops::cpu::CpuKernelBackend::Nf4Q8Avx2)
+                    : ops::cpu::CpuKernelBackend::GpuOrderPreparedAvx2;
                 if (current.group_count > 0) {
                     ops::cpu::cpu_expert_batch_forward_groups(current.groups.data(), current.group_count,
                         current.group_members.data(), current.tasks.data(), current.count,
@@ -542,7 +458,7 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
                     current.h + c * current.intermediate, current.out + c * current.hidden,
                     current.hidden, current.intermediate);
         };
-        if (tilePool != nullptr && !(verify_q8 || verify_a64) && (batched || current.resident_prepared)) {
+        if (tilePool != nullptr && !(verify_q8 || verify_a64) && current.resident_prepared) {
             run_body();
         } else {
             arena.execute(run_body);
@@ -554,7 +470,6 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
             if (busy || pending)
                 throw std::logic_error("CPU direct execution requires an idle worker");
         }
-        prepare_mapped_sources(current, completed);
         prepare_cached_scales(current, completed);
         execute_compute(current, completed);
     }
@@ -599,8 +514,7 @@ struct Qwen4ExpExpertExecutor::CpuWorker {
                     }
                     completed.route_count = current.count;
                 }
-                prepare_mapped_sources(current, completed);
-                // Preserve immutable nested refs before rebinding only scale
+                        // Preserve immutable nested refs before rebinding only scale
                 // metadata. Async route jobs have no coordinator reference array.
                 std::array<ops::cpu::CpuExpertTask, ops::cpu::kMaxExpertBatchTasks> original_tasks;
                 if (verify_q8 || verify_a64)

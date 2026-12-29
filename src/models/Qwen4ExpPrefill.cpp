@@ -20,9 +20,8 @@ void Qwen4ExpBnb4Backend::RunAttentionLayerTile(
     auto& cache = session.layerCaches_[L];
     const int cached_len = start_pos + count;
     constexpr int full_rotary_dim = 64;
-    static const bool s_small_rows_decode = aila::env::read_flag("AILA_Q4E_SMALL_ROWS_DECODE", false);
     const bool small_rows_decode =
-        (s_small_rows_decode || verify_rows_alignment_ || verify_decode_kernels_) &&
+        (verify_rows_alignment_ || verify_decode_kernels_) &&
         count >= 2 && count <= 4;
     auto project_prefill = [&](Projection& projection, Tensor& x, Tensor& y) {
         if (small_rows_decode) projection.ForwardDecodeRows(ctx, linear_scratch_, x, y, count);

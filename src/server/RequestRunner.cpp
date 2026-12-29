@@ -1,6 +1,5 @@
 #ifdef _WIN32
 #include <winsock2.h>
-#include "base/ResourceConfig.hpp"
 #include <Windows.h>
 #else
 #include <sys/socket.h>
@@ -12,6 +11,7 @@ inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(::getpid()); }
 #endif
 
 #include "server/RequestRunner.hpp"
+#include "base/ResourceConfig.hpp"
 
 #include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"

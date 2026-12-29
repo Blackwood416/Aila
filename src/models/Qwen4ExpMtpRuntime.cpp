@@ -286,9 +286,7 @@ Qwen4ExpMtpRuntime::Qwen4ExpMtpRuntime(Context& context, Qwen4ExpBnb4Backend& ba
             ? headTarget.pp_peers_.back().weights
             : weights;
 
-        const int serverWidth = aila::env::read_int_raw("AILA_Q4E_SERVER_MTP_WIDTH", 0);
-        const int widthDefault = (serverWidth >= 2 && serverWidth <= 4) ? serverWidth : 2;
-        configuredWidth = std::clamp(aila::env::read_int_raw("AILA_Q4E_MTP_WIDTH", widthDefault), 2, 4);
+        configuredWidth = std::clamp(aila::env::read_int_raw("AILA_Q4E_MTP_WIDTH", 2), 2, 4);
 
         draft = std::make_unique<Qwen4ExpMtpDraft>(*draftCtx_, *draftTarget_, draftWeights);
         const int hiddenRowsCap = std::min(cap, Qwen4ExpMtpDraft::kMtpBatchEmbedTile);

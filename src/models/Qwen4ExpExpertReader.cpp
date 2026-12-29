@@ -590,8 +590,7 @@ std::unique_ptr<IExpertReader> CreateExpertReader(
     if (type == ExpertReaderType::OverlappedReadFile) {
         return CreateOverlappedReadFileExpertReader(geom, shard_paths, layers);
     }
-    const bool virtual_prefetch = aila::env::read_flag("AILA_Q4E_MMAP_PREFETCH", false);
-    return CreateMmapExpertReader(geom, layers, virtual_prefetch);
+    return CreateMmapExpertReader(geom, layers, false);
 }
 
 } // namespace aila

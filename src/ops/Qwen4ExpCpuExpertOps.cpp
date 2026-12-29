@@ -540,12 +540,10 @@ inline __m128 a64_nested_scale4_ptrs(const uint8_t* codes, const float* nested_a
 inline A64ScaleMode a64_scale_mode(const float* absmax,
     const MoeNestedScaleHost& nested, bool nf4_scale_shift) {
     static const bool registerScale = aila::env::read_flag("AILA_Q4E_CPU_SCALE_REGISTER", true);
-    static const bool byteShuffle = aila::env::read_flag("AILA_Q4E_CPU_BYTE_SHUFFLE", false);
     if (nested.codes == nullptr && absmax != nullptr) return A64ScaleMode::FlatF32;
     if (nf4_scale_shift && nested.codes != nullptr && nested.blocksize == 256 &&
         nested.nested_absmax != nullptr && nested.nested_quant_map != nullptr)
-        return byteShuffle ? A64ScaleMode::Nested256ByteShuffle : registerScale
-            ? A64ScaleMode::Nested256Register : A64ScaleMode::Nested256;
+        return registerScale ? A64ScaleMode::Nested256Register : A64ScaleMode::Nested256;
     return A64ScaleMode::Generic;
 }
 
@@ -2766,12 +2764,11 @@ void cpu_expert_batch_forward(const CpuExpertTask* tasks, int count,
         backend == CpuKernelBackend::Nf4Q8Block64Avx2) {
         static const bool a64_specialize = aila::env::read_flag("AILA_Q4E_CPU_A64_SPECIALIZE", true);
         static const bool a64_row2 = aila::env::read_flag("AILA_Q4E_CPU_A64_ROW2", true);
-        static const bool per_expert_dag = aila::env::read_flag("AILA_Q4E_CPU_PER_EXPERT_DAG", false);
         nf4_q8_batch_forward(tasks, count, x, tokens, h, out, resolve_quant_map(quant_map),
             backend == CpuKernelBackend::Nf4Q8Row4Avx2, backend == CpuKernelBackend::Nf4Q8Block64Avx2,
             backend == CpuKernelBackend::Nf4Q8Activation64Avx2, timings, nf4_scale_shift,
             a64_specialize_override.value_or(a64_specialize), a64_row2_override.value_or(a64_row2),
-            per_expert_dag_override.value_or(per_expert_dag), dag_test_hooks,
+            per_expert_dag_override.value_or(false), dag_test_hooks,
             nullptr, nullptr, 0, hidden_dim, intermediate_dim);
         return;
     }
@@ -2890,11 +2887,10 @@ void cpu_expert_batch_forward_groups(const CpuExpertGroup* groups, int group_cou
     }
     static const bool a64_specialize = aila::env::read_flag("AILA_Q4E_CPU_A64_SPECIALIZE", true);
     static const bool a64_row2 = aila::env::read_flag("AILA_Q4E_CPU_A64_ROW2", true);
-    static const bool per_expert_dag = aila::env::read_flag("AILA_Q4E_CPU_PER_EXPERT_DAG", false);
     nf4_q8_batch_forward(tasks, pair_count, x, tokens, h, out, resolve_quant_map(quant_map),
         backend == CpuKernelBackend::Nf4Q8Row4Avx2, backend == CpuKernelBackend::Nf4Q8Block64Avx2,
         backend == CpuKernelBackend::Nf4Q8Activation64Avx2, timings, nf4_scale_shift,
-        a64_specialize, a64_row2, per_expert_dag, nullptr, groups, members, group_count,
+        a64_specialize, a64_row2, false, nullptr, groups, members, group_count,
         hidden_dim, intermediate_dim);
 #else
     throw std::runtime_error("CPU expert batch requires AVX2/FMA");

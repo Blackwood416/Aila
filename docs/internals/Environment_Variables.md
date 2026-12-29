@@ -678,19 +678,9 @@ The variables below are low-level kernel, scheduler, CPU-offload, and diagnostic
 | `AILA_Q4E_CPU_A64_ROW2` | bool | `1` | Use 2-row specialized activation-64 CPU expert kernel (`Qwen4ExpCpuExpertOps.cpp`). |
 | `AILA_Q4E_CPU_A64_SPECIALIZE` | bool | `1` | Use specialized activation-64 CPU expert kernel path (`Qwen4ExpCpuExpertOps.cpp`). |
 | `AILA_Q4E_CPU_A64_VERIFY` | bool | `0` | Verify CPU activation-64 expert outputs against reference (`Qwen4ExpExpertExecutor.cpp`). |
-| `AILA_Q4E_CPU_BATCH` | bool | `0` | Enable batched CPU expert submission in `Qwen4ExpExpertExecutor`. |
-| `AILA_Q4E_CPU_BYTE_SHUFFLE` | bool | `0` | Use byte-shuffle NF4 unpacking variant in CPU expert kernels. |
 | `AILA_Q4E_CPU_DEFER_ARENA_WAIT` | bool | `0` | Defer waiting on arena readiness in CPU cold-expert execution. |
 | `AILA_Q4E_CPU_DIAGNOSTIC` | bool | `0` | Emit CPU cold-expert diagnostic logs in `Qwen4ExpExpertExecutor`. |
-| `AILA_Q4E_CPU_EXPERT_DISPATCH` | bool | `0` | Enable CPU expert dispatch in resident-decode mode (`Qwen4ExpLoader.cpp`). |
-| `AILA_Q4E_CPU_GPU_ORDER` | bool | `0` | Match GPU accumulation order in CPU expert executor for numerical comparison. |
-| `AILA_Q4E_CPU_MMAP_PREFETCH` | bool | `0` | Issue OS mmap prefetch for CPU cold-expert reads. |
-| `AILA_Q4E_CPU_MMAP_TOUCH` | bool | `0` | Touch mmap pages before CPU cold-expert execution. |
 | `AILA_Q4E_CPU_NF4_Q8` | bool | `1` | Enable Q8 intermediate quantization path for CPU NF4 expert kernels. |
-| `AILA_Q4E_CPU_NF4_Q8_BLOCK64` | bool | `0` | Use block-64 Q8 variant for CPU NF4 expert kernels. |
-| `AILA_Q4E_CPU_NF4_Q8_ROW4` | bool | `0` | Use 4-row Q8 variant for CPU NF4 expert kernels. |
-| `AILA_Q4E_CPU_PER_EXPERT_DAG` | bool | `0` | Schedule CPU expert work with a per-expert DAG instead of flat tile pool. |
-| `AILA_Q4E_CPU_PREPARED_INPUT` | bool | `0` | Use pre-prepared input path in `Qwen4ExpExpertExecutor`. |
 | `AILA_Q4E_CPU_Q8_ACTIVATION64` | bool | `1` | Enable 64-element block activation quantization in CPU NF4 Q8 experts. |
 | `AILA_Q4E_CPU_Q8_CHUNKS` | int | `0` | Chunking factor (`0..8`) for CPU Q8 expert kernel partitioning. |
 | `AILA_Q4E_CPU_Q8_VERIFY` | bool | `0` | Verify CPU Q8 expert outputs against FP32 reference. |
@@ -706,16 +696,12 @@ The variables below are low-level kernel, scheduler, CPU-offload, and diagnostic
 | `AILA_Q4E_DEVICE_QUEUE_PROFILING` | bool | `0` | Enable SYCL queue profiling property on Qwen4Exp device queue. |
 | `AILA_Q4E_EXPERT_HISTOGRAM` | bool | `0` | Collect per-layer routed expert selection histograms during runs. |
 | `AILA_Q4E_EXPERT_MAJOR_PREFILL` | bool | `1` | Use expert-major prefill dispatch layout when compact tiling is enabled. |
-| `AILA_Q4E_FUSED_PREFILL` | bool | `0` | Enable experimental fused prefill path in Qwen4Exp loader/PLE. |
 | `AILA_Q4E_FUSE_ATTN_MLP_GR` | bool | `1` | Fuse attention/MLP gate-residual operations in `Qwen4ExpForward`. |
 | `AILA_Q4E_GDN_FUSED_SCAN` | bool | `1` | Use fused GDN chunk scan kernel (`GdnChunkOps.cpp`). |
 | `AILA_Q4E_GDN_HISTORY_FUSED` | bool | `1` | Fuse GDN history update during Qwen4Exp prefill. |
-| `AILA_Q4E_GDN_MLP_PREFETCH` | bool | `0` | Prefetch MLP weights during GDN kernel execution (`GatedDeltaNetOps.cpp`). |
-| `AILA_Q4E_GPU_NF4_Q8` | bool | `0` | Experimental GPU NF4-to-Q8 decode path (`Qwen4ExpLoader.cpp`). |
 | `AILA_Q4E_GPU_Q8_ADAPTIVE_WG` | int | `0` | Override work-group size for adaptive GPU Q8 MoE decode (`0` = auto). |
 | `AILA_Q4E_GPU_Q8_FAST_RTE` | bool | `0` | Use fast round-to-nearest-even in GPU Q8 MoE decode kernels. |
 | `AILA_Q4E_HC_DECODE_DOWN_WG` | int | `256` | Work-group size for Hyper-Connection decode down-projection. |
-| `AILA_Q4E_HC_DECODE_UP_STREAMS` | bool | `0` | Use multi-stream Hyper-Connection decode up-projection variant. |
 | `AILA_Q4E_HC_SUBMIT_TIMING` | bool | `0` | Log host submission timing for Hyper-Connection operations. |
 | `AILA_Q4E_HOST_ARENA_PREFETCH` | bool | `1` | Prefetch upcoming chunks while filling `Qwen4ExpHostArena`. |
 | `AILA_Q4E_HOST_ARENA_PREFETCH_ASYNC` | bool | `1` | Run `Qwen4ExpHostArena` file prefetch asynchronously. |
@@ -725,7 +711,6 @@ The variables below are low-level kernel, scheduler, CPU-offload, and diagnostic
 | `AILA_Q4E_L0_SDPA_SPLIT` | int | `64` | SDPA split-K tile size (`32..128`) in Qwen4Exp MTP L0 draft replay. |
 | `AILA_Q4E_LOAD_TIMING` | bool | `0` | Log detailed Qwen4Exp model and host-arena load timing breakdowns. |
 | `AILA_Q4E_LOG_DISPATCH` | bool | `0` | Log Qwen4Exp per-forward dispatch path selection. |
-| `AILA_Q4E_MMAP_PREFETCH` | bool | `0` | Enable OS virtual-memory prefetch in `Qwen4ExpExpertReader`. |
 | `AILA_Q4E_MOE_FRONT_FUSED` | bool | `1` | Fuse front-end MoE router/normalization operations in Qwen4Exp decode and L0 replay. |
 | `AILA_Q4E_MTP_BOUNDARY_DUMP` | bool | `0` | Dump MTP speculative boundary tensors for parity debugging (`Model.cpp`). |
 | `AILA_Q4E_PLE_ASYNC` | bool | `1` | Run PLE N-gram lookup asynchronously overlapped with layer execution. |
@@ -737,18 +722,10 @@ The variables below are low-level kernel, scheduler, CPU-offload, and diagnostic
 | `AILA_Q4E_PREFILL_EXPERT_XMX_ROWS` | int | `4096` | Maximum chunk row count (`>= 16`) per `MoeExpertXmx` prefill dispatch. |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_W_F16` | bool | `0` | Use FP16 dequantized weights in `MoeExpertXmx` prefill GEMM. |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_W_KN` | bool | `0` | Use `[K, N]` weight layout in `MoeExpertXmx` prefill GEMM. |
-| `AILA_Q4E_PREFILL_MOE_ROWS` | bool | `0` | Enable row-batched prefill MoE path (`Qwen4ExpLoader.cpp`). |
 | `AILA_Q4E_PREFILL_STAGING_BANKS` | int | `staging_banks` | Override number of GPU staging banks used during Qwen4Exp prefill. |
 | `AILA_Q4E_PROFILE_COMPONENTS` | bool | `0` | Log per-component Qwen4Exp forward timing breakdown. |
 | `AILA_Q4E_QSA_KV_GROUPED` | bool | unset (auto) | Override grouped KV layout for QSA attention (`AttentionOps.cpp`). |
-| `AILA_Q4E_RESIDENT_DECODE` | int | `0` | Override resident-decode expert mode (`0` = default). |
-| `AILA_Q4E_RESIDENT_PREFILL` | bool | `0` | Enable resident-only prefill mode (`Qwen4ExpLoader.cpp`). |
-| `AILA_Q4E_ROUTE_BEFORE_SHARED` | bool | `0` | Submit MoE routing before shared-expert projection (`Qwen4ExpForward.cpp`). |
 | `AILA_Q4E_ROUTE_REPLAY_COUNT` | bool | `0` | Log router replay counts in `Qwen4ExpForward`. |
-| `AILA_Q4E_SERVER_MTP_WIDTH` | int | `0` | Server-side override for MTP speculative window width (`0` = use `AILA_Q4E_MTP_WIDTH`). |
-| `AILA_Q4E_SMALL_ROWS_DECODE` | bool | `0` | Route small multi-row prefill chunks through single-row decode kernels. |
-| `AILA_Q4E_SMALL_ROWS_HC` | bool | `0` | Use small-row Hyper-Connection decode kernel path. |
-| `AILA_Q4E_STAGEIN_AFTER_ROUTE` | bool | `0` | Start cold-expert stage-in only after routing completes (`Qwen4ExpForward.cpp`). |
 | `AILA_Q4E_STAGEIN_HOIST` | bool | `1` | Hoist cold-expert stage-in scheduling earlier in Qwen4Exp decode. |
 | `AILA_Q4E_STAGE_COPY_PARALLEL` | bool | `1` | Parallelize staging copy preparation in `Qwen4ExpAdaptiveCache`. |
 | `AILA_Q4E_STAGE_DIRECT_ARENA` | bool | `1` | Stage cold experts directly from `Qwen4ExpHostArena` without intermediate copy. |

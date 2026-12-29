@@ -59,7 +59,7 @@ struct CpuExpertDagTestHooks {
 // A64 specialization defaults to the cached AILA_Q4E_CPU_A64_SPECIALIZE flag;
 // A64 row2 defaults to cached AILA_Q4E_CPU_A64_ROW2. Explicit overrides
 // let tests compare each independent path without changing ENV. The cached,
-// default-off AILA_Q4E_CPU_PER_EXPERT_DAG applies only to A64 and only when
+// default-off per_expert_dag_override applies only to A64 and only when
 // timings is null: overlapping phases cannot use the old serial timing fields.
 // It returns only after every descendant task drains, including exceptions.
 void cpu_expert_batch_forward(const CpuExpertTask* tasks, int count,

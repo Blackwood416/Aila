@@ -180,11 +180,7 @@ void Qwen4ExpBnb4Backend::free_pinned_host_buffers() {
     // The drain above retired the row upload; the event must not outlive the
     // pinned blocks it was reading.
     embed_h2d_event_ = sycl::event{};
-    if (batch_slots_host_) context_->free_host(batch_slots_host_);
-    if (batch_slots_dev_) context_->free_device(batch_slots_dev_);
     if (batch_weights_dev_) context_->free_device(batch_weights_dev_);
-    batch_slots_host_ = nullptr;
-    batch_slots_dev_ = nullptr;
     batch_weights_dev_ = nullptr;
 
     if (expert_offsets_host_) context_->free_host(expert_offsets_host_);
@@ -250,8 +246,7 @@ bool Qwen4ExpBnb4Backend::load(
     if (moe_compact_tile_ && (moe_compact_tile_ != 256 && moe_compact_tile_ != 512 && moe_compact_tile_ != 1024))
         throw std::invalid_argument("AILA_Q4E_MOE_COMPACT_ACTS must be 0, 256, 512 or 1024");
     if (moe_compact_tile_ && (!aila::env::read_flag("AILA_Q4E_EXPERT_MAJOR_PREFILL", true) ||
-        aila::env::read_int("AILA_Q4E_DEMAND_MICROBATCH",0) <= 0 ||
-        aila::env::read_flag("AILA_Q4E_CPU_EXPERT_DISPATCH",false)))
+        aila::env::read_int("AILA_Q4E_DEMAND_MICROBATCH",0) <= 0))
         throw std::invalid_argument("Compact MoE requires GPU ALU expert-major demand microbatches");
     prefill_attention_tile_ = aila::env::read_int("AILA_Q4E_PREFILL_ATTN_TILE", 0);
     if (prefill_attention_tile_ != 0 && prefill_attention_tile_ != 128 &&
@@ -462,8 +457,7 @@ bool Qwen4ExpBnb4Backend::load(
             proj.SetAllowAsyncDequant(true);
         }
         static const bool s_q4e_prefill_xmx =
-            aila::env::read_flag("AILA_Q4E_PREFILL_XMX", true) ||
-            aila::env::read_flag("AILA_Q4E_FUSED_PREFILL", false);
+            aila::env::read_flag("AILA_Q4E_PREFILL_XMX", true);
         static const bool s_direct_prefill_io =
             aila::env::read_flag("AILA_Q4E_DIRECT_PREFILL_IO", true);
         proj.SetDirectPrefillIo(s_direct_prefill_io);
@@ -1457,14 +1451,12 @@ bool Qwen4ExpBnb4Backend::load(
 
     ensure_runtime_buffers(ctx, 1);
     load_mark("runtime buffers (ensure_runtime_buffers)");
-    static const int s_resident_decode = aila::env::read_int("AILA_Q4E_RESIDENT_DECODE", 0);
     cold_mode_ = aila::env::read_int("AILA_Q4E_COLD_MODE",0);
     if(profile_hotset && !cold_mode_)cold_mode_=1;
-    resident_prefill_ = aila::env::read_flag("AILA_Q4E_RESIDENT_PREFILL",false);
+    resident_prefill_ = false;
     if(cold_mode_<0 || cold_mode_>2)throw std::invalid_argument("Cold mode must be 0/1/2");
-    resident_decode_mode_ = cold_mode_ ? 2 : s_resident_decode;
-    if (resident_decode_mode_ < 0 || resident_decode_mode_ > 2 ||
-        (resident_decode_mode_ && aila::env::read_flag("AILA_Q4E_CPU_EXPERT_DISPATCH", false))) {
+    resident_decode_mode_ = cold_mode_ ? 2 : 0;
+    if (resident_decode_mode_ < 0 || resident_decode_mode_ > 2) {
         if (error_message) *error_message = "Resident decode currently supports GPU-only mode 0/1/2";
         return false;
     }
@@ -1504,13 +1496,10 @@ bool Qwen4ExpBnb4Backend::load(
         ctx.synchronize();
         break;
     }
-    const bool s_expert_major = true;
-    const bool s_moe_rows = aila::env::read_flag("AILA_Q4E_PREFILL_MOE_ROWS", false);
     const bool s_pred_ids_only = aila::env::read_flag("AILA_Q4E_PRED_IDS_ONLY", true);
-    const bool s_dense_xmx = aila::env::read_flag("AILA_Q4E_PREFILL_XMX", true) ||
-                             aila::env::read_flag("AILA_Q4E_FUSED_PREFILL", false);
+    const bool s_dense_xmx = aila::env::read_flag("AILA_Q4E_PREFILL_XMX", true);
     const bool s_direct_io = aila::env::read_flag("AILA_Q4E_DIRECT_PREFILL_IO", true);
-    const char* prefill_mode = s_expert_major ? "expert-major" : (s_moe_rows ? "batched-rows" : "token-by-token");
+    const char* prefill_mode = "expert-major";
     AILA_LOG_INFO("[Qwen4Exp] Prefill MoE mode: %s, Router pred: %s",
                   prefill_mode, s_pred_ids_only ? "ids-only" : "full-softmax");
     AILA_LOG_INFO("[Qwen4Exp] Prefill Dense Linear: %s (direct_io=%s)",
@@ -1949,34 +1938,12 @@ void Qwen4ExpBnb4Backend::ensure_runtime_buffers(Context& ctx, int seq_len) {
     if (embed_host_.valid() || embed_mlx_host_.valid()) {
         embed_host_rows_ = static_cast<uint8_t*>(ctx.alloc_host(static_cast<size_t>(cap) * hidden_size_ * sizeof(bf16)));
     }
-    const bool s_moe_rows = aila::env::read_flag("AILA_Q4E_PREFILL_MOE_ROWS", false);
-
-    if (s_expert_major || s_moe_rows) {
+    if (s_expert_major) {
         batch_weights_dev_ = static_cast<float*>(
             ctx.alloc_device(static_cast<size_t>(cap) * cfg_.num_experts_per_tok * sizeof(float)));
     }
-    if (s_moe_rows && !s_expert_major) {
-        batch_slots_host_ = static_cast<ops::MoeExpertSlotDev*>(
-            ctx.alloc_host(static_cast<size_t>(cap) * cfg_.num_experts_per_tok * sizeof(ops::MoeExpertSlotDev)));
-        batch_slots_dev_ = static_cast<ops::MoeExpertSlotDev*>(
-            ctx.alloc_device(static_cast<size_t>(cap) * cfg_.num_experts_per_tok * sizeof(ops::MoeExpertSlotDev)));
-    }
     buf_.moe_h = phase_at(off_moe_h, {cap, cfg_.num_experts_per_tok, cfg_.moe_intermediate_size}, aila::DType::bf16);
-    static const bool s_gpu_nf4_q8 = aila::env::read_flag("AILA_Q4E_GPU_NF4_Q8", false);
     moeFrontFusedGpu_ = ctx.queue().get_device().is_gpu();
-    gpuNf4Q8Supported_ = s_gpu_nf4_q8 &&
-        ((hidden_size_ == 2560 && cfg_.moe_intermediate_size == 640) ||
-         (hidden_size_ == 2048 && cfg_.moe_intermediate_size == 512)) &&
-        cfg_.num_experts_per_tok >= 1 && cfg_.num_experts_per_tok <= 16 &&
-        ctx.queue().get_device().get_info<sycl::info::device::max_work_group_size>() >= 1024;
-    if (gpuNf4Q8Supported_ && !buf_.moe_x_q8.valid()) {
-        // Independent of the prefill capacity: these tiny buffers persist through
-        // prompt growth/trim and introduce no steady-state decode allocations.
-        buf_.moe_x_q8 = Tensor::allocate(ctx, {hidden_size_}, aila::DType::u8);
-        buf_.moe_x_q8_scale = Tensor::allocate(ctx, {hidden_size_ / 64}, aila::DType::f32);
-        buf_.moe_h_q8 = Tensor::allocate(ctx, {cfg_.num_experts_per_tok, cfg_.moe_intermediate_size}, aila::DType::u8);
-        buf_.moe_h_q8_scale = Tensor::allocate(ctx, {cfg_.num_experts_per_tok, cfg_.moe_intermediate_size / 64}, aila::DType::f32);
-    }
     buf_.shared_gate_buf = Tensor::allocate(ctx, {cap, 1}, aila::DType::bf16);
     buf_.shared_gate_up_buf = phase_at(off_sh_gu, {cap, 2 * shared_inter}, aila::DType::bf16);
     buf_.shared_inter_buf = phase_at(off_sh_in, {cap, shared_inter}, aila::DType::bf16);

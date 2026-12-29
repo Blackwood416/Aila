@@ -479,9 +479,15 @@
     activeEnv: {},
     effectiveEnv: {},
     catalog: [],
+    tier: 'standard', // 'standard' | 'experimental' | 'test' | 'all'
     group: 'ALL',
     search: '',
   };
+
+  function itemTier(item) {
+    const raw = (item && typeof item.tier === 'string') ? item.tier.toLowerCase() : 'experimental';
+    return (raw === 'standard' || raw === 'experimental' || raw === 'test') ? raw : 'experimental';
+  }
 
   function syncEnvStateFromConfig(cfg) {
     const actRr = (cfg && cfg.active && cfg.active.restart_required) || {};
@@ -499,20 +505,53 @@
       cfg._envResetDraft = false;
     }
 
-    const groups = ['ALL'];
+    const tierCounts = { standard: 0, experimental: 0, test: 0, all: envState.catalog.length };
     for (const item of envState.catalog) {
+      tierCounts[itemTier(item)] += 1;
+    }
+
+    const tierFiltered = envState.catalog.filter((item) => {
+      if (envState.tier === 'all') return true;
+      const itTier = itemTier(item);
+      if (itTier === envState.tier) return true;
+      // Keep active/draft non-standard overrides visible under Standard so users never miss them.
+      if (envState.tier === 'standard') {
+        const hasDraft = Object.prototype.hasOwnProperty.call(envState.draftEnv, item.key);
+        const hasActive = Object.prototype.hasOwnProperty.call(envState.activeEnv, item.key);
+        if (hasDraft || hasActive) return true;
+      }
+      return false;
+    });
+
+    const groups = ['ALL'];
+    for (const item of tierFiltered) {
       if (item.group && !groups.includes(item.group)) groups.push(item.group);
+    }
+    if (envState.group !== 'ALL' && !groups.includes(envState.group)) {
+      envState.group = 'ALL';
     }
     const catalogKeys = new Set(envState.catalog.map((x) => x.key));
     const needle = envState.search.trim().toLowerCase();
 
-    const filtered = envState.catalog.filter((item) => {
+    const filtered = tierFiltered.filter((item) => {
       if (envState.group !== 'ALL' && item.group !== envState.group) return false;
       if (!needle) return true;
       return item.key.toLowerCase().includes(needle) ||
         item.group.toLowerCase().includes(needle) ||
-        item.description.toLowerCase().includes(needle);
+        item.description.toLowerCase().includes(needle) ||
+        (item.canonical_key && item.canonical_key.toLowerCase().includes(needle));
     });
+
+    const tierDefs = [
+      { id: 'standard', label: t('cfgEnvTierStandard') + ' (' + tierCounts.standard + ')' },
+      { id: 'experimental', label: t('cfgEnvTierExperimental') + ' (' + tierCounts.experimental + ')' },
+      { id: 'test', label: t('cfgEnvTierTest') + ' (' + tierCounts.test + ')' },
+      { id: 'all', label: t('cfgEnvTierAll') + ' (' + tierCounts.all + ')' },
+    ];
+    const tierTabsHtml = tierDefs.map((td) => (
+      '<button type="button" class="btn btn-xs env-tier-tab' +
+      (envState.tier === td.id ? ' btn-active' : '') + '" data-env-tier="' + esc(td.id) + '">' + esc(td.label) + '</button>'
+    )).join('');
 
     const tabsHtml = groups.map((g) => {
       const label = g === 'ALL' ? t('cfgEnvAllGroups') : g;
@@ -546,6 +585,8 @@
         '<div class="config-field-head">' +
         '<span class="mono">' + esc(item.key) + '</span>' +
         '<div class="env-badges">' +
+        (itemTier(item) === 'experimental' ? '<span class="badge env-badge-exp">' + esc(t('cfgEnvTierBadgeExp')) + '</span>' : '') +
+        (itemTier(item) === 'test' ? '<span class="badge env-badge-test">' + esc(t('cfgEnvTierBadgeTest')) + '</span>' : '') +
         (item.scrubbed ? '<span class="badge env-badge-scrubbed">' + esc(t('cfgEnvScrubbedBadge')) + '</span>' : '') +
         (isPending ? '<span class="config-pending-tag">' + esc(t('cfgPendingTag')) + '</span>' : '') +
         '<button type="button" class="btn btn-ghost btn-xs env-clear-btn' + (hasDraft ? '' : ' hidden') + '" data-env-clear="' + esc(item.key) + '">' + esc(t('cfgEnvClear')) + '</button>' +
@@ -556,6 +597,7 @@
         (item.default_val !== '' ? ' · ' + esc(t('cfgEnvDefaultFmt', { val: item.default_val })) : '') +
         (effVal !== undefined ? ' · <strong>' + esc(t('cfgEnvActiveFmt', { val: effVal })) + '</strong>' : '') +
         '</div>' +
+        (item.canonical_key ? '<div class="env-alias-note">' + esc(t('cfgEnvAliasPreferFmt', { key: item.canonical_key })) + '</div>' : '') +
         (item.safety_note ? '<div class="env-safety-note">' + esc(item.safety_note) + '</div>' : '') +
         '</div>';
     }).join('');
@@ -580,8 +622,11 @@
       '<div class="env-controls-bar">' +
       '<input id="env-search-input" type="search" value="' + esc(envState.search) + '" placeholder="' + esc(t('cfgEnvSearchPlaceholder')) + '">' +
       '</div>' +
+      '<div class="env-tier-tabs" role="tablist">' + tierTabsHtml + '</div>' +
       '<div class="env-group-tabs">' + tabsHtml + '</div>' +
-      '<div class="config-grid env-grid">' + cardsHtml + '</div>' +
+      '<div class="config-grid env-grid">' +
+      (cardsHtml || '<div class="muted" style="font-size:12px;padding:8px 0;">' + esc(t('cfgEnvEmptyTierHint')) + '</div>') +
+      '</div>' +
       '<div class="env-custom-box">' +
       '<div class="env-custom-title">' + esc(t('cfgEnvCustomTitle')) + '</div>' +
       '<div class="env-custom-add">' +
@@ -625,6 +670,12 @@
     formBody._ailaEnvBound = true;
 
     formBody.addEventListener('click', (e) => {
+      const tierBtn = e.target.closest('.env-tier-tab');
+      if (tierBtn) {
+        envState.tier = tierBtn.dataset.envTier || 'standard';
+        refreshEnvSectionInModal();
+        return;
+      }
       const tabBtn = e.target.closest('.env-group-tab');
       if (tabBtn) {
         envState.group = tabBtn.dataset.envGroup || 'ALL';

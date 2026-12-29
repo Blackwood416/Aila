@@ -251,11 +251,6 @@ struct Qwen4ExpBuffers {
     Tensor router_scores;      // [max_seq, 512]
 
     Tensor moe_h;              // [10, 640]
-    // Decode-only NF4/Q8 activation scratch; allocated before the first forward.
-    Tensor moe_x_q8;           // [hidden] signed bytes in u8 storage
-    Tensor moe_x_q8_scale;     // [hidden / 64] f32
-    Tensor moe_h_q8;           // [top_k, intermediate] signed bytes in u8 storage
-    Tensor moe_h_q8_scale;     // [top_k, intermediate / 64] f32
     Tensor shared_gate_buf;    // [max_seq, 1]
     Tensor shared_gate_up_buf; // [max_seq, 1280]
     Tensor shared_inter_buf;   // [max_seq, 640]
@@ -865,8 +860,6 @@ public:
 private:
     bool decodeHcReferenceForTest_ = false;
     bool gpuNf4Q8ReferenceForTest_ = false;
-    bool gpuNf4Q8Supported_ = false;
-    bool gpuNf4Q8Logged_ = false;
     bool attentionNf4Q8Enabled_ = false;
     uint64_t gdnHistoryFusionCount_ = 0;
     bool attentionNf4Q8Logged_ = false;
@@ -1248,9 +1241,7 @@ private:
     int* esimd_moe_tokens_host_ = nullptr;
     int* esimd_moe_r2r_host_ = nullptr;
     float* esimd_moe_weights_host_ = nullptr;
-    // S1 Batched prefill MoE slot descriptors and weights (host pinned buffers and device mirrors).
-    ops::MoeExpertSlotDev* batch_slots_host_ = nullptr;
-    ops::MoeExpertSlotDev* batch_slots_dev_ = nullptr;
+    // S1 Batched prefill MoE weights (device buffer).
     float* batch_weights_dev_ = nullptr;
 
     // Phase S4, W4 & G3: Expert-major prefill bucket sort and mapping tables (host pinned and device mirrors).

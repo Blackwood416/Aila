@@ -488,14 +488,11 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
     const int lowrank = cfg_.hc_lowrank;
     static const bool s_fused_hc = aila::env::read_flag("AILA_Q4E_HC_FUSED", true);
 
-    static const bool s_small_rows_hc = aila::env::read_flag("AILA_Q4E_SMALL_ROWS_HC", false);
     static const int s_hc_down_wg = [] {
         const int value = aila::env::read_int_raw("AILA_Q4E_HC_DECODE_DOWN_WG", 256);
         return value == 64 || value == 128 ? value : 256;
     }();
-    static const bool s_hc_up_streams = aila::env::read_flag("AILA_Q4E_HC_DECODE_UP_STREAMS", false);
     const int hc_down_wg = decodeHcReferenceForTest_ ? 256 : s_hc_down_wg;
-    const bool hc_up_streams = !decodeHcReferenceForTest_ && s_hc_up_streams;
     const bool hc_plus_one = !is_mlx_;
     const bool hc_weights_ready = hc.mlx4
         ? (hc.mix_down_mlx.packed_weight_tensor() != nullptr && hc.mix_up_mlx.packed_weight_tensor() != nullptr)
@@ -504,14 +501,14 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
                hc.mix_up_q8_w.valid() && hc.mix_up_q8_s.valid())
             : (hc.mix_down_w != nullptr && hc.mix_up_w != nullptr));
     const bool decode_hc_shape_ok =
-        (count == 1 || ((s_small_rows_hc || verify_rows_alignment_ || verify_decode_kernels_) && count >= 2 && count <= 4)) &&
+        (count == 1 || ((verify_rows_alignment_ || verify_decode_kernels_) && count >= 2 && count <= 4)) &&
         s_fused_hc && hc_weights_ready && (!with_inject || hc.inject_w);
 
     const bool hc_esimd_dims_ok =
         (hidden_size_ == 2560 && lowrank == 320) ||
         (hidden_size_ == 2048 && lowrank == 256);
     if (!decodeHcReferenceForTest_ && decode_hc_shape_ok &&
-        hc_esimd_dims_ok && hc_down_wg == 256 && !hc_up_streams) {
+        hc_esimd_dims_ok && hc_down_wg == 256) {
         if (pending_mlp && pending_mlp->pending) {
             aurex::hc_inject_add_grouped_rms_norm_bf16(
                 ctx.aurex(), pending_mlp->hidden, pending_mlp->y, pending_mlp->inject,
@@ -619,7 +616,7 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
             count, 4, hidden_size_, hc_plus_one);
     }
 
-    if ((s_small_rows_hc || verify_rows_alignment_ || verify_decode_kernels_) && s_fused_hc &&
+    if ((verify_rows_alignment_ || verify_decode_kernels_) && s_fused_hc &&
         count >= 2 && count <= 4 &&
         hc.mix_down_w && hc.mix_up_w && (!with_inject || hc.inject_w)) {
         ops::hc_decode_down_inject_rows(ctx, buf_.hc_N.data_as<bf16>(),
@@ -627,7 +624,7 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
             buf_.hc_mix_down.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(),
             lowrank, hidden_size_, 4, count, hc_down_wg);
         ops::hc_decode_up_mix_rows(ctx, buf_.hc_mix_down.data_as<bf16>(), hc.mix_up_w->data_as<bf16>(),
-            buf_.hc_N.data_as<bf16>(), buf_.x.data_as<bf16>(), lowrank, hidden_size_, 4, count, hc_up_streams);
+            buf_.hc_N.data_as<bf16>(), buf_.x.data_as<bf16>(), lowrank, hidden_size_, 4, count, false);
         return std::nullopt;
     }
     if (count == 1 && s_fused_hc && hc.mix_down_w && hc.mix_up_w && (!with_inject || hc.inject_w)) {
@@ -645,7 +642,7 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
                                      hc.mix_up_w->data_as<bf16>(),
                                      static_cast<const bf16*>(buf_.hc_N.data()),
                                      static_cast<bf16*>(buf_.x.data()),
-                                     lowrank, hidden_size_, 4, hc_up_streams);
+                                     lowrank, hidden_size_, 4, false);
         return hc_up_event;
     }
 
@@ -939,9 +936,6 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     if (top_k > kMaxTopK) {
         throw std::runtime_error("Qwen4ExpBnb4Backend: num_experts_per_tok exceeds 16");
     }
-    // Experimental tiny-prefill/verification route. Keep it opt-in until full
-    // model numerics and state semantics are accepted for each supported shape.
-    static const bool s_small_rows_decode = aila::env::read_flag("AILA_Q4E_SMALL_ROWS_DECODE", false);
     static const bool s_verify_small_rows = aila::env::read_flag("AILA_Q4E_VERIFY_SMALL_ROWS", false);
     static const bool s_verify_decode_kernels =
         aila::env::read_flag("AILA_Q4E_VERIFY_DECODE_KERNELS", true);
@@ -954,7 +948,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     const bool verify_decode_kernels = options.decode_verification && s_verify_decode_kernels &&
         count >= 2 && count <= 4 && !verify_rows_alignment;
     const bool small_rows_decode =
-        (s_small_rows_decode || verify_rows_alignment || verify_decode_kernels) &&
+        (verify_rows_alignment || verify_decode_kernels) &&
         count >= 2 && count <= 4;
     // Scope the verify-path alignment to this forward; the in-order submission
     // means the flag only affects kernels queued here.
@@ -1046,8 +1040,6 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
     // D1 layer-boundary decode pipeline defaults.
     static const bool s_cpu_route_early = aila::env::read_flag("AILA_Q4E_CPU_ROUTE_EARLY", true);
     static const bool s_stagein_hoist = aila::env::read_flag("AILA_Q4E_STAGEIN_HOIST", true);
-    static const bool s_stagein_after_route =
-        aila::env::read_flag("AILA_Q4E_STAGEIN_AFTER_ROUTE", false);
     // Decode-only: read back the route launch's execution status before the
     // shared expert is submitted, so the two submissions do not share the
     // route kernel's in-flight release point.
@@ -1278,15 +1270,6 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             count <= expert_executor_.max_cpu_tokens() &&
             expert_executor_.cpu_overlap_enabled();
         verify_x_already_staged_ = fused_x_stagein || stagein_hoisted;
-        const bool stagein_after_route = !fused_x_stagein && s_stagein_after_route && !s_stagein_hoist &&
-            count == 1 && !is_prefill &&
-            expert_executor_.cpu_overlap_enabled() && copy_q_ &&
-            aila::q4e::moe_copy_via_copyq();
-        static bool stagein_after_route_logged = false;
-        if (stagein_after_route && !stagein_after_route_logged) {
-            AILA_LOG_DEBUG("[Q4E StageInAfterRoute] enabled=1 count=1 copy_q_gate=1");
-            stagein_after_route_logged = true;
-        }
         if (stagein_hoisted) {
             complete_deferred_cpu_join();
             expert_executor_.StageResidentInput(buf_.x.data_as<bf16>(), count,
@@ -1294,7 +1277,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         }
 
         // 2.5. MoE Computation
-        if (!fused_x_stagein && !stagein_after_route && !stagein_hoisted && count == 1 && expert_executor_.cpu_overlap_enabled()) {
+        if (!fused_x_stagein && !stagein_hoisted && count == 1 && expert_executor_.cpu_overlap_enabled()) {
             complete_deferred_cpu_join();
             expert_executor_.StageResidentInput(buf_.x.data_as<bf16>(), count,
                 mlp_hc_ev ? &*mlp_hc_ev : nullptr);
@@ -1394,17 +1377,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
 
         // Shared expert only depends on x: submit it before waiting on route_event so the GPU runs it
         // concurrently while the host fills missed routed experts and sets up dispatch.
-        static const bool s_route_before_shared = aila::env::read_flag("AILA_Q4E_ROUTE_BEFORE_SHARED", false);
-        const bool route_early_cold =
-            s_route_before_shared && s_cpu_route_early && count == 1 && !is_prefill &&
-            !options.decode_verification && !decodeHcReferenceForTest_ &&
-            cfg_.num_experts_per_tok <= 16 && expert_executor_.cpu_overlap_enabled() &&
-            adaptive_cache_.IsAllocated() && host_arena_.NumLayers() > 0;
         auto after_route = [&] {
             wait_actual_route();
-            if (stagein_after_route)
-                expert_executor_.StageResidentInput(buf_.x.data_as<bf16>(), count,
-                    mlp_hc_ev ? &*mlp_hc_ev : nullptr);
             if (!(s_cpu_route_early && count == 1 && !is_prefill &&
                   !options.decode_verification && !decodeHcReferenceForTest_ &&
                   cfg_.num_experts_per_tok <= 16 && expert_executor_.cpu_overlap_enabled() &&
@@ -1431,11 +1405,6 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
             }
             d1_stash_valid = true;
         };
-        if (route_early_cold) {
-            complete_deferred_cpu_join();
-            after_route();
-        }
-
         const auto t_shared = hsplit_begin();
         if (!moe_front_fused)
             dense_rows(layer.shared_expert_gate, layer.shared_expert_gate_w, buf_.x, buf_.shared_gate_buf,
@@ -1475,10 +1444,8 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         hsplit_add(host_shared_submit_ms, t_shared);
         dev_mark(kDevShared);
 
-        if (!route_early_cold) {
-            complete_deferred_cpu_join();
-            after_route();
-        }
+        complete_deferred_cpu_join();
+        after_route();
         stage(kStageRouter);
         if (adaptive_cache_.IsAllocated()) {
             const uint64_t misses_before_moe = static_cast<uint64_t>(adaptive_cache_.Stats().cache_misses);
