@@ -16,6 +16,7 @@ inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(::getpid()); }
 #include "base/Profiling.hpp"
 #include "chat/BuiltinTemplates.hpp"
 #include "core/GpuTopologyGuard.hpp"
+#include "runtime/BackendCatalog.hpp"
 #include "server/EnvCatalog.hpp"
 #include "server/ServerLog.hpp"
 #include "server/SystemTelemetry.hpp"
@@ -57,13 +58,6 @@ void AtomicMax(std::atomic<uint64_t>& target, uint64_t value) noexcept {
 }
 
 } // namespace
-
-std::string JsonText(const Json::Value& value) {
-    Json::StreamWriterBuilder writer;
-    writer["indentation"] = "";
-    writer["emitUTF8"] = true;
-    return Json::writeString(writer, value);
-}
 
 drogon::HttpResponsePtr JsonResponse(std::string body, int status) {
     auto response = drogon::HttpResponse::newHttpResponse();
@@ -1695,13 +1689,8 @@ RequestRunner::RequestRunner(ServerOptions options, uint32_t maxNewTokensCeiling
     chat_.defaultTopP = options_.defaultTopP;
     chat_.defaultTopK = options_.defaultTopK;
     chat_.maxVisionImages = wire::kLegacyMaxVisionImages;
-    chat_.family = (options_.backend == "qwen3_nf4" || options_.backend == "qwen3_bf16")
-        ? ModelFamily::Qwen3Dense
-        : options_.backend == "qwen4exp_nf4" ? ModelFamily::Qwen4Exp
-        : options_.backend == "muse_glimmer_mlx4" ? ModelFamily::MuseGlimmer
-        : options_.backend == "mistral_large5_mxfp4" ? ModelFamily::MistralLarge5
-        : options_.backend == "diffusion_gemma_nf4" ? ModelFamily::DiffusionGemma
-        : ModelFamily::Qwen35Hybrid;
+    const auto* backendDesc = runtime::FindBackend(options_.backend);
+    chat_.family = backendDesc ? backendDesc->family : ModelFamily::Qwen35Hybrid;
     persistentLoaded_ = options_.persistentConfigLoaded;
     if (options_.hasInitialSavedConfig) {
         savedConfig_ = options_.initialSavedConfig;
@@ -1876,7 +1865,9 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
     };
     const ServerOptions options = SnapshotConfig().options;
     const bool hasLlm = !options.modelDirectory.empty();
-    const bool isDiffusionLlm = hasLlm && options.backend == "diffusion_gemma_nf4";
+    const auto* backendDesc = runtime::FindBackend(options.backend);
+    const bool isDiffusionLlm = hasLlm && backendDesc != nullptr &&
+        backendDesc->family == ModelFamily::DiffusionGemma;
 
     std::vector<LlmWorkerInstance> loadedWorkers;
     std::shared_ptr<MediaWorkerClient> loadedDiffusion;

@@ -1,5 +1,7 @@
 #include "runtime/InferenceClient.hpp"
 
+#include "runtime/BackendCatalog.hpp"
+
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
@@ -1285,37 +1287,37 @@ std::shared_ptr<InferenceClient> InferenceClient::Connect(
 
 std::shared_ptr<InferenceModel> InferenceClient::LoadQwen3(
     const std::string& directory, InferenceModelOptions options, std::chrono::milliseconds timeout) {
-    return LoadModel("qwen3_nf4", directory, options, timeout);
+    return LoadModel(std::string(kBackendQwen3Nf4), directory, options, timeout);
 }
 
 std::shared_ptr<InferenceModel> InferenceClient::LoadQwen3Bf16(
     const std::string& directory, InferenceModelOptions options, std::chrono::milliseconds timeout) {
-    return LoadModel("qwen3_bf16", directory, options, timeout);
+    return LoadModel(std::string(kBackendQwen3Bf16), directory, options, timeout);
 }
 
 std::shared_ptr<InferenceModel> InferenceClient::LoadQwen35(
     const std::string& directory, InferenceModelOptions options, std::chrono::milliseconds timeout) {
-    return LoadModel("qwen35_nf4", directory, options, timeout);
+    return LoadModel(std::string(kBackendQwen35Nf4), directory, options, timeout);
 }
 
 std::shared_ptr<InferenceModel> InferenceClient::LoadQwen35Bf16(
     const std::string& directory, InferenceModelOptions options, std::chrono::milliseconds timeout) {
-    return LoadModel("qwen35_bf16", directory, options, timeout);
+    return LoadModel(std::string(kBackendQwen35Bf16), directory, options, timeout);
 }
 
 std::shared_ptr<InferenceModel> InferenceClient::LoadQwen4Exp(
     const std::string& directory, InferenceModelOptions options, std::chrono::milliseconds timeout) {
-    return LoadModel("qwen4exp_nf4", directory, options, timeout);
+    return LoadModel(std::string(kBackendQwen4ExpNf4), directory, options, timeout);
 }
 
 std::shared_ptr<InferenceModel> InferenceClient::LoadMuseGlimmer(
     const std::string& directory, InferenceModelOptions options, std::chrono::milliseconds timeout) {
-    return LoadModel("muse_glimmer_mlx4", directory, options, timeout);
+    return LoadModel(std::string(kBackendMuseGlimmerMlx4), directory, options, timeout);
 }
 
 std::shared_ptr<InferenceModel> InferenceClient::LoadMistralLarge5(
     const std::string& directory, InferenceModelOptions options, std::chrono::milliseconds timeout) {
-    return LoadModel("mistral_large5_mxfp4", directory, options, timeout);
+    return LoadModel(std::string(kBackendMistralLarge5Mxfp4), directory, options, timeout);
 }
 
 std::shared_ptr<InferenceModel> InferenceClient::LoadModel(

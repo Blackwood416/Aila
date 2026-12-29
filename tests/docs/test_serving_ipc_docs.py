@@ -15,7 +15,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 IPC_PROTOCOL_HPP = REPO_ROOT / "src" / "ipc" / "InferenceProtocol.hpp"
 IPC_PROTOCOL_CPP = REPO_ROOT / "src" / "ipc" / "InferenceProtocol.cpp"
+BACKEND_CATALOG_HPP = REPO_ROOT / "src" / "runtime" / "BackendCatalog.hpp"
+BACKEND_CATALOG_CPP = REPO_ROOT / "src" / "runtime" / "BackendCatalog.cpp"
 SERVER_CONFIG_CPP = REPO_ROOT / "src" / "server" / "ServerConfig.cpp"
+SERVER_CONFIG_STORE_CPP = REPO_ROOT / "src" / "server" / "ServerConfigStore.cpp"
+SERVER_CLI_RESOLVER_CPP = REPO_ROOT / "src" / "server" / "ServerCliResolver.cpp"
 REQUEST_RUNNER_CPP = REPO_ROOT / "src" / "server" / "RequestRunner.cpp"
 THINKING_BUDGET_HPP = REPO_ROOT / "src" / "base" / "ThinkingBudget.hpp"
 
@@ -155,18 +159,48 @@ def extract_sessions_bounds(cpp_source: str) -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2))
 
 
-def extract_pd_rejected_backends(cpp_source: str) -> set[str]:
-    """Extract backends rejected in PD disaggregation mode in ServerConfig.cpp."""
-    cleaned = strip_cpp_comments(cpp_source)
-    rejected: set[str] = set()
-    found_block = False
-    for match in re.finditer(r"if\s*\(\s*options\.IsPdMode\s*\(\s*\)\s*\)\s*\{", cleaned):
-        found_block = True
-        body = extract_brace_block(cleaned, match.end() - 1)
-        rejected.update(re.findall(r'options\.backend\s*==\s*"([^"]+)"', body))
-    if not found_block:
-        raise ValueError("Could not find options.IsPdMode() validation block in ServerConfig.cpp")
-    return rejected
+def extract_backend_catalog_entries(cpp_source: str, hpp_source: str) -> list[tuple[str, str, bool]]:
+    """Extract (backend_id, modality, supports_pd) entries from GetBackendCatalog()."""
+    constants = extract_string_view_constants(hpp_source)
+    body = extract_function_body(cpp_source, r"GetBackendCatalog\s*\(\s*\)")
+    match = re.search(r"\bkCatalog\s*=\s*\{", body)
+    if not match:
+        raise ValueError("Could not find kCatalog initializer in BackendCatalog.cpp")
+    catalog_body = extract_brace_block(body, match.end() - 1)
+    entries: list[tuple[str, str, bool]] = []
+    idx = 0
+    while idx < len(catalog_body):
+        open_idx = catalog_body.find("{", idx)
+        if open_idx == -1:
+            break
+        entry_body = extract_brace_block(catalog_body, open_idx)
+        idx = open_idx + len(entry_body) + 2
+        fields = [f.strip() for f in entry_body.split(",") if f.strip()]
+        if len(fields) < 16:
+            continue
+        id_token = fields[0]
+        if id_token.startswith('"') and id_token.endswith('"'):
+            backend_id = id_token[1:-1]
+        elif id_token in constants:
+            backend_id = constants[id_token]
+        else:
+            raise ValueError(f"Unknown backend ID token in BackendCatalog.cpp: {id_token}")
+        modality = fields[2]
+        supports_pd = fields[14] == "true"
+        entries.append((backend_id, modality, supports_pd))
+    if not entries:
+        raise ValueError("Could not extract any entries from BackendCatalog.cpp")
+    return entries
+
+
+def extract_pd_rejected_backends(cpp_source: str, hpp_source: str) -> set[str]:
+    """Extract LLM backends with supportsPd=false from BackendCatalog.cpp."""
+    entries = extract_backend_catalog_entries(cpp_source, hpp_source)
+    return {
+        backend_id
+        for backend_id, modality, supports_pd in entries
+        if modality == "BackendModality::Llm" and not supports_pd
+    }
 
 
 def extract_thinking_budget_fields(hpp_source: str) -> set[str]:
@@ -231,10 +265,13 @@ class ServingAndIpcDocsDriftTests(unittest.TestCase):
             )
 
     def test_inference_server_backends_dflash2_and_sessions_documented(self) -> None:
-        cpp = SERVER_CONFIG_CPP.read_text(encoding="utf-8")
+        catalog_hpp = BACKEND_CATALOG_HPP.read_text(encoding="utf-8")
+        catalog_cpp = BACKEND_CATALOG_CPP.read_text(encoding="utf-8")
+        cli_cpp = SERVER_CLI_RESOLVER_CPP.read_text(encoding="utf-8")
+        store_cpp = SERVER_CONFIG_STORE_CPP.read_text(encoding="utf-8")
         doc = INFERENCE_SERVER_MD.read_text(encoding="utf-8")
 
-        backends = extract_server_backends(cpp) | {"auto"}
+        backends = {entry[0] for entry in extract_backend_catalog_entries(catalog_cpp, catalog_hpp)} | {"auto"}
         self.assertGreaterEqual(len(backends), 14, f"Expected >= 14 backends, got {len(backends)}")
         missing_backends = find_missing_tokens(backends, doc)
         self.assertEqual(
@@ -243,7 +280,7 @@ class ServingAndIpcDocsDriftTests(unittest.TestCase):
             f"Undocumented --backend values in docs/serving/inference-server.md: {missing_backends}",
         )
 
-        quants = extract_dflash2_quants(cpp)
+        quants = extract_dflash2_quants(cli_cpp)
         self.assertGreaterEqual(len(quants), 14, f"Expected >= 14 --dflash2-quant values, got {len(quants)}")
         missing_quants = find_missing_tokens(quants, doc)
         self.assertEqual(
@@ -252,7 +289,7 @@ class ServingAndIpcDocsDriftTests(unittest.TestCase):
             f"Undocumented --dflash2-quant values in docs/serving/inference-server.md: {missing_quants}",
         )
 
-        min_s, max_s = extract_sessions_bounds(cpp)
+        min_s, max_s = extract_sessions_bounds(store_cpp)
         expected_range = f"{min_s}..{max_s}"
         self.assertRegex(
             doc,
@@ -266,11 +303,12 @@ class ServingAndIpcDocsDriftTests(unittest.TestCase):
         )
 
     def test_multi_gpu_pd_restrictions_and_health_dp_workers_documented(self) -> None:
-        server_cfg = SERVER_CONFIG_CPP.read_text(encoding="utf-8")
+        catalog_hpp = BACKEND_CATALOG_HPP.read_text(encoding="utf-8")
+        catalog_cpp = BACKEND_CATALOG_CPP.read_text(encoding="utf-8")
         runner_cpp = strip_cpp_comments(REQUEST_RUNNER_CPP.read_text(encoding="utf-8"))
         doc = MULTI_GPU_MD.read_text(encoding="utf-8")
 
-        pd_rejected = extract_pd_rejected_backends(server_cfg)
+        pd_rejected = extract_pd_rejected_backends(catalog_cpp, catalog_hpp)
         self.assertGreaterEqual(len(pd_rejected), 3, f"Expected >= 3 PD-rejected backends, got {pd_rejected}")
         missing_pd = find_missing_tokens(pd_rejected, doc)
         self.assertEqual(

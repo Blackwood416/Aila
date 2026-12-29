@@ -7,6 +7,7 @@
 #include "server/HttpServerHelpers.hpp"
 #include "server/MediaWorkerClient.hpp"
 #include "server/RequestRunner.hpp"
+#include "runtime/BackendCatalog.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerLog.hpp"
 #include "server/ServerTelemetryCollector.hpp"
@@ -3136,6 +3137,75 @@ void TestMuseGlimmerAndMistralLarge5Inference() {
     Expect(IsAllowedConfigEnvKey("AILA_MG_VRAM_RESERVE_MB") && IsAllowedConfigEnvKey("AILA_ML5_PREFILL_CHUNK"),
            "EnvCatalog must allow AILA_MG_* and AILA_ML5_* keys");
 }
+
+void TestBackendCatalogAndApiConfigPayload() {
+    using namespace aila::server;
+    using namespace aila::runtime;
+
+    const auto& catalog = GetBackendCatalog();
+    Expect(catalog.size() >= 13, "BackendCatalog must contain all concrete backends");
+
+    const auto* vox = FindBackend("voxcpm2");
+    Expect(vox != nullptr, "BackendCatalog must contain voxcpm2");
+    Expect(vox->modality == BackendModality::Tts && vox->family == ModelFamily::VoxCPM2,
+           "voxcpm2 descriptor modality/family mismatch");
+    Expect(!vox->supportsContinuousBatching && !vox->supportsInt8Kv && !vox->isMoe,
+           "voxcpm2 capability flags mismatch");
+
+    const auto* q4e = FindBackend("qwen4exp_nf4");
+    Expect(q4e != nullptr && q4e->supportsInt8Kv && q4e->supportsTwoChatCache && q4e->isMoe &&
+           !q4e->supportsContinuousBatching && q4e->defaultPrefillChunkSize == 8192,
+           "qwen4exp_nf4 descriptor mismatch");
+
+    const auto* q3 = FindBackend("qwen3_nf4");
+    Expect(q3 != nullptr && q3->supportsContinuousBatching && !q3->supportsInt8Kv && !q3->isMoe &&
+           q3->defaultPrefillChunkSize == 512,
+           "qwen3_nf4 descriptor mismatch");
+
+    // Verify BuildApiConfigPayload exposes backend_catalog including voxcpm2 and all catalog IDs.
+    PersistentServerConfig cfg;
+    const Json::Value payload = BuildApiConfigPayload(
+        "aila-server.json", false, false, cfg, cfg, 4095, 4096);
+    Expect(payload.isMember("backend_catalog") && payload["backend_catalog"].isArray(),
+           "BuildApiConfigPayload must expose backend_catalog array");
+    const auto& jsonCatalog = payload["backend_catalog"];
+    Expect(jsonCatalog.size() == catalog.size(), "backend_catalog size must match GetBackendCatalog()");
+
+    bool sawVoxCpm2 = false;
+    bool sawQwen4Exp = false;
+    for (const auto& entry : jsonCatalog) {
+        Expect(entry.isObject() && entry["id"].isString() && entry["label"].isString() &&
+               entry["modality"].isString() && entry["supports_continuous_batching"].isBool(),
+               "backend_catalog entry missing required metadata fields");
+        const std::string id = entry["id"].asString();
+        if (id == "voxcpm2") {
+            sawVoxCpm2 = true;
+            Expect(entry["modality"].asString() == "tts", "voxcpm2 JSON modality must be tts");
+        }
+        if (id == "qwen4exp_nf4") {
+            sawQwen4Exp = true;
+            Expect(entry["supports_int8_kv"].asBool() && entry["is_moe"].asBool() &&
+                   !entry["supports_continuous_batching"].asBool(),
+                   "qwen4exp_nf4 JSON capabilities mismatch");
+        }
+    }
+    Expect(sawVoxCpm2 && sawQwen4Exp, "backend_catalog must contain voxcpm2 and qwen4exp_nf4");
+
+    // Verify ParseStrictConfigJson preserves stackLimit=32 rejection on deeply nested config payloads.
+    std::string deepOpen, deepClose;
+    for (int i = 0; i < 40; ++i) {
+        deepOpen += "{\"a\":";
+        deepClose += "}";
+    }
+    const std::string deepJson = deepOpen + "1" + deepClose;
+    bool rejectedDeep = false;
+    try {
+        (void)ParseStrictConfigJson(deepJson);
+    } catch (const ApiError& e) {
+        rejectedDeep = (e.httpStatus == 400 && e.code == "invalid_json");
+    }
+    Expect(rejectedDeep, "ParseStrictConfigJson must reject nesting beyond stackLimit=32 with 400 invalid_json");
+}
 } // namespace
 
 int main() {
@@ -3169,6 +3239,7 @@ int main() {
         TestEnvironmentDeltaHelpers();
         TestVoxCpm2BackendAndHttpParsing();
         TestMuseGlimmerAndMistralLarge5Inference();
+        TestBackendCatalogAndApiConfigPayload();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

@@ -7,6 +7,7 @@
 #include "server/MediaJobTracker.hpp"
 #include "server/MediaWorkerClient.hpp"
 #include "server/ServerConfig.hpp"
+#include "server/ServerJson.hpp"
 #include "server/ServerLog.hpp"
 #include "server/ServerTelemetryCollector.hpp"
 #include "server/WorkerPool.hpp"
@@ -40,7 +41,6 @@ namespace aila::server {
 
 using HttpReply = std::function<void(const drogon::HttpResponsePtr&)>;
 
-std::string JsonText(const Json::Value& value);
 drogon::HttpResponsePtr JsonResponse(std::string body, int status = 200);
 ApiError ClientError(const runtime::InferenceClientError& error);
 

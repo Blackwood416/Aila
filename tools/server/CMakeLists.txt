@@ -193,7 +193,10 @@ aila_define_chat_target(
     REPO_ROOT "${AILA_REPO_ROOT}"
     TARGET_NAME AilaServerChat
     EXTRA_SOURCES
+        src/server/ServerJson.cpp
         src/server/ChatCodec.cpp
+        src/server/ChatRequestParser.cpp
+        src/server/ChatOutputStream.cpp
         src/utils/Tokenizer.cpp
         src/base/Profiling.cpp
     LINK_LIBRARIES AilaServerClient JsonCpp::JsonCpp
@@ -234,6 +237,9 @@ add_custom_command(
 
 add_library(AilaServerCore STATIC
     "${AILA_REPO_ROOT}/src/server/ServerConfig.cpp"
+    "${AILA_REPO_ROOT}/src/server/ServerSecurityPolicy.cpp"
+    "${AILA_REPO_ROOT}/src/server/ServerConfigStore.cpp"
+    "${AILA_REPO_ROOT}/src/server/ServerCliResolver.cpp"
     "${AILA_REPO_ROOT}/src/server/ServerLog.cpp"
     "${AILA_REPO_ROOT}/src/server/ServerTelemetryCollector.cpp"
     "${AILA_REPO_ROOT}/src/server/WorkerPool.cpp"
@@ -308,6 +314,10 @@ set_tests_properties(AilaMediaJobTrackerTests PROPERTIES LABELS "cpu;server" TIM
 
 add_library(AilaServerTui STATIC
     "${AILA_REPO_ROOT}/src/server/TuiDashboard.cpp"
+    "${AILA_REPO_ROOT}/src/server/TuiPrimitives.cpp"
+    "${AILA_REPO_ROOT}/src/server/TuiRenderers.cpp"
+    "${AILA_REPO_ROOT}/src/server/TuiSnapshotModel.cpp"
+    "${AILA_REPO_ROOT}/src/server/TuiAppLoop.cpp"
     "${AILA_REPO_ROOT}/src/server/TuiHttpClient.cpp")
 target_include_directories(AilaServerTui PUBLIC "${AILA_REPO_ROOT}/src")
 target_link_libraries(AilaServerTui PUBLIC AilaServerBuildOptions JsonCpp::JsonCpp Threads::Threads)

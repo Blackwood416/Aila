@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/BackendCatalog.hpp"
 #include "server/ServerConfig.hpp"
 
 #include <atomic>
@@ -68,7 +69,9 @@ struct ServerOptions {
     // Limit live requests with maxSessions even when the worker can retain an idle peer.
     bool twoChatCache = false;
     uint32_t SessionCapacity() const noexcept {
-        return twoChatCache && reuseSessions && maxSessions == 1 && backend == "qwen4exp_nf4"
+        const auto* desc = runtime::FindBackend(backend);
+        return twoChatCache && reuseSessions && maxSessions == 1 &&
+               desc != nullptr && desc->supportsTwoChatCache
             ? 2u : maxSessions;
     }
     bool IsPdMode() const noexcept {
