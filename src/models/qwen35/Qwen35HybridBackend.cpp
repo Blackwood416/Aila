@@ -1,4 +1,5 @@
 #include "Qwen35HybridBackend.hpp"
+#include "lora/LoraApplier.hpp"
 #include "base/ResourceConfig.hpp"
 #include "memory/SessionMemory.hpp"
 #include "vision/Qwen35VisionEncoder.hpp"
@@ -221,7 +222,7 @@ bool Qwen35HybridBackend::use_decode_ffn_custom_path(int seq_len) const {
 }
 
 bool Qwen35HybridBackend::use_decode_jm_custom_path(int seq_len) const {
-    return !is_nf4_ && !is_mlx_ && decode_ffn_custom_enabled_ && policy_.bf16_gemv && seq_len == 1;
+    return !is_nf4_ && !is_mlx_ && !has_any_lora_ && decode_ffn_custom_enabled_ && policy_.bf16_gemv && seq_len == 1;
 }
 
 void Qwen35HybridBackend::run_decode_ffn_gate_up_swiglu_custom(
@@ -705,10 +706,8 @@ void Qwen35HybridBackend::ValidateSession(const Session& session) const {
     }
 }
 
-bool Qwen35HybridBackend::apply_lora(
-    Context& ctx,
-    const aila::lora::LoraAdapter& adapter,
-    std::string* error_message) {
+bool Qwen35HybridBackend::apply_lora(Context& ctx, const aila::lora::LoraAdapter& adapter,
+                                     std::string* error_message) {
     if (explicitSessionsCreated_) {
         if (error_message) {
             *error_message = "Qwen35HybridBackend: cannot change LoRA after explicit sessions have been created";
@@ -721,144 +720,70 @@ bool Qwen35HybridBackend::apply_lora(
         }
         return false;
     }
-    if (!is_nf4_) {
-        if (error_message) {
-            *error_message = "Qwen35HybridBackend: runtime apply_lora is only supported for NF4 checkpoints";
-        }
-        return false;
-    }
-    if (layers_.empty()) {
-        if (error_message) {
-            *error_message = "Qwen3.5 Hybrid backend is not loaded";
-        }
-        return false;
-    }
 
-    auto upload_f32_to_bf16 = [&](const std::vector<float>& f32_data,
-                                  int rows,
-                                  int cols) -> Tensor {
-        const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(cols);
-        std::vector<bf16> bf16_data(n);
-        for (size_t i = 0; i < n; ++i) {
-            bf16_data[i] = bf16(f32_data[i]);
-        }
-        Tensor tensor = Tensor::allocate(
-            ctx,
-            {static_cast<int64_t>(rows), static_cast<int64_t>(cols)},
-            aila::DType::bf16);
-        ctx.memcpy_h2d(tensor.data(), bf16_data.data(), n * sizeof(bf16));
-        return tensor;
-    };
-
+    aila::lora::LoraTargetRegistry reg;
     const int num_layers = static_cast<int>(layers_.size());
-    std::vector<std::vector<LoraAttachment>> qkv_attachments(num_layers);
-    int applied = 0;
-    int skipped = 0;
-
-    for (const auto& pair : adapter.pairs) {
-        const std::string prefix = "model.layers.";
-        if (pair.weight_name.rfind(prefix, 0) != 0) {
-            ++skipped;
-            continue;
-        }
-
-        const size_t num_start = prefix.size();
-        const size_t num_end = pair.weight_name.find('.', num_start);
-        if (num_end == std::string::npos) {
-            ++skipped;
-            continue;
-        }
-
-        int layer_idx = -1;
-        try {
-            layer_idx = std::stoi(pair.weight_name.substr(num_start, num_end - num_start));
-        } catch (...) {
-            ++skipped;
-            continue;
-        }
-        if (layer_idx < 0 || layer_idx >= num_layers || layers_[layer_idx].is_linear) {
-            ++skipped;
-            continue;
-        }
-
-        const size_t last_dot = pair.weight_name.rfind('.');
-        const size_t prev_dot = pair.weight_name.rfind('.', last_dot - 1);
-        if (last_dot == std::string::npos || prev_dot == std::string::npos) {
-            ++skipped;
-            continue;
-        }
-        const std::string target =
-            pair.weight_name.substr(prev_dot + 1, last_dot - prev_dot - 1);
-
-        int output_offset = 0;
-        int output_rows = 0;
-        int input_features = hidden_size_;
-        Projection* direct_proj = nullptr;
-        if (target == "q_proj") {
-            output_offset = 0;
-            output_rows = full_q_proj_dim_;
-        } else if (target == "k_proj") {
-            output_offset = full_q_proj_dim_;
-            output_rows = full_kv_dim_;
-        } else if (target == "v_proj") {
-            output_offset = full_q_proj_dim_ + full_kv_dim_;
-            output_rows = full_kv_dim_;
-        } else if (target == "o_proj") {
-            output_rows = hidden_size_;
-            input_features = full_q_dim_;
-            direct_proj = &layers_[layer_idx].o_proj;
-        } else {
-            ++skipped;
-            continue;
-        }
-
-        if (pair.out_features != output_rows || pair.in_features != input_features) {
-            if (error_message) {
-                *error_message = "LoRA shape mismatch for " + pair.weight_name;
-            }
-            return false;
-        }
-
-        LoraAttachment attachment;
-        attachment.lora_a = upload_f32_to_bf16(pair.lora_a, pair.r, pair.in_features);
-        attachment.lora_b = upload_f32_to_bf16(pair.lora_b, pair.out_features, pair.r);
-        attachment.scaling = adapter.config.scaling;
-        attachment.output_offset = output_offset;
-        attachment.output_rows = output_rows;
-
-        if (direct_proj) {
-            std::vector<LoraAttachment> attachments;
-            attachments.push_back(std::move(attachment));
-            direct_proj->SetLora(std::move(attachments));
-        } else {
-            qkv_attachments[layer_idx].push_back(std::move(attachment));
-        }
-        ++applied;
-    }
-
     for (int i = 0; i < num_layers; ++i) {
-        if (!qkv_attachments[i].empty()) {
-            layers_[i].qkv_proj.SetLora(std::move(qkv_attachments[i]));
+        auto& layer = layers_[static_cast<size_t>(i)];
+        if (layer.is_linear) {
+            if (layer.linear_all_proj.Valid()) {
+                reg.AddFused(i, &layer.linear_all_proj, {
+                    {"linear_attn.in_proj_qkv", linear_qkv_dim_},
+                    {"linear_attn.in_proj_z", linear_z_dim_},
+                    {"linear_attn.in_proj_a", linear_kv_heads_},
+                    {"linear_attn.in_proj_b", linear_kv_heads_},
+                });
+            } else {
+                if (layer.linear_qkv_proj.Valid()) {
+                    reg.AddSingle(i, "linear_attn.in_proj_qkv", &layer.linear_qkv_proj);
+                }
+                if (layer.linear_z_proj.Valid()) {
+                    reg.AddSingle(i, "linear_attn.in_proj_z", &layer.linear_z_proj);
+                }
+            }
+            if (layer.linear_o_proj.Valid()) {
+                reg.AddSingle(i, "linear_attn.out_proj", &layer.linear_o_proj);
+            }
+        } else {
+            reg.AddFused(i, &layer.qkv_proj, {
+                {"self_attn.q_proj", full_q_proj_dim_},
+                {"self_attn.k_proj", full_kv_dim_},
+                {"self_attn.v_proj", full_kv_dim_},
+            });
+            reg.AddSingle(i, "self_attn.o_proj", &layer.o_proj);
+        }
+        if (layer.gate_up_proj.Valid()) {
+            reg.AddFused(i, &layer.gate_up_proj, {
+                {"mlp.gate_proj", ff_dim_},
+                {"mlp.up_proj", ff_dim_},
+            });
+        }
+        if (layer.down_proj.Valid()) {
+            reg.AddSingle(i, "mlp.down_proj", &layer.down_proj);
         }
     }
+    if (lm_head_mlx_.valid()) {
+        reg.AddGlobal("lm_head", &lm_head_mlx_);
+    } else if (lm_head_.weight() != nullptr) {
+        reg.AddGlobal("lm_head", &lm_head_);
+    }
 
-    if (applied <= 0) {
-        if (error_message) {
-            *error_message = "Qwen3.5 Hybrid LoRA had no applicable full-attention adapters";
-        }
+    aila::lora::LoraApplyOptions opts;
+    opts.require_at_least_one = true;
+    opts.log_tag = "Qwen3.5";
+    aila::lora::LoraApplyResult res;
+    if (!aila::lora::LoraApplier::Apply(ctx, adapter, reg, opts, &res, error_message)) {
         return false;
     }
 
-    ctx.synchronize();
-    AILA_LOG_INFO("[Qwen3.5 BnB4] LoRA adapter applied: r=%d alpha=%d scaling=%.2f applied=%d skipped=%d",
-                  adapter.config.r, adapter.config.lora_alpha,
-                  adapter.config.scaling, applied, skipped);
-    if (error_message) {
-        error_message->clear();
-    }
+    has_any_lora_ = (res.applied_pairs > 0);
     if (defaultSession_) {
         defaultSession_->InvalidateDecodeGraph();
     }
+    for (auto& bg : batchDecodeGraphs_) {
+        bg.reset();
+    }
+    if (error_message) *error_message = "";
     return true;
 }
 
@@ -913,6 +838,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
 
     if (context_) context_->synchronize();
     for (auto& bg : batchDecodeGraphs_) bg.reset();
+    has_any_lora_ = false;
     defaultSession_.reset();
     buf_.decode_graph_workspace.reset();
     ReleaseHostResources();
@@ -1995,6 +1921,8 @@ bool Qwen35HybridBackend::CanUseDecodeGraph(const Session& session) const {
     // [vocab_size, hidden_size] ColMajorNT BF16 GEMV weight.
     const bool lm_has_gemv = lm_head_mlx_.valid()
         ? lm_head_mlx_.supports_decode_graph()
+        : lm_head_.has_lora()
+        ? false
         : lm_head_q8_enabled_
         ? (lm_head_q8_weight_.valid() && lm_head_q8_scale_.valid() && (hidden_size_ % 64 == 0))
         : (lm_head_.enable_bf16_gemv() && (hidden_size_ % 8 == 0) &&

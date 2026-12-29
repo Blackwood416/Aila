@@ -198,7 +198,7 @@ void Projection::ForwardDecodeRows(Context& ctx, ProjectionScratch& scratch,
 
 bool Projection::TryForwardSwiGLU(Context& ctx, Tensor& input, Tensor& output,
                                   int ff_dim, int rows) {
-    if (rows <= 0 || ff_dim <= 0) return false;
+    if (rows <= 0 || ff_dim <= 0 || HasLora()) return false;
 
     if (auto* bnb = std::get_if<Bnb4BitLinear>(&impl_)) {
         if (rows <= 4) {
@@ -277,14 +277,47 @@ void Projection::ForwardF32(Context& ctx, Tensor& input, Tensor& output, int seq
 }
 
 void Projection::SetLora(std::vector<LoraAttachment>&& attachments) {
-    if (auto* bnb = std::get_if<Bnb4BitLinear>(&impl_)) {
+    if (auto* linear = std::get_if<Linear>(&impl_)) {
+        linear->set_lora(std::move(attachments));
+    } else if (auto* bnb = std::get_if<Bnb4BitLinear>(&impl_)) {
         bnb->set_lora(std::move(attachments));
+    } else if (auto* mlx = std::get_if<MlxAffineLinear>(&impl_)) {
+        mlx->set_lora(std::move(attachments));
     }
 }
 
-bool Projection::HasLora() const {
+void Projection::ClearLora() noexcept {
+    if (auto* linear = std::get_if<Linear>(&impl_)) {
+        linear->clear_lora();
+    } else if (auto* bnb = std::get_if<Bnb4BitLinear>(&impl_)) {
+        bnb->clear_lora();
+    } else if (auto* mlx = std::get_if<MlxAffineLinear>(&impl_)) {
+        mlx->clear_lora();
+    }
+}
+
+bool Projection::HasLora() const noexcept {
+    if (const auto* linear = std::get_if<Linear>(&impl_)) {
+        return linear->has_lora();
+    }
     if (const auto* bnb = std::get_if<Bnb4BitLinear>(&impl_)) {
         return bnb->has_lora();
+    }
+    if (const auto* mlx = std::get_if<MlxAffineLinear>(&impl_)) {
+        return mlx->has_lora();
+    }
+    return false;
+}
+
+bool Projection::SupportsDecodeGraph() const noexcept {
+    if (const auto* linear = std::get_if<Linear>(&impl_)) {
+        return linear->supports_decode_graph();
+    }
+    if (const auto* bnb = std::get_if<Bnb4BitLinear>(&impl_)) {
+        return bnb->supports_decode_graph();
+    }
+    if (const auto* mlx = std::get_if<MlxAffineLinear>(&impl_)) {
+        return mlx->supports_decode_graph();
     }
     return false;
 }

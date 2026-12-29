@@ -161,6 +161,9 @@ void MlxAffineLinear::forward(Context& ctx, Tensor& input, Tensor& output, int s
     } else {
         aurex::gemm_mlx_affine_bf16(ctx.aurex(), x_v, w_v, s_v, b_v, y_v, bits_, group_size_);
     }
+    if (lora_.Active()) {
+        lora_.Apply(ctx, input, output, seq_len, in_features_, out_features_);
+    }
 }
 
 void MlxAffineLinear::ForwardDecodeRows(Context& ctx, Tensor& input, Tensor& output, int rows) const {
@@ -178,6 +181,9 @@ void MlxAffineLinear::ForwardDecodeRows(Context& ctx, Tensor& input, Tensor& out
     const auto y_v = aurex::TensorView::make_2d(
         output.data(), rows, out_features_, aurex::DType::BF16);
     aurex::gemv_mlx_affine_bf16(ctx.aurex(), w_v, s_v, b_v, x_v, y_v, bits_, group_size_);
+    if (lora_.Active()) {
+        lora_.Apply(ctx, input, output, rows, in_features_, out_features_);
+    }
 }
 
 void MlxAffineLinear::embedding_lookup(Context& ctx, const int* token_ids_device,
@@ -203,7 +209,7 @@ bool MlxAffineLinear::try_forward_decode_gate_up_swiglu(Context& ctx,
                                                         Tensor& output,
                                                         int ff_dim,
                                                         int rows) {
-    if (!fused_gate_up.valid() || rows < 1 || rows > 16 || ff_dim <= 0 ||
+    if (!fused_gate_up.valid() || fused_gate_up.has_lora() || rows < 1 || rows > 16 || ff_dim <= 0 ||
         fused_gate_up.out_features_ != 2 * ff_dim) {
         return false;
     }

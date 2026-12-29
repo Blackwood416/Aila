@@ -1,7 +1,9 @@
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 #include "ops/Bnb4BitLinear.hpp"
+#include "ops/MlxAffineLinear.hpp"
 #include "ops/Ops.hpp"
+#include "ops/Projection.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -191,6 +193,307 @@ void CheckGateUpAdapters(Context& context, const Bnb4BitWeightRef& weight,
     }
 }
 
+
+template <typename WeightT>
+std::vector<bf16> ReferenceDense(const std::vector<bf16>& input, int rows,
+                                 const std::vector<WeightT>& weight_out_in,
+                                 const std::vector<Adapter>& adapters,
+                                 const std::vector<bf16>* bias = nullptr,
+                                 bool gelu_tanh = false) {
+    std::vector<bf16> result(static_cast<size_t>(rows) * kOutput);
+    for (int row = 0; row < rows; ++row) {
+        for (int out = 0; out < kOutput; ++out) {
+            float sum = 0.0f;
+            for (int in = 0; in < kInput; ++in) {
+                sum += static_cast<float>(input[static_cast<size_t>(row) * kInput + in]) *
+                       static_cast<float>(weight_out_in[static_cast<size_t>(out) * kInput + in]);
+            }
+            result[static_cast<size_t>(row) * kOutput + out] = bf16(sum);
+        }
+        for (const auto& adapter : adapters) {
+            std::vector<float> inter(static_cast<size_t>(adapter.rank), 0.0f);
+            for (int r = 0; r < adapter.rank; ++r) {
+                for (int in = 0; in < kInput; ++in) {
+                    inter[r] += static_cast<float>(adapter.a[static_cast<size_t>(r) * kInput + in]) *
+                                static_cast<float>(input[static_cast<size_t>(row) * kInput + in]);
+                }
+            }
+            for (int out = 0; out < adapter.rows; ++out) {
+                float acc = 0.0f;
+                for (int r = 0; r < adapter.rank; ++r) {
+                    acc += static_cast<float>(adapter.b[static_cast<size_t>(out) * adapter.rank + r]) * inter[r];
+                }
+                auto& dst = result[static_cast<size_t>(row) * kOutput + adapter.offset + out];
+                dst = bf16(static_cast<float>(dst) + acc * adapter.scale);
+            }
+        }
+        if (bias) {
+            for (int out = 0; out < kOutput; ++out) {
+                float v = static_cast<float>(result[static_cast<size_t>(row) * kOutput + out]) +
+                          static_cast<float>((*bias)[out]);
+                if (gelu_tanh) {
+                    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+                    const float inner = kSqrt2OverPi * (v + 0.044715f * v * v * v);
+                    v = 0.5f * v * (1.0f + std::tanh(inner));
+                }
+                result[static_cast<size_t>(row) * kOutput + out] = bf16(v);
+            }
+        }
+    }
+    return result;
+}
+
+void CheckLinearAndProjectionLora(Context& context) {
+    DrainQueue drain{context};
+    std::vector<bf16> w_host(static_cast<size_t>(kOutput) * kInput);
+    for (size_t i = 0; i < w_host.size(); ++i) {
+        w_host[i] = bf16((static_cast<int>((i * 5 + 3) % 17) - 8) / 32.0f);
+    }
+    std::vector<bf16> b_host(kOutput);
+    for (int i = 0; i < kOutput; ++i) {
+        b_host[i] = bf16((static_cast<int>((i * 3 + 1) % 11) - 5) / 16.0f);
+    }
+
+    Tensor w_dev = Tensor::allocate(context, {kOutput, kInput}, DataType::bf16);
+    Tensor b_dev = Tensor::allocate(context, {kOutput}, DataType::bf16);
+    context.memcpy_h2d(w_dev.data(), w_host.data(), w_host.size() * sizeof(bf16));
+    context.memcpy_h2d(b_dev.data(), b_host.data(), b_host.size() * sizeof(bf16));
+
+    Projection proj;
+    Expect(proj.InitBf16(context, w_dev, kInput, kOutput, /*preprocessed=*/false, /*prepare_gemv=*/false),
+           "BF16 Projection init failed");
+    Expect(!proj.HasLora() && proj.SupportsDecodeGraph(), "BF16 Projection baseline state mismatch");
+
+    ProjectionScratch pscratch;
+    const std::vector<Adapter> adapters{
+        MakeAdapter(4, 0, 64, 0.75f, 2),
+        MakeAdapter(3, 64, 64, -0.5f, 5),
+    };
+    const std::vector<int> shapes{1, 3, 17};
+    for (int rows : shapes) {
+        std::vector<bf16> x_host(static_cast<size_t>(rows) * kInput);
+        for (size_t i = 0; i < x_host.size(); ++i) {
+            x_host[i] = bf16((static_cast<int>((i * 7 + rows) % 19) - 9) / 16.0f);
+        }
+        Tensor x_dev = Tensor::allocate(context, {rows, kInput}, DataType::bf16);
+        Tensor y_dev = Tensor::allocate(context, {rows, kOutput}, DataType::bf16);
+        Tensor y_clear = Tensor::allocate(context, {rows, kOutput}, DataType::bf16);
+        context.memcpy_h2d(x_dev.data(), x_host.data(), x_host.size() * sizeof(bf16));
+
+        // 1. Baseline without LoRA
+        proj.ClearLora();
+        proj.Forward(context, pscratch, x_dev, y_dev, rows);
+        context.synchronize();
+        std::vector<bf16> base_out(static_cast<size_t>(rows) * kOutput);
+        context.memcpy_d2h(base_out.data(), y_dev.data(), base_out.size() * sizeof(bf16));
+
+        // 2. Attach LoRA via Projection
+        std::vector<LoraAttachment> atts;
+        for (const auto& a : adapters) atts.push_back(Upload(context, a));
+        proj.SetLora(std::move(atts));
+        Expect(proj.HasLora() && !proj.SupportsDecodeGraph(), "BF16 Projection LoRA gates failed");
+        Expect(!proj.TryForwardSwiGLU(context, x_dev, y_dev, kOutput / 2, rows),
+               "BF16 Projection TryForwardSwiGLU must decline when LoRA active");
+
+        if (rows <= 4) {
+            proj.ForwardDecodeRows(context, pscratch, x_dev, y_dev, rows);
+        } else {
+            proj.Forward(context, pscratch, x_dev, y_dev, rows);
+        }
+        context.synchronize();
+        CheckOutput(context, y_dev, ReferenceDense(x_host, rows, w_host, adapters));
+
+        // 3. forward_bias and forward_bias_gelu_tanh (LoRA MUST be applied before GELU!)
+        proj.AsBf16()->forward_bias(context, x_dev, b_dev, y_dev, rows);
+        context.synchronize();
+        CheckOutput(context, y_dev, ReferenceDense(x_host, rows, w_host, adapters, &b_host, false));
+
+        proj.AsBf16()->forward_bias_gelu_tanh(context, x_dev, b_dev, y_dev, rows);
+        context.synchronize();
+        CheckOutput(context, y_dev, ReferenceDense(x_host, rows, w_host, adapters, &b_host, true));
+
+        // 4. ClearLora restores SupportsDecodeGraph and bitwise baseline output
+        proj.ClearLora();
+        Expect(!proj.HasLora() && proj.SupportsDecodeGraph(), "ClearLora failed to restore BF16 gates");
+        proj.Forward(context, pscratch, x_dev, y_clear, rows);
+        context.synchronize();
+        std::vector<bf16> after_clear(base_out.size());
+        context.memcpy_d2h(after_clear.data(), y_clear.data(), after_clear.size() * sizeof(bf16));
+        Expect(after_clear == base_out, "ClearLora output must match baseline bitwise");
+    }
+    std::cout << "[PASS] Linear & Projection BF16 dynamic LoRA (decode/prefill/bias/bias_gelu_tanh/clear)\n";
+}
+
+void CheckMlxAffineLora(Context& context) {
+    DrainQueue drain{context};
+    constexpr int kGs = 64;
+    for (int bits : {4, 8}) {
+        const int vals_per_u32 = 32 / bits;
+        const int packed_cols = kInput / vals_per_u32;
+        const int num_groups = kInput / kGs;
+        const uint32_t mask = (1u << bits) - 1u;
+
+        std::vector<uint32_t> packed_host(static_cast<size_t>(kOutput) * packed_cols, 0u);
+        std::vector<bf16> scales_host(static_cast<size_t>(kOutput) * num_groups);
+        std::vector<bf16> biases_host(static_cast<size_t>(kOutput) * num_groups);
+        std::vector<float> dequant_host(static_cast<size_t>(kOutput) * kInput);
+
+        for (int n = 0; n < kOutput; ++n) {
+            for (int g = 0; g < num_groups; ++g) {
+                const float unit = (bits == 8) ? (1.0f / 256.0f) : (1.0f / 16.0f);
+                const float sc = unit * (1.0f + 0.25f * static_cast<float>((n + g) % 5));
+                const float bi = -0.25f + 0.0625f * static_cast<float>((n * 3 + g) % 7);
+                scales_host[static_cast<size_t>(n) * num_groups + g] = bf16(sc);
+                biases_host[static_cast<size_t>(n) * num_groups + g] = bf16(bi);
+            }
+            for (int k = 0; k < kInput; ++k) {
+                const uint32_t q = static_cast<uint32_t>((n * 7 + k * 5 + bits) & mask);
+                const int word = k / vals_per_u32;
+                const int shift = (k % vals_per_u32) * bits;
+                packed_host[static_cast<size_t>(n) * packed_cols + word] |= (q << shift);
+                const int g = k / kGs;
+                const float sc = static_cast<float>(scales_host[static_cast<size_t>(n) * num_groups + g]);
+                const float bi = static_cast<float>(biases_host[static_cast<size_t>(n) * num_groups + g]);
+                dequant_host[static_cast<size_t>(n) * kInput + k] = static_cast<float>(q) * sc + bi;
+            }
+        }
+
+        Tensor p_dev = Tensor::allocate(context, {kOutput, packed_cols}, DataType::u32);
+        Tensor s_dev = Tensor::allocate(context, {kOutput, num_groups}, DataType::bf16);
+        Tensor b_dev = Tensor::allocate(context, {kOutput, num_groups}, DataType::bf16);
+        context.memcpy_h2d(p_dev.data(), packed_host.data(), packed_host.size() * sizeof(uint32_t));
+        context.memcpy_h2d(s_dev.data(), scales_host.data(), scales_host.size() * sizeof(bf16));
+        context.memcpy_h2d(b_dev.data(), biases_host.data(), biases_host.size() * sizeof(bf16));
+
+        MlxAffineWeightRef ref{};
+        ref.name = "mlx-lora-fixture";
+        ref.packed_weight = &p_dev;
+        ref.scales = &s_dev;
+        ref.biases = &b_dev;
+        ref.in_features = kInput;
+        ref.out_features = kOutput;
+        ref.bits = bits;
+        ref.group_size = kGs;
+
+        Projection proj;
+        std::string err;
+        Expect(proj.InitMlxAffine(context, ref, &err), "MLX Projection init failed: " + err);
+        Expect(!proj.HasLora() && proj.SupportsDecodeGraph(), "MLX Projection baseline gate mismatch");
+
+        ProjectionScratch pscratch;
+        const std::vector<Adapter> adapters{
+            MakeAdapter(4, 16, 48, 0.5f, bits),
+            MakeAdapter(2, 64, 64, -0.75f, bits + 3),
+        };
+
+        for (int rows : {1, 4, 5, 17}) {
+            std::vector<bf16> x_host(static_cast<size_t>(rows) * kInput);
+            for (size_t i = 0; i < x_host.size(); ++i) {
+                x_host[i] = bf16((static_cast<int>((i * 13 + rows) % 21) - 10) / 32.0f);
+            }
+            Tensor x_dev = Tensor::allocate(context, {rows, kInput}, DataType::bf16);
+            Tensor y_base = Tensor::allocate(context, {rows, kOutput}, DataType::bf16);
+            Tensor y_lora = Tensor::allocate(context, {rows, kOutput}, DataType::bf16);
+            context.memcpy_h2d(x_dev.data(), x_host.data(), x_host.size() * sizeof(bf16));
+
+            // 1. Capture exact base MLX projection output without LoRA.
+            proj.ClearLora();
+            if (rows <= 4) {
+                proj.ForwardDecodeRows(context, pscratch, x_dev, y_base, rows);
+            } else {
+                proj.Forward(context, pscratch, x_dev, y_base, rows);
+            }
+            context.synchronize();
+            std::vector<bf16> base_out(static_cast<size_t>(rows) * kOutput);
+            context.memcpy_d2h(base_out.data(), y_base.data(), base_out.size() * sizeof(bf16));
+
+            // 2. Attach LoRA and verify:
+            //    - decode graph & fused SwiGLU fastpaths are gated off;
+            //    - untouched slices [0..16) are bitwise identical to base_out;
+            //    - touched slices [16..128) match base_out + exact CPU LoRA delta within 2 BF16 ULP.
+            std::vector<LoraAttachment> atts;
+            for (const auto& a : adapters) atts.push_back(Upload(context, a));
+            proj.SetLora(std::move(atts));
+            Expect(proj.HasLora() && !proj.SupportsDecodeGraph(), "MLX LoRA must disable decode graph");
+
+            if (rows <= 4) {
+                Expect(!MlxAffineLinear::try_forward_decode_gate_up_swiglu(
+                           context, *proj.AsMlxAffine(), x_dev, y_lora, kOutput / 2, rows),
+                       "MLX fused SwiGLU must decline when LoRA active");
+                proj.ForwardDecodeRows(context, pscratch, x_dev, y_lora, rows);
+            } else {
+                proj.Forward(context, pscratch, x_dev, y_lora, rows);
+            }
+            context.synchronize();
+
+            std::vector<bf16> expected = base_out;
+            for (int row = 0; row < rows; ++row) {
+                for (const auto& adapter : adapters) {
+                    std::vector<float> inter(static_cast<size_t>(adapter.rank), 0.0f);
+                    for (int r = 0; r < adapter.rank; ++r) {
+                        for (int in = 0; in < kInput; ++in) {
+                            inter[r] += static_cast<float>(adapter.a[static_cast<size_t>(r) * kInput + in]) *
+                                        static_cast<float>(x_host[static_cast<size_t>(row) * kInput + in]);
+                        }
+                    }
+                    for (int out = 0; out < adapter.rows; ++out) {
+                        float acc = 0.0f;
+                        for (int r = 0; r < adapter.rank; ++r) {
+                            acc += static_cast<float>(adapter.b[static_cast<size_t>(out) * adapter.rank + r]) * inter[r];
+                        }
+                        auto& dst = expected[static_cast<size_t>(row) * kOutput + adapter.offset + out];
+                        dst = bf16(static_cast<float>(dst) + acc * adapter.scale);
+                    }
+                }
+            }
+            CheckOutput(context, y_lora, expected);
+
+            // Verify untouched columns [0..16) match base_out bitwise.
+            std::vector<bf16> actual(expected.size());
+            context.memcpy_d2h(actual.data(), y_lora.data(), actual.size() * sizeof(bf16));
+            for (int row = 0; row < rows; ++row) {
+                for (int col = 0; col < 16; ++col) {
+                    const size_t idx = static_cast<size_t>(row) * kOutput + col;
+                    Expect(actual[idx] == base_out[idx], "MLX LoRA modified untouched output slice");
+                }
+            }
+            (void)dequant_host;
+        }
+
+        proj.ClearLora();
+        Expect(!proj.HasLora() && proj.SupportsDecodeGraph(), "MLX ClearLora failed to restore gates");
+        std::cout << "[PASS] MlxAffineLinear & Projection " << bits << "-bit dynamic LoRA\n";
+    }
+}
+
+void CheckInPlaceOverlapBnb4Lora(Context& context, const Bnb4BitWeightRef& weight,
+                                 const std::vector<uint8_t>& packed,
+                                 const std::vector<float>& map) {
+    DrainQueue drain{context};
+    Bnb4BitLinear projection;
+    Bnb4BitLinearScratch scratch;
+    std::string error;
+    Expect(projection.init(context, weight, &error), "NF4 overlap fixture init failed: " + error);
+    const std::vector<Adapter> adapters{MakeAdapter(4, 0, kOutput, 0.5f, 9)};
+    std::vector<LoraAttachment> atts;
+    for (const auto& a : adapters) atts.push_back(Upload(context, a));
+    projection.set_lora(std::move(atts));
+
+    constexpr int rows = 17; // > 1 to hit fused NF4 GEMM non-disjoint path
+    std::vector<bf16> x_host(static_cast<size_t>(rows) * kInput);
+    for (size_t i = 0; i < x_host.size(); ++i) {
+        x_host[i] = bf16((static_cast<int>((i * 9 + 2) % 19) - 9) / 24.0f);
+    }
+    Tensor shared = Tensor::allocate(context, {rows, kInput}, DataType::bf16);
+    context.memcpy_h2d(shared.data(), x_host.data(), x_host.size() * sizeof(bf16));
+
+    // input == output aliases the exact same USM span (!disjoint)!
+    projection.forward(context, scratch, shared, shared, rows);
+    context.synchronize();
+    CheckOutput(context, shared, Reference(x_host, rows, packed, map, adapters));
+    std::cout << "[PASS] Bnb4BitLinear in-place overlapping input==output LoRA regression\n";
+}
+
 void Run() {
     Context context;
     {
@@ -272,6 +575,9 @@ void Run() {
         context.synchronize();
         for (size_t i = 0; i < shapes.size(); ++i) CheckOutput(context, outputs[i], expected[i]);
         CheckGateUpAdapters(context, weight, packed, map);
+        CheckInPlaceOverlapBnb4Lora(context, weight, packed, map);
+        CheckLinearAndProjectionLora(context);
+        CheckMlxAffineLora(context);
     }
     context.synchronize();
     context.release_execution_resources();

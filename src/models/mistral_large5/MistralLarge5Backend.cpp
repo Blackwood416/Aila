@@ -1,4 +1,5 @@
 #include "MistralLarge5Backend.hpp"
+#include "lora/LoraApplier.hpp"
 #include "base/ResourceConfig.hpp"
 #include "memory/SessionMemory.hpp"
 #include "core/AurexBridge.hpp"
@@ -826,6 +827,78 @@ void MistralLarge5Backend::EmbedTokensHost(Context& ctx,
     host_embed_buf_.resize(static_cast<size_t>(count) * static_cast<size_t>(D));
     EmbedTokensHostToPinned(ids, count, host_embed_buf_.data());
     ctx.memcpy_h2d(dst.data(), host_embed_buf_.data(), host_embed_buf_.size() * sizeof(bf16));
+}
+
+bool MistralLarge5Backend::apply_lora(Context& ctx,
+                                      const aila::lora::LoraAdapter& adapter,
+                                      std::string* error_message) {
+    if (layers_.empty()) {
+        if (error_message) {
+            *error_message = "MistralLarge5Backend: model must be loaded before applying LoRA";
+        }
+        return false;
+    }
+
+    const int H = cfg_.linear_num_key_heads;
+    const int nh_h = cfg_.linear_num_householder;
+    const int kd = cfg_.linear_key_head_dim;
+    const int vd = cfg_.linear_value_head_dim;
+    const int q_dim = H * kd;
+    const int k_dim = H * nh_h * kd;
+    const int v_dim = H * nh_h * vd;
+    const int o_dim = H * vd;
+    const int mqa_q_dim = cfg_.num_attention_heads * cfg_.head_dim;
+    const int mqa_kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+
+    aila::lora::LoraTargetRegistry reg;
+    const int num_layers = static_cast<int>(layers_.size());
+    for (int i = 0; i < num_layers; ++i) {
+        auto& lw = layers_[static_cast<size_t>(i)];
+        reg.AddSingle(i, "self_attn.wo", &lw.wo.lin);
+        if (lw.spec.mixer_type == "linear_attention") {
+            reg.AddFused(i, &lw.qkvg.lin, {
+                {"self_attn.wq", q_dim},
+                {"self_attn.wk", k_dim},
+                {"self_attn.wv", v_dim},
+                {"self_attn.wo_gate", o_dim},
+            });
+        } else {
+            reg.AddFused(i, &lw.qkv_idxk.lin, {
+                {"self_attn.wq", mqa_q_dim},
+                {"self_attn.wk", mqa_kv_dim},
+                {"self_attn.wv", mqa_kv_dim},
+                {"self_attn.idx_wk", cfg_.index_head_dim},
+            });
+            reg.AddSingle(i, "self_attn.idx_wq_b", &lw.idx_wq_b.lin);
+        }
+        if (lw.spec.ffn_type == "dense") {
+            reg.AddSingle(i, "mlp.w1", &lw.dense_w1.lin);
+            reg.AddSingle(i, "mlp.w2", &lw.dense_w2.lin);
+        } else if (lw.spec.ffn_type == "moe") {
+            reg.AddSingle(i, "mlp.down_proj", &lw.down_proj.lin);
+            reg.AddSingle(i, "mlp.up_proj", &lw.up_proj.lin);
+            reg.AddSingle(i, "mlp.shared_w1", &lw.shared_w1.lin);
+            reg.AddSingle(i, "mlp.shared_w2", &lw.shared_w2.lin);
+        }
+    }
+    if (lm_head_.lin.valid()) {
+        reg.AddGlobal("lm_head", &lm_head_.lin);
+    }
+
+    aila::lora::LoraApplyOptions opts;
+    opts.require_at_least_one = true;
+    opts.log_tag = "MistralLarge5";
+    aila::lora::LoraApplyResult res;
+    if (!aila::lora::LoraApplier::Apply(ctx, adapter, reg, opts, &res, error_message)) {
+        return false;
+    }
+
+    if (res.applied_pairs > 0) {
+        l0_decode_enabled_ = false;
+        l0_plan_.reset();
+    }
+    if (error_message) *error_message = "";
+    return true;
 }
 
 bool MistralLarge5Backend::EnsureL0DecodePlan(Context& ctx, Session& session, bool use_sparse, std::string* error_message) {

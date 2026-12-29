@@ -1,4 +1,5 @@
 #include "Qwen4ExpBnb4Backend.hpp"
+#include "lora/LoraApplier.hpp"
 #include "base/ResourceConfig.hpp"
 #include "Qwen4ExpL0Decode.hpp"
 #include "Qwen4ExpMtpRuntime.hpp"
@@ -2305,4 +2306,85 @@ void Qwen4ExpBnb4Backend::PrepareKvStagingBuffers(
         stageKScale = Tensor::view(ctx, buf_.kv_stream_stage_k_scale.data(), {full_kv_heads_, stageLen}, aila::DType::f32);
         stageVScale = Tensor::view(ctx, buf_.kv_stream_stage_v_scale.data(), {full_kv_heads_, stageLen}, aila::DType::f32);
     }
+}
+
+bool Qwen4ExpBnb4Backend::apply_lora(Context& ctx,
+                                     const aila::lora::LoraAdapter& adapter,
+                                     std::string* error_message) {
+    if (layers_.empty()) {
+        if (error_message) {
+            *error_message = "Qwen4ExpBnb4Backend: model must be loaded before applying LoRA";
+        }
+        return false;
+    }
+
+    aila::lora::LoraTargetRegistry reg;
+    const int num_layers = static_cast<int>(layers_.size());
+    for (int i = 0; i < num_layers; ++i) {
+        if (!owns_layer(i)) continue;
+        auto& layer = layers_[static_cast<size_t>(i)];
+        if (layer.is_linear) {
+            if (layer.linear_all_proj.Valid()) {
+                reg.AddFused(i, &layer.linear_all_proj, {
+                    {"linear_attn.in_proj_qkv", linear_qkv_dim_},
+                    {"linear_attn.in_proj_z", linear_z_dim_},
+                    {"linear_attn.in_proj_a", linear_kv_heads_},
+                    {"linear_attn.in_proj_b", linear_kv_heads_},
+                });
+            }
+            if (layer.linear_o_proj.Valid()) {
+                reg.AddSingle(i, "linear_attn.out_proj", &layer.linear_o_proj);
+            }
+        } else {
+            if (layer.qkv_proj.Valid()) {
+                reg.AddFused(i, &layer.qkv_proj, {
+                    {"self_attn.q_proj", full_q_proj_dim_},
+                    {"self_attn.k_proj", full_kv_dim_},
+                    {"self_attn.v_proj", full_kv_dim_},
+                });
+            }
+            if (layer.o_proj.Valid()) {
+                reg.AddSingle(i, "self_attn.o_proj", &layer.o_proj);
+            }
+        }
+        if (layer.shared_gate_up_proj.Valid()) {
+            const int shared_inter = layer.shared_gate_up_proj.OutFeatures() / 2;
+            reg.AddFused(i, &layer.shared_gate_up_proj, {
+                {"mlp.shared_expert.gate_proj", shared_inter},
+                {"mlp.shared_expert.up_proj", shared_inter},
+            });
+        }
+        if (layer.shared_down_proj.Valid()) {
+            reg.AddSingle(i, "mlp.shared_expert.down_proj", &layer.shared_down_proj);
+        }
+    }
+
+    aila::lora::LoraApplyOptions opts;
+    opts.require_at_least_one = !is_pipeline_stage();
+    opts.log_tag = "Qwen4Exp";
+    aila::lora::LoraApplyResult local_res;
+    if (!aila::lora::LoraApplier::Apply(ctx, adapter, reg, opts, &local_res, error_message)) {
+        return false;
+    }
+
+    if (is_pipeline_head()) {
+        for (auto& peer : pp_peers_) {
+            if (!peer.backend || !peer.ctx) continue;
+            std::string peer_err;
+            if (!peer.backend->apply_lora(*peer.ctx, adapter, &peer_err)) {
+                if (error_message) *error_message = peer_err;
+                return false;
+            }
+        }
+    }
+
+    ++topology_generation_;
+    if (defaultSession_) {
+        for (auto& row_plans : defaultSession_->l0_decode_plans_) { for (auto& p_l0 : row_plans) { p_l0.reset(); } }
+    }
+    for (auto& plan : l0_batch_decode_plans_) {
+        plan.reset();
+    }
+    if (error_message) *error_message = "";
+    return true;
 }

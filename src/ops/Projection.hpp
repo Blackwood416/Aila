@@ -96,9 +96,11 @@ public:
     // BF16 projection with FP32 output (e.g. large-vocab heads).
     void ForwardF32(Context& ctx, Tensor& input, Tensor& output, int seq_len);
 
-    // LoRA management (active on NF4; no-op / empty on BF16).
+    // Unified LoRA management across BF16 (Linear), NF4 (Bnb4BitLinear), and MLX (MlxAffineLinear).
     void SetLora(std::vector<LoraAttachment>&& attachments);
-    bool HasLora() const;
+    void ClearLora() noexcept;
+    bool HasLora() const noexcept;
+    bool SupportsDecodeGraph() const noexcept;
 
     // NF4 execution hints (no-op on BF16).
     void SetAllowDenseXmx(bool value);

@@ -5,6 +5,7 @@
 #include "types/Types.hpp"
 #include "GraphControl.hpp"
 #include "HostSampling.hpp"
+#include "LoraRuntime.hpp"
 #include "QsaKvStreamOps.hpp"
 
 using bf16 = sycl::ext::oneapi::bfloat16;
@@ -117,6 +118,16 @@ public:
     void set_enable_bf16_gemv(bool enabled) { enable_bf16_gemv_ = enabled; }
     bool enable_bf16_gemv() const { return enable_bf16_gemv_; }
 
+    void set_lora(std::vector<LoraAttachment>&& attachments) {
+        lora_.Set(std::move(attachments));
+    }
+    void clear_lora() noexcept { lora_.Clear(); }
+    bool has_lora() const noexcept { return lora_.Active(); }
+    bool supports_decode_graph() const noexcept {
+        return !lora_.Active() && enable_bf16_gemv_ &&
+               (gemv_weight_.valid() || (!preprocessed_ && weight_ && weight_->valid()));
+    }
+
 private:
     Tensor* weight_ = nullptr;
     int in_features_ = 0;
@@ -126,6 +137,7 @@ private:
 
     // Pre-transposed [M, K] weight copy for native GEMV kernel (contiguous access)
     Tensor gemv_weight_;
+    LoraBypass lora_;
 };
 
 // ============================================================

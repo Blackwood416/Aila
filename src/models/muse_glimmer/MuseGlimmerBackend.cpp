@@ -1,4 +1,5 @@
 #include "MuseGlimmerBackend.hpp"
+#include "lora/LoraApplier.hpp"
 #include "base/ResourceConfig.hpp"
 #include "memory/SessionMemory.hpp"
 #include "core/AurexBridge.hpp"
@@ -1214,8 +1215,59 @@ Tensor& MuseGlimmerBackend::forward(Context& ctx, const int* token_ids_device, i
     return Forward(ctx, DefaultSession(ctx), token_ids_device, seq_len, options);
 }
 
+bool MuseGlimmerBackend::apply_lora(Context& ctx,
+                                    const aila::lora::LoraAdapter& adapter,
+                                    std::string* error_message) {
+    if (layers_.empty()) {
+        if (error_message) {
+            *error_message = "MuseGlimmerBackend: model must be loaded before applying LoRA";
+        }
+        return false;
+    }
+
+    const int q_dim = cfg_.num_attention_heads * cfg_.head_dim;
+    const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    aila::lora::LoraTargetRegistry reg;
+    const int num_layers = static_cast<int>(layers_.size());
+    for (int i = 0; i < num_layers; ++i) {
+        auto& lw = layers_[static_cast<size_t>(i)];
+        reg.AddFused(i, &lw.qkvg_proj, {
+            {"self_attn.q_proj", q_dim},
+            {"self_attn.gate_proj", q_dim},
+            {"self_attn.k_proj", kv_dim},
+            {"self_attn.v_proj", kv_dim},
+        });
+        reg.AddSingle(i, "self_attn.o_proj", &lw.o_proj);
+        if (lw.host_inter == 0 && lw.gate_up_proj.valid() && lw.down_proj.valid()) {
+            reg.AddFused(i, &lw.gate_up_proj, {
+                {"mlp.gate_proj", lw.gpu_inter},
+                {"mlp.up_proj", lw.gpu_inter},
+            });
+            reg.AddSingle(i, "mlp.down_proj", &lw.down_proj);
+        } else {
+            const std::string reason = "split GPU/CPU MLP layer does not support runtime LoRA";
+            reg.RejectSlice(i, "mlp.gate_proj", reason);
+            reg.RejectSlice(i, "mlp.up_proj", reason);
+            reg.RejectSlice(i, "mlp.down_proj", reason);
+        }
+    }
+
+    aila::lora::LoraApplyOptions opts;
+    opts.require_at_least_one = true;
+    opts.log_tag = "MuseGlimmer";
+    aila::lora::LoraApplyResult res;
+    if (!aila::lora::LoraApplier::Apply(ctx, adapter, reg, opts, &res, error_message)) {
+        return false;
+    }
+
+    has_any_lora_ = (res.applied_pairs > 0);
+    DestroyL0Plans();
+    if (error_message) *error_message = "";
+    return true;
+}
+
 bool MuseGlimmerBackend::CanUseL0Segmented(int count) const noexcept {
-    if (!l0_graph_enabled_ || count < 1 || count > 16 || cfg_.head_dim != 128) return false;
+    if (!l0_graph_enabled_ || has_any_lora_ || count < 1 || count > 16 || cfg_.head_dim != 128) return false;
     if ((cfg_.hidden_size % 256) != 0 || (cfg_.hidden_size & 7) != 0) return false;
     if (!d_start_pos_dev_ || !h_start_pos_) return false;
     for (const auto& lw : layers_) {

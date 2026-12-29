@@ -113,6 +113,9 @@ void Linear::forward_f32(Context& ctx, Tensor& input, Tensor& output,
     if (!weight_ || !weight_->valid() || !input.valid() || !output.valid()) {
         throw std::runtime_error("Linear::forward_f32: invalid tensor");
     }
+    if (lora_.Active()) {
+        throw std::runtime_error("Linear::forward_f32 does not support dynamic LoRA");
+    }
     if (seq_len <= 0) return;
     run_bf16_matmul_f32(ctx, input.data_as<bf16>(), weight_->data_as<bf16>(),
                         output.data_as<float>(), seq_len, out_features_,
@@ -150,6 +153,9 @@ void Linear::ForwardDecodeRows(Context& ctx, Tensor& input, Tensor& output, int 
             const auto y_view = aurex::TensorView::make_2d(
                 output.data(), rows, out_features_, aurex::DType::BF16);
             aurex::gemv_bf16(ctx.aurex(), w_view, x_view, y_view);
+            if (lora_.Active()) {
+                lora_.Apply(ctx, input, output, rows, in_features_, out_features_);
+            }
             return;
         }
     }
@@ -182,6 +188,9 @@ void Linear::forward(Context& ctx, Tensor& input, Tensor& output, int seq_len) {
             const auto y_view = aurex::TensorView::make_1d(
                 output.data(), out_features_, aurex::DType::BF16);
             aurex::gemv_bf16(ctx.aurex(), w_view, x_view, y_view);
+            if (lora_.Active()) {
+                lora_.Apply(ctx, input, output, 1, in_features_, out_features_);
+            }
             return;
         }
     }
@@ -197,6 +206,9 @@ void Linear::forward(Context& ctx, Tensor& input, Tensor& output, int seq_len) {
         aurex::gemm_bf16(ctx.aurex(), a_view, b_view, c_view);
     } else {
         aurex::gemm_bf16_nt(ctx.aurex(), a_view, b_view, c_view);
+    }
+    if (lora_.Active()) {
+        lora_.Apply(ctx, input, output, seq_len, in_features_, out_features_);
     }
 }
 
@@ -221,6 +233,9 @@ void Linear::forward_bias(Context& ctx, Tensor& input, Tensor& bias,
             const auto y_view = aurex::TensorView::make_1d(
                 output.data(), out_features_, aurex::DType::BF16);
             aurex::gemv_bf16(ctx.aurex(), w_view, x_view, y_view);
+            if (lora_.Active()) {
+                lora_.Apply(ctx, input, output, 1, in_features_, out_features_);
+            }
             const auto y2d = aurex::TensorView::make_2d(
                 output.data(), 1, out_features_, aurex::DType::BF16);
             const auto b_view = aurex::TensorView::make_1d(
@@ -243,10 +258,16 @@ void Linear::forward_bias(Context& ctx, Tensor& input, Tensor& bias,
         aurex::gemm_bf16_ext(ctx.aurex(), a_view, b_view, c_view,
                              aurex::EpilogueKind::Bias, &bias_view, nullptr,
                              1.0f, /*trans_b=*/!preprocessed_);
+        if (lora_.Active()) {
+            lora_.Apply(ctx, input, output, seq_len, in_features_, out_features_);
+        }
     } else {
         aurex::gemm_bf16_ext(ctx.aurex(), a_view, b_view, c_view,
                              aurex::EpilogueKind::None, nullptr, nullptr,
                              1.0f, /*trans_b=*/!preprocessed_);
+        if (lora_.Active()) {
+            lora_.Apply(ctx, input, output, seq_len, in_features_, out_features_);
+        }
         run_bias_f32_epilogue(ctx, bias.data(), bias.dtype(),
                               output.data_as<bf16>(), seq_len, out_features_, false);
     }
@@ -262,7 +283,7 @@ void Linear::forward_bias_gelu_tanh(Context& ctx, Tensor& input, Tensor& bias,
     const auto c_view = aurex::TensorView::make_2d(
         output.data(), seq_len, out_features_, aurex::DType::BF16);
 
-    if (bias.dtype() == aila::DType::bf16) {
+    if (bias.dtype() == aila::DType::bf16 && !lora_.Active()) {
         const auto bias_view = aurex::TensorView::make_1d(
             bias.data(), out_features_, aurex::DType::BF16);
         aurex::gemm_bf16_ext(ctx.aurex(), a_view, b_view, c_view,
@@ -272,6 +293,9 @@ void Linear::forward_bias_gelu_tanh(Context& ctx, Tensor& input, Tensor& bias,
         aurex::gemm_bf16_ext(ctx.aurex(), a_view, b_view, c_view,
                              aurex::EpilogueKind::None, nullptr, nullptr,
                              1.0f, /*trans_b=*/!preprocessed_);
+        if (lora_.Active()) {
+            lora_.Apply(ctx, input, output, seq_len, in_features_, out_features_);
+        }
         run_bias_f32_epilogue(ctx, bias.data(), bias.dtype(),
                               output.data_as<bf16>(), seq_len, out_features_, true);
     }

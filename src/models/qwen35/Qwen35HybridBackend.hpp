@@ -528,6 +528,7 @@ private:
     std::unique_ptr<ProfileState> profile_;
     Tensor lastTokenLogits_;
     bool explicitSessionsCreated_ = false;
+    bool has_any_lora_ = false;
     bool legacyQuantizedKv_ = false;
     aila::ExecutionPolicy policy_{};
     bool has_explicit_policy_ = false;

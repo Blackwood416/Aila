@@ -2,6 +2,7 @@
 
 #include "../core/Context.hpp"
 #include "../core/Tensor.hpp"
+#include "LoraRuntime.hpp"
 #include "../utils/SafeTensors.hpp"
 
 #include <string>
@@ -18,7 +19,8 @@ public:
           in_features_(other.in_features_),
           out_features_(other.out_features_),
           bits_(other.bits_),
-          group_size_(other.group_size_) {
+          group_size_(other.group_size_),
+          lora_(std::move(other.lora_)) {
         fixup_owned_ptrs(other);
     }
     MlxAffineLinear& operator=(MlxAffineLinear&& other) noexcept {
@@ -31,6 +33,7 @@ public:
             out_features_ = other.out_features_;
             bits_ = other.bits_;
             group_size_ = other.group_size_;
+            lora_ = std::move(other.lora_);
             fixup_owned_ptrs(other);
         }
         return *this;
@@ -70,7 +73,13 @@ public:
                                                   int rows = 1);
 
     bool valid() const { return weight_.valid(); }
-    bool supports_decode_graph() const { return weight_.valid(); }
+    bool supports_decode_graph() const { return weight_.valid() && !lora_.Active(); }
+
+    void set_lora(std::vector<LoraAttachment>&& attachments) {
+        lora_.Set(std::move(attachments));
+    }
+    void clear_lora() noexcept { lora_.Clear(); }
+    bool has_lora() const noexcept { return lora_.Active(); }
 
     int in_features() const { return in_features_; }
     int out_features() const { return out_features_; }
@@ -113,4 +122,5 @@ private:
     int out_features_ = 0;
     int bits_ = 0;
     int group_size_ = 0;
+    LoraBypass lora_;
 };

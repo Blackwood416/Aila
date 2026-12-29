@@ -28,6 +28,7 @@ std::string LoraLoader::peft_key_to_base_name(const std::string& lora_key) {
 
     std::string result;
     const std::vector<std::string> prefixes = {
+        "base_model.model.model.encoder.language_model.",
         "base_model.model.model.language_model.",
         "base_model.model.model.",
         "base_model.model.",
@@ -104,11 +105,15 @@ bool LoraLoader::load(const std::string& lora_dir, LoraAdapter& adapter,
     // Parse header JSON via simdjson
     struct TensorEntry {
         std::string name;
+        std::string dtype;
         std::vector<int64_t> shape;
-        size_t offset_start;
-        size_t offset_end;
+        size_t offset_start = 0;
+        size_t offset_end = 0;
     };
     std::vector<TensorEntry> entries;
+    const size_t data_bytes = (mmap_file->size() > 8 + header_size)
+                                  ? (mmap_file->size() - 8 - header_size)
+                                  : 0;
 
     try {
         simdjson::padded_string padded_json(json_str);
@@ -123,16 +128,26 @@ bool LoraLoader::load(const std::string& lora_dir, LoraAdapter& adapter,
 
             TensorEntry entry;
             entry.name = std::string(key);
-
-            for (int64_t dim : info["shape"].get_array()) {
-                entry.shape.push_back(dim);
+            for (auto prop : info) {
+                std::string_view pkey = prop.unescaped_key();
+                if (pkey == "dtype") {
+                    std::string_view dt = prop.value().get_string();
+                    entry.dtype = std::string(dt);
+                } else if (pkey == "shape") {
+                    for (int64_t dim : prop.value().get_array()) {
+                        entry.shape.push_back(dim);
+                    }
+                } else if (pkey == "data_offsets") {
+                    auto offsets = prop.value().get_array();
+                    auto it = offsets.begin();
+                    entry.offset_start = static_cast<size_t>(int64_t(*it));
+                    ++it;
+                    entry.offset_end = static_cast<size_t>(int64_t(*it));
+                }
             }
-
-            auto offsets = info["data_offsets"].get_array();
-            auto it = offsets.begin();
-            entry.offset_start = static_cast<size_t>(int64_t(*it));
-            ++it;
-            entry.offset_end = static_cast<size_t>(int64_t(*it));
+            if (entry.dtype.empty()) {
+                entry.dtype = "F32";
+            }
 
             entries.push_back(std::move(entry));
         }
@@ -141,6 +156,86 @@ bool LoraLoader::load(const std::string& lora_dir, LoraAdapter& adapter,
             *error_message = std::string("Safetensors header parse failed: ") + e.what();
         return false;
     }
+
+    auto fp16_to_f32 = [](uint16_t h) -> float {
+        const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+        uint32_t exp = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x03FFu;
+        uint32_t bits = 0;
+        if (exp == 0) {
+            if (mant == 0) {
+                bits = sign;
+            } else {
+                exp = 127 - 14;
+                while ((mant & 0x0400u) == 0) {
+                    mant <<= 1;
+                    --exp;
+                }
+                mant &= 0x03FFu;
+                bits = sign | (exp << 23) | (mant << 13);
+            }
+        } else if (exp == 31) {
+            bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float out = 0.0f;
+        std::memcpy(&out, &bits, sizeof(float));
+        return out;
+    };
+
+    auto decode_tensor_f32 = [&](const TensorEntry& entry, size_t expected_numel,
+                                 std::vector<float>& dst, std::string* err) -> bool {
+        if (entry.offset_end < entry.offset_start || entry.offset_end > data_bytes) {
+            if (err) *err = "LoRA tensor data_offsets out of bounds for " + entry.name;
+            return false;
+        }
+        const size_t nbytes = entry.offset_end - entry.offset_start;
+        const uint8_t* src = data_start + entry.offset_start;
+        if (entry.dtype == "F32") {
+            if (nbytes != expected_numel * sizeof(float)) {
+                if (err) *err = "LoRA F32 byte size mismatch for " + entry.name;
+                return false;
+            }
+            dst.resize(expected_numel);
+            std::memcpy(dst.data(), src, nbytes);
+            return true;
+        }
+        if (entry.dtype == "BF16") {
+            if (nbytes != expected_numel * sizeof(uint16_t)) {
+                if (err) *err = "LoRA BF16 byte size mismatch for " + entry.name;
+                return false;
+            }
+            dst.resize(expected_numel);
+            for (size_t i = 0; i < expected_numel; ++i) {
+                uint16_t raw16 = 0;
+                std::memcpy(&raw16, src + i * sizeof(uint16_t), sizeof(uint16_t));
+                uint32_t bits = static_cast<uint32_t>(raw16) << 16;
+                float val = 0.0f;
+                std::memcpy(&val, &bits, sizeof(float));
+                dst[i] = val;
+            }
+            return true;
+        }
+        if (entry.dtype == "F16") {
+            if (nbytes != expected_numel * sizeof(uint16_t)) {
+                if (err) *err = "LoRA F16 byte size mismatch for " + entry.name;
+                return false;
+            }
+            dst.resize(expected_numel);
+            for (size_t i = 0; i < expected_numel; ++i) {
+                uint16_t raw16 = 0;
+                std::memcpy(&raw16, src + i * sizeof(uint16_t), sizeof(uint16_t));
+                dst[i] = fp16_to_f32(raw16);
+            }
+            return true;
+        }
+        if (err) {
+            *err = "Unsupported LoRA tensor dtype '" + entry.dtype + "' for " + entry.name +
+                   " (supported: F32, BF16, F16)";
+        }
+        return false;
+    };
 
     AILA_LOG_INFO("[LoRA] adapter_model.safetensors: %zu tensors", entries.size());
 
@@ -188,15 +283,12 @@ bool LoraLoader::load(const std::string& lora_dir, LoraAdapter& adapter,
             continue;
         }
 
-        size_t a_count = a_entry->offset_end - a_entry->offset_start;
-        size_t b_count = b_entry->offset_end - b_entry->offset_start;
-        size_t a_floats = a_count / sizeof(float);
-        size_t b_floats = b_count / sizeof(float);
-
-        pair.lora_a.resize(a_floats);
-        pair.lora_b.resize(b_floats);
-        std::memcpy(pair.lora_a.data(), data_start + a_entry->offset_start, a_count);
-        std::memcpy(pair.lora_b.data(), data_start + b_entry->offset_start, b_count);
+        const size_t expected_a = static_cast<size_t>(pair.r) * static_cast<size_t>(pair.in_features);
+        const size_t expected_b = static_cast<size_t>(pair.out_features) * static_cast<size_t>(pair.r);
+        if (!decode_tensor_f32(*a_entry, expected_a, pair.lora_a, error_message) ||
+            !decode_tensor_f32(*b_entry, expected_b, pair.lora_b, error_message)) {
+            return false;
+        }
 
         adapter.pairs.push_back(std::move(pair));
     }
@@ -215,14 +307,35 @@ int LoraLoader::merge_into_weights(Context& ctx, const LoraAdapter& adapter,
                                    ModelWeights& weights, std::string* error_message) {
     int merged = 0;
 
+    auto resolve_weight_key = [&](const std::string& canonical) -> std::string {
+        if (weights.has(canonical)) return canonical;
+        constexpr const char* kModelLayers = "model.layers.";
+        constexpr size_t kModelLayersLen = 13;
+        if (canonical.compare(0, kModelLayersLen, kModelLayers) == 0) {
+            const std::string tail = canonical.substr(kModelLayersLen);
+            const std::string cands[] = {
+                "model.language_model.layers." + tail,
+                "language_model.model.layers." + tail,
+                "model.encoder.language_model.layers." + tail,
+                "thinker.model.layers." + tail,
+                "layers." + tail,
+            };
+            for (const auto& c : cands) {
+                if (weights.has(c)) return c;
+            }
+        }
+        return "";
+    };
+
     for (const auto& pair : adapter.pairs) {
-        if (!weights.has(pair.weight_name)) {
+        const std::string resolved_key = resolve_weight_key(pair.weight_name);
+        if (resolved_key.empty()) {
             AILA_LOG_WARN("[LoRA] Weight '%s' not found in model — skipping",
                           pair.weight_name.c_str());
             continue;
         }
 
-        Tensor& weight = weights.get(pair.weight_name);
+        Tensor& weight = weights.get(resolved_key);
 
         // Validate shape: weight should be [out_features, in_features] in bf16
         if (weight.ndim() != 2) {

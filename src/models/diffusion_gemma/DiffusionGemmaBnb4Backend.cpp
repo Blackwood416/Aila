@@ -1,4 +1,5 @@
 #include "DiffusionGemmaBnb4Backend.hpp"
+#include "lora/LoraApplier.hpp"
 #include "base/ResourceConfig.hpp"
 #include "vision/Gemma4VisionEncoder.hpp"
 
@@ -346,6 +347,47 @@ bool DiffusionGemmaBnb4Backend::load(Context& ctx, ModelWeights& weights,
         tc.num_hidden_layers, tc.hidden_size, tc.num_attention_heads,
         tc.num_key_value_heads, tc.sliding_window, tc.num_experts,
         tc.top_k_experts, cfg_.canvas_length, max_seq_len_);
+    return true;
+}
+
+bool DiffusionGemmaBnb4Backend::apply_lora(Context& ctx,
+                                           const aila::lora::LoraAdapter& adapter,
+                                           std::string* error_message) {
+    if (layers_.empty()) {
+        if (error_message) {
+            *error_message = "DiffusionGemmaBnb4Backend: model must be loaded before applying LoRA";
+        }
+        return false;
+    }
+    aila::lora::LoraTargetRegistry reg;
+    const int num_layers = static_cast<int>(layers_.size());
+    for (int i = 0; i < num_layers; ++i) {
+        auto& layer = layers_[static_cast<size_t>(i)];
+        reg.AddSingle(i, "self_attn.q_proj", &layer.q_proj);
+        reg.AddSingle(i, "self_attn.k_proj", &layer.k_proj);
+        if (layer.v_proj.in_features() > 0) {
+            reg.AddSingle(i, "self_attn.v_proj", &layer.v_proj);
+        }
+        reg.AddSingle(i, "self_attn.o_proj", &layer.o_proj);
+        if (layer.has_fused_gate_up) {
+            const int inter = layer.mlp_gate_up.out_features() / 2;
+            reg.AddFused(i, &layer.mlp_gate_up, {
+                {"mlp.gate_proj", inter},
+                {"mlp.up_proj", inter},
+            });
+        } else {
+            reg.AddSingle(i, "mlp.gate_proj", &layer.mlp_gate);
+            reg.AddSingle(i, "mlp.up_proj", &layer.mlp_up);
+        }
+        reg.AddSingle(i, "mlp.down_proj", &layer.mlp_down);
+    }
+    aila::lora::LoraApplyOptions opts;
+    opts.require_at_least_one = true;
+    opts.log_tag = "DiffusionGemma";
+    if (!aila::lora::LoraApplier::Apply(ctx, adapter, reg, opts, nullptr, error_message)) {
+        return false;
+    }
+    if (error_message) *error_message = "";
     return true;
 }
 

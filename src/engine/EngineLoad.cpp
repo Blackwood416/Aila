@@ -449,7 +449,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
         // 4.5. Load LoRA adapter (if provided)
         aila::lora::LoraAdapter lora_adapter;
-        bool has_nf4_lora = false;
+        bool has_runtime_lora = false;
         if (!impl_->lora_dir_.empty()) {
             AILA_LOG_INFO("[LoRA] Loading adapter from: %s", impl_->lora_dir_.c_str());
             std::string lora_error;
@@ -462,8 +462,12 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                           lora_adapter.config.scaling, lora_adapter.pairs.size());
 
             // Dense models: merge LoRA delta into base weights before backend sees them.
-            // NF4 models: defer to backend (weights are packed uint8, cannot merge in-place).
-            if (!impl_->model_spec_.is_bitsandbytes_4bit()) {
+            // Quantized models (NF4 / MLX affine / MLX MXFP4): defer to backend runtime bypass.
+            const bool is_quantized_model =
+                impl_->model_spec_.is_bitsandbytes_4bit() ||
+                impl_->model_spec_.is_mlx_affine() ||
+                impl_->model_spec_.is_mlx_mxfp4();
+            if (!is_quantized_model) {
                 std::string merge_error;
                 int merged = aila::lora::LoraLoader::merge_into_weights(*impl_->ctx_, lora_adapter, *impl_->weights_, &merge_error);
                 if (merged < 0) {
@@ -472,7 +476,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 }
                 AILA_LOG_INFO("[LoRA] Merged %d weight matrices (dense)", merged);
             } else {
-                has_nf4_lora = true;
+                has_runtime_lora = true;
             }
         }
 
@@ -526,14 +530,14 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             }
         }
 
-        // Apply LoRA to NF4 backend (weights are packed uint8, must be done at runtime)
-        if (has_nf4_lora) {
+        // Apply runtime LoRA bypass for quantized backends (NF4 / MLX affine / MXFP4).
+        if (has_runtime_lora) {
             std::string lora_apply_error;
             if (!impl_->backend_->apply_lora(*impl_->ctx_, lora_adapter, &lora_apply_error)) {
-                AILA_LOG_ERROR("[LoRA] NF4 apply_lora failed: %s", lora_apply_error.c_str());
+                AILA_LOG_ERROR("[LoRA] Runtime apply_lora failed: %s", lora_apply_error.c_str());
                 return false;
             }
-            AILA_LOG_INFO("[LoRA] NF4 runtime LoRA applied to backend");
+            AILA_LOG_INFO("[LoRA] Runtime LoRA applied to backend");
         }
 
         impl_->audio_encoder_.reset();

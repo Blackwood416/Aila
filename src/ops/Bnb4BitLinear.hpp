@@ -3,6 +3,7 @@
 #include "../core/Context.hpp"
 #include "../core/ExecutionPolicy.hpp"
 #include "../core/Tensor.hpp"
+#include "LoraRuntime.hpp"
 #include "../utils/SafeTensors.hpp"
 #include <optional>
 #include <string>
@@ -32,14 +33,6 @@ void bf16_moe_front_fused(
     sycl::ext::oneapi::bfloat16* optional_x_host = nullptr,
     int rows = 1);
 }
-
-struct LoraAttachment {
-    Tensor lora_a;         // (r, in_features) bf16 GPU
-    Tensor lora_b;         // (rows, r) bf16 GPU
-    float scaling = 1.0f;
-    int output_offset = 0; // starting row offset in the output tensor
-    int output_rows = 0;   // number of output rows this attachment covers
-};
 
 struct Bnb4BitLinearScratch {
     Tensor input_bf16;
@@ -76,8 +69,7 @@ public:
           gemm_xmx_override_(other.gemm_xmx_override_),
           onednn_min_m_(other.onednn_min_m_),
           is_standard_nf4_qmap_(other.is_standard_nf4_qmap_),
-          lora_attachments_(std::move(other.lora_attachments_)),
-          lora_scratch_(std::move(other.lora_scratch_)) {
+          lora_(std::move(other.lora_)) {
         if (weight_.packed_weight == &other.owned_packed_weight_) {
             weight_.packed_weight = &owned_packed_weight_;
         }
@@ -102,8 +94,7 @@ public:
             gemm_xmx_override_ = other.gemm_xmx_override_;
             onednn_min_m_ = other.onednn_min_m_;
             is_standard_nf4_qmap_ = other.is_standard_nf4_qmap_;
-            lora_attachments_ = std::move(other.lora_attachments_);
-            lora_scratch_ = std::move(other.lora_scratch_);
+            lora_ = std::move(other.lora_);
             if (owns_packed) {
                 weight_.packed_weight = &owned_packed_weight_;
             }
@@ -227,9 +218,10 @@ public:
     static PrefillDispatchStats get_prefill_dispatch_stats();
 
     void set_lora(std::vector<LoraAttachment>&& attachments) {
-        lora_attachments_ = std::move(attachments);
+        lora_.Set(std::move(attachments));
     }
-    bool has_lora() const { return !lora_attachments_.empty(); }
+    void clear_lora() noexcept { lora_.Clear(); }
+    bool has_lora() const noexcept { return lora_.Active(); }
 
 private:
     bool init_fused_rows_impl(Context& ctx,
@@ -254,11 +246,7 @@ private:
     int onednn_min_m_ = 128;
     bool is_standard_nf4_qmap_ = false;
 
-    std::vector<LoraAttachment> lora_attachments_;
-    Tensor lora_scratch_;
-    float* ensure_lora_scratch(Context& ctx, size_t count);
-    void apply_lora_decode(Context& ctx, Tensor& input, Tensor& output);
-    void apply_lora_prefill(Context& ctx, Tensor& input, Tensor& output, int seq_len);
+    LoraBypass lora_;
 };
 
 // Grouped Mixture-of-Experts over one packed NF4 tensor per layer.

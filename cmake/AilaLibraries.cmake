@@ -25,6 +25,8 @@ set(CORE_OPS_SOURCES
     src/memory/KVCache.cpp
     src/utils/SafeTensors.cpp
     src/lora/LoraLoader.cpp
+    src/lora/LoraApplier.cpp
+    src/ops/LoraRuntime.cpp
     src/ops/Linear.cpp
     src/ops/Bnb4BitLinear.cpp
     src/ops/MlxAffineLinear.cpp

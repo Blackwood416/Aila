@@ -76,6 +76,8 @@ public:
 
     bool load(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
               int max_seq_len, std::string* error_message) override;
+    bool apply_lora(Context& ctx, const aila::lora::LoraAdapter& adapter,
+                    std::string* error_message = nullptr) override;
 
     Tensor& forward(Context& ctx, const int* token_ids_device, int seq_len) override;
     Tensor& forward(Context& ctx, const int* token_ids_device, int seq_len,
@@ -369,6 +371,7 @@ private:
     uint64_t l0_use_clock_ = 0;
     bool last_forward_was_eager_ = false;
     bool l0_graph_enabled_ = true;
+    bool has_any_lora_ = false;
     int32_t* d_start_pos_dev_ = nullptr;
     int32_t* h_start_pos_ = nullptr;
     std::vector<std::unique_ptr<L0SegmentedPlan>> l0_plans_;

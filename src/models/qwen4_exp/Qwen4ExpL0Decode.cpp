@@ -51,7 +51,7 @@ bool quant_l0_eligible(const Projection& proj) {
     if (proj.IsNf4()) return bnb4_l0_eligible(*proj.AsNf4());
     if (proj.IsMlxAffine()) {
         const auto* lin = proj.AsMlxAffine();
-        return lin && lin->valid() &&
+        return lin && lin->valid() && !lin->has_lora() &&
                (lin->bits() == 4 || lin->bits() == 8) &&
                lin->group_size() == 64 &&
                lin->in_features() > 0 && (lin->in_features() % 64) == 0 &&

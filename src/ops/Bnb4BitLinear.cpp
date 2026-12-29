@@ -758,7 +758,7 @@ void Bnb4BitLinear::dequantize_weight_rows(Context& ctx, Tensor& weight_bf16_vie
 bool Bnb4BitLinear::SupportsDecodeQ8() const {
     if (in_features_ <= 0 || in_features_ % 64 || out_features_ <= 0 || out_features_ % 16 ||
         weight_.quant_state.blocksize != 64 || weight_.quant_state.quant_type != "nf4" ||
-        !lora_attachments_.empty() || !weight_.packed_weight || !weight_.packed_weight->valid() ||
+        lora_.Active() || !weight_.packed_weight || !weight_.packed_weight->valid() ||
         !weight_.quant_map || !weight_.quant_map->valid() || !absmax_f32_.valid()) return false;
     if (weight_.packed_weight->dtype() != aila::DType::u8 ||
         weight_.quant_map->dtype() != aila::DType::f32 ||
@@ -843,7 +843,7 @@ bool Bnb4BitLinear::try_forward_prefill_gate_up_swiglu(Context& ctx,
     if (rows < 65 && !(rows >= 32 && ff_dim >= 4096)) return false;
     if (ff_dim <= 0 || (ff_dim & 127) != 0) return false;
     if (fused_gate_up.fused_prefill_mode_ == 0) return false;
-    if (!fused_gate_up.lora_attachments_.empty()) return false;
+    if (fused_gate_up.has_lora()) return false;
     if (!fused_gate_up.is_standard_nf4_qmap_) return false;
     if (input.dtype() != aila::DType::bf16 || output.dtype() != aila::DType::bf16) return false;
 
@@ -890,102 +890,7 @@ bool Bnb4BitLinear::try_forward_prefill_gate_up_swiglu(Context& ctx,
     return true;
 }
 
-float* Bnb4BitLinear::ensure_lora_scratch(Context& ctx, size_t count) {
-    if (!lora_scratch_.valid() || static_cast<size_t>(lora_scratch_.numel()) < count) {
-        ctx.synchronize();
-        lora_scratch_ = Tensor::allocate(ctx, {static_cast<int64_t>(count)}, aila::DType::f32);
-    }
-    return lora_scratch_.data_as<float>();
-}
 
-void Bnb4BitLinear::apply_lora_decode(Context& ctx, Tensor& input, Tensor& output) {
-    const bf16* in_ptr = static_cast<const bf16*>(input.data());
-    bf16* out_ptr = static_cast<bf16*>(output.data());
-    int in_f = in_features_;
-
-    for (const auto& att : lora_attachments_) {
-        const bf16* a_ptr = static_cast<const bf16*>(att.lora_a.data());
-        const bf16* b_ptr = static_cast<const bf16*>(att.lora_b.data());
-        int r = static_cast<int>(att.lora_a.shape(0));
-        int rows = att.output_rows;
-        int offset = att.output_offset;
-        float scale = att.scaling;
-
-        // Retain the intermediate until the execution slot is drained. SYCL
-        // free and a local Tensor destructor do not wait for submitted kernels.
-        float* inter_f32 = ensure_lora_scratch(ctx, static_cast<size_t>(r));
-
-        // Step 1: intermediate[k] = sum_j A[k,j] * x[j]
-        ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(r)),
-            [=](sycl::id<1> idx) {
-                int k = idx[0];
-                float sum = 0.0f;
-                for (int j = 0; j < in_f; ++j) {
-                    sum += static_cast<float>(a_ptr[static_cast<size_t>(k) * in_f + j]) *
-                           static_cast<float>(in_ptr[j]);
-                }
-                inter_f32[k] = sum;
-            });
-
-        // Step 2: output[offset + i] += sum_k B[i,k] * intermediate[k] * scale
-        ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(rows)),
-            [=](sycl::id<1> idx) {
-                int i = idx[0];
-                float acc = 0.0f;
-                for (int k = 0; k < r; ++k) {
-                    acc += static_cast<float>(b_ptr[static_cast<size_t>(i) * r + k]) * inter_f32[k];
-                }
-                int out_idx = offset + i;
-                out_ptr[out_idx] = bf16(static_cast<float>(out_ptr[out_idx]) + acc * scale);
-            });
-
-    }
-}
-
-void Bnb4BitLinear::apply_lora_prefill(Context& ctx, Tensor& input, Tensor& output, int seq_len) {
-    const bf16* in_ptr = static_cast<const bf16*>(input.data());
-    bf16* out_ptr = static_cast<bf16*>(output.data());
-    int in_f = in_features_;
-
-    for (const auto& att : lora_attachments_) {
-        const bf16* a_ptr = static_cast<const bf16*>(att.lora_a.data());
-        const bf16* b_ptr = static_cast<const bf16*>(att.lora_b.data());
-        int r = static_cast<int>(att.lora_a.shape(0));
-        int rows = att.output_rows;
-        int offset = att.output_offset;
-        float scale = att.scaling;
-
-        float* inter_ptr = ensure_lora_scratch(ctx, static_cast<size_t>(seq_len) * r);
-
-        // Step 1: intermediate[b,k] = sum_j A[k,j] * input[b,j]
-        ctx.queue().parallel_for(sycl::range<2>(static_cast<size_t>(seq_len), static_cast<size_t>(r)),
-            [=](sycl::id<2> idx) {
-                int b = idx[0];
-                int k = idx[1];
-                float sum = 0.0f;
-                for (int j = 0; j < in_f; ++j) {
-                    sum += static_cast<float>(a_ptr[static_cast<size_t>(k) * in_f + j]) *
-                           static_cast<float>(in_ptr[static_cast<size_t>(b) * in_f + j]);
-                }
-                inter_ptr[static_cast<size_t>(b) * r + k] = sum;
-            });
-
-        // Step 2: output[b, offset+i] += sum_k B[i,k] * intermediate[b,k] * scale
-        int out_f = static_cast<int>(output.shape(1));
-        ctx.queue().parallel_for(sycl::range<2>(static_cast<size_t>(seq_len), static_cast<size_t>(rows)),
-            [=](sycl::id<2> idx) {
-                int b = idx[0];
-                int i = idx[1];
-                float acc = 0.0f;
-                for (int k = 0; k < r; ++k) {
-                    acc += static_cast<float>(b_ptr[static_cast<size_t>(i) * r + k]) *
-                           inter_ptr[static_cast<size_t>(b) * r + k];
-                }
-                int out_idx = static_cast<size_t>(b) * out_f + offset + i;
-                out_ptr[out_idx] = bf16(static_cast<float>(out_ptr[out_idx]) + acc * scale);
-            });
-    }
-}
 
 void Bnb4BitLinear::ForwardDecodeRows(Context& ctx,
                                      Bnb4BitLinearScratch& scratch,
@@ -1050,18 +955,8 @@ void Bnb4BitLinear::ForwardDecodeRows(Context& ctx,
     aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
                          weight_.quant_state.blocksize,
                          is_standard_nf4_qmap_ ? nullptr : &qmap_view);
-    if (!lora_attachments_.empty()) {
-        // The in-order queue safely reuses the retained single-row adapter
-        // intermediate, including attachments with different ranks/overlaps.
-        for (int row = 0; row < rows; ++row) {
-            auto row_input = Tensor::view(ctx,
-                input.data_as<bf16>() + static_cast<size_t>(row) * in_features_,
-                {1, in_features_}, aila::DType::bf16);
-            auto row_output = Tensor::view(ctx,
-                output.data_as<bf16>() + static_cast<size_t>(row) * out_features_,
-                {1, out_features_}, aila::DType::bf16);
-            apply_lora_decode(ctx, row_input, row_output);
-        }
+    if (lora_.Active()) {
+        lora_.Apply(ctx, input, output, rows, in_features_, out_features_);
     }
 }
 
@@ -1159,8 +1054,8 @@ void Bnb4BitLinear::forward(Context& ctx,
         aurex::gemv_nf4_bf16(ctx.aurex(), w_view, s_view, x_view, y_view,
                              weight_.quant_state.blocksize,
                              is_standard_nf4_qmap_ ? nullptr : &qmap_view);
-        if (!lora_attachments_.empty()) {
-            apply_lora_decode(ctx, input, output);
+        if (lora_.Active()) {
+            lora_.Apply(ctx, input, output, 1, in_features_, out_features_);
         }
         return;
     }
@@ -1173,7 +1068,7 @@ void Bnb4BitLinear::forward(Context& ctx,
         ? input_bytes <= output_address - input_address
         : output_bytes <= input_address - output_address;
 
-    const bool direct_io = direct_prefill_io_ && seq_len > 1 && lora_attachments_.empty() && disjoint;
+    const bool direct_io = direct_prefill_io_ && seq_len > 1 && !lora_.Active() && disjoint;
 
     // Small-M prefill is memory-bandwidth bound: dispatching specialized
     // multi-row NF4 GEMV (up to 4 rows per weight pass, zero BF16 dequant write)
@@ -1216,14 +1111,14 @@ void Bnb4BitLinear::forward(Context& ctx,
         if (!disjoint) {
             ctx.queue().memcpy(output.data(), scratch.output_bf16.data(), output_bytes);
         }
-        if (!lora_attachments_.empty()) {
+        if (lora_.Active()) {
             if (!disjoint) {
                 Tensor staged_in = Tensor::view(
                     ctx, scratch.input_bf16.data(),
                     {seq_len, static_cast<int64_t>(in_features_)}, aila::DType::bf16);
-                apply_lora_prefill(ctx, staged_in, output, seq_len);
+                lora_.Apply(ctx, staged_in, output, seq_len, in_features_, out_features_);
             } else {
-                apply_lora_prefill(ctx, input, output, seq_len);
+                lora_.Apply(ctx, input, output, seq_len, in_features_, out_features_);
             }
         }
         return;
@@ -1256,8 +1151,8 @@ void Bnb4BitLinear::forward(Context& ctx,
             if (direct_io) {
                 g_prefill_dispatch_stats.direct_io.fetch_add(1, std::memory_order_relaxed);
             }
-            if (!lora_attachments_.empty()) {
-                apply_lora_prefill(ctx, input, output, seq_len);
+            if (lora_.Active()) {
+                lora_.Apply(ctx, input, output, seq_len, in_features_, out_features_);
             }
             return;
         }
@@ -1269,11 +1164,17 @@ void Bnb4BitLinear::forward(Context& ctx,
             const auto c_view = aurex::TensorView::make_2d(
                 scratch.output_bf16.data(), seq_len, out_features_, aurex::DType::BF16);
             aurex::gemm_nf4_bf16(ctx.aurex(), a_view, w_view, s_view, c_view, blocksize, nullptr);
+            if (lora_.Active()) {
+                Tensor staged_in = Tensor::view(
+                    ctx, scratch.input_bf16.data(),
+                    {seq_len, static_cast<int64_t>(in_features_)}, aila::DType::bf16);
+                Tensor staged_out = Tensor::view(
+                    ctx, scratch.output_bf16.data(),
+                    {seq_len, static_cast<int64_t>(out_features_)}, aila::DType::bf16);
+                lora_.Apply(ctx, staged_in, staged_out, seq_len, in_features_, out_features_);
+            }
             ctx.queue().memcpy(output.data(), scratch.output_bf16.data(), output_bytes);
             g_prefill_dispatch_stats.fused_gemm.fetch_add(1, std::memory_order_relaxed);
-            if (!lora_attachments_.empty()) {
-                apply_lora_prefill(ctx, input, output, seq_len);
-            }
             return;
         }
     }
@@ -1323,10 +1224,10 @@ void Bnb4BitLinear::forward(Context& ctx,
                              static_cast<bf16*>(fused_output.data()),
                              seq_len, out_features_, in_features_,
                              blocksize, is_standard_nf4_qmap_);
-        ctx.queue().memcpy(output.data(), fused_output.data(), output_bytes);
-        if (!lora_attachments_.empty()) {
-            apply_lora_prefill(ctx, input, output, seq_len);
+        if (lora_.Active()) {
+            lora_.Apply(ctx, fused_input, fused_output, seq_len, in_features_, out_features_);
         }
+        ctx.queue().memcpy(output.data(), fused_output.data(), output_bytes);
         return;
     }
 
@@ -1408,8 +1309,8 @@ void Bnb4BitLinear::forward(Context& ctx,
             }
         }
 
-        if (!lora_attachments_.empty()) {
-            apply_lora_prefill(ctx, input_bf16, output, seq_len);
+        if (lora_.Active()) {
+            lora_.Apply(ctx, input_bf16, output, seq_len, in_features_, out_features_);
         }
         return;
     }
@@ -1443,8 +1344,8 @@ void Bnb4BitLinear::forward(Context& ctx,
         output_bf16.data(), seq_len, out_features_, aurex::DType::BF16);
     aurex::gemm_bf16(ctx.aurex(), a_view, b_view, c_view);
 
-    if (!lora_attachments_.empty()) {
-        apply_lora_prefill(ctx, input_bf16, output_bf16, seq_len);
+    if (lora_.Active()) {
+        lora_.Apply(ctx, input_bf16, output_bf16, seq_len, in_features_, out_features_);
     }
 
     if (!direct_io) ctx.queue().memcpy(output.data(), output_bf16.data(), output_bytes);
