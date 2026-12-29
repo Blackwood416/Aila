@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <malloc.h>
 #include <stdexcept>
@@ -35,6 +36,23 @@ namespace {
 
 inline size_t align_up(size_t v, size_t a) noexcept {
     return (v + a - 1) & ~(a - 1);
+}
+
+inline void* platform_aligned_malloc(size_t size, size_t alignment) {
+#ifdef _WIN32
+    return _aligned_malloc(size, alignment);
+#else
+    const size_t aligned_size = align_up(size, alignment);
+    return std::aligned_alloc(alignment, aligned_size > 0 ? aligned_size : alignment);
+#endif
+}
+
+inline void platform_aligned_free(void* ptr) noexcept {
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
 }
 
 // Non-temporal AVX2 streaming copy into pinned H2D staging buffers:
@@ -534,7 +552,7 @@ void MistralLarge5ExpertCache::Release() noexcept {
         if (i < host_chunk_large_.size() && host_chunk_large_[i] && ctx_) {
             try { ctx_->free_host(hc); } catch (...) {}
         } else {
-            _aligned_free(hc);
+            platform_aligned_free(hc);
         }
     }
     host_chunks_.clear();
@@ -826,7 +844,7 @@ bool MistralLarge5ExpertCache::AllocatePools(Context& ctx, int num_gpu_slots, st
                 }
             }
             if (!hc) {
-                hc = static_cast<uint8_t*>(_aligned_malloc(raw_bytes, 64));
+                hc = static_cast<uint8_t*>(platform_aligned_malloc(raw_bytes, 64));
                 if (!hc) return false;
                 alloc_bytes = raw_bytes;
                 is_large = false;
