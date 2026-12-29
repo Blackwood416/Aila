@@ -1,4 +1,5 @@
 #include "Qwen4ExpBnb4Backend.hpp"
+#include "base/ResourceConfig.hpp"
 #include "Qwen4ExpL0Decode.hpp"
 #include "Qwen4ExpStateDigest.hpp"
 #include "../vision/Qwen35VisionEncoder.hpp"
@@ -2413,7 +2414,7 @@ bool Qwen4ExpBnb4Backend::LoadVisionEncoder(
     bool requireImageTokenId) {
     ReleaseVisionEncoder();
     const char* prefix = (logPrefix && logPrefix[0] != '\0') ? logPrefix : "[Vision]";
-    const bool skip = aila::env::read_flag("AILA_Q4E_SKIP_VISION", false);
+    const bool skip = aila::config::ResolveSkipVision("AILA_Q4E_SKIP_VISION");
     if (skip) {
         AILA_LOG_INFO("%s Qwen4Exp vision encoder skipped via AILA_Q4E_SKIP_VISION=1", prefix);
         return false;
@@ -2461,7 +2462,7 @@ bool Qwen4ExpBnb4Backend::LoadVisionEncoder(
 }
 
 bool Qwen4ExpBnb4Backend::IncludeVisualInLazyWeights(const ModelSpec& spec) const noexcept {
-    return spec.vision.enabled && !aila::env::read_flag("AILA_Q4E_SKIP_VISION", false);
+    return spec.vision.enabled && !aila::config::ResolveSkipVision("AILA_Q4E_SKIP_VISION");
 }
 
 size_t Qwen4ExpBnb4Backend::ReleaseUnusedWeightShards(ModelWeights& weights, bool hasMtp) const {

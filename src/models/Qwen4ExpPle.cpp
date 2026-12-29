@@ -1,4 +1,5 @@
 #include "Qwen4ExpPle.hpp"
+#include "base/ResourceConfig.hpp"
 #include "../ops/CpuTilePool.hpp"
 #include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"

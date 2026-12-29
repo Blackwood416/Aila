@@ -122,7 +122,8 @@ foreach(portable_host_test IN ITEMS
     AilaChatTests
     AilaKvQuantPolicyTests
     AilaInferenceProtocolTests
-    AilaRuntimeFaultTests)
+    AilaRuntimeFaultTests
+    AilaResourceConfigTests)
     aila_assert_matches("${SERVER_BUILD_PS1_CONTENT}" "'${portable_host_test}'"
         "tools/server/build.ps1 must build ${portable_host_test} so Assert-ServerHeaderDependencies and CTest succeed")
 endforeach()

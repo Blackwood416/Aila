@@ -1,4 +1,5 @@
 #include "MuseGlimmerBackend.hpp"
+#include "base/ResourceConfig.hpp"
 #include "../memory/SessionMemory.hpp"
 #include "../core/AurexBridge.hpp"
 #include "base/LargePages.hpp"
@@ -397,8 +398,8 @@ bool MuseGlimmerBackend::load(Context& ctx,
                         static_cast<size_t>(cfg_.head_dim) * sizeof(bf16);
     }
 
-    const int override_gpu_layers = aila::env::read_int("AILA_MG_GPU_LAYERS", -1);
-    const int reserve_mb = aila::env::read_int("AILA_MG_VRAM_RESERVE_MB", 1400);
+    const int override_gpu_layers = aila::config::ResolveGpuLayers(-1, "AILA_MG_GPU_LAYERS");
+    const int reserve_mb = aila::config::ResolveVramReserveMb(1400, "AILA_MG_VRAM_RESERVE_MB");
     const std::string df2_env = aila::env::read_string("AILA_DFLASH2_MODEL", "");
     const bool has_df2 = !df2_env.empty();
     const bool df2_bf16_scales = aila::env::read_flag("AILA_DFLASH2_FRACQ4_BF16_SCALES", true);
@@ -502,7 +503,7 @@ bool MuseGlimmerBackend::load(Context& ctx,
 
     uint8_t* arena_cursor = nullptr;
     if (total_host_arena_bytes > 0) {
-        bool use_lp = aila::env::read_flag("AILA_MG_LARGE_PAGES", true);
+        bool use_lp = aila::config::ResolveHostArenaLargePages(true, "AILA_MG_LARGE_PAGES");
         if (use_lp) {
             try {
                 const size_t rounded = aila::memory::LargePageAllocationSize(total_host_arena_bytes);
@@ -803,7 +804,7 @@ bool MuseGlimmerBackend::load(Context& ctx,
             /*host_visible=*/true, /*kernel_timestamp=*/false);
 
         const int default_threads = std::min(16, std::max(1, ops::cpu::PhysicalCoreCount()));
-        const int req_threads = aila::env::read_int("AILA_MG_CPU_THREADS", default_threads);
+        const int req_threads = aila::config::ResolveCpuThreads(default_threads, "AILA_MG_CPU_THREADS");
         cpu_threads_active_ = std::clamp(req_threads, 1, std::max(1, ops::cpu::PhysicalCoreCount()));
         cpu_exact_f32_ = aila::env::read_flag("AILA_MG_CPU_EXACT_F32", false);
         int max_layer_host_inter = 0;

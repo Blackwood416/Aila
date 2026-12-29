@@ -348,7 +348,7 @@ Invoke-ServerBuildCommand $cmake $configureArguments 'configure-server'
 Set-Content -LiteralPath $sigFile -Value $configSignature -Encoding UTF8
 Invoke-ServerBuildCommand $cmake @('--build', $BuildRoot, '--config', 'Release',
     '--parallel', "$Parallelism", '--target', 'AilaServer',
-    'AilaChatTests', 'AilaKvQuantPolicyTests', 'AilaInferenceProtocolTests', 'AilaRuntimeFaultTests',
+    'AilaChatTests', 'AilaKvQuantPolicyTests', 'AilaInferenceProtocolTests', 'AilaRuntimeFaultTests', 'AilaResourceConfigTests',
     'AilaServerChatTests', 'AilaServerClientTests', 'AilaServerPipeTests', 'AilaServerChannelTests',
     'AilaServerV4Tests', 'AilaMediaJobTrackerTests', 'AilaTuiPreview', 'AilaTuiDashboardTests') 'build-server'
 $compilerDependencies = Assert-ServerHeaderDependencies

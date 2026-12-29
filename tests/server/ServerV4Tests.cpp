@@ -957,6 +957,9 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         if (flag == "--host" || flag == "--cors-origin") return "127.0.0.1";
         if (flag == "--port" || flag == "--sessions" || flag == "--decode-batch-size" || flag == "--reuse-sessions") return "1";
         if (flag == "--cpu-threads") return "4";
+        if (flag == "--vram-reserve-mb") return "1400";
+        if (flag == "--host-ram-budget-mb") return "16384";
+        if (flag == "--gpu-layers") return "16";
         if (flag == "--dflash2-quant") return "nf4";
         if (flag == "--dp-devices" || flag == "--pp-devices") return "0,1";
         if (flag == "--pd-prefill-devices" || flag == "--pd-decode-devices") return "0";
@@ -1352,13 +1355,14 @@ void TestCliUsageAlignmentModelIdAndResolution() {
             Expect(opts.modelId == "Qwen3-ASR-0.6B-BNB-NF4", "Expected ASR dir-derived modelId");
         }
 
-        // 4e. --prefill-chunk-size and aila-server.json prefill_chunk_size propagate to AILA_Q35_PREFILL_CHUNK
-        // without polluting options.env, while explicit --env / config env still takes precedence.
+        // 4e. --prefill-chunk-size and aila-server.json prefill_chunk_size propagate to canonical AILA_PREFILL_CHUNK
+        // without polluting options.env, while explicit --env / config env (global or legacy) still takes precedence.
         {
             const auto q4eDir = base / "Qwen4-35B-A3B-BNB-NF4";
+            aila::test::ScopedEnv prevGlobalChunk("AILA_PREFILL_CHUNK", std::nullopt);
+            aila::test::ScopedEnv prevLegacyChunk("AILA_Q35_PREFILL_CHUNK", std::nullopt);
 
-            // CLI --prefill-chunk-size 4096 -> AILA_Q35_PREFILL_CHUNK=4096, options.env clean
-            _wputenv_s(L"AILA_Q35_PREFILL_CHUNK", L"");
+            // CLI --prefill-chunk-size 4096 -> AILA_PREFILL_CHUNK=4096, options.env clean
             {
                 ServerOptions opts;
                 const auto parsed = ParseServerCliArgs(std::vector<std::string>{
@@ -1369,14 +1373,15 @@ void TestCliUsageAlignmentModelIdAndResolution() {
                 }, opts);
                 ResolveServerStartupOptions(parsed, opts);
                 Expect(opts.prefillChunkSize == 4096, "Expected prefillChunkSize=4096");
-                Expect(ReadProcessEnvUtf8("AILA_Q35_PREFILL_CHUNK") == "4096",
-                       "CLI --prefill-chunk-size must propagate to AILA_Q35_PREFILL_CHUNK");
-                Expect(opts.env.count("AILA_Q35_PREFILL_CHUNK") == 0,
+                Expect(ReadProcessEnvUtf8("AILA_PREFILL_CHUNK") == "4096",
+                       "CLI --prefill-chunk-size must propagate to canonical AILA_PREFILL_CHUNK");
+                Expect(opts.env.count("AILA_PREFILL_CHUNK") == 0,
                        "CLI --prefill-chunk-size must not pollute options.env");
             }
 
-            // CLI --prefill-chunk-size 4096 + explicit --env AILA_Q35_PREFILL_CHUNK=2048 -> --env wins
-            _wputenv_s(L"AILA_Q35_PREFILL_CHUNK", L"");
+            // CLI --prefill-chunk-size 4096 + explicit legacy --env AILA_Q35_PREFILL_CHUNK=2048 -> --env wins
+            UnsetProcessEnvUtf8("AILA_PREFILL_CHUNK");
+            UnsetProcessEnvUtf8("AILA_Q35_PREFILL_CHUNK");
             {
                 ServerOptions opts;
                 const auto parsed = ParseServerCliArgs(std::vector<std::string>{
@@ -1387,11 +1392,13 @@ void TestCliUsageAlignmentModelIdAndResolution() {
                     "--env", "AILA_Q35_PREFILL_CHUNK=2048"
                 }, opts);
                 ResolveServerStartupOptions(parsed, opts);
+                Expect(!ReadProcessEnvUtf8("AILA_PREFILL_CHUNK").has_value(),
+                       "Explicit legacy --env must prevent synthetic AILA_PREFILL_CHUNK override");
                 Expect(ReadProcessEnvUtf8("AILA_Q35_PREFILL_CHUNK") == "2048",
                        "Explicit --env AILA_Q35_PREFILL_CHUNK must override --prefill-chunk-size");
             }
 
-            // aila-server.json prefill_chunk_size=3072 -> propagates to AILA_Q35_PREFILL_CHUNK
+            // aila-server.json prefill_chunk_size=3072 -> propagates to AILA_PREFILL_CHUNK
             const auto chunkCfgPath = base / "chunk-cfg.json";
             {
                 std::ofstream out(chunkCfgPath, std::ios::binary | std::ios::trunc);
@@ -1399,7 +1406,8 @@ void TestCliUsageAlignmentModelIdAndResolution() {
                     << q4eDir.generic_u8string()
                     << R"(","prefill_chunk_size":3072}})";
             }
-            _wputenv_s(L"AILA_Q35_PREFILL_CHUNK", L"8192");
+            SetProcessEnvUtf8("AILA_PREFILL_CHUNK", "8192");
+            UnsetProcessEnvUtf8("AILA_Q35_PREFILL_CHUNK");
             {
                 ServerOptions opts;
                 const auto parsed = ParseServerCliArgs(std::vector<std::string>{
@@ -1408,10 +1416,9 @@ void TestCliUsageAlignmentModelIdAndResolution() {
                 }, opts);
                 ResolveServerStartupOptions(parsed, opts);
                 Expect(opts.prefillChunkSize == 3072, "Expected prefillChunkSize=3072 from config file");
-                Expect(ReadProcessEnvUtf8("AILA_Q35_PREFILL_CHUNK") == "3072",
-                       "aila-server.json prefill_chunk_size must propagate to AILA_Q35_PREFILL_CHUNK");
+                Expect(ReadProcessEnvUtf8("AILA_PREFILL_CHUNK") == "3072",
+                       "aila-server.json prefill_chunk_size must propagate to AILA_PREFILL_CHUNK");
             }
-            _wputenv_s(L"AILA_Q35_PREFILL_CHUNK", L"");
         }
 
         std::filesystem::current_path(prevCwd);
@@ -1420,6 +1427,7 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         throw;
     }
 
+    _wputenv_s(L"AILA_PREFILL_CHUNK", L"");
     _wputenv_s(L"AILA_Q35_PREFILL_CHUNK", L"");
     _wputenv_s(L"AILA_Q4E_SERVER_MTP", L"");
     _wputenv_s(L"AILA_Q4E_MTP_DRAFT", L"");
@@ -3208,6 +3216,86 @@ void TestBackendCatalogAndApiConfigPayload() {
 }
 } // namespace
 
+
+void TestGlobalResourceConfigAndTiers() {
+    using namespace aila::server;
+    const auto catalogJson = EnvCatalogToJson();
+    Expect(catalogJson.isArray() && !catalogJson.empty(), "EnvCatalogToJson must be a non-empty array");
+
+    bool sawVramGlobal = false;
+    bool sawCpuGlobal = false;
+    bool sawPrefillGlobal = false;
+    bool sawVramLegacyAlias = false;
+    for (const auto& item : catalogJson) {
+        Expect(item.isMember("tier") && item["tier"].isString(), "Every EnvCatalog item must include tier");
+        const std::string tier = item["tier"].asString();
+        Expect(tier == "standard" || tier == "experimental" || tier == "test",
+               "EnvCatalog tier must be standard/experimental/test, got: " + tier);
+        const std::string key = item["key"].asString();
+        if (key == "AILA_VRAM_RESERVE_MB") {
+            sawVramGlobal = (tier == "standard");
+        } else if (key == "AILA_CPU_THREADS") {
+            sawCpuGlobal = (tier == "standard");
+        } else if (key == "AILA_PREFILL_CHUNK") {
+            sawPrefillGlobal = (tier == "standard");
+        } else if (key == "AILA_ML5_VRAM_RESERVE_MB") {
+            sawVramLegacyAlias = (item.isMember("canonical_key") &&
+                                  item["canonical_key"].asString() == "AILA_VRAM_RESERVE_MB");
+        }
+    }
+    Expect(sawVramGlobal && sawCpuGlobal && sawPrefillGlobal,
+           "Global P1 resource keys must be registered as standard tier in EnvCatalog");
+    Expect(sawVramLegacyAlias,
+           "Legacy AILA_ML5_VRAM_RESERVE_MB must point canonical_key to AILA_VRAM_RESERVE_MB");
+    Expect(IsAllowedConfigEnvKey("AILA_VRAM_RESERVE_MB") &&
+           IsAllowedConfigEnvKey("AILA_HOST_RAM_BUDGET_MB") &&
+           IsAllowedConfigEnvKey("AILA_CPU_THREADS") &&
+           IsAllowedConfigEnvKey("AILA_PREFILL_CHUNK") &&
+           IsAllowedConfigEnvKey("AILA_GPU_LAYERS") &&
+           IsAllowedConfigEnvKey("AILA_SKIP_VISION") &&
+           IsAllowedConfigEnvKey("AILA_KV_QUANT_FORMAT") &&
+           IsAllowedConfigEnvKey("AILA_PP_DEVICES"),
+           "P1 global resource & multi-GPU keys must be allowed in EnvCatalog");
+
+    // Verify Server CLI global resource flags map cleanly to canonical global env vars.
+    {
+        ServerOptions opts;
+        const auto parsed = ParseServerCliArgs(std::vector<std::string>{
+            "--cpu-threads", "6",
+            "--vram-reserve-mb", "1600",
+            "--host-ram-budget-mb", "24576",
+            "--gpu-layers", "28"
+        }, opts);
+        Expect(parsed.cliEnvOverrides.at("AILA_CPU_THREADS") == "6",
+               "--cpu-threads must map to canonical AILA_CPU_THREADS");
+        Expect(parsed.cliEnvOverrides.at("AILA_VRAM_RESERVE_MB") == "1600",
+               "--vram-reserve-mb must map to AILA_VRAM_RESERVE_MB");
+        Expect(parsed.cliEnvOverrides.at("AILA_HOST_RAM_BUDGET_MB") == "24576",
+               "--host-ram-budget-mb must map to AILA_HOST_RAM_BUDGET_MB");
+        Expect(parsed.cliEnvOverrides.at("AILA_GPU_LAYERS") == "28",
+               "--gpu-layers must map to AILA_GPU_LAYERS");
+    }
+
+    // Verify CollectNonStandardEnvOverrides ignores Standard keys and reports Experimental/Test keys.
+    {
+        aila::test::ScopedEnv stdOnly("AILA_VRAM_RESERVE_MB", std::string("1200"));
+        aila::test::ScopedEnv expAlias("AILA_ML5_VRAM_RESERVE_MB", std::string("900"));
+        aila::test::ScopedEnv testFlag("AILA_PROFILE_Q3_DECODE", std::string("1"));
+        const auto notes = CollectNonStandardEnvOverrides({});
+        bool foundStd = false, foundExp = false, foundTest = false;
+        for (const auto& n : notes) {
+            if (n.rfind("AILA_VRAM_RESERVE_MB=", 0) == 0) foundStd = true;
+            if (n.find("AILA_ML5_VRAM_RESERVE_MB=900") != std::string::npos &&
+                n.find("AILA_VRAM_RESERVE_MB") != std::string::npos) foundExp = true;
+            if (n.find("AILA_PROFILE_Q3_DECODE=1") != std::string::npos &&
+                n.find("test") != std::string::npos) foundTest = true;
+        }
+        Expect(!foundStd, "Standard keys must not be flagged as non-standard overrides");
+        Expect(foundExp, "Experimental legacy alias must be reported with canonical key hint");
+        Expect(foundTest, "Test-tier override must be reported as test");
+    }
+}
+
 int main() {
     try {
         TestServerLog();
@@ -3238,6 +3326,7 @@ int main() {
         TestSseStreamPumpBackpressure();
         TestEnvironmentDeltaHelpers();
         TestVoxCpm2BackendAndHttpParsing();
+        TestGlobalResourceConfigAndTiers();
         TestMuseGlimmerAndMistralLarge5Inference();
         TestBackendCatalogAndApiConfigPayload();
         std::cout << "AilaServerV4Tests passed" << std::endl;

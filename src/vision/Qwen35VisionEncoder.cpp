@@ -1,4 +1,6 @@
 #include "Qwen35VisionEncoder.hpp"
+#include "base/CpuCorePartition.hpp"
+#include "base/ResourceConfig.hpp"
 
 #include "Qwen35VisionWeights.hpp"
 #include "core/Context.hpp"
@@ -37,9 +39,16 @@ void set_error(std::string* err, const std::string& msg) {
 
 int vision_cpu_threads() {
     static int threads = []() {
-        int n = aila::env::read_int_raw("AILA_Q35_VISION_THREADS", 0);
-        if (n <= 0) n = static_cast<int>(std::thread::hardware_concurrency());
-        return std::max(1, n);
+        if (auto explicit_n = aila::config::ResolveOptionalCpuThreads("AILA_Q35_VISION_THREADS")) {
+            return std::max(1, *explicit_n);
+        }
+        const auto part = ops::cpu::CpuCorePartitionInfo();
+        if (part.partitioned && part.count > 0) {
+            return std::max(1, part.count);
+        }
+        const int phys = ops::cpu::PhysicalCoreCount();
+        if (phys > 0) return phys;
+        return std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     }();
     return threads;
 }

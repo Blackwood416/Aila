@@ -12,6 +12,27 @@ $env:AILA_KV_QUANT = "0"
 
 ---
 
+## Global Resources (Standard Tier)
+
+Cross-backend global controls (preferred over legacy backend-specific aliases; legacy keys remain supported with a one-time deprecation notice). Every entry in `src/server/EnvCatalog.cpp` is classified into one of three governance tiers: **`standard`** (end-user stable controls), **`experimental`** (opt-in / evolving controls and legacy aliases), or **`test`** (developer diagnostics, profiling, and ablations).
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_VRAM_RESERVE_MB` | int (MiB) | auto (backend default: 950/1050/1400) | Global VRAM headroom reserve across Qwen3.5, Qwen4Exp, MuseGlimmer, and MistralLarge5. Overrides legacy `AILA_*_VRAM_RESERVE_MB` aliases. |
+| `AILA_HOST_RAM_BUDGET_MB` | int (MiB) | `0` | Global host RAM budget ceiling for offloaded arenas and host caches (`0` = auto / system available RAM). |
+| `AILA_CPU_THREADS` | int | auto | Global CPU worker thread count across heterogeneous MoE/MLP/vision backends (`CpuTilePool`, Qwen4Exp, MuseGlimmer, MistralLarge5, Qwen3.5 Vision). Overrides legacy `AILA_*_CPU_THREADS` / `AILA_Q35_VISION_THREADS`. |
+| `AILA_CPU_CORE_BASE` | int | `0` | First physical core index of the exclusive worker CPU partition (`0` = disabled/auto). Preferred over `AILA_Q4E_CPU_CORE_BASE`. |
+| `AILA_CPU_CORE_COUNT` | int | `0` | Physical cores in the exclusive worker CPU partition (`0` = all cores; `<4` disables partitioning). Preferred over `AILA_Q4E_CPU_CORE_COUNT`. |
+| `AILA_CPU_POOL_PIN` | bool | `1` | Pin CPU worker and `CpuTilePool` threads to physical cores. Preferred over `AILA_Q4E_CPU_POOL_PIN`. |
+| `AILA_CPU_POOL_SPIN_US` | int | `500` | Spin duration in microseconds before `CpuTilePool` workers sleep. Preferred over `AILA_Q4E_CPU_POOL_SPIN_US`. |
+| `AILA_ARENA_FILL_THREADS` | int | `4` | Parallel thread count (`1..16`) used to populate host weight arenas at model load. Preferred over `AILA_Q4E_ARENA_FILL_THREADS` and `AILA_ML5_ARENA_FILL_THREADS`. |
+| `AILA_PREFILL_CHUNK` | int | auto (backend default) | Global prompt prefill chunk size across all backends (both outer engine loop and backend inner loops). Preferred over `AILA_Q35_PREFILL_CHUNK`, `AILA_MG_PREFILL_CHUNK`, and `AILA_ML5_PREFILL_CHUNK`. |
+| `AILA_GPU_LAYERS` | int | `-1` | Global override for the number of offloadable layers resident in GPU VRAM (`-1` = auto). Preferred over `AILA_MG_GPU_LAYERS`. |
+| `AILA_SKIP_VISION` | bool | `0` | Skip loading/retaining multimodal vision encoder weights for text-only runs. Preferred over `AILA_Q35_SKIP_VISION`, `AILA_Q4E_SKIP_VISION`, and `AILA_DG_RELEASE_VISION`. |
+| `AILA_HOST_ARENA_LARGE_PAGES` | bool | auto (backend default) | Global override for `MEM_LARGE_PAGES` / hugepages on host weight arenas. Preferred over `AILA_ML5_HOST_ARENA_LARGE_PAGES`, `AILA_MG_LARGE_PAGES`, and `AILA_Q4E_EMBED_LARGE_PAGES`. |
+
+---
+
 ## Windows Runtime Isolation
 
 | Variable | Type | Default | Description |
@@ -138,7 +159,7 @@ Qwen3.5 Hybrid models use Aila's built-in fixed Qwen3.5 template when no explici
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `AILA_KV_QUANT` | bool | `false` | Global KV cache quantization fallback for all model backends |
-| `AILA_KV_QUANT_FORMAT` | string | `""` (default fp8/legacy) | KV quantization format string; set `int8` (case-insensitive) for Qwen4Exp INT8 KV (auto-selected above 65,536 context when `--kv-type auto` and unset) |
+| `AILA_KV_QUANT_FORMAT` | string | unset (default `fp8`) | KV quantization format string; set `int8` (case-insensitive) for Qwen4Exp INT8 KV (auto-selected above 65,536 context when `--kv-type auto` and unset) |
 | `AILA_ASR_KV_QUANT` | bool | inherits global | ASR-specific override; can enable or disable quantization independently |
 | `AILA_TTS_KV_QUANT` | bool | inherits global | TTS-specific override; applies to talker and predictor caches |
 | `AILA_VLM_KV_QUANT` | bool | inherits global | Qwen3.5 VLM-specific override for full and linear attention caches |
@@ -328,8 +349,8 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | `AILA_Q4E_PREFILL_EXPERT_XMX_COMPACT` | bool | `1` | Zero-padding compact grouped MoE prefill dispatch (`submit_gather_compact` / `submit_scatter_compact` with variable per-expert row offsets directly into Aurex `GroupedSwigluGemmLargeBf16Kernel` and `grouped_gemm_bf16_large_body`). |
 | `AILA_Q4E_CPU_OVERLAP` | bool | `true` | Enable CPU/GPU heterogeneous decode MoE execution: GPU computes resident hot experts while the physical-core-pinned CPU pool computes cold experts from `Qwen4ExpHostArena`. |
 | `AILA_Q4E_CPU_POOL_PIN` | bool | `true` | Pin host decode thread to Core `base+0`, PLE worker to Core `base+1`, `CpuWorker` to Core `base+2`, and `CpuTilePool` workers to Cores `base+3..base+count-1` (via `SetThreadGroupAffinity` on Windows and P-core-first `pthread_setaffinity_np` on Linux). |
-| `AILA_Q4E_CPU_CORE_BASE` | int | unset (`0`) | Starting physical core index for this worker's CPU affinity partition. In multi-worker DP/PD mode (`numWorkers > 1`, host physical cores `>= numWorkers * 4`), `AilaServer` automatically injects disjoint slices per worker unless explicitly overridden. |
-| `AILA_Q4E_CPU_CORE_COUNT` | int | unset (all cores) | Number of contiguous physical cores assigned to this worker's partition (auto-sized by `AilaServer` in multi-worker DP/PD mode, e.g., `[0,8)` and `[8,16)` on a 16-core host, and also bounds `CpuTilePool` / PD copy worker counts). |
+| `AILA_Q4E_CPU_CORE_BASE` | int | `0` (unset) | Starting physical core index for this worker's CPU affinity partition. In multi-worker DP/PD mode (`numWorkers > 1`, host physical cores `>= numWorkers * 4`), `AilaServer` automatically injects disjoint slices per worker unless explicitly overridden. |
+| `AILA_Q4E_CPU_CORE_COUNT` | int | `0` (all cores) | Number of contiguous physical cores assigned to this worker's partition (auto-sized by `AilaServer` in multi-worker DP/PD mode, e.g., `[0,8)` and `[8,16)` on a 16-core host, and also bounds `CpuTilePool` / PD copy worker counts). |
 | `AILA_Q4E_CPU_POOL_SPIN_US` | int | `500` | Spin duration in microseconds before `CpuTilePool` workers sleep on `workCv_` (lowered from `20000` to cut decode CPU load/thermals ~60% while keeping 96–98% peak throughput). |
 | `AILA_Q4E_CPU_HANDOFF_SPIN_US` | int | `500` | Spin duration in microseconds for `CpuWorker` job handoff before `condition_variable::wait` (lowered from `20000` alongside `AILA_Q4E_CPU_POOL_SPIN_US`). |
 | `AILA_Q4E_CPU_RESULT_HOST_READ` | bool | `true` | Read CPU cold-expert down outputs directly from pinned host USM inside `moe_ordered_accumulate_cpu_host_rows` with by-value route weights. |

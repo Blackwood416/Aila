@@ -1,4 +1,5 @@
 #include "DiffusionGemmaBnb4Backend.hpp"
+#include "base/ResourceConfig.hpp"
 #include "../vision/Gemma4VisionEncoder.hpp"
 
 #include "../utils/SafeTensors.hpp"
@@ -1637,7 +1638,7 @@ void DiffusionGemmaBnb4Backend::PrepareWeightsBeforeLoad(
     ModelWeights& weights, const ModelSpec& spec) const {
     (void)spec;
     // Retain DiffusionGemma vision weights unless explicitly released by env.
-    if (aila::env::read_flag("AILA_DG_RELEASE_VISION", false)) {
+    if (aila::config::ResolveSkipVision("AILA_DG_RELEASE_VISION")) {
         auto vision_stats = weights.erase_with_prefix("model.encoder.vision_tower");
         auto embed_stats = weights.erase_with_prefix("model.encoder.embed_vision");
         AILA_LOG_INFO("[DiffusionGemma] Released vision weights (%zu tensors, %.1f MB)",

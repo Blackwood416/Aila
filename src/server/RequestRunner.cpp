@@ -1,5 +1,6 @@
 #ifdef _WIN32
 #include <winsock2.h>
+#include "base/ResourceConfig.hpp"
 #include <Windows.h>
 #else
 #include <sys/socket.h>
@@ -2052,6 +2053,10 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
                 numWorkers > 1 && (options.IsPdMode() || !options.dpDeviceSelectors.empty());
             if (multiGpuCpuPartitionCandidate) {
                 const bool cpuPartitionExplicit =
+                    options.env.find("AILA_CPU_CORE_BASE") != options.env.end() ||
+                    options.env.find("AILA_CPU_CORE_COUNT") != options.env.end() ||
+                    ReadProcessEnvUtf8("AILA_CPU_CORE_BASE").has_value() ||
+                    ReadProcessEnvUtf8("AILA_CPU_CORE_COUNT").has_value() ||
                     options.env.find("AILA_Q4E_CPU_CORE_BASE") != options.env.end() ||
                     options.env.find("AILA_Q4E_CPU_CORE_COUNT") != options.env.end() ||
                     ReadProcessEnvUtf8("AILA_Q4E_CPU_CORE_BASE").has_value() ||
@@ -2092,7 +2097,7 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
                 const bool pleHostRam = aila::env::read_flag("AILA_Q4E_PLE_HOST_RAM", false);
                 const char* mgModeName = options.IsPdMode() ? "pd" : "dp";
                 for (const auto& w : aila::multigpu::EvaluateHostRamForMultiGpu(
-                         totalRamBytes, numWorkers, pleHostRam, mgModeName)) {
+                         aila::config::ApplyHostRamBudgetBytes(totalRamBytes), numWorkers, pleHostRam, mgModeName)) {
                     DefaultServerLog().Warn("server", w);
                 }
             }
@@ -2112,9 +2117,9 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
                     wClientOpts.maxDecodeBatchSize = pw.maxDecodeBatchSize;
                     if (workerCpuSlices[wi]) {
                         wClientOpts.environmentDeltas.push_back(host::EnvironmentDelta::Set(
-                            "AILA_Q4E_CPU_CORE_BASE", std::to_string(workerCpuSlices[wi]->first)));
+                            "AILA_CPU_CORE_BASE", std::to_string(workerCpuSlices[wi]->first)));
                         wClientOpts.environmentDeltas.push_back(host::EnvironmentDelta::Set(
-                            "AILA_Q4E_CPU_CORE_COUNT", std::to_string(workerCpuSlices[wi]->second)));
+                            "AILA_CPU_CORE_COUNT", std::to_string(workerCpuSlices[wi]->second)));
                     }
                     if (options.IsPdMode() && pw.role == WorkerRole::Prefill) {
                         const int defaultPrewarmDecode = options.reuseSessions

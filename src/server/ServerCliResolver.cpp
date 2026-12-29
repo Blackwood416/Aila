@@ -176,7 +176,13 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--mtp-max-context", {}, CliArgKind::Required, "--mtp-max-context N",
      "Maximum context tracked by MTP, 2..1048576 (262144)"},
     {"--cpu-threads", {}, CliArgKind::Required, "--cpu-threads N",
-     "Qwen4Exp CPU cold-expert thread limit, 1..18 (clamp(cores/2, 1, 8))"},
+     "Global CPU worker thread limit across heterogeneous backends, 1..18 (auto)"},
+    {"--vram-reserve-mb", {}, CliArgKind::Required, "--vram-reserve-mb N",
+     "Global VRAM headroom reserve in MiB across all backends, 0..65536 (backend default)"},
+    {"--host-ram-budget-mb", {}, CliArgKind::Required, "--host-ram-budget-mb N",
+     "Global host RAM budget cap in MiB for offloaded arenas, 0..1048576 (0 = auto)"},
+    {"--gpu-layers", {}, CliArgKind::Required, "--gpu-layers N",
+     "Global GPU-resident layer count override for layer-split backends, 0..512 (auto)"},
     {"--ple-host-ram", "--no-ple-host-ram", CliArgKind::None, "--ple-host-ram / --no-ple-host-ram",
      "Offload Qwen4Exp PLE N-gram lookup table into host RAM (off)"},
     {"--dflash2-model", {}, CliArgKind::Required, "--dflash2-model PATH",
@@ -520,7 +526,19 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             result.cliProvided.mtpMaxContext = true;
         } else if (name == "--cpu-threads") {
             const uint64_t threads = ParseCliUnsigned(value, 1, 18, name);
-            result.cliEnvOverrides["AILA_Q4E_CPU_THREADS"] = std::to_string(threads);
+            result.cliEnvOverrides["AILA_CPU_THREADS"] = std::to_string(threads);
+            result.cliProvided.env = true;
+        } else if (name == "--vram-reserve-mb") {
+            const uint64_t reserveMb = ParseCliUnsigned(value, 0, 65536, name);
+            result.cliEnvOverrides["AILA_VRAM_RESERVE_MB"] = std::to_string(reserveMb);
+            result.cliProvided.env = true;
+        } else if (name == "--host-ram-budget-mb") {
+            const uint64_t budgetMb = ParseCliUnsigned(value, 0, 1048576, name);
+            result.cliEnvOverrides["AILA_HOST_RAM_BUDGET_MB"] = std::to_string(budgetMb);
+            result.cliProvided.env = true;
+        } else if (name == "--gpu-layers") {
+            const uint64_t layers = ParseCliUnsigned(value, 0, 512, name);
+            result.cliEnvOverrides["AILA_GPU_LAYERS"] = std::to_string(layers);
             result.cliProvided.env = true;
         } else if (name == "--dflash2-model") {
             if (value.empty()) {
@@ -988,16 +1006,19 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         // Propagate --prefill-chunk-size / aila-server.json prefill_chunk_size to
         // the backend's prefill chunk env var while keeping explicit --env / config
         // env overrides higher precedence and avoiding synthetic pollution of options.env.
-        const std::string chunkEnvName =
+        const std::string legacyChunkEnv =
             (resolvedBackend != nullptr && !resolvedBackend->prefillChunkEnvVar.empty())
                 ? std::string(resolvedBackend->prefillChunkEnvVar)
                 : std::string("AILA_Q35_PREFILL_CHUNK");
-        const bool explicitBackendCli = parsed.cliEnvOverrides.count(chunkEnvName) > 0;
-        const bool explicitBackendFile = fileConfig.restartRequired.env.count(chunkEnvName) > 0;
-        if (cliProvided.prefillChunkSize && !explicitBackendCli) {
-            _putenv_s(chunkEnvName.c_str(), std::to_string(options.prefillChunkSize).c_str());
-        } else if (filePresence.prefillChunkSize && !explicitBackendCli && !explicitBackendFile) {
-            _putenv_s(chunkEnvName.c_str(), std::to_string(options.prefillChunkSize).c_str());
+        const bool explicitGlobalCli = parsed.cliEnvOverrides.count("AILA_PREFILL_CHUNK") > 0;
+        const bool explicitGlobalFile = fileConfig.restartRequired.env.count("AILA_PREFILL_CHUNK") > 0;
+        const bool explicitLegacyCli = parsed.cliEnvOverrides.count(legacyChunkEnv) > 0;
+        const bool explicitLegacyFile = fileConfig.restartRequired.env.count(legacyChunkEnv) > 0;
+        if (cliProvided.prefillChunkSize && !explicitGlobalCli && !explicitLegacyCli) {
+            _putenv_s("AILA_PREFILL_CHUNK", std::to_string(options.prefillChunkSize).c_str());
+        } else if (filePresence.prefillChunkSize && !explicitGlobalCli && !explicitGlobalFile &&
+                   !explicitLegacyCli && !explicitLegacyFile) {
+            _putenv_s("AILA_PREFILL_CHUNK", std::to_string(options.prefillChunkSize).c_str());
         }
     }
     if (!cliProvided.kvType && !filePresence.kvType) {
@@ -1203,7 +1224,9 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             }
             _putenv_s("AILA_Q4E_SERVER_MTP", "0");
             _putenv_s("AILA_Q4E_MTP_DRAFT", "0");
-            const bool hasReserveEnv = (options.env.find("AILA_Q4E_VRAM_RESERVE_MB") != options.env.end()) ||
+            const bool hasReserveEnv = (options.env.find("AILA_VRAM_RESERVE_MB") != options.env.end()) ||
+                                       (ReadProcessEnvUtf8("AILA_VRAM_RESERVE_MB").has_value()) ||
+                                       (options.env.find("AILA_Q4E_VRAM_RESERVE_MB") != options.env.end()) ||
                                        (ReadProcessEnvUtf8("AILA_Q4E_VRAM_RESERVE_MB").has_value());
             if (!hasReserveEnv) {
                 std::string ql = dfQuant;

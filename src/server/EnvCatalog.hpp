@@ -1,5 +1,7 @@
 #pragma once
 
+#include "base/ConfigTier.hpp"
+
 #include <map>
 #include <optional>
 #include <string>
@@ -19,10 +21,17 @@ struct EnvVarSpec {
     std::string_view defaultVal;
     std::string_view description;
     std::string_view safetyNote;
+    aila::ConfigTier tier = aila::ConfigTier::Experimental;
+    std::string_view canonicalKey = {};
 };
 
 const std::vector<EnvVarSpec>& GetEnvCatalog();
 Json::Value EnvCatalogToJson();
+
+// Returns human-readable descriptions of active Experimental / Test env overrides
+// currently set in the process environment or explicit startup overrides.
+std::vector<std::string> CollectNonStandardEnvOverrides(
+    const std::map<std::string, std::string>& activeEnv = {});
 
 bool IsScrubbedRuntimeEnvKey(std::string_view key);
 bool IsDeniedConfigEnvKey(std::string_view key) noexcept;

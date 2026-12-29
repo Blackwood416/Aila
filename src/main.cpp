@@ -7,6 +7,7 @@
 #include "profile/Device.hpp"
 #include "base/Profiling.hpp"
 #include "base/EnvUtils.hpp"
+#include "base/ResourceConfig.hpp"
 #include "utils/ForceAlignerPostProcess.hpp"
 #include "utils/ModelSpec.hpp"
 #include "vision/DetectionRenderer.hpp"
@@ -163,7 +164,16 @@ int main(int argc, char** argv) {
         set_process_env("AILA_KV_QUANT", "0");
     }
     if (opts.prefill_chunk_size > 0) {
-        set_process_env("AILA_Q35_PREFILL_CHUNK", std::to_string(opts.prefill_chunk_size));
+        set_process_env("AILA_PREFILL_CHUNK", std::to_string(opts.prefill_chunk_size));
+    }
+    if (opts.vram_reserve_mb >= 0) {
+        set_process_env("AILA_VRAM_RESERVE_MB", std::to_string(opts.vram_reserve_mb));
+    }
+    if (opts.host_ram_budget_mb >= 0) {
+        set_process_env("AILA_HOST_RAM_BUDGET_MB", std::to_string(opts.host_ram_budget_mb));
+    }
+    if (opts.gpu_layers >= 0) {
+        set_process_env("AILA_GPU_LAYERS", std::to_string(opts.gpu_layers));
     }
     if (opts.mtp_mode == 1) {
         set_process_env("AILA_Q4E_MTP_DRAFT", "1");
@@ -201,7 +211,7 @@ int main(int argc, char** argv) {
         }
         set_process_env("AILA_Q4E_MTP_DRAFT", "0");
         set_process_env("AILA_Q4E_SERVER_MTP", "0");
-        if (!std::getenv("AILA_Q4E_VRAM_RESERVE_MB")) {
+        if (!aila::config::HasExplicitVramReserveMb("AILA_Q4E_VRAM_RESERVE_MB")) {
             std::string ql = opts.dflash2_quant;
             std::transform(ql.begin(), ql.end(), ql.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             const char* reserve = "1320";
@@ -219,7 +229,7 @@ int main(int argc, char** argv) {
         }
     }
     if (opts.cpu_threads > 0) {
-        set_process_env("AILA_Q4E_CPU_THREADS", std::to_string(opts.cpu_threads));
+        set_process_env("AILA_CPU_THREADS", std::to_string(opts.cpu_threads));
     }
     if (opts.ple_host_ram == 1) {
         set_process_env("AILA_Q4E_PLE_HOST_RAM", "1");

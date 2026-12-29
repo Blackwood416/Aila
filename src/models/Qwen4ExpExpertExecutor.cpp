@@ -778,7 +778,7 @@ int Qwen4ExpExpertExecutor::StartArenaCold(const Qwen4ExpHostArena& arena, int l
         arena_verify_pending_ || cpu_host_result_active_)
         throw std::logic_error("Invalid native arena CPU batch");
     if (tokens >= 2) {
-        static const bool s_merge = aila::env::read_flag("AILA_Q4E_VERIFY_CPU_MERGE", false);
+        static const bool s_merge = aila::env::read_flag("AILA_Q4E_VERIFY_CPU_MERGE", true);
         if (s_merge && !merge_inactive_logged_) {
             AILA_LOG_DEBUG("[Q4E VerifyCpuMerge] inactive: window job requires AILA_Q4E_VERIFY_CPU_BATCH=1");
             merge_inactive_logged_ = true;

@@ -1,4 +1,5 @@
 #include "DFlash2Runtime.hpp"
+#include "base/ResourceConfig.hpp"
 #include "../ops/DFlash2Ops.hpp"
 #include <aurex/ops_hc_moe.hpp>
 #include <aurex/aurex.hpp>
@@ -669,7 +670,7 @@ int32_t DFlash2Runtime::PrefillMuseGlimmer(Context& ctx,
     } guard{target};
 
     const int total = static_cast<int>(prompt_tokens.size());
-    const int chunk_cap = std::max(16, aila::env::read_int("AILA_MG_PREFILL_CHUNK", 512));
+    const int chunk_cap = std::max(16, aila::config::ResolvePrefillChunkSize(512, "AILA_MG_PREFILL_CHUNK"));
     Tensor aux_tmp;
     bf16* aux_ptr = aux_capture_buf_.data_as<bf16>();
     int aux_cap = std::max(kPrefillChunkCap, cfg.block_size);
@@ -1091,7 +1092,7 @@ int32_t DFlash2Runtime::PrefillQwen35(Context& ctx,
 
     Tensor* last_logits = nullptr;
     const int total = static_cast<int>(prompt_tokens.size());
-    const int q35_chunk_cap = std::max(16, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 256));
+    const int q35_chunk_cap = std::max(16, aila::config::ResolvePrefillChunkSize(256, "AILA_Q35_PREFILL_CHUNK"));
     const int max_q35_chunk = std::min(total, q35_chunk_cap);
     Tensor q35_ids_tmp;
     Tensor q35_aux_tmp;
@@ -2244,7 +2245,7 @@ int32_t DFlash2Runtime::PrefillQwen4Exp(Context& ctx,
     const int global_cap_start = has_sw_cap ? std::max(0, total - state.kv_capacity) : 0;
     const int prefill_chunk_cap = (target.is_pipeline_head() && has_sw_cap)
         ? total
-        : std::max(64, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192));
+        : std::max(64, aila::config::ResolvePrefillChunkSize(8192, "AILA_Q35_PREFILL_CHUNK"));
     const int max_needed_chunk = std::min(total, prefill_chunk_cap);
     const int max_capture_rows = has_sw_cap
         ? std::min(max_needed_chunk, state.kv_capacity)

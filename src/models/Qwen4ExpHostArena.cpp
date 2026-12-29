@@ -1,4 +1,5 @@
 #include "models/Qwen4ExpHostArena.hpp"
+#include "base/ResourceConfig.hpp"
 #include "base/LargePages.hpp"
 #include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"
@@ -310,8 +311,8 @@ void Qwen4ExpHostArena::LoadLayerDirect(int layer, const Bnb4BitHostWeightRef& g
     // single-threaded because it is page-fault/IO bound. Spread the RAM-destined
     // experts over worker threads; GPU-owned slots keep the serialized staging
     // path below. Default 1 keeps the historical path byte-identical.
-    static const int s_fill_threads = std::clamp(
-        aila::env::read_int("AILA_Q4E_ARENA_FILL_THREADS", 1), 1, 16);
+    static const int s_fill_threads =
+        aila::config::ResolveArenaFillThreads(4, "AILA_Q4E_ARENA_FILL_THREADS");
     auto fill_range = [&](size_t begin, size_t end) {
         for (size_t e=begin;e<end;++e) {
             auto* dst=GetExpertPointer(layer,int(e));
@@ -510,8 +511,8 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
             static const bool s_mlx_prefetch = aila::env::read_flag("AILA_Q4E_HOST_ARENA_PREFETCH", true);
             static const size_t s_mlx_pf_chunk = static_cast<size_t>(std::clamp(
                 aila::env::read_int("AILA_Q4E_HOST_ARENA_PREFETCH_CHUNK_KB", 1024), 64, 16384)) * 1024;
-            static const int s_fill_threads = std::clamp(
-                aila::env::read_int("AILA_Q4E_ARENA_FILL_THREADS", 4), 1, 16);
+            static const int s_fill_threads =
+                aila::config::ResolveArenaFillThreads(4, "AILA_Q4E_ARENA_FILL_THREADS");
 #ifdef _WIN32
             static const bool s_working_set_trim =
                 aila::env::read_flag("AILA_Q4E_ARENA_WORKING_SET_TRIM", true);

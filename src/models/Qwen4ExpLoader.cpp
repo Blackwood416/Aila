@@ -1,4 +1,5 @@
 #include "Qwen4ExpBnb4Backend.hpp"
+#include "base/ResourceConfig.hpp"
 #include "Qwen4ExpL0Decode.hpp"
 #include "Qwen4ExpMtpRuntime.hpp"
 #include "../core/AurexBridge.hpp"
@@ -942,7 +943,7 @@ bool Qwen4ExpBnb4Backend::load(
     // not the full retained context, avoiding >2.5 GB VRAM/pinned bloat at 262K.
     const int ple_chunk_cap = std::min(
         max_seq_len_,
-        std::max(8192, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192)));
+        std::max(8192, aila::config::ResolvePrefillChunkSize(8192, "AILA_Q35_PREFILL_CHUNK")));
     if (stage_cfg_.is_first_stage()) {
         const int ple_embed_dim = cfg_.ple_embed_dim > 0 ? cfg_.ple_embed_dim : hidden_size_;
         AILA_LOG_INFO("[Qwen4Exp] Initializing PLE (Layer 1, embed_dim=%d, staging_cap=%d)...", ple_embed_dim, ple_chunk_cap);
@@ -1015,7 +1016,7 @@ bool Qwen4ExpBnb4Backend::load(
             (static_cast<size_t>(linear_kv_heads_) * 128u * 128u + 3u * static_cast<size_t>(linear_qkv_dim_)) * sizeof(float);
         const size_t non_kv_session_state = device_indexer_k_bytes + indexer_compressed_k_bytes + recurrent_bytes;
         const size_t total_session_state = kv_bytes + kv_scale_bytes + kv_stream_map_bytes + non_kv_session_state;
-        const int raw_reserve_mb = aila::env::read_int("AILA_Q4E_VRAM_RESERVE_MB", 1050);
+        const int raw_reserve_mb = aila::config::ResolveVramReserveMb(1050, "AILA_Q4E_VRAM_RESERVE_MB");
         const bool tail_only_reserve = aila::env::read_flag("AILA_Q4E_VRAM_RESERVE_TAIL_ONLY", false);
         const int effective_reserve_mb =
             (tail_only_reserve && stage_cfg_.is_pipeline() && !stage_cfg_.is_last_stage())
@@ -1025,7 +1026,7 @@ bool Qwen4ExpBnb4Backend::load(
             static_cast<size_t>(std::max(0, effective_reserve_mb)) << 20;
         const int prefill_chunk_cap = std::min(
             max_seq_len_,
-            std::max(64, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192)));
+            std::max(64, aila::config::ResolvePrefillChunkSize(8192, "AILA_Q35_PREFILL_CHUNK")));
         size_t mtp_shared_reserve = 0;
         size_t mtp_session_bytes = 0;
         if (mtp_enabled) {
@@ -1248,7 +1249,7 @@ bool Qwen4ExpBnb4Backend::load(
         embed_mlx_host_.biases = reinterpret_cast<const bf16*>(base + w_bytes + s_bytes);
     } else if (embed_host_.valid()) {
         static const bool s_embed_large_pages =
-            aila::env::read_flag("AILA_Q4E_EMBED_LARGE_PAGES", false);
+            aila::config::ResolveHostArenaLargePages(false, "AILA_Q4E_EMBED_LARGE_PAGES");
         if (s_embed_large_pages) {
             resident_embedding_ = ctx.alloc_large_host(embed_host_.bytes);
             resident_embedding_large_pages_ = true;
@@ -1521,7 +1522,7 @@ bool Qwen4ExpBnb4Backend::load(
         : (is_mlx_ ? embed_mlx_host_.total_bytes
                    : (embed_host_.bytes ? aila::memory::LargePageAllocationSize(embed_host_.bytes) : 0u));
     AILA_LOG_DEBUG("[Q4E ExecutionConfig] chunk=%d native_ram_mib=%.1f slots=%d dense_xmx=%d direct_io=%d phase_scratch=%d staging_experts=%d checkpoint=%s attn_tile=%d compact_acts=%d",
-        aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 8192),
+        aila::config::ResolvePrefillChunkSize(8192, "AILA_Q35_PREFILL_CHUNK"),
         (host_arena_.TotalAllocatedBytes() + resident_embed_bytes) / double(1ULL<<20), adaptive_cache_.NumGpuSlots(),
         int(s_dense_xmx), int(s_direct_io), int(aila::env::read_flag("AILA_Q4E_PHASE_SCRATCH", true)),
         adaptive_cache_.StagingSlotsPerBuffer(),

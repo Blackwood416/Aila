@@ -1,6 +1,7 @@
 #pragma once
 
 #include "base/EnvUtils.hpp"
+#include "base/ResourceConfig.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -430,8 +431,8 @@ inline CpuCorePartition CpuCorePartitionInfo() {
         const int total = PhysicalCoreCount();
         return detail::ResolveCpuCorePartition(
             total,
-            aila::env::read_int_raw("AILA_Q4E_CPU_CORE_BASE", 0),
-            aila::env::read_int_raw("AILA_Q4E_CPU_CORE_COUNT", 0));
+            aila::config::ResolveCpuCoreBase(),
+            aila::config::ResolveCpuCoreCount());
     }();
     return plan;
 }

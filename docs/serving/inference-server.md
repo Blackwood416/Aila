@@ -43,7 +43,10 @@ Precedence: `CLI > Config JSON (--config) > Env` (exception: `restart_required.e
 | `--mtp` / `--no-mtp` / `--mtp-max-context` | `auto` / `262144` | Built-in speculative MTP (`on`/`off`/`auto`) |
 | `--dflash2-model` / `--dflash2-quant` | off / `nf4` | External DFlash 2 drafter (`nf4`/`bf16`/`q0`/`q1`/`q2`/`q3`/`mlx2`/`mlx3`/`mlx4`/`mlx4-all`/`mlx4-all-linear`/`mlx5`/`mlx6`/`mlx8`); `--dflash2-gpu-codebooks` / `--no-dflash2-gpu-codebooks` |
 | `--ple-host-ram` / `--no-ple-host-ram` | `off` | Offload Qwen4Exp PLE N-gram shards into host RAM (shared across Windows DP/PD workers when `AILA_Q4E_PLE_SHM=1`) |
-| `--cpu-threads` | `clamp(cores/2, 1, 8)` | Cold MoE expert CPU pool threads (`1..18`) |
+| `--cpu-threads` | `auto` | Global CPU worker thread limit across heterogeneous backends (`1..18`; maps to `AILA_CPU_THREADS`) |
+| `--vram-reserve-mb` | `backend default` | Global VRAM headroom reserve in MiB (`0..65536`; maps to `AILA_VRAM_RESERVE_MB`) |
+| `--host-ram-budget-mb` | `0` (auto) | Global host RAM budget ceiling in MiB for offloaded arenas (`0..1048576`; maps to `AILA_HOST_RAM_BUDGET_MB`) |
+| `--gpu-layers` | `auto` | Global GPU-resident layer count override for layer-split backends (`0..512`; maps to `AILA_GPU_LAYERS`) |
 | `--log-level` / `--log-file` | `info` / stderr | Log verbosity (`verbose`/`debug`/`info`/`warning`/`error`; hot-updatable via `/api/config`); `--log-file` / `restart_required.log_file` is confined to a regular filename directly inside `<exe_dir>/logs` (no traversal or symlinks) |
 | `--cors-origin` | `none` | `Access-Control-Allow-Origin` (`none`/`off`, explicit origin, or `*`; wildcard `*` fails startup when WebUI is enabled — requires `--no-webui` or an explicit origin) |
 | `--api-key` | empty | Optional API key accepted via `Authorization: Bearer` or `X-API-Key` (`--api-key ""` disables auth and blocks `AILA_SERVER_API_KEY` fallback) |

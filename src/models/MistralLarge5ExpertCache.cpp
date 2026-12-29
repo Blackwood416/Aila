@@ -1,4 +1,5 @@
 #include "MistralLarge5ExpertCache.hpp"
+#include "base/ResourceConfig.hpp"
 #include "base/LargePages.hpp"
 #include "../ops/MistralLarge5Ops.hpp"
 #include "base/Profiling.hpp"
@@ -984,7 +985,7 @@ bool MistralLarge5ExpertCache::LoadFromModelWeights(
     }
 
     const bool do_prefetch = aila::env::read_flag("AILA_ML5_HOST_ARENA_PREFETCH", true);
-    const int fill_threads = std::clamp(aila::env::read_int("AILA_ML5_ARENA_FILL_THREADS", 4), 1, 16);
+    const int fill_threads = aila::config::ResolveArenaFillThreads(4, "AILA_ML5_ARENA_FILL_THREADS");
 #ifdef _WIN32
     const bool do_ws_trim = aila::env::read_flag("AILA_ML5_ARENA_WORKING_SET_TRIM", using_large_pages_);
 #endif

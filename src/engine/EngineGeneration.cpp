@@ -1,4 +1,5 @@
 #include "engine/EngineImpl.hpp"
+#include "base/ResourceConfig.hpp"
 #include "chat/AssistantOutputParser.hpp"
 #include "ops/Ops.hpp"
 
@@ -81,7 +82,13 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
         int chunk_size = len;
         const int default_chunk = aux_cap ? aux_cap->DefaultPrefillChunkSize(impl_->model_spec_) : 0;
         if (default_chunk > 0) {
-            int configured = aila::env::read_int("AILA_Q35_PREFILL_CHUNK", default_chunk);
+            const char* legacy_chunk_env = nullptr;
+            if (impl_->model_spec_.family == ModelFamily::MistralLarge5) {
+                legacy_chunk_env = "AILA_ML5_PREFILL_CHUNK";
+            } else if (impl_->model_spec_.family == ModelFamily::MuseGlimmer) {
+                legacy_chunk_env = "AILA_MG_PREFILL_CHUNK";
+            }
+            const int configured = aila::config::ResolvePrefillChunkSize(default_chunk, legacy_chunk_env);
             if (configured > 0) {
                 chunk_size = std::max(1, std::min(configured, len));
             }

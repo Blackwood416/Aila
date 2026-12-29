@@ -274,7 +274,10 @@ Options:
   --kv-quant               Enable KV cache quantization (FP8, E4M3)
   --mtp / --no-mtp         Enable or disable speculative MTP draft decoding (Qwen4Exp)
   --mtp-max-context <N>    Maximum context tracked by MTP (default: 262144)
-  --cpu-threads <N>        Qwen4Exp CPU cold-expert thread limit, 1..18 (default: clamp(cores/2, 1, 8))
+  --cpu-threads <N>        Global CPU worker thread limit across backends, 1..18 (default: auto)
+  --vram-reserve-mb <N>    Global VRAM headroom reserve in MiB across backends (default: backend auto)
+  --host-ram-budget-mb <N> Global host RAM budget cap in MiB for offloaded arenas (0 = auto)
+  --gpu-layers <N>         Global GPU-resident layer count override for layer-split backends (-1 = auto)
   --ple-host-ram           Offload Qwen4Exp PLE N-gram lookup table into host RAM (0 SSD faults)
   --no-ple-host-ram        Keep Qwen4Exp PLE N-gram lookup table file-backed via mmap (default)
   --dflash2-model <path>   Opt-in DFlash 2 speculative drafter directory (greedy & lossless sampling)
@@ -518,6 +521,30 @@ bool parse_cli_args(int argc, char** argv, CLIOptions& opts) {
             opts.cpu_threads = std::atoi(argv[++i]);
             if (opts.cpu_threads < 1 || opts.cpu_threads > 18) {
                 std::cerr << "Error: --cpu-threads must be in 1..18" << std::endl;
+                return false;
+            }
+            continue;
+        }
+        if (arg == "--vram-reserve-mb" && i + 1 < argc) {
+            opts.vram_reserve_mb = std::atoi(argv[++i]);
+            if (opts.vram_reserve_mb < 0 || opts.vram_reserve_mb > 65536) {
+                std::cerr << "Error: --vram-reserve-mb must be in 0..65536" << std::endl;
+                return false;
+            }
+            continue;
+        }
+        if (arg == "--host-ram-budget-mb" && i + 1 < argc) {
+            opts.host_ram_budget_mb = std::atoi(argv[++i]);
+            if (opts.host_ram_budget_mb < 0 || opts.host_ram_budget_mb > 1048576) {
+                std::cerr << "Error: --host-ram-budget-mb must be in 0..1048576" << std::endl;
+                return false;
+            }
+            continue;
+        }
+        if (arg == "--gpu-layers" && i + 1 < argc) {
+            opts.gpu_layers = std::atoi(argv[++i]);
+            if (opts.gpu_layers < -1 || opts.gpu_layers > 512) {
+                std::cerr << "Error: --gpu-layers must be in -1..512" << std::endl;
                 return false;
             }
             continue;

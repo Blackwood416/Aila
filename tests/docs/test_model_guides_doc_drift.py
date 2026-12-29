@@ -78,22 +78,24 @@ def parse_cpp_env_flag_default(cpp_source: str, env_name: str) -> bool:
 
 
 def parse_cpp_env_int_default(cpp_source: str, env_name: str) -> int:
-    """Extract the integer literal default passed to aila::env::read_int(env_name, <default>)."""
+    """Extract the integer literal default passed to aila::env::read_int or aila::config::Resolve*."""
     pattern = re.compile(
-        rf'aila::env::read_int\(\s*"{re.escape(env_name)}"\s*,\s*(-?[0-9]+)\s*\)',
+        rf'(?:aila::env::read_int\(\s*"{re.escape(env_name)}"\s*,\s*(-?[0-9]+)\s*\)'
+        rf'|aila::config::Resolve\w+\(\s*(-?[0-9]+)\s*,\s*"{re.escape(env_name)}"\s*\))',
         re.DOTALL,
     )
     match = pattern.search(cpp_source)
     if not match:
-        raise ValueError(f"Could not find aila::env::read_int default for {env_name}")
-    return int(match.group(1))
+        raise ValueError(f"Could not find aila::env::read_int / aila::config::Resolve* default for {env_name}")
+    return int(match.group(1) or match.group(2))
 
 
 def parse_muse_glimmer_cpu_threads_cap(cpp_source: str) -> int:
     """Extract the default thread cap N from std::min(N, ...PhysicalCoreCount()) before AILA_MG_CPU_THREADS."""
     pattern = re.compile(
         r"default_threads\s*=\s*std::min\(\s*([0-9]+)\s*,[\s\S]*?PhysicalCoreCount\(\)[\s\S]*?"
-        r'aila::env::read_int\(\s*"AILA_MG_CPU_THREADS"\s*,\s*default_threads\s*\)',
+        r'(?:aila::env::read_int\(\s*"AILA_MG_CPU_THREADS"\s*,\s*default_threads\s*\)'
+        r'|aila::config::ResolveCpuThreads\(\s*default_threads\s*,\s*"AILA_MG_CPU_THREADS"\s*\))',
     )
     match = pattern.search(cpp_source)
     if not match:

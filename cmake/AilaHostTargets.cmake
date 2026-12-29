@@ -94,6 +94,10 @@ set(AILA_HOST_RUNTIME_FAULT_TEST_SOURCES
     tests/inference/RuntimeFaultTests.cpp
 )
 
+set(AILA_HOST_RESOURCE_CONFIG_TEST_SOURCES
+    tests/base/ResourceConfigTests.cpp
+)
+
 function(_aila_prefix_sources out_var repo_root)
     set(prefixed)
     foreach(rel_src IN LISTS ARGN)
@@ -395,4 +399,17 @@ function(aila_define_portable_host_tests)
     )
     add_test(NAME AilaRuntimeFaultTests COMMAND AilaRuntimeFaultTests)
     set_tests_properties(AilaRuntimeFaultTests PROPERTIES LABELS "cpu;inference" TIMEOUT 30)
+
+    _aila_prefix_sources(resource_config_test_sources "${ARG_REPO_ROOT}" ${AILA_HOST_RESOURCE_CONFIG_TEST_SOURCES})
+    add_executable(AilaResourceConfigTests ${resource_config_test_sources})
+    target_include_directories(AilaResourceConfigTests PRIVATE
+        "${ARG_REPO_ROOT}/include"
+        "${ARG_REPO_ROOT}/src"
+    )
+    target_link_libraries(AilaResourceConfigTests PRIVATE
+        "${ARG_OPTIONS_TARGET}"
+        Threads::Threads
+    )
+    add_test(NAME AilaResourceConfigTests COMMAND AilaResourceConfigTests)
+    set_tests_properties(AilaResourceConfigTests PROPERTIES LABELS "cpu;config" TIMEOUT 30)
 endfunction()

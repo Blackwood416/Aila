@@ -1,6 +1,7 @@
 #pragma once
 
 #include "base/EnvUtils.hpp"
+#include "base/ResourceConfig.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -48,12 +49,46 @@ struct ExecutionPolicyOverrides {
     std::optional<int> q35_debug_layer_detail;
     std::optional<bool> q35_debug_linear_compare;
     std::optional<int> q35_debug_linear_compare_layer;
+
+    // Global cross-backend resource overrides (P1 ResourcePolicy).
+    std::optional<int> vram_reserve_mb;
+    std::optional<int> host_ram_budget_mb;
+    std::optional<int> cpu_threads;
+    std::optional<int> cpu_core_base;
+    std::optional<int> cpu_core_count;
+    std::optional<bool> cpu_pool_pin;
+    std::optional<int> cpu_pool_spin_us;
+    std::optional<int> arena_fill_threads;
+    std::optional<int> prefill_chunk_size;
+    std::optional<int> gpu_layers;
+    std::optional<bool> skip_vision;
+    std::optional<bool> host_arena_large_pages;
+};
+
+// Unified model-scoped global resource controls resolved from
+// canonical AILA_* keys (with backward-compatible legacy aliases).
+struct ResourcePolicy {
+    std::optional<int> vram_reserve_mb;       // empty = backend default
+    int host_ram_budget_mb = 0;               // 0 = auto / unbounded
+    std::optional<int> cpu_threads;           // empty = backend/hardware default
+    int cpu_core_base = 0;                    // 0 = full physical core range
+    int cpu_core_count = 0;                   // 0 = full physical core range
+    bool cpu_pool_pin = true;
+    int cpu_pool_spin_us = 500;
+    std::optional<int> arena_fill_threads;    // empty = backend default (4)
+    std::optional<int> prefill_chunk_size;    // empty = backend default
+    std::optional<int> gpu_layers;            // empty = backend auto (-1)
+    bool skip_vision = false;
+    std::optional<bool> host_arena_large_pages;
 };
 
 // Model-scoped immutable execution policy resolved once at load time
 // (or injected directly by tests) to replace process-global `static const`
 // environment caches.
 struct ExecutionPolicy {
+    // Unified global resource policy (P1)
+    ResourcePolicy resources{};
+
     // General / Linear / KV
     bool bf16_gemv = true;
     bool kv_quant = false;
@@ -238,6 +273,68 @@ struct ExecutionPolicy {
         p.q35_debug_linear_compare = resolve_flag("AILA_DEBUG_Q35_LINEAR_COMPARE", overrides.q35_debug_linear_compare, false);
         p.q35_debug_linear_compare_layer = resolve_int_raw(
             "AILA_DEBUG_Q35_LINEAR_COMPARE_LAYER", overrides.q35_debug_linear_compare_layer, -1);
+
+        // Global cross-backend ResourcePolicy (canonical AILA_* > legacy alias > overrides > defaults)
+        if (auto v = config::ResolveOptionalVramReserveMb()) {
+            p.resources.vram_reserve_mb = *v;
+        } else if (overrides.vram_reserve_mb.has_value() && *overrides.vram_reserve_mb >= 0) {
+            p.resources.vram_reserve_mb = *overrides.vram_reserve_mb;
+        }
+        if (auto v = config::ResolveOptionalInt("AILA_HOST_RAM_BUDGET_MB")) {
+            p.resources.host_ram_budget_mb = std::max(0, *v);
+        } else if (overrides.host_ram_budget_mb.has_value()) {
+            p.resources.host_ram_budget_mb = std::max(0, *overrides.host_ram_budget_mb);
+        }
+        if (auto v = config::ResolveOptionalCpuThreads()) {
+            p.resources.cpu_threads = *v;
+        } else if (overrides.cpu_threads.has_value() && *overrides.cpu_threads > 0) {
+            p.resources.cpu_threads = *overrides.cpu_threads;
+        }
+        if (auto v = config::ResolveOptionalInt("AILA_CPU_CORE_BASE", {"AILA_Q4E_CPU_CORE_BASE"})) {
+            p.resources.cpu_core_base = std::max(0, *v);
+        } else if (overrides.cpu_core_base.has_value()) {
+            p.resources.cpu_core_base = std::max(0, *overrides.cpu_core_base);
+        }
+        if (auto v = config::ResolveOptionalInt("AILA_CPU_CORE_COUNT", {"AILA_Q4E_CPU_CORE_COUNT"})) {
+            p.resources.cpu_core_count = std::max(0, *v);
+        } else if (overrides.cpu_core_count.has_value()) {
+            p.resources.cpu_core_count = std::max(0, *overrides.cpu_core_count);
+        }
+        if (auto v = config::ResolveOptionalBool("AILA_CPU_POOL_PIN", {"AILA_Q4E_CPU_POOL_PIN"})) {
+            p.resources.cpu_pool_pin = *v;
+        } else if (overrides.cpu_pool_pin.has_value()) {
+            p.resources.cpu_pool_pin = *overrides.cpu_pool_pin;
+        }
+        if (auto v = config::ResolveOptionalInt("AILA_CPU_POOL_SPIN_US", {"AILA_Q4E_CPU_POOL_SPIN_US"})) {
+            p.resources.cpu_pool_spin_us = std::clamp(*v, 0, 100000);
+        } else if (overrides.cpu_pool_spin_us.has_value()) {
+            p.resources.cpu_pool_spin_us = std::clamp(*overrides.cpu_pool_spin_us, 0, 100000);
+        }
+        if (auto v = config::ResolveOptionalInt("AILA_ARENA_FILL_THREADS")) {
+            if (*v > 0) p.resources.arena_fill_threads = std::clamp(*v, 1, 16);
+        } else if (overrides.arena_fill_threads.has_value() && *overrides.arena_fill_threads > 0) {
+            p.resources.arena_fill_threads = std::clamp(*overrides.arena_fill_threads, 1, 16);
+        }
+        if (auto v = config::ResolveOptionalPrefillChunkSize()) {
+            p.resources.prefill_chunk_size = *v;
+        } else if (overrides.prefill_chunk_size.has_value() && *overrides.prefill_chunk_size > 0) {
+            p.resources.prefill_chunk_size = *overrides.prefill_chunk_size;
+        }
+        if (auto v = config::ResolveOptionalGpuLayers("AILA_MG_GPU_LAYERS")) {
+            p.resources.gpu_layers = *v;
+        } else if (overrides.gpu_layers.has_value() && *overrides.gpu_layers >= 0) {
+            p.resources.gpu_layers = *overrides.gpu_layers;
+        }
+        if (auto v = config::ResolveOptionalBool("AILA_SKIP_VISION", {"AILA_Q35_SKIP_VISION", "AILA_Q4E_SKIP_VISION"})) {
+            p.resources.skip_vision = *v;
+        } else if (overrides.skip_vision.has_value()) {
+            p.resources.skip_vision = *overrides.skip_vision;
+        }
+        if (auto v = config::ResolveOptionalBool("AILA_HOST_ARENA_LARGE_PAGES")) {
+            p.resources.host_arena_large_pages = *v;
+        } else if (overrides.host_arena_large_pages.has_value()) {
+            p.resources.host_arena_large_pages = *overrides.host_arena_large_pages;
+        }
 
         return p;
     }

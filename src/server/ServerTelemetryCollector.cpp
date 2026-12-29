@@ -1,4 +1,5 @@
 #include "server/ServerTelemetryCollector.hpp"
+#include "base/ResourceConfig.hpp"
 
 #include "runtime/BackendCatalog.hpp"
 
@@ -76,12 +77,14 @@ void ServerTelemetryCollector::InitFromOptions(const ServerOptions& options) {
     if (const auto it = options.env.find("AILA_Q4E_PLE_HOST_RAM"); it != options.env.end()) {
         engineTelemetry_.pleHostRam = (it->second == "1" || it->second == "true" || it->second == "on");
     }
-    if (const auto it = options.env.find("AILA_Q4E_CPU_THREADS"); it != options.env.end()) {
+    if (const auto it = options.env.find("AILA_CPU_THREADS"); it != options.env.end()) {
         const int parsed = std::atoi(it->second.c_str());
         if (parsed >= 1 && parsed <= 18) configuredCpuThreads_ = parsed;
-    } else if (const char* envThreads = std::getenv("AILA_Q4E_CPU_THREADS")) {
-        const int parsed = std::atoi(envThreads);
+    } else if (const auto itLegacy = options.env.find("AILA_Q4E_CPU_THREADS"); itLegacy != options.env.end()) {
+        const int parsed = std::atoi(itLegacy->second.c_str());
         if (parsed >= 1 && parsed <= 18) configuredCpuThreads_ = parsed;
+    } else if (auto envThreads = aila::config::ResolveOptionalCpuThreads("AILA_Q4E_CPU_THREADS")) {
+        if (*envThreads >= 1 && *envThreads <= 18) configuredCpuThreads_ = *envThreads;
     }
 }
 

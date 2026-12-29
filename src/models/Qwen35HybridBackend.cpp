@@ -1,4 +1,5 @@
 #include "Qwen35HybridBackend.hpp"
+#include "base/ResourceConfig.hpp"
 #include "../memory/SessionMemory.hpp"
 #include "../vision/Qwen35VisionEncoder.hpp"
 #include "HybridDecodeBatchExecutor.hpp"
@@ -1865,7 +1866,7 @@ bool Qwen35HybridBackend::load(Context& ctx,
                 avail_vram = sycl_avail;
             }
             const size_t reserve_mb = static_cast<size_t>(
-                std::max(0, aila::env::read_int("AILA_Q35_VRAM_RESERVE_MB", 1400)));
+                aila::config::ResolveVramReserveMb(1400, "AILA_Q35_VRAM_RESERVE_MB"));
             const size_t runtime_scratch_est = large_hybrid_model ? (320ULL << 20) : (128ULL << 20);
             const size_t needed_for_gpu_kv =
                 gpu_res.deviceBytes + runtime_scratch_est + (reserve_mb << 20);
@@ -3834,7 +3835,7 @@ Tensor& Qwen35HybridBackend::ForwardImpl(
     // physical VRAM and avoids WDDM host-memory eviction cliffs.
     if ((kv_offload_enabled_ || embed_host_.valid()) && seq_len > 256 &&
         (lastTokenOnly || seq_len > 16)) {
-        const int max_slice = std::max(16, aila::env::read_int("AILA_Q35_PREFILL_CHUNK", 256));
+        const int max_slice = std::max(16, aila::config::ResolvePrefillChunkSize(256, "AILA_Q35_PREFILL_CHUNK"));
         if (seq_len > max_slice) {
             Tensor* result = nullptr;
             for (int off = 0; off < seq_len; off += max_slice) {
@@ -4548,7 +4549,7 @@ bool Qwen35HybridBackend::LoadVisionEncoder(
     bool requireImageTokenId) {
     ReleaseVisionEncoder();
     const char* prefix = (logPrefix && logPrefix[0] != '\0') ? logPrefix : "[Vision]";
-    const bool skip = aila::env::read_flag("AILA_Q35_SKIP_VISION", false);
+    const bool skip = aila::config::ResolveSkipVision("AILA_Q35_SKIP_VISION");
     if (skip) {
         AILA_LOG_INFO("%s Qwen3.5 vision encoder skipped via AILA_Q35_SKIP_VISION=1", prefix);
         return false;
@@ -4600,7 +4601,7 @@ bool Qwen35HybridBackend::PrefersLazyWeights(const ModelSpec& spec, bool hasLora
 }
 
 bool Qwen35HybridBackend::IncludeVisualInLazyWeights(const ModelSpec& spec) const noexcept {
-    return spec.vision.enabled && !aila::env::read_flag("AILA_Q35_SKIP_VISION", false);
+    return spec.vision.enabled && !aila::config::ResolveSkipVision("AILA_Q35_SKIP_VISION");
 }
 
 size_t Qwen35HybridBackend::ReleaseUnusedWeightShards(ModelWeights& weights, bool hasMtp) const {

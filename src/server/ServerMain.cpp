@@ -1,4 +1,5 @@
 #include "server/HttpServer.hpp"
+#include "server/EnvCatalog.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerLog.hpp"
 #include "server/TuiDashboard.hpp"
@@ -309,6 +310,15 @@ int main(int argc, char** argv) {
                 "server", "Applied process priority class: " + options.processPriority);
         }
 
+        if (const auto nonStd = aila::server::CollectNonStandardEnvOverrides(options.env); !nonStd.empty()) {
+            std::string summary;
+            for (size_t i = 0; i < nonStd.size(); ++i) {
+                if (i > 0) summary += ", ";
+                summary += nonStd[i];
+            }
+            aila::server::DefaultServerLog().Info(
+                "config", "Non-standard env overrides active: " + summary);
+        }
         bool restartRequested = false;
 #ifndef _WIN32
         InstallSignalHandlers();

@@ -1,4 +1,5 @@
 #include "MistralLarge5Backend.hpp"
+#include "base/ResourceConfig.hpp"
 #include "../memory/SessionMemory.hpp"
 #include "../core/AurexBridge.hpp"
 #include "../ops/MistralLarge5L0Ops.hpp"
@@ -452,7 +453,7 @@ bool MistralLarge5Backend::load(Context& ctx,
     cfg_ = spec.mistral_large5;
     max_seq_len_ = max_seq_len;
     backbone_gpu_bytes_ = 0;
-    prefill_chunk_ = std::max(1, aila::env::read_int("AILA_ML5_PREFILL_CHUNK", 1024));
+    prefill_chunk_ = std::max(1, aila::config::ResolvePrefillChunkSize(1024, "AILA_ML5_PREFILL_CHUNK"));
     l0_decode_enabled_ = aila::env::read_flag("AILA_ML5_L0_DECODE", true);
     last_step_was_l0_ = false;
     last_l0_argmax_valid_ = false;
@@ -644,11 +645,11 @@ bool MistralLarge5Backend::load(Context& ctx,
         ccfg.clamp_scale = cfg_.activation_tanh_clamp_scale;
         ccfg.num_gpu_slots = aila::env::read_int("AILA_ML5_GPU_SLOTS", -1);
         ccfg.staging_slots = std::max(1, aila::env::read_int("AILA_ML5_STAGING_SLOTS", 6));
-        ccfg.vram_reserve_mb = aila::env::read_int("AILA_ML5_VRAM_RESERVE_MB", 950);
+        ccfg.vram_reserve_mb = aila::config::ResolveVramReserveMb(950, "AILA_ML5_VRAM_RESERVE_MB");
         ccfg.session_and_scratch_est_bytes = est_session_bytes + est_scratch_l0_bytes;
-        ccfg.use_large_pages = aila::env::read_flag("AILA_ML5_HOST_ARENA_LARGE_PAGES", true);
+        ccfg.use_large_pages = aila::config::ResolveHostArenaLargePages(true, "AILA_ML5_HOST_ARENA_LARGE_PAGES");
         ccfg.enable_cpu_overlap = aila::env::read_flag("AILA_ML5_CPU_OVERLAP", true);
-        ccfg.cpu_threads = aila::env::read_int("AILA_ML5_CPU_THREADS", -1);
+        ccfg.cpu_threads = aila::config::ResolveOptionalCpuThreads("AILA_ML5_CPU_THREADS").value_or(-1);
         ccfg.cpu_exact_f32 = aila::env::read_flag("AILA_ML5_CPU_EXACT_F32", false);
         ccfg.prefill_cpu_max_rows = read_nonneg_env_int("AILA_ML5_PREFILL_CPU_MAX_ROWS", 36);
         ccfg.adaptive_swap_freq = aila::env::read_int("AILA_ML5_ADAPTIVE_SWAP_FREQ", 8);

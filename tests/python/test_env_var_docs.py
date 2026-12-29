@@ -347,6 +347,40 @@ class EnvVarDocsSyncTests(unittest.TestCase):
         )
 
 
+
+    def test_catalog_entries_declare_valid_tiers_and_canonical_aliases(self) -> None:
+        cat_text = CATALOG_PATH.read_text(encoding="utf-8")
+        body = _catalog_body(cat_text)
+        # Every brace-delimited entry inside kCatalog must explicitly specify
+        # ConfigTier::Standard, ConfigTier::Experimental, or ConfigTier::Test.
+        entry_blocks = re.findall(r"\{[^{}]*\}", body, re.DOTALL)
+        self.assertGreater(len(entry_blocks), 100, "Expected >100 EnvCatalog entries")
+        all_keys: set[str] = set()
+        alias_pairs: list[tuple[str, str]] = []
+        missing_tier: list[str] = []
+        for blk in entry_blocks:
+            strs = [m.group("str_body") for m in CPP_CATALOG_TOKEN_RE.finditer(blk) if m.group("str_body") is not None]
+            if len(strs) < 6:
+                continue
+            key = strs[0]
+            all_keys.add(key)
+            if not re.search(r"\bConfigTier::(Standard|Experimental|Test)\b", blk):
+                missing_tier.append(key)
+            if len(strs) >= 7 and strs[6]:
+                alias_pairs.append((key, strs[6]))
+        self.assertEqual(
+            missing_tier,
+            [],
+            f"EnvCatalog.cpp entries missing explicit ConfigTier classification: {missing_tier}",
+        )
+        broken_aliases = [(k, c) for k, c in alias_pairs if c not in all_keys]
+        self.assertEqual(
+            broken_aliases,
+            [],
+            f"EnvCatalog.cpp deprecated aliases pointing to unregistered canonical keys: {broken_aliases}",
+        )
+
+
 class EnvVarScannerUnitTests(unittest.TestCase):
     def test_cpp_lexer_ignores_comments_digit_separators_and_raw_strings(self) -> None:
         sample = r'''

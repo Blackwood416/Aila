@@ -1,6 +1,7 @@
 #pragma once
 
 #include "base/CpuCorePartition.hpp"
+#include "base/ResourceConfig.hpp"
 #include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"
 
@@ -95,7 +96,7 @@ inline int DefaultTilePoolThreads() {
 // coordinator's non-worker pinning must all agree on how many cores the pool
 // owns, otherwise the host thread can be pinned onto a pool worker's core.
 inline int ConfiguredTilePoolThreadsForPlan(const CpuCorePartition& plan) {
-    static const int env_threads = aila::env::read_int_raw("AILA_Q4E_CPU_THREADS", 0);
+    static const int env_threads = aila::config::ResolveOptionalCpuThreads("AILA_Q4E_CPU_THREADS").value_or(0);
     const int default_threads = detail::DefaultTilePoolThreadsForPlan(plan, PhysicalCoreCount());
     return std::clamp(env_threads > 0 ? env_threads : default_threads, 1, 18);
 }
@@ -200,7 +201,7 @@ inline void PinCurrentThreadToNonWorkerCores(int reserved_begin = 2, int reserve
 }
 
 inline bool TilePoolPinningEnabled() {
-    static const bool enabled = aila::env::read_flag("AILA_Q4E_CPU_POOL_PIN", true);
+    static const bool enabled = aila::config::ResolveCpuPoolPin();
     return enabled;
 }
 
@@ -218,8 +219,7 @@ inline void LogCpuCorePartitionOnce() {
 }
 
 inline int TilePoolSpinMicroseconds() {
-    static const int spin_us = std::clamp(
-        aila::env::read_int_raw("AILA_Q4E_CPU_POOL_SPIN_US", 500), 0, 100000);
+    static const int spin_us = aila::config::ResolveCpuPoolSpinUs();
     return spin_us;
 }
 
