@@ -750,6 +750,97 @@ int main() {
         }
         std::filesystem::remove_all(dir);
         dir.clear();
+
+        // 6. Dense precomputed decode table parity across GPT-2 BPE, SentencePiece,
+        //    Tekken, out-of-range IDs, register_special_token, and reload.
+        {
+            // 6a. GPT-2/Qwen BPE with visible/hidden special tokens and dynamic registration.
+            dir = std::filesystem::temp_directory_path() /
+                  ("aila-tokenizer-decode-bpe-" + std::to_string(current_pid()));
+            std::filesystem::create_directories(dir);
+            write_file(dir / "vocab.json",
+                       "{\"hello\":0,\"\xC4\xA0world\":1,\"!\":2,\"<think>\":3,\"<|hidden|>\":4,\"<added_tag>\":5}");
+            write_file(dir / "merges.txt", "#version: 0.2\n");
+            write_file(dir / "tokenizer_config.json",
+                       "{\"added_tokens_decoder\":{"
+                       "\"3\":{\"content\":\"<think>\",\"special\":true},"
+                       "\"4\":{\"content\":\"<|hidden|>\",\"special\":true},"
+                       "\"5\":{\"content\":\"<added_tag>\",\"special\":false}"
+                       "}}");
+
+            Tokenizer tok;
+            check("Decode-table GPT-2 BPE tokenizer loads", tok.load(dir.string()), "gpt2");
+            check("decode_view matches decode for regular BPE tokens",
+                  tok.decode_view(0) == "hello" && tok.decode(0) == "hello" &&
+                  tok.decode_view(1) == " world" && tok.decode(1) == " world" &&
+                  tok.decode_view(2) == "!" && tok.decode(2) == "!", "regular");
+            check("decode_view preserves visible special tokens and hides normal specials",
+                  tok.decode_view(3) == "<think>" && tok.decode_view(4).empty() &&
+                  tok.decode_view(5) == "<added_tag>", "specials");
+            check("decode_view handles negative and out-of-range IDs safely",
+                  tok.decode_view(-1).empty() && tok.decode_view(999).empty() &&
+                  tok.decode(-5).empty() && tok.decode(999).empty(), "oob");
+            check("batch decode concatenates precomputed views accurately",
+                  tok.decode(std::vector<int>{3, 0, 1, 4, 5, 2, 999, -1}) ==
+                  "<think>hello world<added_tag>!", "batch");
+
+            // Dynamic register_special_token updates existing token and ignores OOB safely.
+            tok.register_special_token("!", 2);
+            tok.register_special_token("<|future_oob|>", 12345);
+            check("register_special_token updates decoded table and handles OOB IDs",
+                  tok.decode_view(2).empty() && tok.decode(2).empty() &&
+                  tok.decode_view(12345).empty() &&
+                  tok.decode(std::vector<int>{0, 1, 2}) == "hello world", "dynamic");
+
+            std::filesystem::remove_all(dir);
+            dir.clear();
+
+            // 6b. SentencePiece dialect reload onto the SAME Tokenizer instance.
+            dir = std::filesystem::temp_directory_path() /
+                  ("aila-tokenizer-decode-sp-" + std::to_string(current_pid()));
+            std::filesystem::create_directories(dir);
+            write_file(dir / "tokenizer.json",
+                       "{\"model\":{\"type\":\"BPE\","
+                       "\"vocab\":{\"<0x41>\":0,\"\xE2\x96\x81hi\":1,\"<eos>\":2},"
+                       "\"merges\":[]},"
+                       "\"normalizer\":{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"\xE2\x96\x81\"},"
+                       "\"added_tokens\":[{\"id\":2,\"content\":\"<eos>\",\"special\":true}]}");
+            check("Reloading SentencePiece tokenizer clears stale decode table",
+                  tok.load(dir.string()), "reload");
+            check("SentencePiece byte fallback and metaspace decode_view parity",
+                  tok.decode_view(0) == "A" && tok.decode(0) == "A" &&
+                  tok.decode_view(1) == " hi" && tok.decode(1) == " hi" &&
+                  tok.decode_view(2).empty() && tok.decode_view(3).empty() &&
+                  tok.decode(std::vector<int>{0, 1, 2}) == "A hi", "sentencepiece");
+            std::filesystem::remove_all(dir);
+            dir.clear();
+
+            // 6c. Tekken dialect reload onto the SAME Tokenizer instance.
+            dir = std::filesystem::temp_directory_path() /
+                  ("aila-tokenizer-decode-tekken-" + std::to_string(current_pid()));
+            std::filesystem::create_directories(dir);
+            // "aGk=" -> "hi", "IQ==" -> "!"
+            write_file(dir / "tekken.json",
+                       "{\"config\":{\"default_num_special_tokens\":4,\"default_vocab_size\":6},"
+                       "\"special_tokens\":["
+                       "{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true},"
+                       "{\"rank\":3,\"token_str\":\"[VIS]\",\"is_control\":false}"
+                       "],"
+                       "\"vocab\":["
+                       "{\"rank\":0,\"token_bytes\":\"aGk=\"},"
+                       "{\"rank\":1,\"token_bytes\":\"IQ==\"}"
+                       "]}");
+            check("Reloading Tekken tokenizer populates decoded table",
+                  tok.load(dir.string()), "reload");
+            check("Tekken decode_view parity for control, visible special, and byte vocab",
+                  tok.decode_view(1).empty() &&
+                  tok.decode_view(3) == "[VIS]" &&
+                  tok.decode_view(4) == "hi" &&
+                  tok.decode_view(5) == "!" &&
+                  tok.decode(std::vector<int>{1, 3, 4, 5}) == "[VIS]hi!", "tekken");
+            std::filesystem::remove_all(dir);
+            dir.clear();
+        }
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());
         if (!dir.empty()) {

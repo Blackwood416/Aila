@@ -52,7 +52,9 @@ public:
           usage_(std::move(other.usage_)),
           access_count_(std::move(other.access_count_)),
           residency_generation_(other.residency_generation_),
-          descriptor_generation_(other.descriptor_generation_) {
+          descriptor_generation_(other.descriptor_generation_),
+          scratch_victims_(std::move(other.scratch_victims_)),
+          scratch_candidates_(std::move(other.scratch_candidates_)) {
         other.cfg_ = Config{};
     }
     ResidencyTable& operator=(ResidencyTable&& other) noexcept {
@@ -68,6 +70,8 @@ public:
             access_count_ = std::move(other.access_count_);
             residency_generation_ = next_res;
             descriptor_generation_ = next_desc;
+            scratch_victims_ = std::move(other.scratch_victims_);
+            scratch_candidates_ = std::move(other.scratch_candidates_);
             other.cfg_ = Config{};
         }
         return *this;
@@ -84,6 +88,8 @@ public:
         layer_slot_end_.assign(static_cast<size_t>(std::max(0, cfg_.num_layers)), 0);
         usage_.assign(total, 0.0f);
         access_count_.assign(total, 0);
+        scratch_victims_.clear();
+        scratch_candidates_.clear();
         BumpGenerations();
     }
 
@@ -95,6 +101,8 @@ public:
         layer_slot_end_.clear();
         usage_.clear();
         access_count_.clear();
+        scratch_victims_.clear();
+        scratch_candidates_.clear();
         BumpGenerations();
     }
 
@@ -320,15 +328,35 @@ public:
                       static_cast<size_t>(expert_id)];
     }
 
-    // Unified hysteresis swap planner with O(E) zero-allocation fastpath for max_per_layer == 1.
-    std::vector<SwapPlan> PlanSwaps(int max_swaps_per_layer, int max_total_swaps) const {
-        std::vector<SwapPlan> plans;
+    // Unified hysteresis swap planner with O(E) stack-backed zero-allocation top-k
+    // selection for 1 <= max_swaps_per_layer <= 8 and reusable scratch + partial_sort
+    // for larger/unbounded limits.
+    // Note: concurrent PlanSwaps/PlanSwapsInto calls on the same instance are not
+    // thread-safe when taking the reusable-scratch branch (matching single-threaded
+    // host decode usage).
+    void PlanSwapsInto(int max_swaps_per_layer, int max_total_swaps,
+                       std::vector<SwapPlan>& plans) const {
+        plans.clear();
         if (slot_to_expert_.empty() || cfg_.num_layers <= 0 || cfg_.num_experts_per_layer <= 0) {
-            return plans;
+            return;
         }
         const int l_begin = cfg_.EffLayerBegin();
         const int l_end = cfg_.EffLayerEnd();
         const int E = cfg_.num_experts_per_layer;
+        const int active_layers = std::max(0, l_end - l_begin);
+        if (active_layers == 0) {
+            return;
+        }
+
+        const size_t est_per_layer = (max_swaps_per_layer > 0)
+            ? static_cast<size_t>(std::min(max_swaps_per_layer, E))
+            : static_cast<size_t>(std::min(E, 4));
+        const size_t est_plans = static_cast<size_t>(active_layers) * est_per_layer;
+        if (plans.capacity() < est_plans) {
+            plans.reserve(est_plans);
+        }
+
+        static constexpr int kSmallTopK = 8;
 
         if (max_swaps_per_layer == 1) {
             for (int l = l_begin; l < l_end; ++l) {
@@ -360,60 +388,120 @@ public:
                 if (gain <= cfg_.policy.hysteresis_threshold) continue;
                 plans.push_back(SwapPlan{l, max_cand, min_vic, min_vic_slot, gain});
             }
-        } else {
-            std::vector<int> victims;
-            std::vector<int> candidates;
+        } else if (max_swaps_per_layer > 1 && max_swaps_per_layer <= kSmallTopK) {
+            const int k = max_swaps_per_layer;
             for (int l = l_begin; l < l_end; ++l) {
-                victims.clear();
-                candidates.clear();
+                VictimEntry top_vic[kSmallTopK];
+                CandEntry top_cand[kSmallTopK];
+                int vic_n = 0;
+                int cand_n = 0;
                 const size_t base = static_cast<size_t>(l) * static_cast<size_t>(E);
                 for (int e = 0; e < E; ++e) {
                     const size_t idx = base + static_cast<size_t>(e);
-                    if (slot_table_[idx] >= 0) {
-                        victims.push_back(e);
-                    } else if (usage_[idx] >= cfg_.policy.candidate_min_usage) {
-                        candidates.push_back(e);
+                    const float u = usage_[idx];
+                    const int32_t slot = slot_table_[idx];
+                    if (slot >= 0) {
+                        const VictimEntry entry{u, slot, e};
+                        if (vic_n < k || VictimBetter(entry, top_vic[vic_n - 1])) {
+                            int pos = (vic_n < k) ? vic_n++ : (k - 1);
+                            while (pos > 0 && VictimBetter(entry, top_vic[pos - 1])) {
+                                top_vic[pos] = top_vic[pos - 1];
+                                --pos;
+                            }
+                            top_vic[pos] = entry;
+                        }
+                    } else if (u >= cfg_.policy.candidate_min_usage) {
+                        const CandEntry entry{u, e};
+                        if (cand_n < k || CandBetter(entry, top_cand[cand_n - 1])) {
+                            int pos = (cand_n < k) ? cand_n++ : (k - 1);
+                            while (pos > 0 && CandBetter(entry, top_cand[pos - 1])) {
+                                top_cand[pos] = top_cand[pos - 1];
+                                --pos;
+                            }
+                            top_cand[pos] = entry;
+                        }
                     }
                 }
-                if (victims.empty() || candidates.empty()) continue;
-
-                std::sort(victims.begin(), victims.end(), [&](int a, int b) {
-                    const float ua = usage_[base + static_cast<size_t>(a)];
-                    const float ub = usage_[base + static_cast<size_t>(b)];
-                    if (ua != ub) return ua < ub;
-                    return slot_table_[base + static_cast<size_t>(a)] >
-                           slot_table_[base + static_cast<size_t>(b)];
-                });
-                std::sort(candidates.begin(), candidates.end(), [&](int a, int b) {
-                    const float ua = usage_[base + static_cast<size_t>(a)];
-                    const float ub = usage_[base + static_cast<size_t>(b)];
-                    if (ua != ub) return ua > ub;
-                    return a < b;
-                });
-
-                const size_t limit = std::min(victims.size(), candidates.size());
-                int layer_swaps = 0;
-                for (size_t i = 0; i < limit; ++i) {
-                    const int cand = candidates[i];
-                    const int vic = victims[i];
-                    const float gain = usage_[base + static_cast<size_t>(cand)] -
-                                       usage_[base + static_cast<size_t>(vic)];
+                const int limit = std::min(vic_n, cand_n);
+                for (int i = 0; i < limit; ++i) {
+                    const float gain = top_cand[i].usage - top_vic[i].usage;
                     if (gain <= cfg_.policy.hysteresis_threshold) break;
                     plans.push_back(SwapPlan{
-                        l, cand, vic, slot_table_[base + static_cast<size_t>(vic)], gain
+                        l, top_cand[i].expert, top_vic[i].expert, top_vic[i].slot, gain
                     });
-                    if (max_swaps_per_layer > 0 && ++layer_swaps >= max_swaps_per_layer) break;
+                }
+            }
+        } else {
+            for (int l = l_begin; l < l_end; ++l) {
+                scratch_victims_.clear();
+                scratch_candidates_.clear();
+                const size_t base = static_cast<size_t>(l) * static_cast<size_t>(E);
+                for (int e = 0; e < E; ++e) {
+                    const size_t idx = base + static_cast<size_t>(e);
+                    const float u = usage_[idx];
+                    const int32_t slot = slot_table_[idx];
+                    if (slot >= 0) {
+                        scratch_victims_.push_back(VictimEntry{u, slot, e});
+                    } else if (u >= cfg_.policy.candidate_min_usage) {
+                        scratch_candidates_.push_back(CandEntry{u, e});
+                    }
+                }
+                if (scratch_victims_.empty() || scratch_candidates_.empty()) continue;
+
+                const size_t pair_limit = std::min(scratch_victims_.size(), scratch_candidates_.size());
+                const size_t k_limit = (max_swaps_per_layer > 0)
+                    ? std::min(pair_limit, static_cast<size_t>(max_swaps_per_layer))
+                    : pair_limit;
+
+                if (k_limit < scratch_victims_.size()) {
+                    std::partial_sort(scratch_victims_.begin(),
+                                      scratch_victims_.begin() + static_cast<std::ptrdiff_t>(k_limit),
+                                      scratch_victims_.end(), VictimBetter);
+                } else {
+                    std::sort(scratch_victims_.begin(), scratch_victims_.end(), VictimBetter);
+                }
+
+                if (k_limit < scratch_candidates_.size()) {
+                    std::partial_sort(scratch_candidates_.begin(),
+                                      scratch_candidates_.begin() + static_cast<std::ptrdiff_t>(k_limit),
+                                      scratch_candidates_.end(), CandBetter);
+                } else {
+                    std::sort(scratch_candidates_.begin(), scratch_candidates_.end(), CandBetter);
+                }
+
+                for (size_t i = 0; i < k_limit; ++i) {
+                    const float gain = scratch_candidates_[i].usage - scratch_victims_[i].usage;
+                    if (gain <= cfg_.policy.hysteresis_threshold) break;
+                    plans.push_back(SwapPlan{
+                        l,
+                        scratch_candidates_[i].expert,
+                        scratch_victims_[i].expert,
+                        scratch_victims_[i].slot,
+                        gain
+                    });
                 }
             }
         }
 
-        std::sort(plans.begin(), plans.end(), [](const SwapPlan& a, const SwapPlan& b) {
+        auto plan_better = [](const SwapPlan& a, const SwapPlan& b) noexcept {
             if (a.gain != b.gain) return a.gain > b.gain;
-            return a.layer < b.layer;
-        });
+            if (a.layer != b.layer) return a.layer < b.layer;
+            if (a.candidate_expert != b.candidate_expert) return a.candidate_expert < b.candidate_expert;
+            return a.victim_slot > b.victim_slot;
+        };
         if (max_total_swaps > 0 && plans.size() > static_cast<size_t>(max_total_swaps)) {
+            std::partial_sort(plans.begin(),
+                              plans.begin() + static_cast<std::ptrdiff_t>(max_total_swaps),
+                              plans.end(), plan_better);
             plans.resize(static_cast<size_t>(max_total_swaps));
+        } else {
+            std::sort(plans.begin(), plans.end(), plan_better);
         }
+    }
+
+    std::vector<SwapPlan> PlanSwaps(int max_swaps_per_layer, int max_total_swaps) const {
+        std::vector<SwapPlan> plans;
+        PlanSwapsInto(max_swaps_per_layer, max_total_swaps, plans);
         return plans;
     }
 
@@ -441,6 +529,25 @@ public:
     }
 
 private:
+    struct VictimEntry {
+        float usage = 0.0f;
+        int32_t slot = -1;
+        int expert = -1;
+    };
+    struct CandEntry {
+        float usage = 0.0f;
+        int expert = -1;
+    };
+
+    static bool VictimBetter(const VictimEntry& a, const VictimEntry& b) noexcept {
+        if (a.usage != b.usage) return a.usage < b.usage;
+        return a.slot > b.slot;
+    }
+    static bool CandBetter(const CandEntry& a, const CandEntry& b) noexcept {
+        if (a.usage != b.usage) return a.usage > b.usage;
+        return a.expert < b.expert;
+    }
+
     Config cfg_{};
     std::vector<int32_t> slot_table_;
     std::vector<ResidentSlot> slot_to_expert_;
@@ -450,6 +557,8 @@ private:
     std::vector<uint64_t> access_count_;
     uint64_t residency_generation_ = 1;
     uint64_t descriptor_generation_ = 1;
+    mutable std::vector<VictimEntry> scratch_victims_;
+    mutable std::vector<CandEntry> scratch_candidates_;
 };
 
 } // namespace aila::memory::moe_cache

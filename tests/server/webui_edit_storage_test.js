@@ -261,6 +261,9 @@ function createAppHarness(opts = {}) {
     'checkVisionImageLimit',
     'sendMessage',
     'renderPendingImages',
+    'cloneSessionMessages',
+    'forkSession',
+    'importSessionsFromFile',
     'deleteSessionById',
   ];
 
@@ -294,6 +297,7 @@ function createAppHarness(opts = {}) {
     updateModelUi: () => {},
     renderApiModal: () => {},
     renderSessions: () => {},
+    renderSingleMessages: () => {},
     refreshPaneSelectOptions: () => {},
     ensurePaneSessions: () => {},
     syncConcurrentPane: () => {},
@@ -529,6 +533,72 @@ function testQuotaTotalFailureNotifiesUser() {
   assert.equal(h.toasts[0].kind, 'err');
 }
 
+async function testForkAndImportPreserveValidatedUserImages() {
+  const h = createAppHarness({ vision: true });
+  const img1 = 'data:image/png;base64,AAAA';
+  const img2 = '  DATA:IMAGE/jpeg;base64,BBBB  ';
+  const srcSession = {
+    id: 'src-1',
+    title: 'Vision Session',
+    createdAt: 10,
+    updatedAt: 20,
+    messages: [
+      {
+        id: 'u1',
+        role: 'user',
+        content: 'describe both',
+        images: [img1, img2, 'javascript:alert(1)', 'data:text/html;base64,QQ==', 'https://evil.example/x.png', 123, ''],
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: 'looks great',
+        images: ['data:image/png;base64,SHOULD_BE_STRIPPED'],
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        content: 'bad images only',
+        images: ['javascript:void(0)', 'data:application/pdf;base64,AA=='],
+      },
+    ],
+  };
+  h.state.sessions = [srcSession];
+  h.state.activeId = 'src-1';
+
+  // 1. Fork preserves only validated trimmed data:image/ entries on user messages
+  const forked = h.api.forkSession(srcSession);
+  assert.ok(forked, 'forkSession should return a new session');
+  assert.deepEqual(Array.from(forked.messages[0].images), [img1, 'DATA:IMAGE/jpeg;base64,BBBB']);
+  assert.equal(forked.messages[1].images, undefined, 'assistant images must be stripped');
+  assert.equal(forked.messages[2].images, undefined, 'empty filtered image list must omit images field');
+
+  // Mutating forked images must not mutate source session
+  forked.messages[0].images.push('data:image/png;base64,MUTATED');
+  assert.equal(srcSession.messages[0].images.length, 7);
+
+  // 2. JSON backup import preserves validated user images and strips unsafe URIs
+  const payload = JSON.stringify({
+    sessions: [
+      {
+        id: 'imp-1',
+        title: 'Imported Vision',
+        createdAt: 30,
+        updatedAt: 40,
+        messages: [
+          { role: 'user', content: 'from backup', images: [' ' + img1 + ' ', 'javascript:alert(2)'] },
+          { role: 'assistant', content: 'reply', images: [img1] },
+        ],
+      },
+    ],
+  });
+  await h.api.importSessionsFromFile({ text: async () => payload });
+  const imported = h.state.sessions.find((s) => s.title === 'Imported Vision');
+  assert.ok(imported, 'imported session must be inserted');
+  assert.deepEqual(Array.from(imported.messages[0].images), [img1]);
+  assert.equal(imported.messages[1].images, undefined);
+}
+
 (async () => {
   await testDeleteActiveSessionResetsEditState();
   testClearSessionsResetsEditDraftAndSourceCheck();
@@ -536,5 +606,6 @@ function testQuotaTotalFailureNotifiesUser() {
   testSettingsInputsDoNotSerializeSessions();
   testQuotaPruningPreservesNewestImagesAndNotifiesUser();
   testQuotaTotalFailureNotifiesUser();
-  console.log('webui_edit_storage_test.js: all 6 tests passed');
+  await testForkAndImportPreserveValidatedUserImages();
+  console.log('webui_edit_storage_test.js: all 7 tests passed');
 })();

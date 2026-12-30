@@ -479,8 +479,13 @@
         role: m.role,
         content: m.content !== undefined ? String(m.content) : '',
       };
-      if (Array.isArray(m.images) && m.images.length) {
-        copy.images = m.images.slice();
+      if (m.role === 'user' && Array.isArray(m.images) && m.images.length) {
+        const validImages = m.images
+          .filter((img) => typeof img === 'string' && /^data:image\//i.test(img.trim()))
+          .map((img) => img.trim());
+        if (validImages.length) {
+          copy.images = validImages;
+        }
       }
       if (m.role === 'assistant') {
         if (m.model) copy.model = m.model;

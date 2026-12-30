@@ -28,6 +28,9 @@ public:
     // 解码: 单个 token ID -> 文本片段
     std::string decode(int token_id) const;
 
+    // 零拷贝解码: 返回预计算解码表中的只读视图 (越界返回空视图)
+    std::string_view decode_view(int token_id) const noexcept;
+
     // 解码: token ID 列表 -> 文本
     std::string decode(const std::vector<int>& token_ids) const;
 
@@ -57,6 +60,7 @@ public:
         added_token_ids_.insert(id);
         true_special_token_ids_.insert(id);
         rebuild_special_token_index();
+        update_decoded_token(id);
     }
 
     void register_eos_token(int id) {
@@ -94,6 +98,7 @@ private:
     // 词表
     std::unordered_map<std::string, int> token_to_id_;
     std::vector<std::string> id_to_token_;
+    std::vector<std::string> decoded_tokens_;
 
     // Integer-indexed BPE merge tables:
     // Each vocabulary piece and merge-only intermediate piece is mapped to a
@@ -147,6 +152,10 @@ private:
                       return a < b;
                   });
     }
+
+    std::string compute_decoded_token(int token_id) const;
+    void rebuild_decoded_table();
+    void update_decoded_token(int token_id);
 
     // BPE 编码核心: 将单个 word 进行 O(L log L) 整数索引 BPE 合并并输出 token IDs
     void bpe_encode(std::string_view word, std::vector<int>& out_ids) const;

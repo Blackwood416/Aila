@@ -219,6 +219,7 @@ bool Tokenizer::load(const std::string& model_dir) {
 
     token_to_id_.clear();
     id_to_token_.clear();
+    decoded_tokens_.clear();
     piece_to_sym_.clear();
     pair_merges_.clear();
     sym_to_token_id_.clear();
@@ -756,6 +757,8 @@ bool Tokenizer::load(const std::string& model_dir) {
         eos_token_ = raw_token(eos_id_);
     }
 
+    rebuild_decoded_table();
+
     AILA_LOG_INFO("[Tokenizer] Special tokens: im_start=%d im_end=%d eot=%d total_special=%zu",
                   im_start_id_, im_end_id_, eot_id_, special_tokens_.size());
 
@@ -1240,7 +1243,7 @@ std::vector<int> Tokenizer::encode(const std::string& text) const {
 // Decode
 // ============================================================
 
-std::string Tokenizer::decode(int token_id) const {
+std::string Tokenizer::compute_decoded_token(int token_id) const {
     if (token_id < 0 || token_id >= static_cast<int>(id_to_token_.size())) {
         return "";
     }
@@ -1294,7 +1297,7 @@ std::string Tokenizer::decode(int token_id) const {
         return result;
     }
 
-    static auto u2b = unicode_to_byte();
+    static const auto u2b = unicode_to_byte();
     std::string result;
 
     size_t i = 0;
@@ -1321,10 +1324,46 @@ std::string Tokenizer::decode(int token_id) const {
     return result;
 }
 
+void Tokenizer::rebuild_decoded_table() {
+    decoded_tokens_.clear();
+    decoded_tokens_.resize(id_to_token_.size());
+    for (size_t i = 0; i < id_to_token_.size(); ++i) {
+        decoded_tokens_[i] = compute_decoded_token(static_cast<int>(i));
+    }
+}
+
+void Tokenizer::update_decoded_token(int token_id) {
+    if (token_id < 0 || token_id >= static_cast<int>(id_to_token_.size())) {
+        return;
+    }
+    if (decoded_tokens_.size() != id_to_token_.size()) {
+        rebuild_decoded_table();
+        return;
+    }
+    decoded_tokens_[static_cast<size_t>(token_id)] = compute_decoded_token(token_id);
+}
+
+std::string_view Tokenizer::decode_view(int token_id) const noexcept {
+    if (token_id < 0 || token_id >= static_cast<int>(decoded_tokens_.size())) {
+        return {};
+    }
+    return decoded_tokens_[static_cast<size_t>(token_id)];
+}
+
+std::string Tokenizer::decode(int token_id) const {
+    return std::string(decode_view(token_id));
+}
+
 std::string Tokenizer::decode(const std::vector<int>& token_ids) const {
-    std::string result;
+    size_t total_size = 0;
     for (int id : token_ids) {
-        result += decode(id);
+        total_size += decode_view(id).size();
+    }
+    std::string result;
+    result.reserve(total_size);
+    for (int id : token_ids) {
+        const std::string_view piece = decode_view(id);
+        result.append(piece.data(), piece.size());
     }
     return result;
 }
@@ -1623,6 +1662,8 @@ bool Tokenizer::load_tekken_json(const std::string& tekken_path) {
                 ++loaded_vocab;
             }
         }
+
+        rebuild_decoded_table();
 
         AILA_LOG_INFO("[Tokenizer] Loaded tekken.json: vocab=%zu special=%d total=%zu",
                       loaded_vocab, num_special, id_to_token_.size());
