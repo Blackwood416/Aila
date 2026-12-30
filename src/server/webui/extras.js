@@ -19,6 +19,7 @@
 
   // ---------- Modal Focus Preservation Helper ----------
   const FOCUS_DATA_ATTRS = [
+    'data-env-tier',
     'data-env-group',
     'data-env-key',
     'data-env-clear',
@@ -548,10 +549,13 @@
       { id: 'test', label: t('cfgEnvTierTest') + ' (' + tierCounts.test + ')' },
       { id: 'all', label: t('cfgEnvTierAll') + ' (' + tierCounts.all + ')' },
     ];
-    const tierTabsHtml = tierDefs.map((td) => (
-      '<button type="button" class="btn btn-xs env-tier-tab' +
-      (envState.tier === td.id ? ' btn-active' : '') + '" data-env-tier="' + esc(td.id) + '">' + esc(td.label) + '</button>'
-    )).join('');
+    const tierTabsHtml = tierDefs.map((td) => {
+      const isSelected = envState.tier === td.id;
+      return '<button type="button" id="env-tier-tab-' + esc(td.id) + '" role="tab" aria-selected="' +
+        (isSelected ? 'true' : 'false') + '" aria-controls="env-tier-panel" tabindex="' +
+        (isSelected ? '0' : '-1') + '" class="btn btn-xs env-tier-tab' +
+        (isSelected ? ' btn-active' : '') + '" data-env-tier="' + esc(td.id) + '">' + esc(td.label) + '</button>';
+    }).join('');
 
     const tabsHtml = groups.map((g) => {
       const label = g === 'ALL' ? t('cfgEnvAllGroups') : g;
@@ -622,10 +626,12 @@
       '<div class="env-controls-bar">' +
       '<input id="env-search-input" type="search" value="' + esc(envState.search) + '" placeholder="' + esc(t('cfgEnvSearchPlaceholder')) + '">' +
       '</div>' +
-      '<div class="env-tier-tabs" role="tablist">' + tierTabsHtml + '</div>' +
+      '<div class="env-tier-tabs" role="tablist" aria-label="' + esc(t('cfgEnvTierTabsLabel')) + '">' + tierTabsHtml + '</div>' +
+      '<div id="env-tier-panel" class="env-tier-panel" role="tabpanel" aria-labelledby="env-tier-tab-' + esc(envState.tier) + '">' +
       '<div class="env-group-tabs">' + tabsHtml + '</div>' +
       '<div class="config-grid env-grid">' +
-      (cardsHtml || '<div class="muted" style="font-size:12px;padding:8px 0;">' + esc(t('cfgEnvEmptyTierHint')) + '</div>') +
+      (cardsHtml || '<div class="muted" role="status" aria-live="polite" style="font-size:12px;padding:8px 0;">' + esc(t('cfgEnvEmptyTierHint')) + '</div>') +
+      '</div>' +
       '</div>' +
       '<div class="env-custom-box">' +
       '<div class="env-custom-title">' + esc(t('cfgEnvCustomTitle')) + '</div>' +
@@ -668,6 +674,33 @@
     const formBody = $('config-form-body');
     if (!formBody || formBody._ailaEnvBound) return;
     formBody._ailaEnvBound = true;
+
+    formBody.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const tierBtn = e.target.closest('.env-tier-tab');
+      if (!tierBtn) return;
+      const tablist = tierBtn.closest('.env-tier-tabs');
+      if (!tablist) return;
+      const tabs = Array.from(tablist.querySelectorAll('.env-tier-tab'));
+      const idx = tabs.indexOf(tierBtn);
+      if (idx < 0 || !tabs.length) return;
+
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = tabs.length - 1;
+      if (nextIdx < 0) return;
+
+      e.preventDefault();
+      const targetTab = tabs[nextIdx];
+      const nextTier = targetTab.dataset.envTier || 'standard';
+      focusWithoutScroll(targetTab, false);
+      if (envState.tier !== nextTier) {
+        envState.tier = nextTier;
+        refreshEnvSectionInModal();
+      }
+    });
 
     formBody.addEventListener('click', (e) => {
       const tierBtn = e.target.closest('.env-tier-tab');
