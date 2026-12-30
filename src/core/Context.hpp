@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <unordered_map>
@@ -403,7 +404,10 @@ public:
     sycl::queue& queue() { async_errors_->Rethrow(); CheckTrace(); return q_; }
     aurex::Context& aurex();
     std::shared_ptr<aurex::Context> aurex_shared();
-    bool has_aurex() const noexcept { return static_cast<bool>(aurex_ctx_); }
+    bool has_aurex() const noexcept {
+        std::lock_guard<std::mutex> lock(aurex_mu_);
+        return static_cast<bool>(aurex_ctx_);
+    }
 
     // USM Device memory allocation
     void* alloc_device(size_t bytes) {
@@ -617,7 +621,12 @@ public:
         clear_precomputed_argmax();
         clear_cached_device_token();
         workspaces_.clear();
-        aurex_ctx_.reset();
+        std::shared_ptr<aurex::Context> doomed_aurex;
+        {
+            std::lock_guard<std::mutex> lock(aurex_mu_);
+            doomed_aurex = std::move(aurex_ctx_);
+        }
+        doomed_aurex.reset();
         free_device(scratchpad_);
         scratchpad_ = nullptr;
         scratchpad_capacity_ = 0;
@@ -861,6 +870,7 @@ private:
     std::unordered_map<void*, Allocation> alloc_bytes_;
     aila::memory::AllocationBudget device_budget_, host_budget_;
     std::unordered_map<std::type_index, std::shared_ptr<void>> workspaces_;
+    mutable std::mutex aurex_mu_;
     std::shared_ptr<aurex::Context> aurex_ctx_;
     void* scratchpad_ = nullptr;
     size_t scratchpad_capacity_ = 0;

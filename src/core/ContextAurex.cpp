@@ -17,6 +17,7 @@ void aila_aurex_scratch_free(void* ptr, void* user_data) {
 std::shared_ptr<aurex::Context> Context::aurex_shared() {
     async_errors_->Rethrow();
     CheckTrace();
+    std::lock_guard<std::mutex> lock(aurex_mu_);
     if (!aurex_ctx_) {
         aurex_ctx_ = std::make_shared<aurex::Context>(
             q_, &aila_aurex_scratch_alloc, &aila_aurex_scratch_free, this);
