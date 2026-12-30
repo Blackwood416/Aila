@@ -230,7 +230,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         uint64_t acknowledged = 0;
         uint64_t tokenReservation = 0;
         uint64_t byteReservation = 0;
-        std::atomic<bool> eventPending{false};
+        std::atomic<uint32_t> inFlightEvents{0};
         std::atomic<bool> finalPending{false};
         bool finalQueued = false;
         bool terminalQueued = false;
@@ -519,6 +519,8 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
             if (logBytes > selected.maxLogQueueBytes)
                 throw CommandFailure(wire::ErrorCode::ResourceLimit, "Configure cannot shrink below queued log bytes");
             limits = selected;
+            limitsSlots[1] = selected;
+            publishedLimitsSlot.store(1, std::memory_order_release);
             logLimit.store(limits.maxLogQueueBytes);
         }
         scheduler = std::move(newScheduler);
@@ -1267,7 +1269,14 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         ++ipcOutstanding;
         reservedTokens += tokens;
         transportBytes += bytes;
-        try { record->scheduled = scheduler->Submit(session->session, std::move(prompt), std::move(options)); }
+        auto weakControl = weak_from_this();
+        try {
+            record->scheduled = scheduler->Submit(
+                session->session, std::move(prompt), std::move(options),
+                [weakControl]() noexcept {
+                    if (auto self = weakControl.lock()) self->WakeControl();
+                });
+        }
         catch (...) {
             --ipcOutstanding; reservedTokens -= tokens; transportBytes -= bytes;
             requests.erase(input->rpcId);
@@ -1284,7 +1293,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
 
     void Drain(const std::shared_ptr<RequestRecord>& record) {
         if (record->drained || !record->terminalQueued || record->acknowledged != record->summary.eventCount ||
-            record->eventPending.load() || record->finalPending.load()) return;
+            record->inFlightEvents.load(std::memory_order_acquire) != 0 || record->finalPending.load()) return;
         record->drained = true;
         --ipcOutstanding;
         reservedTokens -= record->tokenReservation;
@@ -1414,7 +1423,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         } catch (...) { RejectException(input, std::current_exception()); }
     }
 
-    void SendEvent(wire::Event event, std::function<void()> afterWrite = {}) {
+    void SendEvent(wire::Event event, std::function<bool()> afterWriteNeedsWake = {}, bool alwaysWake = true) {
         if (lastEventOrdinal == (std::numeric_limits<uint64_t>::max)()) throw std::runtime_error("Event ordinals exhausted");
         event.epoch = epoch;
         event.eventOrdinal = ++lastEventOrdinal;
@@ -1423,11 +1432,13 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         if (!wire::make_event(event, frame, error, limits)) throw std::runtime_error(error.message);
         ++pendingEvents;
         auto weak = weak_from_this();
-        events.Push({std::move(frame), [weak, afterWrite = std::move(afterWrite)] {
-            if (afterWrite) afterWrite();
+        events.Push({std::move(frame), [weak, afterWriteNeedsWake = std::move(afterWriteNeedsWake), alwaysWake] {
+            const bool cbWake = afterWriteNeedsWake ? afterWriteNeedsWake() : false;
             if (auto self = weak.lock()) {
-                --self->pendingEvents;
-                self->WakeControl();
+                const uint64_t remaining = --self->pendingEvents;
+                if (alwaysWake || cbWake || (remaining == 0 && self->stopping.load(std::memory_order_acquire))) {
+                    self->WakeControl();
+                }
             }
         }});
     }
@@ -1481,54 +1492,74 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
             if (record->scheduled && !record->drained) {
                 auto snapshot = record->scheduled->Snapshot();
                 FreezeFinal(record, snapshot);
-                const uint64_t unacknowledged = record->sentTokens - std::min(record->acknowledged, record->sentTokens);
-                const bool terminalNext = record->finalQueued && snapshot.bufferedTokens == 0 &&
-                    record->sentTokens == record->summary.generatedTokens;
-                if (!record->terminalQueued && !record->eventPending.load() &&
-                    (unacknowledged < limits.tokenWindow || terminalNext)) {
-                    // Each request has at most one staged/in-flight frame. Set
-                    // the flag before Read so retries can never lose a token.
-                    record->eventPending.store(true);
+                static constexpr uint32_t kMaxInFlightPerRequest = 32;
+                const uint32_t maxInFlight = std::max<uint32_t>(
+                    1u, std::min<uint32_t>(kMaxInFlightPerRequest, limits.tokenWindow));
+                while (!record->terminalQueued &&
+                       record->inFlightEvents.load(std::memory_order_acquire) < maxInFlight) {
+                    const uint64_t unacknowledged = record->sentTokens - std::min(record->acknowledged, record->sentTokens);
+                    const bool terminalNext = record->finalQueued &&
+                        record->sentTokens == record->summary.generatedTokens;
+                    if (unacknowledged >= limits.tokenWindow && !terminalNext) break;
+                    // Reserve an in-flight credit before Read so Drain/Reap cannot retire this request early.
+                    record->inFlightEvents.fetch_add(1, std::memory_order_acq_rel);
                     const auto read = record->scheduled->Read(0ms);
-                    if (read.status == core::ReadStatus::Event) {
-                        const auto& source = *read.event;
-                        if (source.sequence != record->lastSent + 1) throw std::runtime_error("Scheduler event sequence mismatch");
-                        wire::Event event;
-                        event.identity = record->identity;
-                        event.sequence = source.sequence;
-                        if (source.kind == core::RequestEventKind::Token) {
-                            event.kind = wire::EventKind::Token;
-                            event.tokenId = source.tokenId;
-                            event.summary.status = WireStatus(source.status);
-                            event.summary.promptTokensProcessed = source.promptTokensProcessed;
-                            event.summary.generatedTokens = source.generatedTokens;
-                            ++record->sentTokens;
-                        } else {
-                            // A step can finish between Snapshot and Read.
-                            // Refresh and freeze its summary before forwarding
-                            // that terminal, preserving response-pipe ordering.
-                            if (!record->finalQueued) FreezeFinal(record, record->scheduled->Snapshot());
-                            if (!record->finalQueued) throw std::runtime_error("Core terminal arrived before its snapshot");
-                            event.kind = wire::EventKind::Terminal;
-                            event.summary = record->summary;
-                            if (source.sequence != event.summary.eventCount || source.generatedTokens != event.summary.generatedTokens ||
-                                source.promptTokensProcessed != event.summary.promptTokensProcessed ||
-                                WireStatus(source.status) != event.summary.status || WireReason(source.endReason) != event.summary.endReason ||
-                                (source.errorCode ? std::optional<wire::ErrorCode>(WireError(*source.errorCode)) :
-                                    source.status == core::RequestStatus::Failed ? std::optional<wire::ErrorCode>(wire::ErrorCode::RequestFailed) : std::nullopt)
-                                    != event.summary.errorCode || BoundedMessage(source.error) != event.summary.message)
-                                throw std::runtime_error("Core terminal summary mismatch");
-                            record->terminalQueued = true;
-                        }
-                        record->lastSent = source.sequence;
-                        const std::weak_ptr<RequestRecord> weakRecord = record;
-                        SendEvent(std::move(event), [weakRecord] {
-                            if (auto value = weakRecord.lock()) value->eventPending.store(false);
-                        });
-                    } else {
-                        record->eventPending.store(false);
+                    if (read.status != core::ReadStatus::Event) {
+                        record->inFlightEvents.fetch_sub(1, std::memory_order_acq_rel);
                         if (read.status == core::ReadStatus::Closed) throw std::runtime_error("Core stream closed without terminal");
+                        break;
                     }
+                    const auto& source = *read.event;
+                    if (source.sequence != record->lastSent + 1) {
+                        record->inFlightEvents.fetch_sub(1, std::memory_order_acq_rel);
+                        throw std::runtime_error("Scheduler event sequence mismatch");
+                    }
+                    wire::Event event;
+                    event.identity = record->identity;
+                    event.sequence = source.sequence;
+                    bool isTerminal = false;
+                    if (source.kind == core::RequestEventKind::Token) {
+                        event.kind = wire::EventKind::Token;
+                        event.tokenId = source.tokenId;
+                        event.summary.status = WireStatus(source.status);
+                        event.summary.promptTokensProcessed = source.promptTokensProcessed;
+                        event.summary.generatedTokens = source.generatedTokens;
+                        ++record->sentTokens;
+                    } else {
+                        isTerminal = true;
+                        // A step can finish between Snapshot and Read.
+                        // Refresh and freeze its summary before forwarding
+                        // that terminal, preserving response-pipe ordering.
+                        if (!record->finalQueued) FreezeFinal(record, record->scheduled->Snapshot());
+                        if (!record->finalQueued) {
+                            record->inFlightEvents.fetch_sub(1, std::memory_order_acq_rel);
+                            throw std::runtime_error("Core terminal arrived before its snapshot");
+                        }
+                        event.kind = wire::EventKind::Terminal;
+                        event.summary = record->summary;
+                        if (source.sequence != event.summary.eventCount || source.generatedTokens != event.summary.generatedTokens ||
+                            source.promptTokensProcessed != event.summary.promptTokensProcessed ||
+                            WireStatus(source.status) != event.summary.status || WireReason(source.endReason) != event.summary.endReason ||
+                            (source.errorCode ? std::optional<wire::ErrorCode>(WireError(*source.errorCode)) :
+                                source.status == core::RequestStatus::Failed ? std::optional<wire::ErrorCode>(wire::ErrorCode::RequestFailed) : std::nullopt)
+                                != event.summary.errorCode || BoundedMessage(source.error) != event.summary.message) {
+                            record->inFlightEvents.fetch_sub(1, std::memory_order_acq_rel);
+                            throw std::runtime_error("Core terminal summary mismatch");
+                        }
+                        record->terminalQueued = true;
+                    }
+                    record->lastSent = source.sequence;
+                    const std::weak_ptr<RequestRecord> weakRecord = record;
+                    SendEvent(
+                        std::move(event),
+                        [weakRecord, maxInFlight, isTerminal]() -> bool {
+                            if (auto value = weakRecord.lock()) {
+                                const uint32_t prev = value->inFlightEvents.fetch_sub(1, std::memory_order_acq_rel);
+                                return isTerminal || prev == 1 || prev >= maxInFlight;
+                            }
+                            return false;
+                        },
+                        /*alwaysWake=*/isTerminal);
                 }
             }
             if (++iterator == requests.end()) iterator = requests.begin();
@@ -1539,7 +1570,8 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     void Reap() {
         for (auto iterator = requests.begin(); iterator != requests.end();) {
             const auto& record = iterator->second;
-            if (record->drained && (record->closing || stopping.load()) && !record->eventPending.load())
+            if (record->drained && (record->closing || stopping.load()) &&
+                record->inFlightEvents.load(std::memory_order_acquire) == 0)
                 iterator = requests.erase(iterator);
             else ++iterator;
         }
@@ -1606,8 +1638,9 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         event.logLevel = message->level;
         event.message = std::move(message->message);
         const auto weak = weak_from_this();
-        SendEvent(std::move(event), [weak, bytes = message->bytes] {
+        SendEvent(std::move(event), [weak, bytes = message->bytes]() -> bool {
             if (auto self = weak.lock()) { std::lock_guard<std::mutex> lock(self->logMutex); self->logBytes -= bytes; }
+            return true;
         });
     }
 
@@ -1721,8 +1754,9 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                 PumpTelemetry();
                 Reap();
                 FinishShutdown();
+                const auto waitBudget = (!requests.empty() || shutdownCommand) ? 25ms : 200ms;
                 std::unique_lock<std::mutex> lock(inputMutex);
-                changed.wait_for(lock, 1ms, [&] {
+                changed.wait_for(lock, waitBudget, [&] {
                     return abort.load() || closed.load() || !inputs.empty() || !completions.empty() || controlWakeup;
                 });
             }
@@ -1782,6 +1816,10 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     std::unique_ptr<InferenceModelFactory> factory;
     std::unique_ptr<core::Scheduler> scheduler;
     wire::Limits limits;
+    // Double-buffered immutable Limits slots for lock-free InferenceWorker::Limits() reads
+    // (slot 0 = bootstrap defaults; slot 1 written once in Configure before release-store).
+    wire::Limits limitsSlots[2]{};
+    std::atomic<uint32_t> publishedLimitsSlot{0};
     bool configured = false;
     std::atomic<bool> stopping{false}, domainFaulted{false}, abort{false}, closed{false};
     mutable std::mutex failureMutex, faultMutex;
@@ -1854,7 +1892,9 @@ void InferenceWorker::TransportFailed(std::string_view message) noexcept { state
 bool InferenceWorker::Closed() const noexcept { return state->closed.load(); }
 bool InferenceWorker::Failed() const noexcept { return state->abort.load() && !state->closed.load(); }
 std::string InferenceWorker::FailureMessage() const { std::lock_guard<std::mutex> lock(state->failureMutex); return state->failure; }
-ipc::v2::Limits InferenceWorker::Limits() const { std::lock_guard<std::mutex> lock(state->inputMutex); return state->limits; }
+ipc::v2::Limits InferenceWorker::Limits() const {
+    return state->limitsSlots[state->publishedLimitsSlot.load(std::memory_order_acquire)];
+}
 void InferenceWorker::Stop() noexcept { if (state) state->Stop(); }
 
 } // namespace aila::worker

@@ -239,6 +239,10 @@ private:
                             bool captureLogits = false,
                             int prefillRemaining = -1,
                             const int* nextTokens = nullptr, int nextCount = 0);
+    static size_t ExecuteDecodeBatchInto(
+        const SessionDecodeInput* rows,
+        size_t count,
+        std::array<ExecutionResult, MaxDecodeBatchSize>& outResults);
     static std::vector<ExecutionResult> ExecuteDecodeBatch(
         const std::vector<SessionDecodeInput>& rows);
     static std::vector<ExecutionResult> ExecutePipelinePingPongStep(

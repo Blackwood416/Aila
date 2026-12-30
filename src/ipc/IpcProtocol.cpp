@@ -491,7 +491,64 @@ bool decode_frame(const std::vector<std::byte>& bytes, Frame& frame, std::string
             error = "header field 'payload' is required";
             return false;
         }
-        decoded.header.payload_json = simdjson::minify(payload);
+        bool fastSliced = false;
+        const std::string_view raw_header(header_data, header_bytes);
+        static constexpr std::string_view kPayloadMarker = ",\"payload\":{";
+        const size_t marker_pos = raw_header.find(kPayloadMarker);
+        if (marker_pos != std::string_view::npos && raw_header.back() == '}') {
+            int depth = 0;
+            bool in_str = false;
+            bool esc = false;
+            for (size_t i = 0; i < marker_pos; ++i) {
+                const char ch = raw_header[i];
+                if (in_str) {
+                    if (esc) esc = false;
+                    else if (ch == '\\') esc = true;
+                    else if (ch == '"') in_str = false;
+                } else {
+                    if (ch == '"') in_str = true;
+                    else if (ch == '{' || ch == '[') ++depth;
+                    else if (ch == '}' || ch == ']') --depth;
+                }
+            }
+            if (!in_str && depth == 1) {
+                const std::string_view cand = raw_header.substr(
+                    marker_pos + kPayloadMarker.size() - 1,
+                    raw_header.size() - (marker_pos + kPayloadMarker.size()));
+                if (cand.size() >= 2 && cand.front() == '{' && cand.back() == '}') {
+                    int pdepth = 0;
+                    bool pstr = false;
+                    bool pesc = false;
+                    bool ok = true;
+                    for (size_t i = 0; i < cand.size(); ++i) {
+                        const char ch = cand[i];
+                        if (pstr) {
+                            if (pesc) {
+                                if (ch == 'u' || ch == '/') { ok = false; break; }
+                                pesc = false;
+                            } else if (ch == '\\') pesc = true;
+                            else if (ch == '"') pstr = false;
+                        } else {
+                            if (ch == '"') pstr = true;
+                            else if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' ||
+                                     ch == '.' || ch == 'e' || ch == 'E') { ok = false; break; }
+                            else if (ch == '{') ++pdepth;
+                            else if (ch == '}') {
+                                --pdepth;
+                                if (pdepth == 0 && i + 1 != cand.size()) { ok = false; break; }
+                            }
+                        }
+                    }
+                    if (ok && !pstr && pdepth == 0) {
+                        decoded.header.payload_json.assign(cand.data(), cand.size());
+                        fastSliced = true;
+                    }
+                }
+            }
+        }
+        if (!fastSliced) {
+            decoded.header.payload_json = simdjson::minify(payload);
+        }
 
         const auto attachment_begin = bytes.begin() +
             static_cast<std::vector<std::byte>::difference_type>(kFramePrefixBytes + header_bytes);

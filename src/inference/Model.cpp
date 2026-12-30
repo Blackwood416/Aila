@@ -1054,28 +1054,35 @@ public:
             throw Error(ErrorCode::UnsupportedModel, "Loaded model configuration does not support decode batching");
         }
 
-        std::vector<PolymorphicSessionBackend*> members;
-        std::vector<IBackendSession*> caches;
-        std::vector<int> tokens;
-        members.reserve(rows.size());
-        caches.reserve(rows.size());
-        tokens.reserve(rows.size());
-        for (const auto& row : rows) {
+        const size_t rowCount = rows.size();
+        std::array<PolymorphicSessionBackend*, MaxDecodeBatchSize> members{};
+        std::array<int, MaxDecodeBatchSize> tokens{};
+        thread_local std::vector<IBackendSession*> caches;
+        caches.clear();
+        struct CachesClearGuard {
+            std::vector<IBackendSession*>& v;
+            ~CachesClearGuard() { v.clear(); }
+        } cachesClearGuard{caches};
+        for (size_t i = 0; i < rowCount; ++i) {
+            const auto& row = rows[i];
             auto* member = static_cast<PolymorphicSessionBackend*>(row.backend);
-            if (!member || member->model.get() != model.get() ||
-                std::find(members.begin(), members.end(), member) != members.end()) {
+            bool duplicate = false;
+            for (size_t j = 0; j < i; ++j) {
+                if (members[j] == member) { duplicate = true; break; }
+            }
+            if (!member || member->model.get() != model.get() || duplicate) {
                 throw Error(ErrorCode::InvalidArgument, "Decode batch requires distinct sessions of the same loaded model");
             }
             if (row.tokenId < 0 || row.tokenId >= VocabSize() ||
                 member->cache->CurrentLength() >= member->Capacity()) {
                 throw Error(ErrorCode::InvalidArgument, "Invalid decode batch token or session capacity");
             }
-            members.push_back(member);
+            members[i] = member;
             caches.push_back(member->cache.get());
-            tokens.push_back(row.tokenId);
+            tokens[i] = row.tokenId;
         }
 
-        std::vector<ExecutionResult> results(rows.size());
+        std::vector<ExecutionResult> results(rowCount);
         aila::ScopedLogDeferral deferLogs;
         auto& device = *model->device;
         DeviceState::StepLock lock(device);
@@ -1084,16 +1091,16 @@ public:
         auto& slot = *model->workspace;
         ExecutionFields fields{model->traceModelId};
         fields.phase = ExecutionPhase::Decode;
-        fields.tokenCount = static_cast<int64_t>(rows.size());
+        fields.tokenCount = static_cast<int64_t>(rowCount);
         ExecutionScope stage(device.trace.get(), ExecutionStage::DecodeBatch, fields);
         try {
             SyncPendingAuxL0();
-            for (auto* member : members) {
-                member->EnsureGpuResidentAndEvictIdlePeersLocked();
+            for (size_t i = 0; i < rowCount; ++i) {
+                members[i]->EnsureGpuResidentAndEvictIdlePeersLocked();
             }
-            slot.Ensure(context, rows.size());
+            slot.Ensure(context, rowCount);
             if (batchCap->NeedsDeviceTokenIdsH2D()) {
-                context.memcpy_h2d_async(slot.tokenIds.data(), tokens.data(), tokens.size() * sizeof(int));
+                context.memcpy_h2d_async(slot.tokenIds.data(), tokens.data(), rowCount * sizeof(int));
             }
             bool allGreedyNoCapture = rows.size() > 1;
             for (size_t i = 0; i < rows.size(); ++i) {

@@ -1403,7 +1403,12 @@ int ProxyEngine::synthesize_stream(
                     event.header.abi != ipc::kPublicAbiVersion || terminal_seen) {
                     throw malformed_response("TTS stream event identity was invalid");
                 }
-                simdjson::dom::parser parser;
+                thread_local simdjson::dom::parser parser;
+                struct ParserGuard {
+                    simdjson::dom::parser& p;
+                    size_t sz;
+                    ~ParserGuard() { if (sz > 1024 * 1024) p = simdjson::dom::parser(); }
+                } parser_guard{parser, event.header.payload_json.size()};
                 simdjson::dom::element root;
                 simdjson::dom::object object;
                 std::string_view kind;
@@ -1696,12 +1701,16 @@ int ProxyEngine::stream_payload_locked(
             if (terminal_seen) {
                 throw malformed_response("stream emitted data or a duplicate end after terminal event");
             }
-            simdjson::dom::parser parser;
+            thread_local simdjson::dom::parser parser;
+            struct ParserGuard {
+                simdjson::dom::parser& p;
+                size_t sz;
+                ~ParserGuard() { if (sz > 1024 * 1024) p = simdjson::dom::parser(); }
+            } parser_guard{parser, event.header.payload_json.size()};
             simdjson::dom::element root;
             simdjson::dom::object object;
             std::string_view event_kind;
-            if (!simdjson::validate_utf8(event.header.payload_json) ||
-                parser.parse(event.header.payload_json).get(root) != simdjson::SUCCESS ||
+            if (parser.parse(event.header.payload_json).get(root) != simdjson::SUCCESS ||
                 root.get_object().get(object) != simdjson::SUCCESS ||
                 object["event"].get_string().get(event_kind) != simdjson::SUCCESS) {
                 throw malformed_response("stream event payload schema was invalid");

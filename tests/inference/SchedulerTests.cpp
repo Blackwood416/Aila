@@ -1901,6 +1901,23 @@ void TestDecodeWindowDrainsBeforeRejoiningDecodeBatch() {
     Expect(sawPairBatch, "Scheduler never resumed decode batching after request A drained its decode window");
 }
 
+
+void TestSubmitOnReadyCallbackFiresOnTokensAndTerminal() {
+    Scheduler scheduler;
+    auto fixture = MakeFixture();
+    fixture.state->samples = {10, 11, 12, 13};
+    std::atomic<int> wakeCount{0};
+    auto handle = scheduler.Submit(
+        fixture.session, {1, 2}, Options(4),
+        [&wakeCount]() noexcept { wakeCount.fetch_add(1, std::memory_order_relaxed); });
+    const auto stream = Drain(handle);
+    ExpectEnd(stream, RequestStatus::Completed, RequestEndReason::Length);
+    Expect(stream.tokens == std::vector<int>({10, 11, 12, 13}),
+           "onReady request must emit all expected tokens");
+    Expect(wakeCount.load(std::memory_order_relaxed) >= 5,
+           "onReady callback must fire for each emitted token and terminal completion");
+}
+
 int main() {
     const std::vector<std::pair<const char*, void (*)()>> tests{
         {"configuration, request validation and rejected admission", TestValidationAndAdmissionFailures},
@@ -1937,6 +1954,7 @@ int main() {
         {"batch terminal releases its active slot before its admission credit", TestDecodeBatchTerminalReleasesActiveSlotBeforeCredit},
         {"dropped batch row retains its session until safe", TestDroppedDecodeBatchRowRetainsSessionUntilSafe},
         {"decode-window request drains bonuses before rejoining decode batch", TestDecodeWindowDrainsBeforeRejoiningDecodeBatch},
+        {"Submit onReady callback fires on tokens and terminal", TestSubmitOnReadyCallbackFiresOnTokensAndTerminal},
     };
     size_t failures = 0;
     for (const auto& test : tests) {

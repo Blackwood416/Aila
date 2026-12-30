@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <string_view>
 
 namespace aila::inference {
@@ -123,7 +124,8 @@ public:
     std::shared_ptr<ScheduledRequest> Submit(
         std::shared_ptr<SessionState> session,
         std::vector<int> promptIds,
-        RequestOptions options = {});
+        RequestOptions options = {},
+        std::function<void()> onReady = {});
     SchedulerSnapshot Snapshot() const;
 
     // Thread-safe and idempotent. A lifecycle/reaper executor uses this after

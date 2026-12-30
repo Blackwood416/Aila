@@ -226,7 +226,10 @@ bool Id(Object object, const char* name, uint64_t& value, ValidationError& error
 
 class Json final {
 public:
-    explicit Json(size_t maximum = 64 * 1024) : maximum(maximum) { Raw("{"); }
+    explicit Json(size_t maximum = 64 * 1024, size_t reserveHint = 256) : maximum(maximum) {
+        output.reserve(std::min(maximum, reserveHint));
+        Raw("{");
+    }
     void String(const char* key, std::string_view value) { Key(key); Quoted(value); }
     void U64(const char* key, uint64_t value) { Key(key); Integer(value); }
     void I64(const char* key, int64_t value) {
@@ -283,7 +286,25 @@ private:
         if (!good || value.size() > maximum - output.size()) { good = false; return; }
         output.append(value);
     }
-    void Key(const char* key) { if (!first) Raw(","); first = false; Quoted(key); Raw(":"); }
+    void Key(const char* key) {
+        if (!first) Raw(",");
+        first = false;
+        const std::string_view sv(key);
+        // Fast path for trusted ASCII protocol field names (avoids UTF-8 scan & char-by-char append).
+        bool plainAscii = true;
+        for (const unsigned char c : sv) {
+            if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') { plainAscii = false; break; }
+        }
+        if (plainAscii) {
+            if (!good || sv.size() + 3 > maximum - output.size()) { good = false; return; }
+            output.push_back('"');
+            output.append(sv.data(), sv.size());
+            output.append("\":", 2);
+            return;
+        }
+        Quoted(sv);
+        Raw(":");
+    }
     void Integer(uint64_t value) {
         char storage[32];
         const auto result = std::to_chars(storage, storage + sizeof(storage), value);
@@ -298,17 +319,23 @@ private:
         if (!Utf8(value)) { good = false; return; }
         Raw("\"");
         constexpr char Hex[] = "0123456789abcdef";
-        for (const unsigned char byte : value) {
-            if (!good) break;
+        const char* data = value.data();
+        const size_t size = value.size();
+        size_t chunkStart = 0;
+        for (size_t i = 0; i < size && good; ++i) {
+            const unsigned char byte = static_cast<unsigned char>(data[i]);
+            if (byte >= 0x20 && byte != '"' && byte != '\\') continue;
+            if (i > chunkStart) Raw(std::string_view(data + chunkStart, i - chunkStart));
             if (byte == '"') Raw("\\\"");
             else if (byte == '\\') Raw("\\\\");
-            else if (byte < 0x20) {
+            else {
                 const char escaped[] = {'\\', 'u', '0', '0', Hex[byte >> 4], Hex[byte & 15]};
                 Raw(std::string_view(escaped, sizeof(escaped)));
-            } else {
-                const char character = static_cast<char>(byte);
-                Raw(std::string_view(&character, 1));
             }
+            chunkStart = i + 1;
+        }
+        if (good && chunkStart < size) {
+            Raw(std::string_view(data + chunkStart, size - chunkStart));
         }
         Raw("\"");
     }
@@ -940,6 +967,85 @@ bool SerializeHeader(const FrameHeader& header, std::string_view payload, std::s
     json.ObjectValue("payload", payload);
     return json.Finish(output, error);
 }
+// Returns true iff a validated JSON object text is already byte-identical to simdjson::minify()
+// (no whitespace outside strings, no unicode/float normalization needed).
+bool IsNormalizedMinifiedObject(std::string_view text) noexcept {
+    if (text.size() < 2 || text.front() != '{' || text.back() != '}') return false;
+    bool inString = false;
+    bool escaped = false;
+    for (const char ch : text) {
+        if (inString) {
+            if (escaped) {
+                if (ch == 'u' || ch == '/') return false;
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                inString = false;
+            }
+        } else {
+            if (ch == '"') {
+                inString = true;
+            } else if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' ||
+                       ch == '.' || ch == 'e' || ch == 'E') {
+                return false;
+            }
+        }
+    }
+    return !inString && !escaped;
+}
+
+// Extracts the exact payload JSON slice from a validated compact header when "payload"
+// is the final field and already normalized-minified, avoiding simdjson::minify() traversal.
+bool ExtractNormalizedPayloadSlice(std::string_view headerJson, std::string_view& outSlice) noexcept {
+    if (headerJson.size() < 14 || headerJson.back() != '}') return false;
+    static constexpr std::string_view kMarker = ",\"payload\":{";
+    const size_t pos = headerJson.find(kMarker);
+    if (pos == std::string_view::npos) return false;
+    // Verify the marker is at top-level depth (1) by scanning header prefix before payload.
+    int depth = 0;
+    bool inString = false;
+    bool escaped = false;
+    for (size_t i = 0; i < pos; ++i) {
+        const char ch = headerJson[i];
+        if (inString) {
+            if (escaped) escaped = false;
+            else if (ch == '\\') escaped = true;
+            else if (ch == '"') inString = false;
+        } else {
+            if (ch == '"') inString = true;
+            else if (ch == '{' || ch == '[') ++depth;
+            else if (ch == '}' || ch == ']') --depth;
+        }
+    }
+    if (inString || depth != 1) return false;
+    const std::string_view candidate = headerJson.substr(pos + kMarker.size() - 1,
+                                                         headerJson.size() - (pos + kMarker.size()));
+    if (!IsNormalizedMinifiedObject(candidate)) return false;
+    // Confirm candidate's brace depth stays > 0 until its very last byte (i.e. payload is the final field).
+    int pDepth = 0;
+    bool pStr = false;
+    bool pEsc = false;
+    for (size_t i = 0; i < candidate.size(); ++i) {
+        const char ch = candidate[i];
+        if (pStr) {
+            if (pEsc) pEsc = false;
+            else if (ch == '\\') pEsc = true;
+            else if (ch == '"') pStr = false;
+        } else {
+            if (ch == '"') pStr = true;
+            else if (ch == '{') ++pDepth;
+            else if (ch == '}') {
+                --pDepth;
+                if (pDepth == 0 && i + 1 != candidate.size()) return false;
+            }
+        }
+    }
+    if (pDepth != 0) return false;
+    outSlice = candidate;
+    return true;
+}
+
 bool Payload(const Frame& frame, Channel channel, const FrameBounds& bounds,
              simdjson::dom::parser& parser, Object& object, size_t& headerBytes, ValidationError& error) {
     if (!Envelope(frame.header, channel, error)) return false;
@@ -952,8 +1058,15 @@ bool Payload(const Frame& frame, Channel channel, const FrameBounds& bounds,
         return Fail(error, code, "Frame payload must be a valid JSON object");
     }
     size_t payloadBytes = 0;
-    if (!MinifiedElementSize(root, bounds.maxHeaderBytes, payloadBytes) ||
-        !EncodedHeaderSizeV2(frame.header, payloadBytes, bounds.maxHeaderBytes, headerBytes, error)) {
+    if (IsNormalizedMinifiedObject(frame.header.payload_json)) {
+        payloadBytes = frame.header.payload_json.size();
+    } else if (!MinifiedElementSize(root, bounds.maxHeaderBytes, payloadBytes)) {
+        if (error.message.empty()) {
+            Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+        }
+        return false;
+    }
+    if (!EncodedHeaderSizeV2(frame.header, payloadBytes, bounds.maxHeaderBytes, headerBytes, error)) {
         if (error.message.empty()) {
             Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
         }
@@ -1228,17 +1341,27 @@ bool encode_frame(const Frame& frame, std::vector<std::byte>& bytes,
         if (parser.parse(frame.header.payload_json).get(root) != simdjson::SUCCESS || !GetObject(root, object, error, code)) {
             return Fail(error, code, "Frame payload must be a valid JSON object");
         }
+        std::string minifiedOwned;
+        std::string_view payloadSlice;
+        if (IsNormalizedMinifiedObject(frame.header.payload_json)) {
+            payloadSlice = frame.header.payload_json;
+        } else {
+            minifiedOwned = simdjson::minify(root);
+            payloadSlice = minifiedOwned;
+        }
         std::string header;
-        if (!SerializeHeader(frame.header, simdjson::minify(root), header, error, bounds.maxHeaderBytes)) return false;
-        if (static_cast<uint64_t>(header.size()) + frame.attachment.size() + kFramePrefixBytes > bounds.maxFrameBytes) {
+        if (!SerializeHeader(frame.header, payloadSlice, header, error, bounds.maxHeaderBytes)) return false;
+        const uint64_t totalSize = static_cast<uint64_t>(header.size()) + frame.attachment.size() + kFramePrefixBytes;
+        if (totalSize > bounds.maxFrameBytes) {
             return Fail(error, ErrorCode::ProtocolError, "Encoded frame exceeds its channel byte bound");
         }
-        std::vector<std::byte> encoded(kFramePrefixBytes + header.size() + frame.attachment.size());
-        write_u32_le(encoded.data(), static_cast<uint32_t>(header.size()));
-        write_u32_le(encoded.data() + 4, static_cast<uint32_t>(frame.attachment.size()));
-        std::memcpy(encoded.data() + kFramePrefixBytes, header.data(), header.size());
-        if (!frame.attachment.empty()) std::memcpy(encoded.data() + kFramePrefixBytes + header.size(), frame.attachment.data(), frame.attachment.size());
-        bytes = std::move(encoded);
+        bytes.resize(static_cast<size_t>(totalSize));
+        write_u32_le(bytes.data(), static_cast<uint32_t>(header.size()));
+        write_u32_le(bytes.data() + 4, static_cast<uint32_t>(frame.attachment.size()));
+        std::memcpy(bytes.data() + kFramePrefixBytes, header.data(), header.size());
+        if (!frame.attachment.empty()) {
+            std::memcpy(bytes.data() + kFramePrefixBytes + header.size(), frame.attachment.data(), frame.attachment.size());
+        }
         return true;
     });
 }
@@ -1268,7 +1391,13 @@ bool decode_frame(const std::vector<std::byte>& bytes, Frame& frame,
         Element payload;
         Object payloadObject;
         if (object.at_key("payload").get(payload) != simdjson::SUCCESS || !GetObject(payload, payloadObject, error, code)) return false;
-        parsed.header.payload_json = simdjson::minify(payload);
+        const std::string_view rawHeader(reinterpret_cast<const char*>(bytes.data() + kFramePrefixBytes), sizes.headerBytes);
+        std::string_view fastPayloadSlice;
+        if (ExtractNormalizedPayloadSlice(rawHeader, fastPayloadSlice)) {
+            parsed.header.payload_json.assign(fastPayloadSlice.data(), fastPayloadSlice.size());
+        } else {
+            parsed.header.payload_json = simdjson::minify(payload);
+        }
         parsed.attachment.assign(bytes.begin() + static_cast<std::ptrdiff_t>(kFramePrefixBytes + sizes.headerBytes), bytes.end());
         frame = std::move(parsed);
         return true;
@@ -2121,6 +2250,141 @@ bool parse_event(const Frame& frame, Event& event, ValidationError& error, const
         if (!Payload(frame, Channel::Event, frame_bounds(Channel::Event, limits), parser, object, headerBytes, error) ||
             !NoAttachment(frame, error, code)) return false;
         Event parsed;
+        if (frame.header.method == "request.event") {
+            // Single-pass field dispatch for the hot token event path (avoids O(N*M) Fields() + 11 at_key() scans).
+            constexpr uint32_t kF_epoch = 1u << 0;
+            constexpr uint32_t kF_eventOrdinal = 1u << 1;
+            constexpr uint32_t kF_inferenceId = 1u << 2;
+            constexpr uint32_t kF_modelId = 1u << 3;
+            constexpr uint32_t kF_sessionId = 1u << 4;
+            constexpr uint32_t kF_sequence = 1u << 5;
+            constexpr uint32_t kF_event = 1u << 6;
+            constexpr uint32_t kF_tokenId = 1u << 7;
+            constexpr uint32_t kF_executionStatus = 1u << 8;
+            constexpr uint32_t kF_promptTokens = 1u << 9;
+            constexpr uint32_t kF_generatedTokens = 1u << 10;
+            constexpr uint32_t kTokenAllMask = (1u << 11) - 1u;
+
+            uint32_t seen = 0;
+            bool isTerminalOrOther = false;
+            std::string_view eventKindSv;
+            uint32_t tokenId = 0;
+            for (const auto field : object) {
+                const std::string_view k = field.key;
+                uint32_t bit = 0;
+                if (k == "epoch") {
+                    bit = kF_epoch;
+                    std::string_view sv;
+                    if (field.value.get_string().get(sv) != simdjson::SUCCESS || !valid_epoch(sv)) {
+                        return Fail(error, code, "epoch must be a 32-character lowercase hex string");
+                    }
+                    parsed.epoch.assign(sv.data(), sv.size());
+                } else if (k == "eventOrdinal") {
+                    bit = kF_eventOrdinal;
+                    uint64_t v = 0;
+                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS || !PositiveId(v)) {
+                        return Fail(error, code, "Event ordinal must be positive");
+                    }
+                    parsed.eventOrdinal = v;
+                } else if (k == "inferenceId") {
+                    bit = kF_inferenceId;
+                    uint64_t v = 0;
+                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS || !PositiveId(v)) {
+                        return Fail(error, code, "Request event identity does not match its header");
+                    }
+                    parsed.identity.inferenceId = v;
+                } else if (k == "modelId") {
+                    bit = kF_modelId;
+                    uint64_t v = 0;
+                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS || !PositiveId(v)) {
+                        return Fail(error, code, "Request event identity does not match its header");
+                    }
+                    parsed.identity.modelId = v;
+                } else if (k == "sessionId") {
+                    bit = kF_sessionId;
+                    uint64_t v = 0;
+                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS || !PositiveId(v)) {
+                        return Fail(error, code, "Request event identity does not match its header");
+                    }
+                    parsed.identity.sessionId = v;
+                } else if (k == "sequence") {
+                    bit = kF_sequence;
+                    uint64_t v = 0;
+                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS) {
+                        return Fail(error, code, "sequence must be an unsigned integer in range");
+                    }
+                    parsed.sequence = v;
+                } else if (k == "event") {
+                    bit = kF_event;
+                    if (field.value.get_string().get(eventKindSv) != simdjson::SUCCESS || eventKindSv.size() > 16) {
+                        return Fail(error, code, "event must be a bounded UTF-8 string");
+                    }
+                    if (eventKindSv != "token") {
+                        isTerminalOrOther = true;
+                        break;
+                    }
+                } else if (k == "tokenId") {
+                    bit = kF_tokenId;
+                    uint64_t v = 0;
+                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS ||
+                        v > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+                        return Fail(error, code, "tokenId must be an unsigned integer in range");
+                    }
+                    tokenId = static_cast<uint32_t>(v);
+                } else if (k == "executionStatus") {
+                    bit = kF_executionStatus;
+                    std::string_view sv;
+                    if (field.value.get_string().get(sv) != simdjson::SUCCESS ||
+                        !parse_request_status(sv, parsed.summary.status)) {
+                        return Fail(error, code, "executionStatus has an unknown enum value");
+                    }
+                } else if (k == "promptTokensProcessed") {
+                    bit = kF_promptTokens;
+                    uint64_t v = 0;
+                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS ||
+                        v > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+                        return Fail(error, code, "promptTokensProcessed must be an unsigned integer in range");
+                    }
+                    parsed.summary.promptTokensProcessed = static_cast<uint32_t>(v);
+                } else if (k == "generatedTokens") {
+                    bit = kF_generatedTokens;
+                    uint64_t v = 0;
+                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS ||
+                        v > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+                        return Fail(error, code, "generatedTokens must be an unsigned integer in range");
+                    }
+                    parsed.summary.generatedTokens = static_cast<uint32_t>(v);
+                } else {
+                    isTerminalOrOther = true;
+                    break;
+                }
+                if ((seen & bit) != 0) {
+                    return Fail(error, code, "JSON object contains a duplicate field");
+                }
+                seen |= bit;
+            }
+            if (!isTerminalOrOther && (seen & kF_event) != 0 && eventKindSv == "token") {
+                if (seen != kTokenAllMask) {
+                    return Fail(error, code, "JSON object is missing a required field");
+                }
+                if (frame.header.request_id != parsed.identity.inferenceId) {
+                    return Fail(error, code, "Request event identity does not match its header");
+                }
+                parsed.kind = EventKind::Token;
+                if (tokenId > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
+                    parsed.sequence == 0 || parsed.sequence > limits.maxGeneratedTokens ||
+                    parsed.summary.generatedTokens != parsed.sequence ||
+                    parsed.summary.promptTokensProcessed == 0 || parsed.summary.promptTokensProcessed > limits.maxPromptTokens ||
+                    (parsed.summary.status != RequestStatus::Decode && parsed.summary.status != RequestStatus::Finalizing)) {
+                    return Fail(error, code, "Invalid token event sequence, progress, or status");
+                }
+                parsed.tokenId = static_cast<int32_t>(tokenId);
+                if (!SpecificFrameSize(headerBytes, frame.attachment.size(), limits.maxTokenFrameBytes, error)) return false;
+                event = std::move(parsed);
+                return true;
+            }
+            parsed = Event{};
+        }
         if (!Epoch(object, parsed.epoch, error, code) ||
             !Unsigned(object, "eventOrdinal", parsed.eventOrdinal, error, code) || !PositiveId(parsed.eventOrdinal)) {
             if (error.message.empty()) Fail(error, code, "Event ordinal must be positive");

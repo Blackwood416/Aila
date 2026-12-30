@@ -173,19 +173,24 @@ public:
         for (const int tokenId : state->context) hash = hash * 33u + static_cast<uint32_t>(tokenId);
         ExecutionResult result;
         if (sampling) {
-            Expect(sampling->tokenFrequencies != nullptr,
-                   "RequestState must pass incremental tokenFrequencies in SamplingInput");
-            Expect(sampling->tokenFrequencies->total_count() == sampling->generatedIds.size(),
-                   "tokenFrequencies total_count must match generatedIds size");
-            std::unordered_map<int, int> expectedCounts;
-            for (const int tokenId : sampling->generatedIds) {
-                if (tokenId >= 0) ++expectedCounts[tokenId];
-            }
-            Expect(sampling->tokenFrequencies->unique_count() == expectedCounts.size(),
-                   "tokenFrequencies unique_count must match generatedIds unique tokens");
-            for (const auto& [tokenId, count] : expectedCounts) {
-                Expect(sampling->tokenFrequencies->count(tokenId) == count,
-                       "tokenFrequencies per-token count must match generatedIds");
+            if (sampling->config.has_penalties()) {
+                Expect(sampling->tokenFrequencies != nullptr,
+                       "RequestState must pass incremental tokenFrequencies when penalties are enabled");
+                Expect(sampling->tokenFrequencies->total_count() == sampling->generatedIds.size(),
+                       "tokenFrequencies total_count must match generatedIds size");
+                std::unordered_map<int, int> expectedCounts;
+                for (const int tokenId : sampling->generatedIds) {
+                    if (tokenId >= 0) ++expectedCounts[tokenId];
+                }
+                Expect(sampling->tokenFrequencies->unique_count() == expectedCounts.size(),
+                       "tokenFrequencies unique_count must match generatedIds unique tokens");
+                for (const auto& [tokenId, count] : expectedCounts) {
+                    Expect(sampling->tokenFrequencies->count(tokenId) == count,
+                           "tokenFrequencies per-token count must match generatedIds");
+                }
+            } else {
+                Expect(sampling->tokenFrequencies == nullptr,
+                       "RequestState must omit tokenFrequencies when penalties are disabled");
             }
             state->samplingHistories.push_back(sampling->generatedIds);
             state->samplingConfigs.push_back(sampling->config);
@@ -1637,24 +1642,27 @@ void TestIncrementalFrequencyTrackerResetAndTruncate() {
     Expect(req1->Snapshot().generatedIds == std::vector<int>({7, 7, 9, 7}),
            "First request did not produce expected repeated tokens");
 
-    // Truncate session and start a new request: stale frequency counts must not carry over.
+    // Truncate session and start a new request with penalties: stale frequency counts must not carry over.
     Expect(fixture.session->Truncate(2) == 2, "Truncate failed");
     fixture.state->samples = {7, 8};
     fixture.state->samplesTaken = 0;
     fixture.state->samplingHistories.clear();
-    auto req2 = RequestState::Create(fixture.session, {3}, Options(2));
+    auto opts2 = Options(2);
+    opts2.generation.do_sample = true;
+    opts2.generation.repetition_penalty = 1.12f;
+    auto req2 = RequestState::Create(fixture.session, {3}, opts2);
     Complete(req2);
     Expect(fixture.state->samplingHistories.size() == 2 &&
                fixture.state->samplingHistories[0].empty() &&
                fixture.state->samplingHistories[1] == std::vector<int>({7}),
            "Truncated session carried stale history into next request");
 
-    // Reset session and start a third request: frequency tracker starts clean.
+    // Reset session and start a third request with penalties: frequency tracker starts clean.
     fixture.session->Reset();
     fixture.state->samples = {9, 9};
     fixture.state->samplesTaken = 0;
     fixture.state->samplingHistories.clear();
-    auto req3 = RequestState::Create(fixture.session, {4}, Options(2));
+    auto req3 = RequestState::Create(fixture.session, {4}, opts2);
     Complete(req3);
     Expect(fixture.state->samplingHistories.size() == 2 &&
                fixture.state->samplingHistories[0].empty() &&

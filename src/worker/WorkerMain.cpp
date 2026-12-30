@@ -25,6 +25,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <condition_variable>
+#include <functional>
 #include <thread>
 #include <mutex>
 
@@ -358,6 +360,55 @@ int run(const Handles& handles) {
     event.header.payload_json = "{\"level\":1,\"message\":\"Aila worker ready\"}";
     event_writer.send(event);
 
+    // Persistent single-worker runner avoids spawning/joining a new OS thread on every streamed request,
+    // and signals a Win32 manual-reset event immediately upon completion to eliminate Sleep(1) tail latency.
+    struct PersistentStreamRunner {
+        UniqueHandle done_event;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::function<void()> job;
+        bool stop = false;
+        std::thread worker;
+
+        PersistentStreamRunner()
+            : done_event(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
+            worker = std::thread([this] {
+                for (;;) {
+                    std::function<void()> task;
+                    {
+                        std::unique_lock<std::mutex> lock(mu);
+                        cv.wait(lock, [&] { return stop || static_cast<bool>(job); });
+                        if (stop && !job) return;
+                        task = std::move(job);
+                        job = nullptr;
+                    }
+                    task();
+                    if (done_event) SetEvent(done_event.get());
+                }
+            });
+        }
+        ~PersistentStreamRunner() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                stop = true;
+            }
+            cv.notify_one();
+            if (worker.joinable()) worker.join();
+        }
+        void Start(std::function<void()> task) {
+            if (done_event) ResetEvent(done_event.get());
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                job = std::move(task);
+            }
+            cv.notify_one();
+        }
+        void WaitDone() {
+            if (done_event) WaitForSingleObject(done_event.get(), INFINITE);
+        }
+    } stream_runner;
+    simdjson::dom::parser stream_parser;
+
     for (;;) {
         DWORD available = 0;
         if (PeekNamedPipe(
@@ -390,7 +441,7 @@ int run(const Handles& handles) {
             std::atomic_bool finished = false;
             uint64_t emitted_event_count = 0;
             aila::ipc::Frame stream_response;
-            std::thread inference([&] {
+            stream_runner.Start([&] {
                 stream_response = dispatcher.dispatch_stream(
                     command,
                     [&](const aila::ipc::Frame& stream_event) {
@@ -412,7 +463,13 @@ int run(const Handles& handles) {
                     break;
                 }
                 if (pending == 0) {
-                    Sleep(1);
+                    if (stream_runner.done_event) {
+                        if (WaitForSingleObject(stream_runner.done_event.get(), 2) == WAIT_OBJECT_0) {
+                            break;
+                        }
+                    } else {
+                        Sleep(1);
+                    }
                     continue;
                 }
                 aila::ipc::Frame control;
@@ -420,12 +477,11 @@ int run(const Handles& handles) {
                     cancelled.store(true, std::memory_order_release);
                     break;
                 }
-                simdjson::dom::parser parser;
                 simdjson::dom::element payload;
                 uint64_t target = 0;
                 if (control.header.kind != "request" || control.header.method != "cancel" ||
                     control.header.request_id != command.header.request_id ||
-                    parser.parse(control.header.payload_json).get(payload) != simdjson::SUCCESS ||
+                    stream_parser.parse(control.header.payload_json).get(payload) != simdjson::SUCCESS ||
                     payload["requestId"].get_uint64().get(target) != simdjson::SUCCESS ||
                     target != command.header.request_id) {
                     cancelled.store(true, std::memory_order_release);
@@ -433,16 +489,15 @@ int run(const Handles& handles) {
                 }
                 cancelled.store(true, std::memory_order_release);
             }
-            inference.join();
+            stream_runner.WaitDone();
             const uint64_t terminal_count = emitted_event_count + 1;
             if (terminal_count == 0 || terminal_count > aila::ipc::kMaxStreamEventCount) {
                 throw std::runtime_error("stream emitted too many events");
             }
             if (stream_response.header.kind == "result") {
-                simdjson::dom::parser parser;
                 simdjson::dom::element payload;
                 uint64_t declared_count = 0;
-                if (parser.parse(stream_response.header.payload_json).get(payload) !=
+                if (stream_parser.parse(stream_response.header.payload_json).get(payload) !=
                         simdjson::SUCCESS ||
                     payload["eventCount"].get_uint64().get(declared_count) !=
                         simdjson::SUCCESS ||
@@ -450,11 +505,10 @@ int run(const Handles& handles) {
                     throw std::runtime_error("stream result omitted terminal eventCount");
                 }
             } else if (stream_response.header.kind == "error") {
-                simdjson::dom::parser parser;
                 simdjson::dom::element payload;
                 int64_t code = 0;
                 std::string_view message;
-                if (parser.parse(stream_response.header.payload_json).get(payload) !=
+                if (stream_parser.parse(stream_response.header.payload_json).get(payload) !=
                         simdjson::SUCCESS ||
                     payload["code"].get_int64().get(code) != simdjson::SUCCESS ||
                     payload["message"].get_string().get(message) != simdjson::SUCCESS ||

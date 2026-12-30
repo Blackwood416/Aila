@@ -78,6 +78,7 @@ struct ScheduledRequestState {
     uint64_t deliveredTokens = 0;
     size_t maxNewTokens = 0;
     ScheduledRequestSnapshot snapshot;
+    std::function<void()> onReady;
     std::atomic<RequestEndReason> cancellation{RequestEndReason::None};
     bool terminalReady = false;
     bool detached = false;
@@ -195,17 +196,14 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
         std::vector<BufferedToken>().swap(releasedBuffer);
         releasedCredit.reset();
         entry->changed.notify_all();
+        if (entry->onReady) {
+            try { entry->onReady(); } catch (...) {}
+        }
     }
 
-    std::shared_ptr<RequestState> PrepareOne(
-        const std::shared_ptr<ScheduledRequestState>& entry, size_t& processed) {
-        bool domainFaulted = false;
-        bool shutdown = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            domainFaulted = fault.Faulted();
-            shutdown = stopping;
-        }
+    std::shared_ptr<RequestState> PrepareOneWithState(
+        const std::shared_ptr<ScheduledRequestState>& entry, size_t& processed,
+        bool domainFaulted, bool shutdown) {
         if (domainFaulted) entry->Cancel(RequestEndReason::RuntimeFault);
         else if (shutdown) entry->Cancel(RequestEndReason::SchedulerStopped);
 
@@ -226,6 +224,18 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
             request->Cancel();
         }
         return request;
+    }
+
+    std::shared_ptr<RequestState> PrepareOne(
+        const std::shared_ptr<ScheduledRequestState>& entry, size_t& processed) {
+        bool domainFaulted = false;
+        bool shutdown = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            domainFaulted = fault.Faulted();
+            shutdown = stopping;
+        }
+        return PrepareOneWithState(entry, processed, domainFaulted, shutdown);
     }
 
     bool PublishOne(const std::shared_ptr<ScheduledRequestState>& entry,
@@ -291,7 +301,10 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                      ErrorCode::RuntimeFault, {}, processed);
             return true;
         }
-        entry->changed.notify_all();
+        entry->changed.notify_one();
+        if (step.tokenId && entry->onReady) {
+            try { entry->onReady(); } catch (...) {}
+        }
         return false;
     }
 
@@ -354,15 +367,23 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
             std::copy_n(bounded.data(), failureSize, failure.data());
         };
         try {
-            std::vector<std::shared_ptr<RequestState>> requests;
-            requests.reserve(entries.size());
+            bool domainFaulted = false;
+            bool shutdown = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                domainFaulted = fault.Faulted();
+                shutdown = stopping;
+            }
+            std::array<std::shared_ptr<RequestState>, MaxDecodeBatchSize> requests;
+            size_t count = 0;
             for (const auto& entry : entries) {
                 size_t processed = 0;
-                requests.push_back(PrepareOne(entry, processed));
+                requests[count++] = PrepareOneWithState(entry, processed, domainFaulted, shutdown);
             }
-            const auto steps = RequestState::StepDecodeBatch(requests);
+            std::array<StepResult, MaxDecodeBatchSize> steps;
+            RequestState::StepDecodeBatchInto(requests.data(), count, steps);
             std::array<RequestProgress, MaxDecodeBatchSize> progress;
-            for (size_t i = 0; i < requests.size(); ++i) {
+            for (size_t i = 0; i < count; ++i) {
                 progress[i] = requests[i]->Progress();
                 if (progress[i].errorCode == ErrorCode::RuntimeFault) Fault(progress[i].ErrorMessage());
             }
@@ -581,16 +602,18 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                 allReqs[i] = PrepareOne(allEntries[i], processed);
             }
 
-            auto gatherReqs = [&](const std::vector<size_t>& idxs) {
-                std::vector<std::shared_ptr<RequestState>> out;
-                out.reserve(idxs.size());
-                for (size_t idx : idxs) out.push_back(allReqs[idx]);
-                return out;
+            std::vector<std::shared_ptr<RequestState>> reqsScratch;
+            reqsScratch.reserve(MaxDecodeBatchSize);
+            std::vector<size_t> survivorsScratch;
+            survivorsScratch.reserve(MaxDecodeBatchSize);
+            auto gatherReqsInto = [&](const std::vector<size_t>& idxs) -> const std::vector<std::shared_ptr<RequestState>>& {
+                reqsScratch.clear();
+                for (size_t idx : idxs) reqsScratch.push_back(allReqs[idx]);
+                return reqsScratch;
             };
 
             auto publishGroup = [&](std::vector<size_t>& idxs, const std::vector<StepResult>& steps) {
-                std::vector<size_t> survivors;
-                survivors.reserve(idxs.size());
+                survivorsScratch.clear();
                 for (size_t k = 0; k < idxs.size(); ++k) {
                     const size_t orig = idxs[k];
                     const auto prog = allReqs[orig]->Progress();
@@ -598,10 +621,10 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                     if (PublishOne(allEntries[orig], allReqs[orig], steps[k], prog)) {
                         completedMask |= (uint64_t{1} << orig);
                     } else if (entryCanContinue(allEntries[orig])) {
-                        survivors.push_back(orig);
+                        survivorsScratch.push_back(orig);
                     }
                 }
-                idxs.swap(survivors);
+                idxs.swap(survivorsScratch);
             };
 
             // Prelude: submit Group 0 into Stage 0 (slot 0).
@@ -609,8 +632,7 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
             int inflight = 0;
             uint32_t inflightSlot = 0;
             {
-                auto reqs0 = gatherReqs(groupIdx[0]);
-                (void)RequestState::StepPipelinePingPongBeat(reqs0, inflightSlot, states[0], nullptr, 0);
+                (void)RequestState::StepPipelinePingPongBeat(gatherReqsInto(groupIdx[0]), inflightSlot, states[0], nullptr, 0);
             }
 
             // Steady-state Ping-Pong: overlap StageTail(inflight) with Stage0(next).
@@ -626,9 +648,8 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                     publishGroup(groupIdx[inflight], steps);
                     break;
                 }
-                auto reqsNext = gatherReqs(groupIdx[next]);
                 const auto steps = RequestState::StepPipelinePingPongBeat(
-                    reqsNext, nextSlot, states[next], &states[inflight], inflightSlot);
+                    gatherReqsInto(groupIdx[next]), nextSlot, states[next], &states[inflight], inflightSlot);
                 publishGroup(groupIdx[inflight], steps);
 
                 inflight = next;
@@ -953,7 +974,8 @@ SchedulerSnapshot Scheduler::Snapshot() const {
 }
 
 std::shared_ptr<ScheduledRequest> Scheduler::Submit(
-    std::shared_ptr<SessionState> session, std::vector<int> promptIds, RequestOptions options) {
+    std::shared_ptr<SessionState> session, std::vector<int> promptIds, RequestOptions options,
+    std::function<void()> onReady) {
     const auto retained = state;
     const auto& limits = retained->options;
     if (!session || promptIds.empty() ||
@@ -1000,6 +1022,7 @@ std::shared_ptr<ScheduledRequest> Scheduler::Submit(
     entry->maxNewTokens = maxNewTokens;
     entry->snapshot.requestId = requestId;
     entry->credit = std::move(credit);
+    entry->onReady = std::move(onReady);
     // Retain only the validated input size, not a caller's arbitrarily large
     // vector capacity. The caller owns any input memory before Submit.
     std::vector<int>(promptIds.begin(), promptIds.end()).swap(promptIds);

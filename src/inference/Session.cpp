@@ -283,58 +283,75 @@ std::optional<DecodeWindowResult> SessionState::ExecuteWindow(
 }
 
 
-std::vector<ExecutionResult> SessionState::ExecuteDecodeBatch(
-    const std::vector<SessionDecodeInput>& rows) {
-    if (rows.empty() || rows.size() > MaxDecodeBatchSize) {
+size_t SessionState::ExecuteDecodeBatchInto(
+    const SessionDecodeInput* rows,
+    size_t count,
+    std::array<ExecutionResult, MaxDecodeBatchSize>& outResults) {
+    if (!rows || count == 0 || count > MaxDecodeBatchSize) {
         throw Error(ErrorCode::InvalidArgument, "Decode batch must contain between one and four rows");
     }
-    std::vector<SessionState*> ordered;
-    ordered.reserve(rows.size());
-    for (const auto& row : rows) {
-        if (!row.session) throw Error(ErrorCode::InvalidArgument, "Decode batch session must not be null");
-        ordered.push_back(row.session);
+    std::array<SessionState*, MaxDecodeBatchSize> ordered{};
+    for (size_t i = 0; i < count; ++i) {
+        if (!rows[i].session) throw Error(ErrorCode::InvalidArgument, "Decode batch session must not be null");
+        ordered[i] = rows[i].session;
     }
-    std::sort(ordered.begin(), ordered.end(), std::less<SessionState*>{});
-    if (std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end()) {
-        throw Error(ErrorCode::InvalidArgument, "Decode batch contains a duplicate session");
+    for (size_t i = 1; i < count; ++i) {
+        SessionState* cur = ordered[i];
+        size_t j = i;
+        while (j > 0 && std::less<SessionState*>{}(cur, ordered[j - 1])) {
+            ordered[j] = ordered[j - 1];
+            --j;
+        }
+        ordered[j] = cur;
     }
-    if (rows.size() == 1) {
-        const auto& row = rows.front();
-        return {row.session->Execute({row.tokenId}, row.sampling, row.captureLogits)};
+    for (size_t i = 1; i < count; ++i) {
+        if (ordered[i] == ordered[i - 1]) {
+            throw Error(ErrorCode::InvalidArgument, "Decode batch contains a duplicate session");
+        }
     }
-    const void* key = rows.front().session->DecodeBatchKey();
+    if (count == 1) {
+        thread_local std::vector<int> singleToken(1);
+        singleToken[0] = rows[0].tokenId;
+        outResults[0] = rows[0].session->Execute(singleToken, rows[0].sampling, rows[0].captureLogits);
+        return 1;
+    }
+    const void* key = rows[0].session->DecodeBatchKey();
     if (!key) throw Error(ErrorCode::UnsupportedModel, "Session backend does not support decode batching");
-    for (const auto& row : rows) {
-        if (row.session->DecodeBatchKey() != key) {
+    for (size_t i = 1; i < count; ++i) {
+        if (rows[i].session->DecodeBatchKey() != key) {
             throw Error(ErrorCode::InvalidArgument, "Decode batch sessions must share the same loaded model and adapter");
         }
     }
 
-    // Stable lock ordering also protects direct diagnostic batch callers.
-    std::vector<std::unique_lock<std::mutex>> locks;
-    locks.reserve(ordered.size());
-    for (auto* session : ordered) locks.emplace_back(session->operationMutex);
-    std::vector<int> positions;
-    std::vector<BackendDecodeInput> inputs;
-    positions.reserve(rows.size());
-    inputs.reserve(rows.size());
-    for (const auto& row : rows) {
-        auto& session = *row.session;
-        if (row.tokenId < 0 || row.tokenId >= session.vocabSize) {
+    // Stable lock ordering on the stack (no heap allocations).
+    std::array<std::unique_lock<std::mutex>, MaxDecodeBatchSize> locks;
+    for (size_t i = 0; i < count; ++i) {
+        locks[i] = std::unique_lock<std::mutex>(ordered[i]->operationMutex);
+    }
+    std::array<int, MaxDecodeBatchSize> positions{};
+    thread_local std::vector<BackendDecodeInput> inputs;
+    inputs.clear();
+    struct InputsClearGuard {
+        std::vector<BackendDecodeInput>& v;
+        ~InputsClearGuard() { v.clear(); }
+    } clearGuard{inputs};
+    for (size_t i = 0; i < count; ++i) {
+        auto& session = *rows[i].session;
+        if (rows[i].tokenId < 0 || rows[i].tokenId >= session.vocabSize) {
             throw Error(ErrorCode::InvalidArgument, "Decode batch token ID is outside the model vocabulary");
         }
         const int position = CheckedContextLength(*session.backend, session.capacity);
         if (position == session.capacity) {
             throw Error(ErrorCode::ContextOverflow, "Decode batch token exceeds the session context capacity");
         }
-        positions.push_back(position);
-        inputs.push_back({session.backend.get(), row.tokenId, row.sampling, row.captureLogits});
+        positions[i] = position;
+        inputs.push_back({session.backend.get(), rows[i].tokenId, rows[i].sampling, rows[i].captureLogits});
     }
-    auto results = rows.front().session->backend->ForwardDecodeBatch(inputs);
-    if (results.size() != rows.size()) {
+    auto results = rows[0].session->backend->ForwardDecodeBatch(inputs);
+    if (results.size() != count) {
         throw Error(ErrorCode::RuntimeFault, "Session backend returned an invalid decode batch row count");
     }
-    for (size_t i = 0; i < rows.size(); ++i) {
+    for (size_t i = 0; i < count; ++i) {
         const auto& session = *rows[i].session;
         if (CheckedContextLength(*session.backend, session.capacity) != positions[i] + 1) {
             throw Error(ErrorCode::RuntimeFault, "Session backend did not consume exactly one token per decode batch row");
@@ -345,7 +362,18 @@ std::vector<ExecutionResult> SessionState::ExecuteDecodeBatch(
         if (rows[i].captureLogits && results[i].logits.size() != static_cast<size_t>(session.vocabSize)) {
             throw Error(ErrorCode::RuntimeFault, "Session backend returned an invalid decode batch logits size");
         }
+        outResults[i] = std::move(results[i]);
     }
+    return count;
+}
+
+std::vector<ExecutionResult> SessionState::ExecuteDecodeBatch(
+    const std::vector<SessionDecodeInput>& rows) {
+    std::array<ExecutionResult, MaxDecodeBatchSize> outResults;
+    const size_t n = ExecuteDecodeBatchInto(rows.data(), rows.size(), outResults);
+    std::vector<ExecutionResult> results;
+    results.reserve(n);
+    for (size_t i = 0; i < n; ++i) results.push_back(std::move(outResults[i]));
     return results;
 }
 

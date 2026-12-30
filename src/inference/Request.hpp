@@ -83,7 +83,8 @@ struct RequestProgress {
     size_t promptTokensProcessed = 0;
     size_t generatedTokens = 0;
     std::optional<ErrorCode> errorCode;
-    std::array<char, 1024> errorText{};
+    // Intentionally left uninitialized on the hot path; valid bytes are [0, errorSize).
+    std::array<char, 1024> errorText;
     size_t errorSize = 0;
     std::string_view ErrorMessage() const noexcept { return {errorText.data(), errorSize}; }
 };
@@ -118,6 +119,10 @@ public:
     // visible in each Progress so a Scheduler can stop its whole device domain.
     static std::vector<StepResult> StepDecodeBatch(
         const std::vector<std::shared_ptr<RequestState>>& requests);
+    static size_t StepDecodeBatchInto(
+        const std::shared_ptr<RequestState>* requests,
+        size_t count,
+        std::array<StepResult, MaxDecodeBatchSize>& outSteps);
     void Cancel() noexcept { cancelRequested.store(true); }
     // True when a decode-batch row can be fed pendingToken: a token is pending
     // and no unpublished decode-window bonus tokens (DFlash2/MTP) are held.
@@ -184,6 +189,7 @@ private:
     std::atomic<bool> cancelRequested{false};
     RequestSnapshot snapshot;
     ops::TokenFrequencyTracker tokenFrequencies;
+    std::vector<int> singleTokenBuf_{0};
     int pendingToken = -1;
     // Verified but unpublished and uncached. The preceding output was already
     // committed by ExecuteWindow, so it must never be forwarded a second time.

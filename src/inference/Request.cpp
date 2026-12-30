@@ -10,6 +10,11 @@
 namespace aila::inference {
 namespace {
 
+inline bool DeviceSamplingEnabled() noexcept {
+    static const int enabled = aila::env::read_int_raw("AILA_DEVICE_SAMPLING", 1);
+    return enabled != 0;
+}
+
 void ValidateOptions(const std::shared_ptr<SessionState>& session,
                      const std::vector<int>& promptIds,
                      const RequestOptions& options) {
@@ -256,7 +261,9 @@ StepResult RequestState::PublishSample(ExecutionResult result, bool closeExceeds
     }
 
     snapshot.generatedIds.push_back(result.tokenId);
-    tokenFrequencies.record(result.tokenId);
+    if (options.generation.has_penalties()) {
+        tokenFrequencies.record(result.tokenId);
+    }
     if (options.thinkingBudget && !forcedToken) {
         const auto& budget = *options.thinkingBudget;
         if (result.tokenId == budget.openTokenId) insideThinking = true;
@@ -310,7 +317,7 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
         SamplingInput sampling{options.generation, snapshot.generatedIds, rng,
                                options.forceHostSampling, options.legacyPrefillLogits,
                                suppressToolEos ? &options.stopTokenIds : nullptr,
-                               &tokenFrequencies};
+                               options.generation.has_penalties() ? &tokenFrequencies : nullptr};
         const bool closeExceedsRemaining = PrepareThinkingClose();
         const SamplingInput* nextSample = options.prefillOnly || forcingThinkingClose || closeExceedsRemaining ? nullptr : &sampling;
         if (snapshot.status == RequestStatus::Queued ||
@@ -356,7 +363,7 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
                 ? session->VocabSize() : g.top_k;
             const bool sampleWindowOk = !g.do_sample ||
                 (effTopK > 0 && effTopK <= 64 && g.temperature > 0.0f && g.top_p > 0.0f &&
-                 aila::env::read_int_raw("AILA_DEVICE_SAMPLING", 1) != 0);
+                 DeviceSamplingEnabled());
             size_t maxWindowLimit = std::min<size_t>(static_cast<size_t>(std::max(1, session->MaxDecodeWindowWidth())), size_t(g.max_new_tokens) - snapshot.generatedIds.size());
             bool thinkingWindowOk = !forcingThinkingClose && !closeExceedsRemaining;
             if (thinkingWindowOk && options.thinkingBudget && insideThinking &&
@@ -406,7 +413,8 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
                     return published;
                 }
             }
-            result = session->Execute({pendingToken}, nextSample);
+            singleTokenBuf_[0] = pendingToken;
+            result = session->Execute(singleTokenBuf_, nextSample);
             pendingToken = -1;
             if (cancelRequested.load(std::memory_order_acquire)) {
                 return Finish(RequestStatus::Cancelled);
@@ -414,7 +422,8 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
         } else if (snapshot.status == RequestStatus::Finalizing) {
             // The last emitted token has not yet been consumed. Flush it so a
             // completed session is ready for an appended prompt without replay.
-            session->Execute({pendingToken}, nullptr);
+            singleTokenBuf_[0] = pendingToken;
+            session->Execute(singleTokenBuf_, nullptr);
             pendingToken = -1;
             return Finish(cancelRequested.load(std::memory_order_acquire)
                               ? RequestStatus::Cancelled
@@ -433,13 +442,15 @@ StepResult RequestState::StepLocked(size_t outputSlots) {
     }
 }
 
-std::vector<StepResult> RequestState::StepDecodeBatch(
-    const std::vector<std::shared_ptr<RequestState>>& requests) {
+size_t RequestState::StepDecodeBatchInto(
+    const std::shared_ptr<RequestState>* requests,
+    size_t count,
+    std::array<StepResult, MaxDecodeBatchSize>& outSteps) {
     constexpr size_t MaxBatchSize = MaxDecodeBatchSize;
-    if (requests.empty() || requests.size() > MaxBatchSize) {
+    if (!requests || count == 0 || count > MaxBatchSize) {
         throw Error(ErrorCode::InvalidArgument, "Decode batch must contain between one and four requests");
     }
-    for (size_t i = 0; i < requests.size(); ++i) {
+    for (size_t i = 0; i < count; ++i) {
         if (!requests[i]) throw Error(ErrorCode::InvalidArgument, "Decode batch request must not be null");
         for (size_t j = 0; j < i; ++j) {
             if (requests[i] == requests[j]) {
@@ -447,20 +458,24 @@ std::vector<StepResult> RequestState::StepDecodeBatch(
             }
         }
     }
-    if (requests.size() == 1) return {requests.front()->Step()};
-    const void* batchKey = requests.front()->DecodeBatchKey();
-    if (!batchKey || std::any_of(requests.begin(), requests.end(), [&](const auto& request) {
-            return request->DecodeBatchKey() != batchKey;
-        })) {
+    if (count == 1) {
+        outSteps[0] = requests[0]->Step();
+        return 1;
+    }
+    const void* batchKey = requests[0]->DecodeBatchKey();
+    if (!batchKey) {
         throw Error(ErrorCode::InvalidArgument, "Decode batch requests must share a batch-capable model");
     }
+    for (size_t i = 1; i < count; ++i) {
+        if (requests[i]->DecodeBatchKey() != batchKey) {
+            throw Error(ErrorCode::InvalidArgument, "Decode batch requests must share a batch-capable model");
+        }
+    }
 
-    // Retain every row through deferred callbacks, even if the caller releases
-    // its vector/handles from a callback. Claim all step guards before touching
-    // request state; overlapping/reentrant batches fail Busy without a partial
-    // advance. Locks unwind before logs, and flags unwind after those callbacks.
-    const auto retained = requests;
-    std::vector<StepResult> steps(retained.size());
+    // Retain every row on the stack (no heap vector allocation) through deferred callbacks.
+    std::array<std::shared_ptr<RequestState>, MaxBatchSize> retained;
+    for (size_t i = 0; i < count; ++i) retained[i] = requests[i];
+
     struct ReleaseFlags {
         std::array<std::atomic<bool>*, MaxBatchSize> flags{};
         size_t count = 0;
@@ -468,22 +483,21 @@ std::vector<StepResult> RequestState::StepDecodeBatch(
             for (size_t i = 0; i < count; ++i) flags[i]->store(false, std::memory_order_release);
         }
     } releaseFlags;
-    for (const auto& request : retained) {
+    for (size_t i = 0; i < count; ++i) {
         bool expected = false;
-        if (!request->stepInProgress.compare_exchange_strong(expected, true,
+        if (!retained[i]->stepInProgress.compare_exchange_strong(expected, true,
                 std::memory_order_acquire, std::memory_order_relaxed)) {
             throw Error(ErrorCode::Busy, "Decode batch request step is already in progress");
         }
-        releaseFlags.flags[releaseFlags.count++] = &request->stepInProgress;
+        releaseFlags.flags[releaseFlags.count++] = &retained[i]->stepInProgress;
     }
     aila::ScopedLogDeferral deferLogs;
     std::array<std::unique_lock<std::mutex>, MaxBatchSize> locks;
-    for (size_t i = 0; i < retained.size(); ++i) {
+    for (size_t i = 0; i < count; ++i) {
         locks[i] = std::unique_lock<std::mutex>(retained[i]->stepMutex);
     }
-    // Validate the whole call before terminalizing cancellations or changing
-    // thinking state, so an invalid direct caller has no partial side effects.
-    for (const auto& request : retained) {
+    for (size_t i = 0; i < count; ++i) {
+        const auto& request = retained[i];
         if (!IsTerminal(request->snapshot.status) &&
             !request->cancelRequested.load(std::memory_order_acquire) &&
             request->snapshot.status != RequestStatus::Decode &&
@@ -497,24 +511,24 @@ std::vector<StepResult> RequestState::StepDecodeBatch(
                         "Decode batch contains a request with a pending decode window");
         }
     }
-    for (size_t i = 0; i < retained.size(); ++i) {
-        steps[i] = {retained[i]->snapshot.status, std::nullopt, false};
+    for (size_t i = 0; i < count; ++i) {
+        outSteps[i] = {retained[i]->snapshot.status, std::nullopt, false};
     }
 
     std::array<std::optional<SamplingInput>, MaxBatchSize> sampling;
     std::array<size_t, MaxBatchSize> rowIndices{};
     std::array<bool, MaxBatchSize> closeExceedsRemaining{};
     try {
-        std::vector<SessionDecodeInput> rows;
-        rows.reserve(retained.size());
-        for (size_t i = 0; i < retained.size(); ++i) {
+        std::array<SessionDecodeInput, MaxBatchSize> rows;
+        size_t rowCount = 0;
+        for (size_t i = 0; i < count; ++i) {
             auto& request = *retained[i];
             if (IsTerminal(request.snapshot.status)) {
-                steps[i] = {request.snapshot.status, std::nullopt, false};
+                outSteps[i] = {request.snapshot.status, std::nullopt, false};
                 continue;
             }
             if (request.cancelRequested.load(std::memory_order_acquire)) {
-                steps[i] = request.Finish(RequestStatus::Cancelled);
+                outSteps[i] = request.Finish(RequestStatus::Cancelled);
                 continue;
             }
             closeExceedsRemaining[i] = request.PrepareThinkingClose();
@@ -525,50 +539,61 @@ std::vector<StepResult> RequestState::StepDecodeBatch(
             sampling[i].emplace(SamplingInput{request.options.generation, request.snapshot.generatedIds,
                 request.rng, request.options.forceHostSampling, request.options.legacyPrefillLogits,
                 suppressToolEos ? &request.options.stopTokenIds : nullptr,
-                &request.tokenFrequencies});
+                request.options.generation.has_penalties() ? &request.tokenFrequencies : nullptr});
             const SamplingInput* nextSample =
                 request.snapshot.status == RequestStatus::Finalizing || request.forcingThinkingClose ||
                 closeExceedsRemaining[i] ? nullptr : &*sampling[i];
-            rowIndices[rows.size()] = i;
-            rows.push_back({request.session.get(), request.pendingToken, nextSample, false});
+            rowIndices[rowCount] = i;
+            rows[rowCount++] = {request.session.get(), request.pendingToken, nextSample, false};
         }
-        if (rows.empty()) return steps;
-        auto results = SessionState::ExecuteDecodeBatch(rows);
-        if (results.size() != rows.size()) {
+        if (rowCount == 0) return count;
+        std::array<ExecutionResult, MaxBatchSize> results;
+        const size_t resultCount = SessionState::ExecuteDecodeBatchInto(rows.data(), rowCount, results);
+        if (resultCount != rowCount) {
             throw Error(ErrorCode::RuntimeFault, "Decode batch backend returned an invalid result count");
         }
-        for (size_t row = 0; row < rows.size(); ++row) {
+        for (size_t row = 0; row < rowCount; ++row) {
             const size_t i = rowIndices[row];
             auto& request = *retained[i];
             request.pendingToken = -1;
             request.decodeBatchReady.store(false, std::memory_order_release);
             if (request.cancelRequested.load(std::memory_order_acquire)) {
-                steps[i] = request.Finish(RequestStatus::Cancelled);
+                outSteps[i] = request.Finish(RequestStatus::Cancelled);
             } else if (request.snapshot.status == RequestStatus::Finalizing) {
-                steps[i] = request.Finish(RequestStatus::Completed, {}, std::nullopt, RequestEndReason::Length);
+                outSteps[i] = request.Finish(RequestStatus::Completed, {}, std::nullopt, RequestEndReason::Length);
             } else {
-                steps[i] = request.PublishSample(std::move(results[row]), closeExceedsRemaining[i]);
+                outSteps[i] = request.PublishSample(std::move(results[row]), closeExceedsRemaining[i]);
             }
         }
     } catch (const Error& error) {
-        for (size_t i = 0; i < retained.size(); ++i) {
+        for (size_t i = 0; i < count; ++i) {
             if (!IsTerminal(retained[i]->snapshot.status)) {
-                steps[i] = retained[i]->Finish(RequestStatus::Failed, error.what(), error.Code());
+                outSteps[i] = retained[i]->Finish(RequestStatus::Failed, error.what(), error.Code());
             }
         }
     } catch (const std::exception& error) {
-        for (size_t i = 0; i < retained.size(); ++i) {
+        for (size_t i = 0; i < count; ++i) {
             if (!IsTerminal(retained[i]->snapshot.status)) {
-                steps[i] = retained[i]->Finish(RequestStatus::Failed, error.what());
+                outSteps[i] = retained[i]->Finish(RequestStatus::Failed, error.what());
             }
         }
     } catch (...) {
-        for (size_t i = 0; i < retained.size(); ++i) {
+        for (size_t i = 0; i < count; ++i) {
             if (!IsTerminal(retained[i]->snapshot.status)) {
-                steps[i] = retained[i]->Finish(RequestStatus::Failed, "Unknown decode batch failure");
+                outSteps[i] = retained[i]->Finish(RequestStatus::Failed, "Unknown decode batch failure");
             }
         }
     }
+    return count;
+}
+
+std::vector<StepResult> RequestState::StepDecodeBatch(
+    const std::vector<std::shared_ptr<RequestState>>& requests) {
+    std::array<StepResult, MaxDecodeBatchSize> outSteps;
+    const size_t n = StepDecodeBatchInto(requests.data(), requests.size(), outSteps);
+    std::vector<StepResult> steps;
+    steps.reserve(n);
+    for (size_t i = 0; i < n; ++i) steps.push_back(std::move(outSteps[i]));
     return steps;
 }
 
@@ -587,7 +612,9 @@ RequestProgress RequestState::Progress() const {
     result.generatedTokens = snapshot.generatedIds.size();
     result.errorCode = snapshot.errorCode;
     result.errorSize = std::min(snapshot.error.size(), result.errorText.size());
-    std::copy_n(snapshot.error.data(), result.errorSize, result.errorText.data());
+    if (result.errorSize > 0) {
+        std::copy_n(snapshot.error.data(), result.errorSize, result.errorText.data());
+    }
     return result;
 }
 
@@ -693,7 +720,7 @@ std::vector<StepResult> RequestState::StepPipelinePingPongBeat(
                     req.options.generation, req.snapshot.generatedIds, req.rng,
                     req.options.forceHostSampling, req.options.legacyPrefillLogits,
                     inflightTailState->suppressToolEos[r] ? &req.options.stopTokenIds : nullptr,
-                    &req.tokenFrequencies});
+                    req.options.generation.has_penalties() ? &req.tokenFrequencies : nullptr});
                 sampPtr = &*tailSampling[r];
             }
             tailRows.push_back({req.session.get(), inflightTailState->tokenIds[r], sampPtr, false});
@@ -767,7 +794,7 @@ bool RequestState::SpecWindowEligible(size_t outputSlots) const {
         ? session->VocabSize() : g.top_k;
     const bool sampleWindowOk = !g.do_sample ||
         (effTopK > 0 && effTopK <= 64 && g.temperature > 0.0f && g.top_p > 0.0f &&
-         aila::env::read_int_raw("AILA_DEVICE_SAMPLING", 1) != 0);
+         DeviceSamplingEnabled());
     if (!sampleWindowOk) return false;
     if (static_cast<size_t>(g.max_new_tokens) <= snapshot.generatedIds.size()) return false;
     size_t maxWindowLimit = std::min<size_t>(
@@ -922,7 +949,7 @@ std::vector<StepResult> RequestState::StepPipelineSpecPingPongBeat(
                 req.options.generation, req.snapshot.generatedIds, req.rng,
                 req.options.forceHostSampling, req.options.legacyPrefillLogits,
                 suppressToolEos ? &req.options.stopTokenIds : nullptr,
-                &req.tokenFrequencies});
+                req.options.generation.has_penalties() ? &req.tokenFrequencies : nullptr});
         }
         outStage0State.request = stage0Req;
         outStage0State.pendingToken = req.pendingToken;
@@ -950,7 +977,7 @@ std::vector<StepResult> RequestState::StepPipelineSpecPingPongBeat(
                 req.options.generation, req.snapshot.generatedIds, req.rng,
                 req.options.forceHostSampling, req.options.legacyPrefillLogits,
                 inflightTailState->suppressToolEos ? &req.options.stopTokenIds : nullptr,
-                &req.tokenFrequencies});
+                req.options.generation.has_penalties() ? &req.tokenFrequencies : nullptr});
         }
         tailInput.session = req.session.get();
         tailInput.pendingToken = inflightTailState->pendingToken;
@@ -979,7 +1006,7 @@ std::vector<StepResult> RequestState::StepPipelineSpecPingPongBeat(
                 req.options.generation, req.snapshot.generatedIds, req.rng,
                 req.options.forceHostSampling, req.options.legacyPrefillLogits,
                 suppressToolEos ? &req.options.stopTokenIds : nullptr,
-                &req.tokenFrequencies});
+                req.options.generation.has_penalties() ? &req.tokenFrequencies : nullptr});
         }
         SessionSpecPingPongInput in{};
         in.session = req.session.get();
