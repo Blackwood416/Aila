@@ -2698,6 +2698,15 @@ textarea::placeholder {
   gap: 6px;
   margin: 8px 0 6px;
 }
+.env-empty-hint {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  padding: 8px 0;
+}
 .env-badge-exp {
   background: rgba(245, 158, 11, 0.14);
   color: #b45309;
