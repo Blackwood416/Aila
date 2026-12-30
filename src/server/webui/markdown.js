@@ -51,6 +51,10 @@
     return null;
   }
 
+  const KATEX_CSS_HREF = '/vendor/katex/katex.min.css';
+  const KATEX_JS_SRC = '/vendor/katex/katex.min.js';
+  let katexLoadPromise = null;
+
   function mathBlockLabel() {
     if (typeof window !== 'undefined' && window.AilaI18n && typeof window.AilaI18n.t === 'function') {
       const label = window.AilaI18n.t('mathBlockLabel');
@@ -59,9 +63,104 @@
     return 'Display math formula';
   }
 
-  function wrapMathBlock(innerHtml) {
+  function wrapMathBlock(innerHtml, extraAttrs) {
     return '<div class="md-math-block" tabindex="0" role="region" aria-label="' +
-      mathBlockLabel() + '" data-i18n-aria-label="mathBlockLabel">' + innerHtml + '</div>';
+      mathBlockLabel() + '" data-i18n-aria-label="mathBlockLabel"' +
+      (extraAttrs ? ' ' + extraAttrs : '') + '>' + innerHtml + '</div>';
+  }
+
+  function renderKatexHtml(src, displayMode) {
+    return window.katex.renderToString(src, {
+      displayMode: Boolean(displayMode),
+      throwOnError: false,
+      strict: false,
+      trust: false,
+      output: 'htmlAndMathml',
+      errorColor: 'var(--sem-error)',
+    });
+  }
+
+  function hydratePendingMath(root) {
+    if (typeof window === 'undefined' || !window.katex || typeof window.katex.renderToString !== 'function') {
+      return 0;
+    }
+    const scope = root || (typeof document !== 'undefined' ? document : null);
+    if (!scope || typeof scope.querySelectorAll !== 'function') return 0;
+    const nodes = scope.querySelectorAll('[data-katex-pending]');
+    let upgraded = 0;
+    for (const node of nodes) {
+      const mode = node.getAttribute('data-katex-pending');
+      const fallback = (typeof node.querySelector === 'function')
+        ? (node.querySelector('code.md-math-fallback') || null)
+        : null;
+      node.removeAttribute('data-katex-pending');
+      if (!fallback) continue;
+      const tex = String(fallback.textContent || '').trim();
+      if (!tex) continue;
+      try {
+        node.innerHTML = renderKatexHtml(tex, mode === 'block');
+        upgraded++;
+      } catch {
+        /* keep escaped fallback if KaTeX throws unexpectedly */
+      }
+    }
+    return upgraded;
+  }
+
+  function ensureKatexLoaded() {
+    if (typeof window !== 'undefined' && window.katex && typeof window.katex.renderToString === 'function') {
+      return Promise.resolve(window.katex);
+    }
+    if (katexLoadPromise) return katexLoadPromise;
+    if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function') {
+      return Promise.resolve(null);
+    }
+
+    katexLoadPromise = new Promise((resolve) => {
+      const hasSelector = typeof document.querySelector === 'function';
+      if (!hasSelector || !document.querySelector('link[href="' + KATEX_CSS_HREF + '"]')) {
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = KATEX_CSS_HREF;
+        document.head.appendChild(link);
+      }
+
+      const onReady = () => {
+        if (typeof window !== 'undefined' && window.katex && typeof window.katex.renderToString === 'function') {
+          hydratePendingMath();
+          resolve(window.katex);
+        } else {
+          katexLoadPromise = null;
+          resolve(null);
+        }
+      };
+      const onError = () => {
+        katexLoadPromise = null;
+        resolve(null);
+      };
+
+      const existingScript = hasSelector
+        ? document.querySelector('script[src="' + KATEX_JS_SRC + '"]')
+        : null;
+      if (existingScript) {
+        if (typeof existingScript.addEventListener === 'function') {
+          existingScript.addEventListener('load', onReady, { once: true });
+          existingScript.addEventListener('error', onError, { once: true });
+        }
+        return;
+      }
+
+      const script = document.createElement('script');
+      script.src = KATEX_JS_SRC;
+      script.async = true;
+      if (typeof script.addEventListener === 'function') {
+        script.addEventListener('load', onReady, { once: true });
+        script.addEventListener('error', onError, { once: true });
+      }
+      document.head.appendChild(script);
+    });
+
+    return katexLoadPromise;
   }
 
   function renderLatex(tex, displayMode) {
@@ -69,14 +168,7 @@
     if (!src) return '';
     if (typeof window !== 'undefined' && window.katex && typeof window.katex.renderToString === 'function') {
       try {
-        const html = window.katex.renderToString(src, {
-          displayMode: Boolean(displayMode),
-          throwOnError: false,
-          strict: false,
-          trust: false,
-          output: 'htmlAndMathml',
-          errorColor: 'var(--sem-error)',
-        });
+        const html = renderKatexHtml(src, displayMode);
         return displayMode
           ? wrapMathBlock(html)
           : '<span class="md-math-inline">' + html + '</span>';
@@ -84,9 +176,10 @@
         /* fall through to escaped fallback */
       }
     }
+    ensureKatexLoaded();
     return displayMode
-      ? wrapMathBlock('<code class="md-math-fallback">' + escapeHtml(src) + '</code>')
-      : '<code class="md-math-fallback">' + escapeHtml(src) + '</code>';
+      ? wrapMathBlock('<code class="md-math-fallback">' + escapeHtml(src) + '</code>', 'data-katex-pending="block"')
+      : '<span class="md-math-inline" data-katex-pending="inline"><code class="md-math-fallback">' + escapeHtml(src) + '</code></span>';
   }
 
   function findClosingDelim(str, start, closeDelim) {
@@ -711,6 +804,8 @@
     escapeHtml,
     highlightCode,
     splitStableBoundary,
+    ensureKatexLoaded,
+    hydratePendingMath,
     renderBlocksHtml: (text, opts) => (text ? renderBlocks(text, opts) : ''),
     render: (text) => (text ? '<div class="md-body">' + renderBlocks(text) + '</div>' : ''),
   };

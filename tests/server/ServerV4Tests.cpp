@@ -3430,6 +3430,52 @@ void TestBatch2BServerPerformanceContracts() {
     }
 }
 
+void TestWebUiStaticAssetHelpers() {
+    using namespace aila::server::detail;
+
+    // Accept-Encoding parsing
+    Expect(AcceptsGzipEncoding("gzip"), "Single gzip token must match");
+    Expect(AcceptsGzipEncoding("deflate, GZIP, br"), "Case-insensitive gzip in list must match");
+    Expect(AcceptsGzipEncoding("br;q=1.0, gzip;q=0.8"), "Non-zero q-value must match");
+    Expect(!AcceptsGzipEncoding(""), "Empty Accept-Encoding must not match");
+    Expect(!AcceptsGzipEncoding("deflate, br"), "Missing gzip must not match");
+    Expect(!AcceptsGzipEncoding("gzip;q=0"), "gzip;q=0 must be rejected");
+    Expect(!AcceptsGzipEncoding("gzip; q=0.000"), "gzip; q=0.000 must be rejected");
+    Expect(!AcceptsGzipEncoding("x-gzip2"), "Partial token name must not match");
+
+    // If-None-Match weak comparison
+    constexpr std::string_view kEtag = "\"0123456789abcdef0123456789abcdef\"";
+    Expect(IfNoneMatchMatches(kEtag, kEtag), "Exact strong ETag must match");
+    Expect(IfNoneMatchMatches("W/\"0123456789abcdef0123456789abcdef\"", kEtag),
+           "Weak ETag must match strong ETag");
+    Expect(IfNoneMatchMatches("\"other\", \"0123456789abcdef0123456789abcdef\", \"third\"", kEtag),
+           "Comma-separated ETag list must match");
+    Expect(IfNoneMatchMatches("*", kEtag), "Wildcard If-None-Match must match");
+    Expect(!IfNoneMatchMatches("\"different\"", kEtag), "Mismatched ETag must not match");
+    Expect(!IfNoneMatchMatches("", kEtag), "Empty If-None-Match must not match");
+    Expect(!IfNoneMatchMatches(kEtag, ""), "Empty server ETag must not match");
+
+    // Compression eligibility & Cache-Control policy
+    Expect(ShouldGzipWebUiAsset("text/html; charset=utf-8"), "HTML must be compressible");
+    Expect(ShouldGzipWebUiAsset("text/css; charset=utf-8"), "CSS must be compressible");
+    Expect(ShouldGzipWebUiAsset("application/javascript; charset=utf-8"), "JS must be compressible");
+    Expect(!ShouldGzipWebUiAsset("font/woff2"), "font/woff2 must skip gzip");
+
+    Expect(WebUiAssetCacheControl("/", "text/html; charset=utf-8") == "no-cache",
+           "Root HTML must use no-cache");
+    Expect(WebUiAssetCacheControl("/app.js", "application/javascript; charset=utf-8") == "no-cache",
+           "Core JS must use no-cache");
+    Expect(WebUiAssetCacheControl("/vendor/katex/katex.min.css", "text/css; charset=utf-8") ==
+               "public, max-age=86400, immutable",
+           "Vendored KaTeX CSS must be immutable");
+    Expect(WebUiAssetCacheControl("/vendor/katex/katex.min.js", "application/javascript; charset=utf-8") ==
+               "public, max-age=86400, immutable",
+           "Vendored KaTeX JS must be immutable");
+    Expect(WebUiAssetCacheControl("/vendor/katex/fonts/KaTeX_Main-Regular.woff2", "font/woff2") ==
+               "public, max-age=86400, immutable",
+           "Vendored KaTeX woff2 font must be immutable");
+}
+
 int main() {
     try {
         TestServerLog();
@@ -3464,6 +3510,7 @@ int main() {
         TestMuseGlimmerAndMistralLarge5Inference();
         TestBackendCatalogAndApiConfigPayload();
         TestBatch2BServerPerformanceContracts();
+        TestWebUiStaticAssetHelpers();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

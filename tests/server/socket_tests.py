@@ -16,6 +16,7 @@ import argparse
 import codecs
 import concurrent.futures
 import datetime
+import gzip
 import hashlib
 import http.client
 import json
@@ -869,18 +870,98 @@ class Runner:
 
     def basics(self):
         healthy = self.health()
-        # Verify built-in WebUI routes serve embedded assets (guards against dangling handler captures).
-        for asset_path, needle in (("/", b"<html"), ("/app.js", b"")):
+        # Verify built-in WebUI routes serve embedded assets (guards against dangling handler captures),
+        # support gzip encoding + Vary: Accept-Encoding, deterministic ETag + 304 Not Modified, and
+        # immutable Cache-Control on vendored KaTeX assets while skipping gzip for font/woff2.
+        for asset_path, needle, expected_cc in (
+            ("/", b"<html", "no-cache"),
+            ("/app.css", b"", "no-cache"),
+            ("/app.js", b"", "no-cache"),
+            ("/vendor/katex/katex.min.css", b"katex", "public, max-age=86400, immutable"),
+            ("/vendor/katex/katex.min.js", b"katex", "public, max-age=86400, immutable"),
+        ):
+            # 1. Uncompressed request (no Accept-Encoding)
             conn = new_connection(self.process.port, 5.0)
             try:
                 conn.request("GET", asset_path, headers={"Connection": "close"})
                 resp = conn.getresponse()
-                body = resp.read(OUTPUT_LIMIT + 1)
-                check(resp.status == 200 and len(body) > 0, f"WebUI {asset_path} returned HTTP {resp.status}")
+                raw_body = resp.read(OUTPUT_LIMIT + 1)
+                raw_etag = resp.getheader("ETag")
+                raw_cc = resp.getheader("Cache-Control")
+                raw_ce = resp.getheader("Content-Encoding")
+                raw_vary = resp.getheader("Vary") or ""
+                check(resp.status == 200 and len(raw_body) > 0, f"WebUI {asset_path} returned HTTP {resp.status}")
+                check(raw_ce is None, f"WebUI {asset_path} unexpectedly compressed without Accept-Encoding: {raw_ce!r}")
+                check(raw_etag and raw_etag.startswith('"') and raw_etag.endswith('"'),
+                      f"WebUI {asset_path} missing quoted ETag: {raw_etag!r}")
+                check(raw_cc == expected_cc,
+                      f"WebUI {asset_path} Cache-Control={raw_cc!r}, expected {expected_cc!r}")
+                check("accept-encoding" in raw_vary.lower(),
+                      f"WebUI {asset_path} missing Vary: Accept-Encoding: {raw_vary!r}")
                 if needle:
-                    check(needle in body.lower(), f"WebUI {asset_path} response missing {needle!r}")
+                    check(needle in raw_body.lower(), f"WebUI {asset_path} response missing {needle!r}")
             finally:
                 conn.close()
+
+            # 2. Gzip request (Accept-Encoding: gzip)
+            conn = new_connection(self.process.port, 5.0)
+            try:
+                conn.request("GET", asset_path, headers={"Connection": "close", "Accept-Encoding": "gzip, deflate"})
+                resp = conn.getresponse()
+                gz_body = resp.read(OUTPUT_LIMIT + 1)
+                gz_etag = resp.getheader("ETag")
+                gz_ce = resp.getheader("Content-Encoding")
+                gz_vary = resp.getheader("Vary") or ""
+                check(resp.status == 200 and len(gz_body) > 0, f"WebUI gzip {asset_path} returned HTTP {resp.status}")
+                check((gz_ce or "").lower() == "gzip",
+                      f"WebUI gzip {asset_path} missing Content-Encoding: gzip (got {gz_ce!r})")
+                check("accept-encoding" in gz_vary.lower(),
+                      f"WebUI gzip {asset_path} missing Vary: Accept-Encoding: {gz_vary!r}")
+                check(gz_etag == raw_etag,
+                      f"WebUI gzip {asset_path} ETag mismatch: {gz_etag!r} != {raw_etag!r}")
+                check(len(gz_body) < len(raw_body),
+                      f"WebUI gzip {asset_path} did not shrink payload: {len(gz_body)} >= {len(raw_body)}")
+                check(gzip.decompress(gz_body) == raw_body,
+                      f"WebUI gzip {asset_path} decompressed payload mismatch")
+            finally:
+                conn.close()
+
+            # 3. Conditional request with matching If-None-Match -> 304 Not Modified with empty body
+            conn = new_connection(self.process.port, 5.0)
+            try:
+                conn.request("GET", asset_path, headers={
+                    "Connection": "close",
+                    "Accept-Encoding": "gzip",
+                    "If-None-Match": raw_etag,
+                })
+                resp = conn.getresponse()
+                body_304 = resp.read(OUTPUT_LIMIT + 1)
+                check(resp.status == 304, f"WebUI conditional {asset_path} returned HTTP {resp.status}, expected 304")
+                check(len(body_304) == 0, f"WebUI 304 {asset_path} returned non-empty body ({len(body_304)} bytes)")
+                check(resp.getheader("ETag") == raw_etag,
+                      f"WebUI 304 {asset_path} ETag mismatch: {resp.getheader('ETag')!r} != {raw_etag!r}")
+                check(resp.getheader("Cache-Control") == expected_cc,
+                      f"WebUI 304 {asset_path} Cache-Control mismatch: {resp.getheader('Cache-Control')!r}")
+            finally:
+                conn.close()
+
+        # Verify font/woff2 skips gzip even when Accept-Encoding: gzip is sent.
+        font_path = "/vendor/katex/fonts/KaTeX_Main-Regular.woff2"
+        conn = new_connection(self.process.port, 5.0)
+        try:
+            conn.request("GET", font_path, headers={"Connection": "close", "Accept-Encoding": "gzip"})
+            resp = conn.getresponse()
+            font_body = resp.read(OUTPUT_LIMIT + 1)
+            font_etag = resp.getheader("ETag")
+            check(resp.status == 200 and len(font_body) > 0, f"WebUI font returned HTTP {resp.status}")
+            check(resp.getheader("Content-Encoding") is None,
+                  f"WebUI woff2 font must not be gzipped: {resp.getheader('Content-Encoding')!r}")
+            check(resp.getheader("Cache-Control") == "public, max-age=86400, immutable",
+                  f"WebUI woff2 font Cache-Control mismatch: {resp.getheader('Cache-Control')!r}")
+            check(font_etag and font_etag.startswith('"') and font_etag.endswith('"'),
+                  f"WebUI woff2 font missing quoted ETag: {font_etag!r}")
+        finally:
+            conn.close()
         models, timing = self.json_call("models", "/v1/models")
         check(models.get("object") == "list" and isinstance(models.get("data"), list), "Invalid model list")
         check([item.get("id") for item in models["data"]] == [self.model_id], "Model list does not identify the loaded checkpoint")

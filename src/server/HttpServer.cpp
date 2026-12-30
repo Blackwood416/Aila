@@ -53,7 +53,7 @@ WebUiAssetProvider MakeWebUiAssetProvider() {
     provider.lookup = [](std::string_view path) -> std::optional<WebUiAssetView> {
         const auto* asset = FindWebUiAsset(path);
         if (!asset) return std::nullopt;
-        return WebUiAssetView{asset->contentType, asset->body};
+        return WebUiAssetView{asset->contentType, asset->body, asset->etag};
     };
     return provider;
 }

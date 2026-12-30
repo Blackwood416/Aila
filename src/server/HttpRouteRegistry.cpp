@@ -5,12 +5,15 @@
 #include "server/MediaJobTracker.hpp"
 #include "server/ServerLog.hpp"
 
+#include <drogon/utils/Utilities.h>
 #include <simdjson.h>
 
 #include <charconv>
 #include <chrono>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 namespace aila::server {
@@ -123,7 +126,12 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
         if (ShouldAttachCorsHeaders(path, opts.corsOrigin, reqOrigin, opts.host, opts.port, reqHost)) {
             response->addHeader("Access-Control-Allow-Origin", opts.corsOrigin);
             if (opts.corsOrigin != "*") {
-                response->addHeader("Vary", "Origin");
+                const std::string existingVary = response->getHeader("vary");
+                if (existingVary.empty()) {
+                    response->addHeader("Vary", "Origin");
+                } else if (existingVary.find("Origin") == std::string::npos) {
+                    response->addHeader("Vary", existingVary + ", Origin");
+                }
             }
             response->addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
             response->addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Requested-With");
@@ -470,11 +478,28 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
     }, {drogon::Post});
 
     if (options.enableWebUi) {
+        struct GzipAssetCache {
+            std::mutex mutex;
+            std::unordered_map<std::string, std::string> byKey;
+
+            const std::string* GetOrCompress(std::string_view key, std::string_view body) {
+                std::lock_guard<std::mutex> lock(mutex);
+                const std::string mapKey(key);
+                auto it = byKey.find(mapKey);
+                if (it != byKey.end()) return &it->second;
+                std::string compressed = drogon::utils::gzipCompress(body.data(), body.size());
+                if (compressed.empty()) return nullptr;
+                auto [inserted, _] = byKey.emplace(mapKey, std::move(compressed));
+                return &inserted->second;
+            }
+        };
+        auto gzipCache = std::make_shared<GzipAssetCache>();
+
         // Pass a prvalue lambda to each registerHandler() call: Drogon 1.9.11
         // instantiates HttpBinder<FUNCTION> without std::decay_t, so passing an
         // lvalue stateful lambda binds a dangling reference to the stack local.
-        const auto makeServeWebUi = [sharedWebUi]() {
-            return [sharedWebUi](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
+        const auto makeServeWebUi = [sharedWebUi, gzipCache]() {
+            return [sharedWebUi, gzipCache](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
                 if (request->path() == "/favicon.ico") {
                     auto response = drogon::HttpResponse::newHttpResponse();
                     response->setStatusCode(drogon::k204NoContent);
@@ -489,13 +514,40 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
                     reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404));
                     return;
                 }
+                const std::string_view cacheControl =
+                    WebUiAssetCacheControl(request->path(), asset->contentType);
+                const bool compressible = ShouldGzipWebUiAsset(asset->contentType);
+                if (!asset->etag.empty() &&
+                    IfNoneMatchMatches(request->getHeader("if-none-match"), asset->etag)) {
+                    auto response = drogon::HttpResponse::newHttpResponse();
+                    response->setStatusCode(drogon::k304NotModified);
+                    response->addHeader("ETag", std::string(asset->etag));
+                    response->addHeader("Cache-Control", std::string(cacheControl));
+                    if (compressible) {
+                        response->addHeader("Vary", "Accept-Encoding");
+                    }
+                    reply(response);
+                    return;
+                }
                 auto response = drogon::HttpResponse::newHttpResponse();
                 response->setStatusCode(drogon::k200OK);
                 response->setContentTypeString(std::string(asset->contentType));
-                if (asset->contentType == "font/woff2") {
-                    response->addHeader("Cache-Control", "public, max-age=86400, immutable");
-                } else {
-                    response->addHeader("Cache-Control", "no-cache");
+                if (!asset->etag.empty()) {
+                    response->addHeader("ETag", std::string(asset->etag));
+                }
+                response->addHeader("Cache-Control", std::string(cacheControl));
+                if (compressible) {
+                    response->addHeader("Vary", "Accept-Encoding");
+                    if (AcceptsGzipEncoding(request->getHeader("accept-encoding"))) {
+                        const std::string_view cacheKey =
+                            asset->etag.empty() ? std::string_view(request->path()) : asset->etag;
+                        if (const std::string* gz = gzipCache->GetOrCompress(cacheKey, asset->body)) {
+                            response->addHeader("Content-Encoding", "gzip");
+                            response->setBody(*gz);
+                            reply(response);
+                            return;
+                        }
+                    }
                 }
                 response->setBody(std::string(asset->body));
                 reply(response);
