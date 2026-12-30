@@ -92,15 +92,26 @@ bool LoraLoader::load(const std::string& lora_dir, LoraAdapter& adapter,
     }
 
     const uint8_t* raw_ptr = mmap_file->data();
-    if (!raw_ptr) {
-        if (error_message) *error_message = "adapter_model.safetensors is empty";
+    const size_t file_size = mmap_file->size();
+    if (!raw_ptr || file_size < sizeof(uint64_t)) {
+        if (error_message) *error_message = "adapter_model.safetensors is truncated or empty";
         return false;
     }
 
-    // 3. Parse safetensors JSON header
-    uint64_t header_size = *reinterpret_cast<const uint64_t*>(raw_ptr);
-    std::string json_str(reinterpret_cast<const char*>(raw_ptr + 8), header_size);
-    const uint8_t* data_start = raw_ptr + 8 + header_size;
+    // 3. Parse safetensors JSON header with strict file bounds checks
+    uint64_t header_size = 0;
+    std::memcpy(&header_size, raw_ptr, sizeof(uint64_t));
+    constexpr uint64_t kMaxLoraHeaderBytes = 64ull * 1024ull * 1024ull;
+    if (header_size == 0 || header_size > file_size - sizeof(uint64_t) ||
+        header_size > kMaxLoraHeaderBytes) {
+        if (error_message) {
+            *error_message = "Invalid safetensors header length in adapter_model.safetensors";
+        }
+        return false;
+    }
+    const size_t header_bytes = static_cast<size_t>(header_size);
+    std::string json_str(reinterpret_cast<const char*>(raw_ptr + sizeof(uint64_t)), header_bytes);
+    const uint8_t* data_start = raw_ptr + sizeof(uint64_t) + header_bytes;
 
     // Parse header JSON via simdjson
     struct TensorEntry {
@@ -111,9 +122,7 @@ bool LoraLoader::load(const std::string& lora_dir, LoraAdapter& adapter,
         size_t offset_end = 0;
     };
     std::vector<TensorEntry> entries;
-    const size_t data_bytes = (mmap_file->size() > 8 + header_size)
-                                  ? (mmap_file->size() - 8 - header_size)
-                                  : 0;
+    const size_t data_bytes = file_size - sizeof(uint64_t) - header_bytes;
 
     try {
         simdjson::padded_string padded_json(json_str);
@@ -128,6 +137,7 @@ bool LoraLoader::load(const std::string& lora_dir, LoraAdapter& adapter,
 
             TensorEntry entry;
             entry.name = std::string(key);
+            bool has_offsets = false;
             for (auto prop : info) {
                 std::string_view pkey = prop.unescaped_key();
                 if (pkey == "dtype") {
@@ -135,15 +145,37 @@ bool LoraLoader::load(const std::string& lora_dir, LoraAdapter& adapter,
                     entry.dtype = std::string(dt);
                 } else if (pkey == "shape") {
                     for (int64_t dim : prop.value().get_array()) {
+                        if (dim <= 0) {
+                            if (error_message) {
+                                *error_message = "Invalid non-positive shape dimension for " + entry.name;
+                            }
+                            return false;
+                        }
                         entry.shape.push_back(dim);
                     }
                 } else if (pkey == "data_offsets") {
                     auto offsets = prop.value().get_array();
-                    auto it = offsets.begin();
-                    entry.offset_start = static_cast<size_t>(int64_t(*it));
-                    ++it;
-                    entry.offset_end = static_cast<size_t>(int64_t(*it));
+                    std::vector<int64_t> parsed;
+                    for (int64_t v : offsets) {
+                        parsed.push_back(v);
+                        if (parsed.size() > 2) break;
+                    }
+                    if (parsed.size() != 2 || parsed[0] < 0 || parsed[1] < parsed[0]) {
+                        if (error_message) {
+                            *error_message = "Invalid safetensors data_offsets for " + entry.name;
+                        }
+                        return false;
+                    }
+                    entry.offset_start = static_cast<size_t>(parsed[0]);
+                    entry.offset_end = static_cast<size_t>(parsed[1]);
+                    has_offsets = true;
                 }
+            }
+            if (!has_offsets) {
+                if (error_message) {
+                    *error_message = "Missing safetensors data_offsets for " + entry.name;
+                }
+                return false;
             }
             if (entry.dtype.empty()) {
                 entry.dtype = "F32";

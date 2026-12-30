@@ -118,12 +118,35 @@ void test_explicit_split_and_virtual_pp_divisors() {
     ecfg.layer_splits = {12, 14, 14}; // count != 2
     expect(!BuildPipelinePlan(ecfg, 40, 4, false, gpus).ok, "Mismatched split count must fail");
 
-    // Single stage fallback
+    // Single stage fallback & validation
     PipelineConfig scfg{};
     auto r_single = BuildPipelinePlan(scfg, 40, 4, false, gpus);
     expect(r_single.ok && !r_single.plan.Enabled() && r_single.plan.StageCount() == 1 &&
            r_single.plan.Head().layer_count(40) == 40,
            "Single-stage fallback mismatch");
+
+    PipelineConfig neg_single{};
+    neg_single.device_indices = {-1};
+    expect(!BuildPipelinePlan(neg_single, 40, 4, false, gpus).ok,
+           "Single-stage negative device index must fail");
+
+    PipelineConfig bad_split_single{};
+    bad_split_single.device_indices = {0};
+    bad_split_single.layer_splits = {20, 20};
+    expect(!BuildPipelinePlan(bad_split_single, 40, 4, false, gpus).ok,
+           "Single-stage mismatched split count must fail");
+
+    bad_split_single.layer_splits = {32};
+    expect(!BuildPipelinePlan(bad_split_single, 40, 4, false, gpus).ok,
+           "Single-stage mismatched split sum must fail");
+
+    // Filtered / reordered gpu_profiles must match by l0_index, not vector position
+    const std::vector<GpuDeviceProfile> reordered = {make_a770(3, 8), make_a770(1, 16)};
+    PipelineConfig rcfg{};
+    rcfg.device_indices = {1, 3};
+    auto r_reord = BuildPipelinePlan(rcfg, 40, 4, false, reordered);
+    expect(r_reord.ok && r_reord.plan.stages[0].layer_count(40) > r_reord.plan.stages[1].layer_count(40),
+           "Reordered gpu_profiles must assign more layers to l0_index=1 (16G) than l0_index=3 (8G)");
 }
 
 void test_stage_worker_ordering_and_exceptions() {

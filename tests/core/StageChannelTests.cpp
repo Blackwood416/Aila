@@ -191,6 +191,29 @@ void run_channel_suite(bool shared_ctx, int num_stages) {
             s0_priority = (std::string(e.what()) == "s0_err");
         }
         expect(s0_priority, "RunTwoStageBeat must prioritize stage0 exception over tail exception");
+
+        // Verify RunTwoStageBeat aborts & resets orphaned Ready slots on error so later beats never deadlock
+        aila::multigpu::TransferMeta meta{};
+        meta.rows = 1;
+        meta.hidden_bytes = kRowBytes;
+        channel->SendActivation(0, 0u, stage_bufs[0], kRowBytes, nullptr, 0, meta);
+        bool caught_beat_err = false;
+        try {
+            channel->RunTwoStageBeat(
+                true, true,
+                [&]() {
+                    // Stage0 sends into slot 1 while tail throws before draining slot 0
+                    channel->SendActivation(0, 1u, stage_bufs[0], kRowBytes, nullptr, 0, meta);
+                },
+                []() { throw std::runtime_error("tail_beat_boom"); });
+        } catch (const std::runtime_error& e) {
+            caught_beat_err = (std::string(e.what()) == "tail_beat_boom");
+        }
+        expect(caught_beat_err, "Expected tail_beat_boom from RunTwoStageBeat");
+
+        // Both slot 0 and slot 1 must have been reset to Empty; reusing slot 0 must not hang
+        channel->SendActivation(0, 0u, stage_bufs[0], kRowBytes, nullptr, 0, meta);
+        (void)channel->RecvActivation(0, 0u, stage_bufs[1], kRowBytes, nullptr, 0);
     }
 
     // Teardown in strict reverse order

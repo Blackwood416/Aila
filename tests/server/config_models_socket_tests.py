@@ -196,8 +196,12 @@ def run_auto_and_config_case(args):
         check(catalog_by_id["voxcpm2"].get("modality") == "tts",
               f"voxcpm2 backend_catalog entry invalid: {catalog_by_id['voxcpm2']}")
         check(catalog_by_id["qwen4exp_nf4"].get("supports_int8_kv") is True and
-              catalog_by_id["qwen4exp_nf4"].get("supports_continuous_batching") is False,
+              catalog_by_id["qwen4exp_nf4"].get("supports_continuous_batching") is True,
               f"qwen4exp_nf4 backend_catalog capabilities invalid: {catalog_by_id['qwen4exp_nf4']}")
+        check(catalog_by_id["muse_glimmer_mlx4"].get("supports_continuous_batching") is True,
+              f"muse_glimmer_mlx4 backend_catalog capabilities invalid: {catalog_by_id['muse_glimmer_mlx4']}")
+        check(catalog_by_id["mistral_large5_mxfp4"].get("supports_continuous_batching") is False,
+              f"mistral_large5_mxfp4 backend_catalog capabilities invalid: {catalog_by_id['mistral_large5_mxfp4']}")
         check(catalog_by_id["qwen3_nf4"].get("supports_continuous_batching") is True,
               f"qwen3_nf4 backend_catalog capabilities invalid: {catalog_by_id['qwen3_nf4']}")
 

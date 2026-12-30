@@ -464,11 +464,13 @@ struct HybridDecodeBatchExecutor {
         ctx.clear_cached_device_token();
         for (auto* session : sessions) {
             session->graphNeedsSyclSync_ = true;
-            model.CaptureSnapshot(ctx, *session, session->currentLength_ + 1, 1);
+            ++session->currentLength_;
         }
-        for (auto* session : sessions) ++session->currentLength_;
         if (model.slotManager_) {
             model.slotManager_->CommitBatch(prepared);
+        }
+        for (auto* session : sessions) {
+            model.CaptureSnapshot(ctx, *session, session->currentLength_, 1);
         }
         return model.batchLogitsView_;
     }

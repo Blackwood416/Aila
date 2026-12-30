@@ -33,6 +33,11 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
+
+namespace aila::lora {
+class LoraTargetRegistry;
+}
 #include <optional>
 #include <string>
 #include <thread>
@@ -581,6 +586,7 @@ public:
     void TrimDecodeRuntimeBuffers(Context& ctx) override;
     void OnSessionDestroy(uint64_t sessionId) noexcept override {
         InvalidateBatchL0PlansForSession(sessionId);
+        UnregisterPeerSessionIds(sessionId);
     }
     void LogSessionBoundary(
         Context& ctx, const IBackendSession& session,
@@ -1077,6 +1083,13 @@ private:
     void ConfigureSlotManager();
     aila::memory::KvSlotBinding MakeSessionSlotBinding(const Session& session) const noexcept;
     void SyncSessionSlot(const Session& session) noexcept;
+    void RegisterPeerSessionIds(uint64_t head_session_id, std::vector<uint64_t> peer_ids);
+    void UnregisterPeerSessionIds(uint64_t head_session_id) noexcept;
+    void BuildLoraRegistry(aila::lora::LoraTargetRegistry& reg);
+    void InvalidateAllLoraPlans() noexcept;
+    void ClearLoraLocal() noexcept;
+    mutable std::mutex peer_session_ids_mu_;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> peer_session_ids_;
 
     std::vector<Qwen4ExpLayer> layers_;
     Qwen4ExpHyperConnectionLayer mixer_;

@@ -3162,8 +3162,12 @@ void TestBackendCatalogAndApiConfigPayload() {
 
     const auto* q4e = FindBackend("qwen4exp_nf4");
     Expect(q4e != nullptr && q4e->supportsInt8Kv && q4e->supportsTwoChatCache && q4e->isMoe &&
-           !q4e->supportsContinuousBatching && q4e->defaultPrefillChunkSize == 8192,
+           q4e->supportsContinuousBatching && q4e->defaultPrefillChunkSize == 8192,
            "qwen4exp_nf4 descriptor mismatch");
+
+    const auto* mg = FindBackend("muse_glimmer_mlx4");
+    Expect(mg != nullptr && mg->supportsContinuousBatching && !mg->isMoe,
+           "muse_glimmer_mlx4 descriptor mismatch");
 
     const auto* q3 = FindBackend("qwen3_nf4");
     Expect(q3 != nullptr && q3->supportsContinuousBatching && !q3->supportsInt8Kv && !q3->isMoe &&
@@ -3193,8 +3197,12 @@ void TestBackendCatalogAndApiConfigPayload() {
         if (id == "qwen4exp_nf4") {
             sawQwen4Exp = true;
             Expect(entry["supports_int8_kv"].asBool() && entry["is_moe"].asBool() &&
-                   !entry["supports_continuous_batching"].asBool(),
+                   entry["supports_continuous_batching"].asBool(),
                    "qwen4exp_nf4 JSON capabilities mismatch");
+        }
+        if (id == "muse_glimmer_mlx4") {
+            Expect(entry["supports_continuous_batching"].asBool(),
+                   "muse_glimmer_mlx4 JSON capabilities mismatch");
         }
     }
     Expect(sawVoxCpm2 && sawQwen4Exp, "backend_catalog must contain voxcpm2 and qwen4exp_nf4");

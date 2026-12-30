@@ -99,21 +99,27 @@ void StageChannel::RelaySync(
     const std::function<int(int peer_idx)>& start_pos_for_peer) {
     const void* cur_src = head_src_dev;
     const int num_peers = BoundaryCount();
-    for (int p = 0; p < num_peers; ++p) {
-        void* peer_dst = acquire_peer_buf(p);
-        const int pos = start_pos_for_peer ? start_pos_for_peer(p) : start_pos;
-        aila::multigpu::TransferMeta meta{};
-        meta.rows = rows;
-        meta.start_pos = pos;
-        meta.hidden_bytes = hidden_bytes;
-        meta.sequence_id = static_cast<uint64_t>(pos);
+    try {
+        for (int p = 0; p < num_peers; ++p) {
+            void* peer_dst = acquire_peer_buf(p);
+            const int pos = start_pos_for_peer ? start_pos_for_peer(p) : start_pos;
+            aila::multigpu::TransferMeta meta{};
+            meta.rows = rows;
+            meta.start_pos = pos;
+            meta.hidden_bytes = hidden_bytes;
+            meta.sequence_id = static_cast<uint64_t>(pos);
 
-        transport_->Send(p, 0u, *stage_ctxs_[static_cast<size_t>(p)],
-                         cur_src, hidden_bytes, nullptr, 0, meta);
-        (void)transport_->Recv(p, 0u, *stage_ctxs_[static_cast<size_t>(p + 1)],
-                               peer_dst, hidden_bytes, nullptr, 0);
-        run_peer(p);
-        cur_src = peer_dst;
+            transport_->Send(p, 0u, *stage_ctxs_[static_cast<size_t>(p)],
+                             cur_src, hidden_bytes, nullptr, 0, meta);
+            (void)transport_->Recv(p, 0u, *stage_ctxs_[static_cast<size_t>(p + 1)],
+                                   peer_dst, hidden_bytes, nullptr, 0);
+            run_peer(p);
+            cur_src = peer_dst;
+        }
+    } catch (...) {
+        transport_->Abort("StageChannel::RelaySync error");
+        transport_->ResetAbort();
+        throw;
     }
 }
 
@@ -140,85 +146,94 @@ void StageChannel::RunPipelinedChunks(
             std::chrono::steady_clock::now() - pp_t0).count();
     };
 
-    for (int p = 0; p < num_peers; ++p) {
-        peer_workers_[static_cast<size_t>(p)]->Submit([&, p]() {
-            try {
-                for (int c = 0; c < num_chunks; ++c) {
-                    ChunkDispatchContext dc{};
-                    dc.chunk_index = c;
-                    dc.num_chunks = num_chunks;
-                    dc.row_offset = c * micro_chunk;
-                    dc.chunk_rows = std::min(micro_chunk, total_rows - dc.row_offset);
-                    dc.slot = static_cast<uint32_t>(c & 1);
-                    dc.is_final_chunk = (c == num_chunks - 1);
-                    const size_t chunk_bytes = static_cast<size_t>(dc.chunk_rows) * row_bytes;
-
-                    void* peer_dst = acquire_peer_buf(p, dc);
-                    const double tr0 = profile_enabled ? pp_ms() : 0.0;
-                    dc.meta = transport_->Recv(
-                        p, dc.slot, *stage_ctxs_[static_cast<size_t>(p + 1)],
-                        peer_dst, chunk_bytes, nullptr, 0);
-                    const double tf0 = profile_enabled ? pp_ms() : 0.0;
-
-                    run_peer_chunk(p, dc);
-
-                    if (profile_enabled) {
-                        stage_ctxs_[static_cast<size_t>(p + 1)]->synchronize();
-                        const double tf1 = pp_ms();
-                        AILA_LOG_INFO("[PP-Prof] Stage%d chunk=%d/%d len=%d recv=[%.1f->%.1f]ms fwd=[%.1f->%.1f]ms (dur=%.1fms)",
-                                      p + 1, c, num_chunks, dc.chunk_rows, tr0, tf0, tf0, tf1, tf1 - tf0);
-                    }
-
-                    if (p + 1 < num_peers) {
-                        transport_->Send(
-                            p + 1, dc.slot, *stage_ctxs_[static_cast<size_t>(p + 1)],
-                            peer_dst, chunk_bytes, nullptr, 0, dc.meta);
-                    } else if (on_tail_chunk) {
-                        on_tail_chunk(dc);
-                    }
-                }
-            } catch (...) {
-                transport_->Abort("StageChannel::RunPipelinedChunks error");
-                throw;
-            }
-        });
-    }
-
     std::exception_ptr first_error;
+    int submitted_peers = 0;
     try {
-        for (int c = 0; c < num_chunks; ++c) {
-            ChunkDispatchContext dc{};
-            dc.chunk_index = c;
-            dc.num_chunks = num_chunks;
-            dc.row_offset = c * micro_chunk;
-            dc.chunk_rows = std::min(micro_chunk, total_rows - dc.row_offset);
-            dc.slot = static_cast<uint32_t>(c & 1);
-            dc.is_final_chunk = (c == num_chunks - 1);
-            const size_t chunk_bytes = static_cast<size_t>(dc.chunk_rows) * row_bytes;
-            dc.meta.rows = dc.chunk_rows;
-            dc.meta.start_pos = base_start_pos + dc.row_offset;
-            dc.meta.hidden_bytes = chunk_bytes;
-            dc.meta.sequence_id = static_cast<uint64_t>(base_start_pos + dc.row_offset);
+        for (int p = 0; p < num_peers; ++p) {
+            peer_workers_[static_cast<size_t>(p)]->Submit([&, p]() {
+                try {
+                    for (int c = 0; c < num_chunks; ++c) {
+                        ChunkDispatchContext dc{};
+                        dc.chunk_index = c;
+                        dc.num_chunks = num_chunks;
+                        dc.row_offset = c * micro_chunk;
+                        dc.chunk_rows = std::min(micro_chunk, total_rows - dc.row_offset);
+                        dc.slot = static_cast<uint32_t>(c & 1);
+                        dc.is_final_chunk = (c == num_chunks - 1);
+                        const size_t chunk_bytes = static_cast<size_t>(dc.chunk_rows) * row_bytes;
 
-            const double ts0 = profile_enabled ? pp_ms() : 0.0;
-            const void* src_dev = run_stage0_chunk(dc);
-            const double tsend0 = profile_enabled ? pp_ms() : 0.0;
+                        void* peer_dst = acquire_peer_buf(p, dc);
+                        const double tr0 = profile_enabled ? pp_ms() : 0.0;
+                        dc.meta = transport_->Recv(
+                            p, dc.slot, *stage_ctxs_[static_cast<size_t>(p + 1)],
+                            peer_dst, chunk_bytes, nullptr, 0);
+                        const double tf0 = profile_enabled ? pp_ms() : 0.0;
 
-            transport_->Send(0, dc.slot, *stage_ctxs_[0], src_dev, chunk_bytes, nullptr, 0, dc.meta);
+                        run_peer_chunk(p, dc);
 
-            if (profile_enabled) {
-                const double tsend1 = pp_ms();
-                AILA_LOG_INFO("[PP-Prof] Stage0 chunk=%d/%d len=%d fwd_submit=[%.1f->%.1f]ms send_sync=[%.1f->%.1f]ms (total=%.1fms)",
-                              c, num_chunks, dc.chunk_rows, ts0, tsend0, tsend0, tsend1, tsend1 - ts0);
-            }
+                        if (profile_enabled) {
+                            stage_ctxs_[static_cast<size_t>(p + 1)]->synchronize();
+                            const double tf1 = pp_ms();
+                            AILA_LOG_INFO("[PP-Prof] Stage%d chunk=%d/%d len=%d recv=[%.1f->%.1f]ms fwd=[%.1f->%.1f]ms (dur=%.1fms)",
+                                          p + 1, c, num_chunks, dc.chunk_rows, tr0, tf0, tf0, tf1, tf1 - tf0);
+                        }
+
+                        if (p + 1 < num_peers) {
+                            transport_->Send(
+                                p + 1, dc.slot, *stage_ctxs_[static_cast<size_t>(p + 1)],
+                                peer_dst, chunk_bytes, nullptr, 0, dc.meta);
+                        } else if (on_tail_chunk) {
+                            on_tail_chunk(dc);
+                        }
+                    }
+                } catch (...) {
+                    transport_->Abort("StageChannel::RunPipelinedChunks error");
+                    throw;
+                }
+            });
+            ++submitted_peers;
         }
     } catch (...) {
         first_error = std::current_exception();
-        transport_->Abort("StageChannel::RunPipelinedChunks error");
+        transport_->Abort("StageChannel::RunPipelinedChunks submit error");
     }
 
-    for (StageWorker* worker : peer_workers_) {
-        std::exception_ptr perr = worker->Wait();
+    if (!first_error) {
+        try {
+            for (int c = 0; c < num_chunks; ++c) {
+                ChunkDispatchContext dc{};
+                dc.chunk_index = c;
+                dc.num_chunks = num_chunks;
+                dc.row_offset = c * micro_chunk;
+                dc.chunk_rows = std::min(micro_chunk, total_rows - dc.row_offset);
+                dc.slot = static_cast<uint32_t>(c & 1);
+                dc.is_final_chunk = (c == num_chunks - 1);
+                const size_t chunk_bytes = static_cast<size_t>(dc.chunk_rows) * row_bytes;
+                dc.meta.rows = dc.chunk_rows;
+                dc.meta.start_pos = base_start_pos + dc.row_offset;
+                dc.meta.hidden_bytes = chunk_bytes;
+                dc.meta.sequence_id = static_cast<uint64_t>(base_start_pos + dc.row_offset);
+
+                const double ts0 = profile_enabled ? pp_ms() : 0.0;
+                const void* src_dev = run_stage0_chunk(dc);
+                const double tsend0 = profile_enabled ? pp_ms() : 0.0;
+
+                transport_->Send(0, dc.slot, *stage_ctxs_[0], src_dev, chunk_bytes, nullptr, 0, dc.meta);
+
+                if (profile_enabled) {
+                    const double tsend1 = pp_ms();
+                    AILA_LOG_INFO("[PP-Prof] Stage0 chunk=%d/%d len=%d fwd_submit=[%.1f->%.1f]ms send_sync=[%.1f->%.1f]ms (total=%.1fms)",
+                                  c, num_chunks, dc.chunk_rows, ts0, tsend0, tsend0, tsend1, tsend1 - ts0);
+                }
+            }
+        } catch (...) {
+            first_error = std::current_exception();
+            transport_->Abort("StageChannel::RunPipelinedChunks error");
+        }
+    }
+
+    for (int p = 0; p < submitted_peers; ++p) {
+        std::exception_ptr perr = peer_workers_[static_cast<size_t>(p)]->Wait();
         if (!first_error && perr) first_error = perr;
     }
     if (first_error) {
@@ -234,21 +249,44 @@ void StageChannel::RunTwoStageBeat(
     const std::function<void()>& tail_fn) {
     StageWorker* tail_worker = peer_workers_.back();
     if (run_tail && run_stage0) {
-        tail_worker->Submit(tail_fn);
+        tail_worker->Submit([this, &tail_fn]() {
+            try {
+                if (tail_fn) tail_fn();
+            } catch (...) {
+                transport_->Abort("StageChannel::RunTwoStageBeat tail error");
+                throw;
+            }
+        });
         std::exception_ptr s0_err;
         try {
             if (stage0_fn) stage0_fn();
         } catch (...) {
             s0_err = std::current_exception();
+            transport_->Abort("StageChannel::RunTwoStageBeat stage0 error");
         }
         std::exception_ptr tail_err = tail_worker->Wait();
-        if (s0_err) std::rethrow_exception(s0_err);
-        if (tail_err) std::rethrow_exception(tail_err);
+        if (s0_err || tail_err) {
+            transport_->ResetAbort();
+            if (s0_err) std::rethrow_exception(s0_err);
+            std::rethrow_exception(tail_err);
+        }
     } else if (run_stage0) {
-        if (stage0_fn) stage0_fn();
+        try {
+            if (stage0_fn) stage0_fn();
+        } catch (...) {
+            transport_->Abort("StageChannel::RunTwoStageBeat stage0 error");
+            transport_->ResetAbort();
+            throw;
+        }
     } else if (run_tail) {
-        tail_worker->Submit(tail_fn);
-        tail_worker->WaitOrThrow();
+        try {
+            tail_worker->Submit(tail_fn);
+            tail_worker->WaitOrThrow();
+        } catch (...) {
+            transport_->Abort("StageChannel::RunTwoStageBeat tail error");
+            transport_->ResetAbort();
+            throw;
+        }
     }
 }
 

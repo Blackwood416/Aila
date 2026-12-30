@@ -109,9 +109,29 @@ inline PipelinePlanResult BuildPipelinePlan(
         return res;
     }
     if (config.device_indices.size() < 2) {
+        const int single_dev = config.device_indices.empty() ? 0 : config.device_indices[0];
+        if (single_dev < 0) {
+            res.error = "AILA_PP_DEVICES contains negative device index (" + std::to_string(single_dev) + ")";
+            return res;
+        }
+        if (!config.layer_splits.empty()) {
+            if (config.layer_splits.size() != 1) {
+                res.error = "AILA_PP_SPLIT entry count (" + std::to_string(config.layer_splits.size()) +
+                            ") does not match stage count (1)";
+                return res;
+            }
+            if (config.layer_splits[0] <= 0) {
+                res.error = "AILA_PP_SPLIT entries must be positive";
+                return res;
+            }
+            if (config.layer_splits[0] != total_layers) {
+                res.error = "AILA_PP_SPLIT sum (" + std::to_string(config.layer_splits[0]) +
+                            ") does not match num_hidden_layers (" + std::to_string(total_layers) + ")";
+                return res;
+            }
+        }
         res.ok = true;
-        res.plan = PipelinePlan::SingleStage(
-            total_layers, config.device_indices.empty() ? 0 : config.device_indices[0]);
+        res.plan = PipelinePlan::SingleStage(total_layers, single_dev);
         res.plan.config = config;
         res.plan.layer_alignment = std::max(1, layer_alignment);
         return res;
@@ -143,7 +163,13 @@ inline PipelinePlanResult BuildPipelinePlan(
         std::vector<uint64_t> stage_vram(static_cast<size_t>(stages), 0);
         for (int s = 0; s < stages; ++s) {
             const int d = config.device_indices[static_cast<size_t>(s)];
-            if (d >= 0 && static_cast<size_t>(d) < gpu_profiles.size()) {
+            const auto it = std::find_if(
+                gpu_profiles.begin(), gpu_profiles.end(),
+                [d](const aila::multigpu::GpuDeviceProfile& g) { return g.l0_index == d; });
+            if (it != gpu_profiles.end()) {
+                stage_vram[static_cast<size_t>(s)] = it->vram_bytes;
+            } else if (d >= 0 && static_cast<size_t>(d) < gpu_profiles.size() &&
+                       gpu_profiles[static_cast<size_t>(d)].l0_index < 0) {
                 stage_vram[static_cast<size_t>(s)] = gpu_profiles[static_cast<size_t>(d)].vram_bytes;
             }
         }

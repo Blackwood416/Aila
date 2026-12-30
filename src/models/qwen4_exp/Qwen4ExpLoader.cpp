@@ -2221,17 +2221,7 @@ void Qwen4ExpBnb4Backend::PrepareKvStagingBuffers(
     }
 }
 
-bool Qwen4ExpBnb4Backend::apply_lora(Context& ctx,
-                                     const aila::lora::LoraAdapter& adapter,
-                                     std::string* error_message) {
-    if (layers_.empty()) {
-        if (error_message) {
-            *error_message = "Qwen4ExpBnb4Backend: model must be loaded before applying LoRA";
-        }
-        return false;
-    }
-
-    aila::lora::LoraTargetRegistry reg;
+void Qwen4ExpBnb4Backend::BuildLoraRegistry(aila::lora::LoraTargetRegistry& reg) {
     const int num_layers = static_cast<int>(layers_.size());
     for (int i = 0; i < num_layers; ++i) {
         if (!owns_layer(i)) continue;
@@ -2271,31 +2261,115 @@ bool Qwen4ExpBnb4Backend::apply_lora(Context& ctx,
             reg.AddSingle(i, "mlp.shared_expert.down_proj", &layer.shared_down_proj);
         }
     }
+}
+
+void Qwen4ExpBnb4Backend::InvalidateAllLoraPlans() noexcept {
+    ++topology_generation_;
+    if (defaultSession_) {
+        for (auto& row_plans : defaultSession_->l0_decode_plans_) {
+            for (auto& p_l0 : row_plans) { p_l0.reset(); }
+        }
+    }
+    batch_l0_plan_cache_.Clear();
+}
+
+void Qwen4ExpBnb4Backend::ClearLoraLocal() noexcept {
+    try {
+        aila::lora::LoraTargetRegistry reg;
+        BuildLoraRegistry(reg);
+        for (const auto& entry : reg.Targets()) {
+            if (entry.target.Valid()) entry.target.ClearLora();
+        }
+    } catch (...) {}
+    InvalidateAllLoraPlans();
+}
+
+bool Qwen4ExpBnb4Backend::apply_lora(Context& ctx,
+                                     const aila::lora::LoraAdapter& adapter,
+                                     std::string* error_message) {
+    if (layers_.empty()) {
+        if (error_message) {
+            *error_message = "Qwen4ExpBnb4Backend: model must be loaded before applying LoRA";
+        }
+        return false;
+    }
+
+    aila::lora::LoraTargetRegistry head_reg;
+    BuildLoraRegistry(head_reg);
+
+    if (is_pipeline_head() && !pp_peers_.empty()) {
+        // Phase 1: Pure validation across head + every peer before mutating any weights.
+        std::vector<aila::lora::LoraTargetRegistry> peer_regs(pp_peers_.size());
+        aila::lora::LoraApplyOptions plan_opts;
+        plan_opts.require_at_least_one = false;
+        plan_opts.log_tag = "Qwen4Exp";
+
+        aila::lora::LoraApplyPlan head_plan;
+        if (!aila::lora::LoraApplier::PlanApply(adapter, head_reg, plan_opts, head_plan, error_message)) {
+            return false;
+        }
+        size_t total_matched = head_plan.attachments.size();
+        for (size_t p = 0; p < pp_peers_.size(); ++p) {
+            auto& peer = pp_peers_[p];
+            if (!peer.backend || !peer.ctx) continue;
+            if (peer.backend->layers_.empty()) {
+                if (error_message) {
+                    *error_message = "Qwen4ExpBnb4Backend: pipeline peer must be loaded before applying LoRA";
+                }
+                return false;
+            }
+            peer.backend->BuildLoraRegistry(peer_regs[p]);
+            aila::lora::LoraApplyPlan peer_plan;
+            std::string peer_err;
+            if (!aila::lora::LoraApplier::PlanApply(adapter, peer_regs[p], plan_opts, peer_plan, &peer_err)) {
+                if (error_message) *error_message = peer_err;
+                return false;
+            }
+            total_matched += peer_plan.attachments.size();
+        }
+        if (total_matched == 0) {
+            if (error_message) {
+                *error_message = "Qwen4Exp: no LoRA adapter weights matched any supported projection across pipeline stages";
+            }
+            return false;
+        }
+
+        // Phase 2: Commit head + peers; on unexpected runtime failure, clear all touched stages
+        // and invalidate cached L0 plans so no stage diverges or keeps stale command lists.
+        aila::lora::LoraApplyResult local_res;
+        if (!aila::lora::LoraApplier::Apply(ctx, adapter, head_reg, plan_opts, &local_res, error_message)) {
+            InvalidateAllLoraPlans();
+            return false;
+        }
+        InvalidateAllLoraPlans();
+        for (size_t p = 0; p < pp_peers_.size(); ++p) {
+            auto& peer = pp_peers_[p];
+            if (!peer.backend || !peer.ctx) continue;
+            aila::lora::LoraApplyResult peer_res;
+            std::string peer_err;
+            if (!aila::lora::LoraApplier::Apply(*peer.ctx, adapter, peer_regs[p], plan_opts, &peer_res, &peer_err)) {
+                ClearLoraLocal();
+                for (size_t k = 0; k <= p; ++k) {
+                    if (pp_peers_[k].backend) pp_peers_[k].backend->ClearLoraLocal();
+                }
+                if (error_message) *error_message = peer_err;
+                return false;
+            }
+            peer.backend->InvalidateAllLoraPlans();
+        }
+        if (error_message) *error_message = "";
+        return true;
+    }
 
     aila::lora::LoraApplyOptions opts;
     opts.require_at_least_one = !is_pipeline_stage();
     opts.log_tag = "Qwen4Exp";
     aila::lora::LoraApplyResult local_res;
-    if (!aila::lora::LoraApplier::Apply(ctx, adapter, reg, opts, &local_res, error_message)) {
+    if (!aila::lora::LoraApplier::Apply(ctx, adapter, head_reg, opts, &local_res, error_message)) {
         return false;
     }
 
-    if (is_pipeline_head()) {
-        for (auto& peer : pp_peers_) {
-            if (!peer.backend || !peer.ctx) continue;
-            std::string peer_err;
-            if (!peer.backend->apply_lora(*peer.ctx, adapter, &peer_err)) {
-                if (error_message) *error_message = peer_err;
-                return false;
-            }
-        }
-    }
-
-    ++topology_generation_;
-    if (defaultSession_) {
-        for (auto& row_plans : defaultSession_->l0_decode_plans_) { for (auto& p_l0 : row_plans) { p_l0.reset(); } }
-    }
-    batch_l0_plan_cache_.Clear();
+    InvalidateAllLoraPlans();
     if (error_message) *error_message = "";
     return true;
 }

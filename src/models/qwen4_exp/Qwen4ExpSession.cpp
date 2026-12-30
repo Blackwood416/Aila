@@ -2027,6 +2027,21 @@ aila::memory::KvSlotBinding Qwen4ExpBnb4Backend::MakeSessionSlotBinding(const Se
     return b;
 }
 
+void Qwen4ExpBnb4Backend::RegisterPeerSessionIds(
+    uint64_t head_session_id, std::vector<uint64_t> peer_ids) {
+    if (head_session_id == 0) return;
+    std::lock_guard<std::mutex> lock(peer_session_ids_mu_);
+    peer_session_ids_[head_session_id] = std::move(peer_ids);
+}
+
+void Qwen4ExpBnb4Backend::UnregisterPeerSessionIds(uint64_t head_session_id) noexcept {
+    if (head_session_id == 0) return;
+    try {
+        std::lock_guard<std::mutex> lock(peer_session_ids_mu_);
+        peer_session_ids_.erase(head_session_id);
+    } catch (...) {}
+}
+
 void Qwen4ExpBnb4Backend::SyncSessionSlot(const Session& session) noexcept {
     if (!slot_manager_ || !slot_manager_->IsValid(session.slot_handle_)) return;
     try {
@@ -2042,6 +2057,15 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
         ConfigureSlotManager();
     }
     auto handle = slot_manager_->AcquireSlot(max_seq_len_);
+    struct SlotGuard {
+        std::shared_ptr<aila::memory::BatchSlotManager> mgr;
+        aila::memory::BatchSlotHandle handle;
+        ~SlotGuard() {
+            if (mgr && handle.Valid()) {
+                mgr->ReleaseSlot(handle);
+            }
+        }
+    } slot_guard{slot_manager_, handle};
     const uint64_t instanceId = handle.session_id;
     auto session = std::unique_ptr<Session>(
         new Session(ctx, max_seq_len_, sessionOwner_, maxSnapshots, instanceId,
@@ -2050,6 +2074,7 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
                     stage_layer_begin(), stage_layer_end(), KvQuantInt8()));
     session->slot_handle_ = handle;
     session->slot_manager_ = slot_manager_;
+    slot_guard.handle = {};
     if (stage_cfg_.is_first_stage()) {
         ple_.init_state(ctx, session->ple_state_);
     }
@@ -2105,12 +2130,16 @@ std::unique_ptr<Qwen4ExpBnb4Backend::Session> Qwen4ExpBnb4Backend::CreateSession
     slot_manager_->UpdateBinding(session->slot_handle_, MakeSessionSlotBinding(*session));
     if (is_pipeline_head()) {
         session->peer_sessions_.reserve(pp_peers_.size());
+        std::vector<uint64_t> peerIds;
+        peerIds.reserve(pp_peers_.size());
         for (auto& peer : pp_peers_) {
             auto peer_sess = peer.backend->CreateSession(*peer.ctx, maxSnapshots);
+            peerIds.push_back(peer_sess->session_instance_id_);
             session->cacheBytes_ = aila::memory::checked_memory_sum(
                 session->cacheBytes_, peer_sess->CacheBytes());
             session->peer_sessions_.push_back(std::move(peer_sess));
         }
+        RegisterPeerSessionIds(instanceId, std::move(peerIds));
     }
     return session;
 }

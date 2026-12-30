@@ -303,6 +303,71 @@ int main() {
     loads_f32_bf16_f16_and_rejects_unknown_dtype(results);
     plans_registry_offsets_validation_and_rejection(results);
 
+    // Reject malformed / truncated safetensors headers & invalid data_offsets cleanly (no crash)
+    {
+        auto write_raw = [](const std::filesystem::path& dir, const std::string& bytes) {
+            {
+                std::ofstream cfg(dir / "adapter_config.json", std::ios::binary);
+                cfg << R"({"r": 4, "lora_alpha": 8})";
+            }
+            std::ofstream st(dir / "adapter_model.safetensors", std::ios::binary);
+            st.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        };
+
+        // Case A: truncated < 8 bytes
+        {
+            TempDirGuard tmp("aila_lora_trunc_lt8");
+            write_raw(tmp.dir, std::string("abc", 3));
+            aila::lora::LoraAdapter adapter;
+            std::string err;
+            AILA_EXPECT_TRUE(results, !aila::lora::LoraLoader::load(tmp.dir.string(), adapter, &err));
+            AILA_EXPECT_TRUE(results, !err.empty());
+        }
+
+        // Case B: header_size exceeds file bounds (and UINT64_MAX overflow guard)
+        {
+            TempDirGuard tmp("aila_lora_oob_hdr");
+            uint64_t bad_len = ~uint64_t(0);
+            std::string raw(16, '\0');
+            std::memcpy(raw.data(), &bad_len, sizeof(bad_len));
+            write_raw(tmp.dir, raw);
+            aila::lora::LoraAdapter adapter;
+            std::string err;
+            AILA_EXPECT_TRUE(results, !aila::lora::LoraLoader::load(tmp.dir.string(), adapter, &err));
+            AILA_EXPECT_TRUE(results, !err.empty());
+        }
+
+        // Case C: malformed data_offsets (single element)
+        {
+            TempDirGuard tmp("aila_lora_bad_offsets1");
+            const std::string hdr = R"({"model.layers.0.self_attn.q_proj.lora_A.weight":{"dtype":"F32","shape":[4,4],"data_offsets":[0]}})";
+            uint64_t hlen = hdr.size();
+            std::string raw(8, '\0');
+            std::memcpy(raw.data(), &hlen, 8);
+            raw += hdr;
+            write_raw(tmp.dir, raw);
+            aila::lora::LoraAdapter adapter;
+            std::string err;
+            AILA_EXPECT_TRUE(results, !aila::lora::LoraLoader::load(tmp.dir.string(), adapter, &err));
+            AILA_EXPECT_TRUE(results, !err.empty());
+        }
+
+        // Case D: negative data_offsets
+        {
+            TempDirGuard tmp("aila_lora_neg_offsets");
+            const std::string hdr = R"({"model.layers.0.self_attn.q_proj.lora_A.weight":{"dtype":"F32","shape":[4,4],"data_offsets":[-4,64]}})";
+            uint64_t hlen = hdr.size();
+            std::string raw(8, '\0');
+            std::memcpy(raw.data(), &hlen, 8);
+            raw += hdr + std::string(64, '\0');
+            write_raw(tmp.dir, raw);
+            aila::lora::LoraAdapter adapter;
+            std::string err;
+            AILA_EXPECT_TRUE(results, !aila::lora::LoraLoader::load(tmp.dir.string(), adapter, &err));
+            AILA_EXPECT_TRUE(results, !err.empty());
+        }
+    }
+
     std::cout << "AilaLoraLoaderTests: " << results.passed
               << " passed, " << results.failed << " failed\n";
     return results.failed == 0 ? 0 : 1;

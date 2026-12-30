@@ -3687,6 +3687,8 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
 
     ctx.clear_precomputed_argmax();
     ctx.clear_cached_device_token();
+    // Commit session lengths and batch slot positions atomically right after GPU sync,
+    // before fallible snapshot capture, so an exception can never desync slot positions.
     for (int r = 0; r < count; ++r) {
         auto& s = *sessions[static_cast<size_t>(r)];
         for (const auto& plan : decoderPlan_->layers) {
@@ -3697,10 +3699,13 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
             }
         }
         s.graphNeedsSyclSync_ = false;
-        CaptureSnapshot(ctx, s, s.currentLength_ + 1, 1);
         ++s.currentLength_;
     }
     slotManager_->CommitBatch(prepared);
+    for (int r = 0; r < count; ++r) {
+        auto& s = *sessions[static_cast<size_t>(r)];
+        CaptureSnapshot(ctx, s, s.currentLength_, 1);
+    }
 
     batchLogitsView_ = Tensor::view(ctx, batchLogits_.data(),
                                     {count, static_cast<int64_t>(cfg_.vocab_size)},

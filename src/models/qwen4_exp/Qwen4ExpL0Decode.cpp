@@ -1997,8 +1997,20 @@ void Qwen4ExpBnb4Backend::InvalidateBatchL0PlansForSession(uint64_t session_id) 
             (void)stale;
         } catch (...) {}
     }
-    for (auto& peer : pp_peers_) {
-        if (peer.backend) peer.backend->InvalidateBatchL0PlansForSession(session_id);
+    if (pp_peers_.empty()) return;
+    std::vector<uint64_t> peer_ids;
+    try {
+        std::lock_guard<std::mutex> lock(peer_session_ids_mu_);
+        const auto it = peer_session_ids_.find(session_id);
+        if (it != peer_session_ids_.end()) {
+            peer_ids = it->second;
+        }
+    } catch (...) {}
+    for (size_t p = 0; p < pp_peers_.size(); ++p) {
+        auto& peer = pp_peers_[p];
+        if (!peer.backend) continue;
+        const uint64_t target_id = (p < peer_ids.size() && peer_ids[p] != 0) ? peer_ids[p] : session_id;
+        peer.backend->InvalidateBatchL0PlansForSession(target_id);
     }
 }
 
@@ -3356,8 +3368,10 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
         }
     }
 
-    // 4. Advance per-session mirrors while head_cl executes on GPU.
+    // 4. Synchronize GPU completion before advancing per-session state and committing slots.
     const auto t_head0 = s_work_summary ? prof_clock::now() : prof_clock::time_point{};
+    l0_check(zeEventHostSynchronize(plan.ev_head_done(), UINT64_MAX), "batch sync ev_head_done");
+    mono_guard.active = false;
     ++lmHeadQ8ForwardCount_;
     lmHeadQ8RowCount_ += static_cast<uint64_t>(count);
     for (int r = 0; r < count; ++r) {
@@ -3377,9 +3391,6 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
         s.consecutive_no_miss_layers_ = 0;
     }
     slot_manager_->CommitBatch(prepared);
-
-    l0_check(zeEventHostSynchronize(plan.ev_head_done(), UINT64_MAX), "batch sync ev_head_done");
-    mono_guard.active = false;
     if (plan.head_argmax_enabled && plan.h_argmax_out != nullptr) {
         for (int r = 0; r < count; ++r) {
             last_l0_argmax_[static_cast<size_t>(r)] = plan.h_argmax_out[r];
