@@ -66,7 +66,7 @@ Because 48 layers × 512 experts × 2.5344 MB = **62.28 GB** of expert weights c
   - **Lossless Speculative Sampling (`t=0.6, p=0.95, k=20`)**: **`72.54 tok/s`** (`76.4%` accept rate, `avg_win = 24.32 ms`, `wall = 3,570.54 ms`).
 
 #### `Qwen3.8-Flash-Next-BNB-NF4` (48L, `hidden=2560`, 512 experts, `max-seq 12288`)
-- **Prefill (`tools/prefill-bench.ps1 -Chunk 8192`)**:
+- **Prefill (`tools/bench/prefill-bench.ps1 -Chunk 8192`)**:
 
 | Prompt Tokens | Wall Time | ms/token | Throughput |
 |---:|---:|---:|---:|
@@ -133,19 +133,23 @@ All production optimizations for `Qwen4Exp` on Intel Arc A770 are built directly
   - `Aila.exe` uses `--kv-type auto|bf16|int8`, `--prefill-chunk N`, `--mtp` / `--no-mtp`, `--mtp-max-context N`; `AilaServer.exe` uses `--kv-type auto|bf16|int8`, `--prefill-chunk-size N`, `--mtp` / `--no-mtp`, `--mtp-max-context N`.
   - **Two distinct thresholds**: (1) **INT8 KV auto-selection** (when `--kv-type auto` and `AILA_KV_QUANT`/`AILA_KV_QUANT_FORMAT` are unset): `max_seq_len <= 65536` stays BF16; `max_seq_len > 65536` (e.g. `65537`, `131072`) selects INT8 (`AILA_KV_QUANT_FORMAT=int8`). (2) **QSA KV streaming** (`SessionMemory`, when `AILA_Q4E_KV_STREAM` is unset): activates at `>=65536` for BF16 KV or `>=131072` for INT8 KV, provided the resident VRAM slot pool is smaller than the logical block count.
 
-### Unified Verification & Benchmarking (`tools/verify-q4e.ps1`)
-```powershell
-# Tier 1: Fast operator/kernel inner loop (~2 min)
-pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier fast
+### Unified Verification & Benchmarking (`scripts/verify.py`)
+```bash
+# Tier 1: Fast operator/kernel inner loop (zero weights)
+python scripts/verify.py run --family qwen4_exp --tier fast
 
-# Tier 2: Pre-commit CTest gate (qwen4_exp 18/18 + cpu|abi 35/35, ~6 min)
-pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier ctest
+# Tier 2: Pre-commit CTest gate via scripts/aila.py (cpu + qwen4exp)
+python scripts/aila.py test --suite cpu --build-dir build-aot
+python scripts/aila.py test --suite qwen4exp --build-dir build-aot
 
-# Tier 3: Real-model E2E tolerance, preset interior-checkpoint parity, and 8K prefill benchmark (~5 min)
-pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier real
+# Tier 3: Real-model E2E module/tolerance/preset parity + CLI smoke
+python scripts/verify.py run --family qwen4_exp --tier real --model <path-to-model>
 
-# Full 3-point Prefill Scoreboard (2K / 5K / 8K)
-pwsh -NoProfile -File tools/prefill-bench.ps1 -Tokens @(2026, 4952, 7878) -Chunk 8192
+# Tier 4: Real-model AilaServer continuous batching parity & throughput
+python scripts/verify.py run --family qwen4_exp --tier server --model <path-to-model> --batch 2
+
+# Full 3-point Prefill Scoreboard (2K / 5K / 8K, Windows)
+pwsh -NoProfile -File tools/bench/prefill-bench.ps1 -Tokens @(2026, 4952, 7878) -Chunk 8192
 ```
 
 ---

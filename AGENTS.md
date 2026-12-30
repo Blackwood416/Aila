@@ -152,21 +152,24 @@ Artifacts produced in `build-refactor-server/`:
 
 ## 5. Verification & Testing Guide
 
-### 0. Unified Verification Entry Point (`tools/verify-q4e.ps1`)
-All incremental target builds, operator tests, CTest suites, decode checks, and real-model acceptance runs for `Qwen4Exp` go through `tools/verify-q4e.ps1` (`-Tier build|fast|ctest|real|decode|all`, which automatically configures MSVC + Intel oneAPI library paths and sanitizes SYCL/Level Zero runtime environment variables):
+### 0. Unified Real-Model & GPU Verification Entry Point (`scripts/verify.py`)
+Decoupled from `scripts/aila.py` (which owns builds, Portable CI, unit tests, and fake-worker server suites), `scripts/verify.py` is the unified cross-platform (Windows & Linux) entry point for real-model and GPU hardware verification across all model families (`qwen3`, `qwen35`, `qwen4_exp`, `muse_glimmer`, `mistral_large5`, `dflash2`, `voxcpm2`, `yolo26`):
 
-```powershell
-# Incremental build of specific target(s) only:
-pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier build -Targets Aila,AilaQwen4ExpKernelTests
+```bash
+# Discover configured / local models across families:
+python scripts/verify.py list
 
-# Tier 1 (Fast Inner Loop, ~2 min): Operator & kernel unit suites (Bnb4BitLinear, GDN, MoeExpertXmx, HostArena, ArenaVerify, ExpertReader)
-pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier fast
+# Tier 1 (Fast Inner Loop): Family GPU operator & synthetic model suites (zero weights required)
+python scripts/verify.py run --family qwen4_exp --tier fast
 
-# Tier 2 (Pre-Commit Gate, ~6 min): Bnb4BitLinearKernelTests + CTest 'qwen4_exp' (18 suites) + CTest 'cpu|abi' (40 suites)
-pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier ctest
+# Tier 2 (Real-Model Gate): Real-model module/tolerance/session checks + deterministic CLI smoke
+python scripts/verify.py run --family qwen4_exp --tier real --model <path-to-model>
 
-# Tier 3 (Real-Model & Preset Promotion Gate, ~5 min): Real-model E2E tolerance (--model), preset interior-checkpoint parity (--preset-model), and 8K prefill benchmark
-pwsh -NoProfile -File tools/verify-q4e.ps1 -Tier real
+# Tier 3 (Server Continuous-Batching Gate): Real-model AilaServer serial vs concurrent batch parity & tok/s
+python scripts/verify.py run --family muse_glimmer --tier server --model <path-to-model> --batch 2
+
+# Tier 4 (Bench): Cross-platform prefill & decode throughput measurement (`Aila --bench`)
+python scripts/verify.py run --family auto --model <path-to-model> --tier bench
 ```
 
 ### 1. Unified Portable & CI Test Coordinator (`scripts/aila.py`)
@@ -244,10 +247,10 @@ Documented regressions to avoid:
 
 To keep the codebase lean, deterministic, and free of dead experimental baggage, all contributors and coding agents must follow these nine rules:
 
-1. **Mandatory Verification Tiers (`tools/verify-q4e.ps1`)**:
+1. **Mandatory Verification Tiers (`scripts/verify.py` & `scripts/aila.py`)**:
    - Run `-Tier fast` during inner-loop operator/kernel iteration.
    - Run `-Tier ctest` (`qwen4_exp` + `cpu|abi` 100% green) before every code commit.
-   - Run `-Tier real` (real-model E2E tolerance + `--preset-model` checkpoint parity + `tools/prefill-bench.ps1` back-to-back A/B) before changing any production default.
+   - Run `-Tier real` (real-model E2E tolerance + `--preset-model` checkpoint parity + `tools/bench/prefill-bench.ps1` back-to-back A/B) before changing any production default.
 2. **Aurex-First Operator & ESIMD Boundary (`../Aurex`)**:
    - **Put reusable GPU kernels in Aurex**: Implement all new or upgraded ESIMD / XMX (`dpasw`) / general-purpose GPU operator kernels and their native Level Zero `GraphBuilder` nodes (GEMM/GEMV, quantized ops, fused activations/norms, attention/GDN scans, argmax) in the sibling `../Aurex` repo and consume them via `aurex::*` / `aurex::GraphBuilder` so every model backend benefits. Keep `src/` free of `*Esimd*` files and `SYCL_ESIMD_KERNEL` definitions.
    - **Keep runtime orchestration and memory management in Aila**: Graph-level scheduling (`GraphControl` single-submit command lists, Main Copy Engine host KV offload pipelines), host/mmap residency (`embed_tokens`, snapshots), and VRAM budget/compression policies (BF16 absmax compaction, Q8 `lm_head`, N-tiling, session budgets) stay in Aila.

@@ -1,5 +1,5 @@
 {
-  "_comment": "Template for a bench receipt (Strata C8 method package). Fill every field; unknown values are \"null\" with a note, never omitted silently. Written by tools/perf/ab_receipt.py or by hand for GPU microbenchmarks.",
+  "_comment": "Template for a bench receipt (Strata C8 method package). Fill every field; unknown values are \"null\" with a note, never omitted silently. Written by tools/bench/ab_receipt.py or by hand for GPU microbenchmarks.",
   "schema": "aila-bench-receipt/1",
   "date": "2026-10-13",
   "owner": "main",

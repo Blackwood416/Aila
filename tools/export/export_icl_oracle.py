@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-tools/export_icl_oracle.py - Export official Qwen3-TTS ICL prompt & reference codes golden data.
+tools/export/export_icl_oracle.py - Export official Qwen3-TTS ICL prompt & reference codes golden data.
 
 Uses .venv-tts and local Qwen3-TTS models.
 Extracts:
@@ -171,7 +171,7 @@ def main():
     parser.add_argument("--dump-tmp", action="store_true", default=True, help="Dump intermediate tensors to tmp/")
     args = parser.parse_args()
 
-    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     model_path = os.path.abspath(os.path.join(repo_root, args.model_path))
     output_json = os.path.abspath(os.path.join(repo_root, args.output_json))
     tmp_dir = os.path.join(repo_root, "tmp", "icl_oracle")

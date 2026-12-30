@@ -4,7 +4,7 @@ import psutil
 from pathlib import Path
 
 # Add tools/server to path for DXGI query
-tools_server = Path(__file__).resolve().parent / "server"
+tools_server = Path(__file__).resolve().parents[1] / "server"
 sys.path.insert(0, str(tools_server))
 from service_benchmark import query_dxgi_video_memory
 

@@ -316,7 +316,7 @@
       "vramTier": "8-16 GB VRAM",
       "sourceTag": "HuggingFace",
       "sizeHint": "4.62 GB",
-      "description": "48 kHz streaming TTS (TSLM + RALM + LocDiT + AudioVAE V2, backend voxcpm2) supporting voice design, controllable cloning, and ultimate cloning. Requires running tools/voxcpm2/convert_vae_weights.py once to produce sibling VoxCPM2-aila/vae_f32.safetensors.",
+      "description": "48 kHz streaming TTS (TSLM + RALM + LocDiT + AudioVAE V2, backend voxcpm2) supporting voice design, controllable cloning, and ultimate cloning. Requires running tools/export/convert_voxcpm2_vae.py once to produce sibling VoxCPM2-aila/vae_f32.safetensors.",
       "url": "https://huggingface.co/OpenBMB/VoxCPM2",
       "mirrors": [
         {
@@ -450,7 +450,7 @@
       "name": "YOLO26 (n / s / m / l / x)",
       "vramTier": "<= 6 GB VRAM",
       "sourceTag": "Ultralytics",
-      "description": "End-to-end NMS-free real-time object detector (640x640, FP16, yolo26, /v1/vision/detections). Obtain weights from Ultralytics and convert with tools/prepare_yolo26.py.",
+      "description": "End-to-end NMS-free real-time object detector (640x640, FP16, yolo26, /v1/vision/detections). Obtain weights from Ultralytics and convert with tools/export/prepare_yolo26.py.",
       "url": "https://docs.ultralytics.com/models/yolo26/"
     },
     {

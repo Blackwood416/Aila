@@ -255,11 +255,11 @@ Aila-v0.4.3-win64/
 
 ## 📦 模型导出（BNB NF4）
 
-使用 `tools/export_bnb_nf4.py` 将 Hugging Face 权重导出为 bitsandbytes NF4 格式（需 Intel XPU 版 `torch`、`transformers`、`bitsandbytes`）：
+使用 `tools/export/export_bnb_nf4.py` 将 Hugging Face 权重导出为 bitsandbytes NF4 格式（需 Intel XPU 版 `torch`、`transformers`、`bitsandbytes`）：
 
 ```powershell
-python tools/export_bnb_nf4.py --source Qwen/Qwen3.5-4B --output ./models/Qwen3.5-4B-BNB-NF4-with-vision --vision
-python tools/export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qwen3-ASR-1.7B-BNB-NF4
+python tools/export/export_bnb_nf4.py --source Qwen/Qwen3.5-4B --output ./models/Qwen3.5-4B-BNB-NF4-with-vision --vision
+python tools/export/export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qwen3-ASR-1.7B-BNB-NF4
 ```
 
 ---

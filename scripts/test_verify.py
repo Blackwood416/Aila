@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Zero-GPU unit tests for scripts/verify.py."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import verify
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _write_json(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj), encoding="utf-8")
+
+
+class VerifyModelInferenceTests(unittest.TestCase):
+    def test_infer_all_model_families_including_dflash2_disambiguation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = {
+                "q3": ({"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"]}, "qwen3"),
+                "q35": ({"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text"}}, "qwen35"),
+                "q4": ({"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"]}, "qwen4_exp"),
+                "mg": ({"model_type": "muse_glimmer", "architectures": ["MuseGlimmerForConditionalGeneration"]}, "muse_glimmer"),
+                "ml5": ({"model_type": "mistral_large5", "architectures": ["MistralLarge5ForConditionalGeneration"]}, "mistral_large5"),
+                # DFlash2 uses model_type="qwen3" but architecture="DFlash2DraftModel"
+                "df2": ({"model_type": "qwen3", "architectures": ["DFlash2DraftModel"]}, "dflash2"),
+            }
+            for sub, (cfg, expected) in cases.items():
+                mdir = root / sub
+                _write_json(mdir / "config.json", cfg)
+                self.assertEqual(verify.infer_model_family(mdir), expected)
+
+            vox = root / "vox"
+            vox.mkdir()
+            (vox / "audiovae.pth").write_bytes(b"fake")
+            (vox / "model.safetensors").write_bytes(b"fake")
+            self.assertEqual(verify.infer_model_family(vox), "voxcpm2")
+
+            vox_sidecar = root / "VoxCPM2-aila"
+            vox_sidecar.mkdir()
+            (vox_sidecar / "vae_f32.safetensors").write_bytes(b"fake")
+            self.assertIsNone(verify.infer_model_family(vox_sidecar))
+
+            yolo = root / "yolo"
+            yolo.mkdir()
+            (yolo / "yolo26n.safetensors").write_bytes(b"fake")
+            self.assertEqual(verify.infer_model_family(yolo), "yolo26")
+
+
+class VerifyEnvAndPlanningTests(unittest.TestCase):
+    def test_build_gpu_env_enforces_sycl_cache_and_warmup_policy(self) -> None:
+        env = verify.build_gpu_env({"SYCL_CACHE_PERSISTENT": "1", "AILA_INIT_WARMUP": "0"}, gpu_mask="0,1")
+        self.assertEqual(env["SYCL_CACHE_PERSISTENT"], "0")
+        self.assertEqual(env["UR_L0_USE_COPY_ENGINE"], "1")
+        self.assertEqual(env["ZE_AFFINITY_MASK"], "0,1")
+        self.assertNotIn("AILA_INIT_WARMUP", env)
+
+        kept = verify.build_gpu_env({"SYCL_CACHE_PERSISTENT": "1", "AILA_KEEP_SYCL_CACHE_PERSISTENT": "1"})
+        self.assertEqual(kept["SYCL_CACHE_PERSISTENT"], "1")
+
+        with self.assertRaises(ValueError):
+            verify.build_gpu_env({}, extra_env={"AILA_INIT_WARMUP": "0"})
+
+    def test_plan_steps_for_qwen4_exp_and_muse_glimmer(self) -> None:
+        bdir = Path("/tmp/build-aot")
+        sdir = Path("/tmp/build-server")
+        mdir = Path("/tmp/fake-model")
+
+        fast_steps = verify.plan_steps("qwen4_exp", "fast", bdir, sdir, None, is_win=False)
+        self.assertEqual(len(fast_steps), 6)
+        self.assertTrue(any("--all" in s.cmd for s in fast_steps if "AilaGdnChunkTests" in s.name))
+
+        real_steps = verify.plan_steps("qwen4_exp", "real", bdir, sdir, mdir, is_win=False)
+        self.assertEqual(len(real_steps), 4)
+        self.assertEqual(real_steps[0].env_overrides.get("AILA_QWEN4EXP_MODEL_DIR"), str(mdir))
+
+        mg_server = verify.plan_steps("muse_glimmer", "server", bdir, sdir, mdir, is_win=True)
+        self.assertEqual(len(mg_server), 1)
+        self.assertEqual(mg_server[0].meta["context"], 4096)
+        self.assertEqual(mg_server[0].meta["batch"], 2)
+        self.assertTrue(mg_server[0].meta["server_bin"].endswith("AilaServer.exe"))
+
+    def test_dry_run_cli_with_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mdir = root / "MuseGlimmer"
+            _write_json(mdir / "config.json", {"model_type": "muse_glimmer"})
+            manifest = root / "models.json"
+            _write_json(manifest, {"models": {"muse_glimmer": str(mdir)}})
+            report = root / "out.json"
+
+            rc = verify.main([
+                "run",
+                "--family", "muse_glimmer",
+                "--tier", "all",
+                "--models-file", str(manifest),
+                "--output", str(report),
+                "--dry-run",
+            ])
+            self.assertEqual(rc, 0)
+            data = json.loads(report.read_text(encoding="utf-8"))
+            self.assertTrue(data["passed"])
+            self.assertGreaterEqual(len(data["results"]), 4)
+            self.assertTrue(all(r["status"] == "DRY_RUN" for r in data["results"]))
+
+    def test_infer_model_quant_and_mlx_step_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            q3_mlx = root / "q3_mlx"
+            _write_json(q3_mlx / "config.json", {"model_type": "qwen3", "quantization": {"group_size": 64, "bits": 4}})
+            q4_nf4 = root / "q4_nf4"
+            _write_json(q4_nf4 / "config.json", {
+                "model_type": "qwen4_moe",
+                "quantization_config": {"quant_method": "bitsandbytes", "bnb_4bit_quant_type": "nf4"},
+            })
+            q3_dense = root / "q3_dense"
+            _write_json(q3_dense / "config.json", {"model_type": "qwen3"})
+
+            self.assertEqual(verify.infer_model_quant(q3_mlx), "mlx")
+            self.assertEqual(verify.infer_model_quant(q4_nf4), "bnb_nf4")
+            self.assertEqual(verify.infer_model_quant(q3_dense), "dense")
+
+            bdir = Path("/tmp/build-aot")
+            sdir = Path("/tmp/build-server")
+            mlx_steps = verify.plan_steps("qwen3", "real", bdir, sdir, q3_mlx, is_win=False)
+            self.assertEqual([s.kind for s in mlx_steps], ["cli_smoke"])
+            dense_steps = verify.plan_steps("qwen3", "real", bdir, sdir, q3_dense, is_win=False)
+            self.assertTrue(any("AilaQwen3SessionTests" in s.name for s in dense_steps))
+
+    def test_all_registered_fast_targets_exist_in_cmake(self) -> None:
+        cm = (REPO_ROOT / "tests" / "CMakeLists.txt").read_text(encoding="utf-8")
+        for fam, spec in verify.FAMILY_SPECS.items():
+            for tgt in spec.fast_targets:
+                self.assertIn(tgt, cm, f"fast_target {tgt} for family {fam} missing from tests/CMakeLists.txt")
+
+    def test_is_health_ready_matches_aila_server_contract(self) -> None:
+        self.assertTrue(verify.is_health_ready(200, {"status": "ok", "initializing": False}))
+        self.assertTrue(verify.is_health_ready(200, {"status": "degraded", "initializing": False}))
+        self.assertTrue(verify.is_health_ready(200, {"ready": True}))
+        self.assertFalse(verify.is_health_ready(200, {"status": "ok", "initializing": True}))
+        self.assertFalse(verify.is_health_ready(503, {"status": "initializing", "initializing": True}))
+
+    def test_parse_bench_metrics_parses_aila_bench_table(self) -> None:
+        sample = """
+========================================
+  Benchmark Results
+  Decode mode: greedy
+========================================
+  test          tokens         tok/s        ms/tok        ms/run        stddev
+  --------------------------------------------------------------------------
+  pp               512       7464.34          0.13         68.59          0.00
+  tg                64        287.20          3.48        222.84          0.00
+  ttft             513             -             -         72.07             -
+========================================
+"""
+        m = verify.parse_bench_metrics(sample)
+        self.assertAlmostEqual(m["prefill_tok_s"], 7464.34)
+        self.assertAlmostEqual(m["decode_tok_s"], 287.20)
+        self.assertAlmostEqual(m["ttft_ms"], 72.07)
+
+    def test_no_personal_paths_in_verify_files(self) -> None:
+        for rel in ("scripts/verify.py", "scripts/verify-models.example.json"):
+            txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("D:/QwenModels", txt)
+            self.assertNotIn("D:/OtherModels", txt)
+            self.assertNotIn("build-refactor", txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

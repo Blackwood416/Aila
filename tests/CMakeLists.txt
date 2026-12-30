@@ -884,7 +884,7 @@ aila_add_gpu_test(AilaVoxCPM2EngineTests
 )
 
 aila_add_gpu_test(AilaVoxCPM2Tts
-    SOURCES "${AILA_REPO_ROOT}/tools/voxcpm2/voxcpm2_tts.cpp"
+    SOURCES "${AILA_REPO_ROOT}/tools/audio/voxcpm2_tts.cpp"
     DEFINES AILA_STATIC_LIB
     INCLUDES "${AILA_REPO_ROOT}/src"
     LIBS AilaModelAudio

@@ -8,7 +8,7 @@ with per-arm medians, p10/p90, pair counts ("which arm won each pair") and the
 A/A noise floor when both arms are the same configuration.
 
 Usage:
-  python tools/perf/ab_receipt.py --metric first_content_seconds \
+  python tools/bench/ab_receipt.py --metric first_content_seconds \
       --arm a=tmp/run-a-run.log --arm b=tmp/run-b-run.log \
       --label context-14000 --out tmp/receipt.json [--higher-is-better]
 """

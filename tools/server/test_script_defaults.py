@@ -112,9 +112,9 @@ class ScriptPathAndDefaultTests(unittest.TestCase):
             "perf/shared-session-bench.ps1",
             "tools/server/start-qwen38.ps1",
             "tools/server/qwen38_context_probe.py",
-            "tools/decode-bench.ps1",
-            "tools/prefill-bench.ps1",
-            "tools/verify-q4e.ps1",
+            "tools/bench/decode-bench.ps1",
+            "tools/bench/prefill-bench.ps1",
+            "scripts/verify.py",
         ]
         for rel_path in updated_scripts:
             text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
@@ -123,9 +123,9 @@ class ScriptPathAndDefaultTests(unittest.TestCase):
 
         for rel_path in (
             "tools/server/start-qwen38.ps1",
-            "tools/decode-bench.ps1",
-            "tools/prefill-bench.ps1",
-            "tools/verify-q4e.ps1",
+            "tools/bench/decode-bench.ps1",
+            "tools/bench/prefill-bench.ps1",
+            "scripts/verify.py",
         ):
             text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
             self.assertIn("AILA_QWEN4EXP_MODEL_DIR", text, f"Missing env fallback in {rel_path}")

@@ -63,3 +63,4 @@ compile_commands.json
 *.log
 *.safetensors
 *.gguf
+.aila-models.local.json

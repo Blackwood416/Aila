@@ -9,12 +9,12 @@ Requirements:
     torch, transformers, bitsandbytes (Intel XPU backend)
 
 Usage:
-    python tools/export_bnb_nf4.py \\
+    python tools/export/export_bnb_nf4.py \\
         --source Qwen/Qwen3.5-0.8B \\
         --output ./models/qwen3.5-0.8B-bnb-nf4-offline
 
     # For multimodal (vision) models:
-    python tools/export_bnb_nf4.py \\
+    python tools/export/export_bnb_nf4.py \\
         --source Qwen/Qwen3.5-4B \\
         --output ./models/qwen3.5-4B-bnb-nf4-vision-offline \\
         --vision

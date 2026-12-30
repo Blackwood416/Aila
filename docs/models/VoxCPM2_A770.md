@@ -35,7 +35,7 @@ huggingface-cli download OpenBMB/VoxCPM2 --local-dir models\VoxCPM2
 Convert the VAE weights once. This needs `torch` and `safetensors` in a Python environment:
 
 ```powershell
-python tools\voxcpm2\convert_vae_weights.py --model-dir models\VoxCPM2
+python tools\export\convert_voxcpm2_vae.py --model-dir models\VoxCPM2
 ```
 
 By default this writes `models\VoxCPM2-aila\vae_f32.safetensors` and its manifest. Use `--output-dir` to place the derived directory elsewhere. The engine expects the derived directory to be a sibling of the model directory, named `VoxCPM2-aila`.
@@ -194,5 +194,5 @@ Cold reference encoding was RTF 0.718 for the short clone and 0.630 for the cont
 ## Files
 
 - Engine: `src/models/audio/voxcpm2/VoxCPM2Engine.*`, `src/models/audio/voxcpm2/VoxCPM2Layers.*`, `src/models/audio/voxcpm2/VoxCPM2DiT.*`, `src/models/audio/voxcpm2/VoxCPM2LocEnc.*`, `src/models/audio/voxcpm2/VoxCPM2FSQ.*`, `src/audio/VoxCPM2AudioVAE.*`, `src/ops/audio/VoxCPM2Ops.*`.
-- CLI: `tools/voxcpm2/voxcpm2_tts.cpp`; VAE converter: `tools/voxcpm2/convert_vae_weights.py`.
+- CLI: `tools/audio/voxcpm2_tts.cpp`; VAE converter: `tools/export/convert_voxcpm2_vae.py`.
 - Tests: `tests/models/VoxCPM2LayerTests.cpp`, `tests/models/VoxCPM2EngineTests.cpp`.

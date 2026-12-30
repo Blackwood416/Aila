@@ -12,7 +12,7 @@ Aila loads weights directly from standard Hugging Face and ModelScope `safetenso
 
 | Format | Precision / Layout | Loading Mode | Primary Backends | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **bitsandbytes NF4** | 4-bit NormalFloat (`blocksize=64`) | Zero-conversion native load | `qwen3_nf4`, `qwen35_nf4`, `qwen4exp_nf4`, `diffusion_gemma_nf4`, `qwen3_asr`, `qwen3_forced_aligner` | Export custom checkpoints with [`tools/export_bnb_nf4.py`](../../tools/export_bnb_nf4.py) |
+| **bitsandbytes NF4** | 4-bit NormalFloat (`blocksize=64`) | Zero-conversion native load | `qwen3_nf4`, `qwen35_nf4`, `qwen4exp_nf4`, `diffusion_gemma_nf4`, `qwen3_asr`, `qwen3_forced_aligner` | Export custom checkpoints with [`tools/export/export_bnb_nf4.py`](../../tools/export/export_bnb_nf4.py) |
 | **Apple MLX (`affine`)** | 2 / 3 / 4 / 5 / 6 / 8-bit (`gs=64` typical) | Zero-conversion native load | `qwen3_nf4` (auto), `qwen35_nf4` (auto), `qwen4exp_nf4` (auto), `muse_glimmer_mlx4` | See [MLX Quantization Guide](../models/MLX_Quantization.md) |
 | **Apple MLX (`mxfp4`)** | 4-bit Microscaling FP4 (`gs=32`) | Zero-conversion native load | `mistral_large5_mxfp4` | Block-scaled FP4 weights with UE8M0 scales; see [MLX Quantization Guide](../models/MLX_Quantization.md) |
 | **BF16 / FP16 / FP32** | Unquantized floating-point | Native load | `qwen3_bf16`, `qwen35_bf16`, `qwen3_asr`, `qwen3_forced_aligner`, `qwen3_tts`, `voxcpm2`, `yolo26` | `yolo26` (FP16) and `voxcpm2` AudioVAE V2 (FP32) require weight preparation scripts |
@@ -93,14 +93,14 @@ These models can be run standalone via CLI/`AilaServer` (`--model` or modality f
 
 ## 6. Exporting Custom BNB NF4 Checkpoints
 
-If a Hugging Face checkpoint is only published in BF16/FP16 and you want a bitsandbytes NF4 copy for Aila, use [`tools/export_bnb_nf4.py`](../../tools/export_bnb_nf4.py) from the repository root (requires `torch`, `transformers`, and `bitsandbytes` with Intel XPU support):
+If a Hugging Face checkpoint is only published in BF16/FP16 and you want a bitsandbytes NF4 copy for Aila, use [`tools/export/export_bnb_nf4.py`](../../tools/export/export_bnb_nf4.py) from the repository root (requires `torch`, `transformers`, and `bitsandbytes` with Intel XPU support):
 
 ```bash
 # Text-only or ASR model
-python tools/export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qwen3-ASR-1.7B-BNB-NF4
+python tools/export/export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qwen3-ASR-1.7B-BNB-NF4
 
 # Multimodal (Vision-Language) model
-python tools/export_bnb_nf4.py --source Qwen/Qwen3.5-4B --output ./models/Qwen3.5-4B-BNB-NF4-with-vision --vision
+python tools/export/export_bnb_nf4.py --source Qwen/Qwen3.5-4B --output ./models/Qwen3.5-4B-BNB-NF4-with-vision --vision
 ```
 
 For MLX checkpoints (`affine` 2/3/4/5/6/8-bit and `mxfp4` 4-bit), no export script is needed—download the safetensors directory directly and load it with `--backend auto` (or the corresponding backend ID). See [MLX Quantization](../models/MLX_Quantization.md) for format details and memory layout.

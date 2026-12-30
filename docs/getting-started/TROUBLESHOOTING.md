@@ -16,7 +16,7 @@
 
 ### `sycl9.dll` crash (`0xC0000005`) during startup
 - **Cause**: `SYCL_CACHE_PERSISTENT=1` can trigger crashes in Windows oneAPI 2026.2 `sycl9.dll`.
-- **Fix**: Keep `SYCL_CACHE_PERSISTENT=0` (Aila's runtime default via `SyclRuntimeEarlyInit` and `tools/verify-q4e.ps1`).
+- **Fix**: Keep `SYCL_CACHE_PERSISTENT=0` (Aila's runtime default via `SyclRuntimeEarlyInit` and `scripts/verify.py`).
 
 ## 2. Windows Runtime & Embedding Issues
 

@@ -200,7 +200,7 @@ def validate_yolo26_max_ap_loss_doc(guide_md: str, expected_default: float) -> l
     if abs(documented - expected_default) > 1e-12:
         errors.append(
             f"docs/models/YOLO26.md documents max absolute box mAP50-95 loss as {match.group(1)}, "
-            f"but tools/validate_yolo26_coco.py --max-ap-loss defaults to {expected_default:g}"
+            f"but tools/eval/validate_yolo26_coco.py --max-ap-loss defaults to {expected_default:g}"
         )
 
     flag_pat = re.compile(r"--max-ap-loss\s+([0-9]+(?:\.[0-9]+)?)")
@@ -373,7 +373,7 @@ class ModelGuidesDocDriftTests(unittest.TestCase):
         self.assertEqual(errors, [], "\n".join(errors))
 
     def test_yolo26_max_ap_loss_default_matches_code(self) -> None:
-        validator_src = (REPO_ROOT / "tools/validate_yolo26_coco.py").read_text(encoding="utf-8")
+        validator_src = (REPO_ROOT / "tools/eval/validate_yolo26_coco.py").read_text(encoding="utf-8")
         expected_default = parse_python_arg_default(validator_src, "--max-ap-loss")
         guide_md = (REPO_ROOT / "docs/models/YOLO26.md").read_text(encoding="utf-8")
         errors = validate_yolo26_max_ap_loss_doc(guide_md, expected_default)
@@ -405,7 +405,7 @@ class ModelGuidesDocDriftTests(unittest.TestCase):
         guide_md = (REPO_ROOT / "docs/models/VoxCPM2_A770.md").read_text(encoding="utf-8")
         engine_hpp = (REPO_ROOT / "src/models/audio/voxcpm2/VoxCPM2Engine.hpp").read_text(encoding="utf-8")
         cli_cpp = (REPO_ROOT / "src/cli/CLI.cpp").read_text(encoding="utf-8")
-        tts_cpp = (REPO_ROOT / "tools/voxcpm2/voxcpm2_tts.cpp").read_text(encoding="utf-8")
+        tts_cpp = (REPO_ROOT / "tools/audio/voxcpm2_tts.cpp").read_text(encoding="utf-8")
 
         self.assertIn("namespace voxcpm2 {", engine_hpp)
         self.assertIn("voxcpm2::Engine::SynthesisOptions::on_audio", guide_md)

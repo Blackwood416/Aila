@@ -1,0 +1,12 @@
+{
+  "models": {
+    "qwen3": "/path/to/Qwen3-0.6B-4bit-mlx",
+    "qwen35": "/path/to/Qwen3.5-0.8B-4bit-mlx",
+    "qwen4_exp": "/path/to/Qwen4-35B-A3B-BNB-NF4",
+    "muse_glimmer": "/path/to/Muse-Glimmer-1.5-30B-MLX-4bit",
+    "mistral_large5": "/path/to/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit",
+    "dflash2": "/path/to/Qwen4-35B-A3B-Dflash2",
+    "voxcpm2": "/path/to/VoxCPM2",
+    "yolo26": "/path/to/yolo26n"
+  }
+}

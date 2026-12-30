@@ -52,7 +52,7 @@ Sets AILA_INIT_WARMUP=0 so the load-time warmup does not run. Warmup forwards
 are already excluded from the samples; this only shortens the run.
 
 .EXAMPLE
-pwsh -NoProfile -File tools/decode-bench.ps1 -MaxTokens @(256, 512)
+pwsh -NoProfile -File tools/bench/decode-bench.ps1 -MaxTokens @(256, 512)
 #>
 param(
     [Alias('Binary')]
@@ -67,7 +67,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$repo = Split-Path -Parent $PSScriptRoot
+$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
 function Resolve-RepoPath {
     param([string]$Path)

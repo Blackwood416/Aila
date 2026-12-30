@@ -1,6 +1,6 @@
 // Streaming PCM player for Windows (waveOut double-buffering).
 // Reads 24kHz mono f32 PCM from stdin pipe, plays as data arrives.
-// Compile: cl /O2 /Fe:pcm_play.exe tools/pcm_play.cpp /link winmm.lib
+// Compile: cl /O2 /Fe:pcm_play.exe tools/audio/pcm_play.cpp /link winmm.lib
 // Usage: aila --stream-tts ... 2>/dev/null | pcm_play
 
 #define WIN32_LEAN_AND_MEAN

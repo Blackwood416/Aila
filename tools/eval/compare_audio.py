@@ -243,7 +243,7 @@ def _extract_embedding(build_dir: str, model_dir: str, audio_path: str) -> dict[
     os.environ["PATH"] = str(build) + os.pathsep + os.environ.get("PATH", "")
     dll_cookie = os.add_dll_directory(str(build)) if hasattr(os, "add_dll_directory") else None
     try:
-        repo_root = Path(__file__).resolve().parents[1]
+        repo_root = Path(__file__).resolve().parents[2]
         if str(repo_root) not in sys.path:
             sys.path.insert(0, str(repo_root))
         from test_api import AilaAPI  # existing, authoritative ctypes wrapper

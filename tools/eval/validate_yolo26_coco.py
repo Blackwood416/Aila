@@ -159,7 +159,7 @@ def main() -> int:
     annotation = args.coco_root / "annotations" / "instances_val2017.json"
     image_root = args.coco_root / "val2017"
     if not annotation.is_file() or not image_root.is_dir():
-        parser.error("COCO val2017 is missing; run tools/prepare_yolo26.py --with-coco")
+        parser.error("COCO val2017 is missing; run tools/export/prepare_yolo26.py --with-coco")
     scales = [item.strip() for item in args.scales.split(",") if item.strip()]
     if not scales or any(scale not in ("n", "s", "m", "l", "x") for scale in scales):
         parser.error("--scales must be a comma-separated subset of n,s,m,l,x")

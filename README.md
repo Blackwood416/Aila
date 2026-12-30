@@ -255,11 +255,11 @@ Run dual Intel Arc A770 (DG2) GPUs without P2P using `AilaServer` (special thank
 
 ## 📦 Model Export (BNB NF4)
 
-Quantize Hugging Face checkpoints to bitsandbytes NF4 using `tools/export_bnb_nf4.py` (requires `torch`, `transformers`, `bitsandbytes` with Intel XPU):
+Quantize Hugging Face checkpoints to bitsandbytes NF4 using `tools/export/export_bnb_nf4.py` (requires `torch`, `transformers`, `bitsandbytes` with Intel XPU):
 
 ```powershell
-python tools/export_bnb_nf4.py --source Qwen/Qwen3.5-4B --output ./models/Qwen3.5-4B-BNB-NF4-with-vision --vision
-python tools/export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qwen3-ASR-1.7B-BNB-NF4
+python tools/export/export_bnb_nf4.py --source Qwen/Qwen3.5-4B --output ./models/Qwen3.5-4B-BNB-NF4-with-vision --vision
+python tools/export/export_bnb_nf4.py --source Qwen/Qwen3-ASR-1.7B --output ./models/Qwen3-ASR-1.7B-BNB-NF4
 ```
 
 ---

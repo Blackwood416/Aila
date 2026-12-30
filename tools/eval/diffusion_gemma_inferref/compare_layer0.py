@@ -1,7 +1,7 @@
 """Compare Aila's dumped layer-0 intermediates against a NumPy reference.
 
 Usage:
-  python tools/diffusion_gemma_inferref/compare_layer0.py <dump_dir> <model_dir>
+  python tools/eval/diffusion_gemma_inferref/compare_layer0.py <dump_dir> <model_dir>
 
 The dump dir contains layer0.txt plus raw bf16 dumps written by
 DiffusionGemmaBnb4Backend (AILA_DG_DUMP_DIR).
