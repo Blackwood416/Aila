@@ -218,6 +218,7 @@ WEBUI_TEST_SUITES: tuple[str, ...] = (
     "tests/server/webui_pollers_test.js",
     "tests/server/webui_edit_storage_test.js",
     "tests/server/webui_clipboard_test.js",
+    "tests/server/webui_media_config_sync_test.js",
 )
 
 WEBUI_BROWSER_TEST_SUITES: tuple[str, ...] = (

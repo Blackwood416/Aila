@@ -3073,6 +3073,82 @@
       '</div></div>';
   }
 
+  function captureConfigFormDraft() {
+    const bodyEl = $('config-form-body');
+    if (!bodyEl) return null;
+    const fields = [];
+    const inputs = typeof bodyEl.querySelectorAll === 'function'
+      ? bodyEl.querySelectorAll('[data-section][data-key]')
+      : [];
+    for (const input of inputs) {
+      const section = input.dataset && input.dataset.section;
+      const key = input.dataset && input.dataset.key;
+      if (!section || !key) continue;
+      const kind = (input.dataset && input.dataset.type) || input.type || 'text';
+      fields.push({
+        id: input.id || ('cfg-' + section + '-' + key),
+        section,
+        key,
+        kind,
+        checked: kind === 'bool' ? Boolean(input.checked) : undefined,
+        value: kind === 'bool' ? undefined : input.value,
+      });
+    }
+    const apiKeyInput = $('cfg-restart_required-api_key');
+    const apiKey = apiKeyInput ? {
+      value: apiKeyInput.value || '',
+      clear: (apiKeyInput.dataset && apiKeyInput.dataset.clear) || '0',
+    } : null;
+    const customKeyEl = $('env-custom-key-input');
+    const customValEl = $('env-custom-val-input');
+    const customEnv = {
+      key: customKeyEl ? customKeyEl.value : '',
+      val: customValEl ? customValEl.value : '',
+    };
+    return { fields, apiKey, customEnv };
+  }
+
+  function restoreConfigFormDraft(draft) {
+    if (!draft) return;
+    const bodyEl = $('config-form-body');
+    if (!bodyEl) return;
+    for (const item of (draft.fields || [])) {
+      const el = $(item.id) || (typeof bodyEl.querySelector === 'function'
+        ? bodyEl.querySelector('[data-section="' + item.section + '"][data-key="' + item.key + '"]')
+        : null);
+      if (!el) continue;
+      if (item.kind === 'bool') {
+        el.checked = Boolean(item.checked);
+      } else if (item.value !== undefined) {
+        el.value = item.value;
+      }
+    }
+    if (draft.apiKey) {
+      const apiKeyInput = $('cfg-restart_required-api_key');
+      if (apiKeyInput) {
+        apiKeyInput.value = draft.apiKey.value || '';
+        if (!apiKeyInput.dataset) apiKeyInput.dataset = {};
+        apiKeyInput.dataset.clear = draft.apiKey.clear === '1' ? '1' : '0';
+        const statusBadge = $('cfg-api-key-status');
+        if (statusBadge) {
+          if (draft.apiKey.clear === '1') {
+            statusBadge.className = 'badge badge-warn';
+            statusBadge.textContent = t('cfgApiKeyWillClear');
+          } else if ((draft.apiKey.value || '').length > 0) {
+            statusBadge.className = 'badge badge-warn';
+            statusBadge.textContent = t('cfgPendingTag');
+          }
+        }
+      }
+    }
+    if (draft.customEnv) {
+      const customKeyEl = $('env-custom-key-input');
+      const customValEl = $('env-custom-val-input');
+      if (customKeyEl) customKeyEl.value = draft.customEnv.key || '';
+      if (customValEl) customValEl.value = draft.customEnv.val || '';
+    }
+  }
+
   function renderConfigModal() {
     const cfg = state.configData;
     if (!cfg) return;
@@ -3800,7 +3876,9 @@
       renderHealthModal(state.lastHealth);
     }
     if (!$('config-modal').classList.contains('hidden') && state.configData) {
+      const configDraft = captureConfigFormDraft();
       renderConfigModal();
+      restoreConfigFormDraft(configDraft);
     }
     if (!$('api-modal').classList.contains('hidden')) {
       renderApiModal();
