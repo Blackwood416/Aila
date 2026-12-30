@@ -1,4 +1,4 @@
-#include "ops/MistralLarge5CpuExpertOps.hpp"
+#include "ops/mistral_large5/MistralLarge5CpuExpertOps.hpp"
 
 #include <algorithm>
 #include <atomic>

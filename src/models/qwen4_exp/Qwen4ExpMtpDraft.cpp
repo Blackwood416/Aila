@@ -1,8 +1,8 @@
 #include "Qwen4ExpMtpDraft.hpp"
 
 #include "memory/SessionMemory.hpp"
-#include "ops/QsaIndexerOps.hpp"
-#include "ops/QsaKvStreamOps.hpp"
+#include "ops/qwen4_exp/QsaIndexerOps.hpp"
+#include "ops/qwen4_exp/QsaKvStreamOps.hpp"
 #include "base/EnvUtils.hpp"
 #include <aurex/aurex.hpp>
 #include <level_zero/ze_api.h>

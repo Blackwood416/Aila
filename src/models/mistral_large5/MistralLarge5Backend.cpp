@@ -3,8 +3,8 @@
 #include "base/ResourceConfig.hpp"
 #include "memory/SessionMemory.hpp"
 #include "core/AurexBridge.hpp"
-#include "ops/MistralLarge5L0Ops.hpp"
-#include "ops/MistralLarge5Ops.hpp"
+#include "ops/mistral_large5/MistralLarge5L0Ops.hpp"
+#include "ops/mistral_large5/MistralLarge5Ops.hpp"
 #include "base/Profiling.hpp"
 #include "base/EnvUtils.hpp"
 

@@ -21,7 +21,7 @@
 // that apply the frozen K4 R3 thresholds (kernel >= 3% at both shapes,
 // projected e2e >= 5% TTFT on the 14K fixture).
 #include "core/Context.hpp"
-#include "ops/GatedDeltaNetOps.hpp"
+#include "ops/gdn/GatedDeltaNetOps.hpp"
 #include "GdnPrefillVariant.hpp"
 #include "base/EnvUtils.hpp"
 

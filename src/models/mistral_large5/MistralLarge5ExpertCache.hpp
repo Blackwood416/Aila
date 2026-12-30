@@ -4,7 +4,7 @@
 #include "memory/moe_cache/DeviceSlotPool.hpp"
 #include "memory/moe_cache/HostSlotArena.hpp"
 #include "memory/moe_cache/ResidencyTable.hpp"
-#include "ops/MistralLarge5CpuExpertOps.hpp"
+#include "ops/mistral_large5/MistralLarge5CpuExpertOps.hpp"
 #include "utils/SafeTensors.hpp"
 #include <aurex/memory.hpp>
 #include <aurex/ops_mxfp4.hpp>

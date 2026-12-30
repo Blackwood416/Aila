@@ -5,7 +5,7 @@
 #include "memory/moe_cache/ResidencyTable.hpp"
 #include "models/qwen4_exp/Qwen4ExpHostArena.hpp"
 #include "models/qwen4_exp/Qwen4ExpHotExperts.hpp"
-#include "ops/MoeExpertOps.hpp"
+#include "ops/moe/MoeExpertOps.hpp"
 #include <aurex/ops_mlx_quant.hpp>
 
 #include <algorithm>

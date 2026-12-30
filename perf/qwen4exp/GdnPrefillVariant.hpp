@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/GatedDeltaNetOps.hpp"
+#include "ops/gdn/GatedDeltaNetOps.hpp"
 
 namespace ops {
 

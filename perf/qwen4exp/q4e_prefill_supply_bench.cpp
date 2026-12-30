@@ -1,6 +1,6 @@
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
-#include "ops/MoeExpertOps.hpp"
+#include "ops/moe/MoeExpertOps.hpp"
 #include "base/EnvUtils.hpp"
 #include <algorithm>
 #include <array>

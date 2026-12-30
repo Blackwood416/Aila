@@ -1,8 +1,8 @@
 #include "src/ops/LoraRuntime.cpp"
 #include "src/ops/Bnb4BitLinear.cpp"
-#include "src/ops/HyperConnectionOps.cpp"
-#include "src/ops/MoeRouterOps.cpp"
-#include "src/ops/GatedDeltaNetOps.cpp"
+#include "src/ops/qwen4_exp/HyperConnectionOps.cpp"
+#include "src/ops/moe/MoeRouterOps.cpp"
+#include "src/ops/gdn/GatedDeltaNetOps.cpp"
 
 #include <cstdint>
 #include <cstring>

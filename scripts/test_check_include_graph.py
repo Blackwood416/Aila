@@ -90,5 +90,38 @@ class CheckIncludeGraphTests(unittest.TestCase):
             self.assertTrue(report.ok, cig.format_report(report))
 
 
+    def test_detects_submodule_cycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, "src/core/Context.hpp", '#pragma once\n#include "core/pipeline/Pipe.hpp"\n')
+            _write(root, "src/core/pipeline/Pipe.hpp", '#pragma once\n#include "core/Context.hpp"\n')
+
+            report = cig.check_repo(root)
+            self.assertFalse(report.ok)
+            self.assertEqual(report.cycles, [["src/core", "src/core/pipeline"]])
+
+    def test_detects_server_core_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, "src/core/Context.hpp", "#pragma once\n")
+            _write(root, "src/server/HttpServer.cpp", '#include "core/Context.hpp"\n')
+
+            report = cig.check_repo(root)
+            self.assertFalse(report.ok)
+            self.assertTrue(any("src/server/ must not depend on src/core/" in v for v in report.violations))
+
+    def test_detects_cross_family_private_ops_violation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, "src/ops/qwen4_exp/QsaIndexerOps.hpp", "#pragma once\n")
+            _write(root, "src/models/qwen3/Qwen3Backend.cpp", '#include "ops/qwen4_exp/QsaIndexerOps.hpp"\n')
+            _write(root, "src/ops/Ops.hpp", '#pragma once\n#include "ops/qwen4_exp/QsaIndexerOps.hpp"\n')
+
+            report = cig.check_repo(root)
+            self.assertFalse(report.ok)
+            self.assertEqual(len(report.violations), 2)
+            self.assertTrue(all("Cross-family private ops violation" in v for v in report.violations))
+
+
 if __name__ == "__main__":
     unittest.main()

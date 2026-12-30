@@ -1,6 +1,6 @@
 #include "Qwen4ExpMtpRuntime.hpp"
 #include "memory/SessionMemory.hpp"
-#include "ops/QsaKvStreamOps.hpp"
+#include "ops/qwen4_exp/QsaKvStreamOps.hpp"
 #include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"
 #include <aurex/aurex.hpp>

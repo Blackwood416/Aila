@@ -2,7 +2,7 @@
 #include "core/Context.hpp"
 #include "memory/moe_cache/HostSlotArena.hpp"
 #include "models/qwen4_exp/Qwen4ExpExpertReader.hpp"
-#include "ops/MoeExpertOps.hpp"
+#include "ops/moe/MoeExpertOps.hpp"
 #include "utils/SafeTensors.hpp"
 #include <cstddef>
 #include <cstdint>

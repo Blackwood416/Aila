@@ -1,6 +1,6 @@
 #include "DFlash2DraftModel.hpp"
-#include "ops/DFlash2L0Ops.hpp"
-#include "ops/DFlash2Ops.hpp"
+#include "ops/speculative/DFlash2L0Ops.hpp"
+#include "ops/speculative/DFlash2Ops.hpp"
 #include "base/EnvUtils.hpp"
 #include <aurex/aurex.hpp>
 #include <aurex/ops.hpp>

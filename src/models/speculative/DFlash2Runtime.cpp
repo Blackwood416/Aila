@@ -1,10 +1,10 @@
 #include "DFlash2Runtime.hpp"
 #include "base/ResourceConfig.hpp"
-#include "ops/DFlash2Ops.hpp"
+#include "ops/speculative/DFlash2Ops.hpp"
 #include <aurex/ops_hc_moe.hpp>
 #include <aurex/aurex.hpp>
 #include <level_zero/ze_api.h>
-#include "ops/GatedDeltaNetOps.hpp"
+#include "ops/gdn/GatedDeltaNetOps.hpp"
 #include "ops/Ops.hpp"
 #include "base/Profiling.hpp"
 #include <algorithm>

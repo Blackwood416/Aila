@@ -4,7 +4,7 @@
 #include "core/Tensor.hpp"
 #include "ops/Bnb4BitLinear.hpp"
 #include "ops/Projection.hpp"
-#include "ops/HyperConnectionOps.hpp"
+#include "ops/qwen4_exp/HyperConnectionOps.hpp"
 #include "utils/SafeTensors.hpp"
 
 #include <array>

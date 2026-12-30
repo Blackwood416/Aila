@@ -5,7 +5,7 @@
 #include "memory/BatchSlotManager.hpp"
 #include "core/ExecutionPolicy.hpp"
 #include "core/Tensor.hpp"
-#include "ops/GdnChunkOps.hpp"
+#include "ops/gdn/GdnChunkOps.hpp"
 #include "ops/Ops.hpp"
 #include "ops/Projection.hpp"
 #include "utils/SafeTensors.hpp"

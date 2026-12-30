@@ -3,7 +3,7 @@
 #include "memory/moe_cache/MoeCopyQueue.hpp"
 #include "memory/moe_cache/VramBudget.hpp"
 #include "base/ResourceConfig.hpp"
-#include "ops/MistralLarge5Ops.hpp"
+#include "ops/mistral_large5/MistralLarge5Ops.hpp"
 #include "base/Profiling.hpp"
 #include "base/DxgiMemory.hpp"
 #include "base/EnvUtils.hpp"

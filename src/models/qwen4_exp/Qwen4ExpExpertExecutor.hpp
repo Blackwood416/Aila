@@ -2,8 +2,8 @@
 
 #include "core/Context.hpp"
 #include "ops/CpuTilePool.hpp"
-#include "ops/MoeExpertOps.hpp"
-#include "ops/Qwen4ExpCpuExpertOps.hpp"
+#include "ops/moe/MoeExpertOps.hpp"
+#include "ops/qwen4_exp/Qwen4ExpCpuExpertOps.hpp"
 
 #include <algorithm>
 #include <array>

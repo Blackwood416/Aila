@@ -1,4 +1,4 @@
-#include "ops/VoxCPM2Ops.hpp"
+#include "ops/audio/VoxCPM2Ops.hpp"
 
 #include <sycl/sycl.hpp>
 #include <cmath>

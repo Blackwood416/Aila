@@ -25,9 +25,9 @@
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 #include "ops/Bnb4BitLinear.hpp"
-#include "ops/GatedDeltaNetOps.hpp"
+#include "ops/gdn/GatedDeltaNetOps.hpp"
 #include "HcDecodeVariant.hpp"
-#include "ops/HyperConnectionOps.hpp"
+#include "ops/qwen4_exp/HyperConnectionOps.hpp"
 #include "ops/Ops.hpp"
 #include "base/EnvUtils.hpp"
 

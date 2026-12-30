@@ -8,7 +8,7 @@
 #include "core/AurexBridge.hpp"
 #include "base/AllocationBudget.hpp"
 #include "memory/SessionMemory.hpp"
-#include "ops/GatedDeltaNetOps.hpp"
+#include "ops/gdn/GatedDeltaNetOps.hpp"
 #if defined(AILA_HAS_LEVEL_ZERO)
 #include <level_zero/ze_api.h>
 #endif

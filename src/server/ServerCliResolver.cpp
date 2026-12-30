@@ -1,8 +1,8 @@
 #include "server/ServerConfig.hpp"
 #include "server/ServerConfigInternal.hpp"
 
-#include "core/GpuTopologyGuard.hpp"
-#include "core/pipeline/PipelineConfig.hpp"
+#include "base/GpuTopologyGuard.hpp"
+#include "base/PipelineConfig.hpp"
 #include "ipc/InferenceProtocol.hpp"
 #include "runtime/BackendCatalog.hpp"
 #include "server/EnvCatalog.hpp"

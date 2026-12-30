@@ -183,6 +183,11 @@ if(core_ops_block STREQUAL "")
 endif()
 aila_assert_not_matches("${core_ops_block}" "src/models/"
     "CORE_OPS_SOURCES must not contain any files under src/models/")
+aila_assert_not_matches("${core_ops_block}" "src/ops/(qwen4_exp|mistral_large5|muse_glimmer|audio)/"
+    "CORE_OPS_SOURCES must not contain family-private ops under src/ops/{qwen4_exp,mistral_large5,muse_glimmer,audio}/")
+aila_extract_target_sources(ops_q4e_def LIBRARY AilaOpsQwen4Exp)
+aila_assert_matches("${ops_q4e_def}" "OPS_QWEN4EXP_SOURCES"
+    "AilaOpsQwen4Exp must own OPS_QWEN4EXP_SOURCES")
 
 # 3. Verify AilaDFlash2DraftTests links AilaDFlash2Draft and does not pull in Qwen35/Qwen4Exp.
 aila_extract_target_links(dflash_test_links AilaDFlash2DraftTests)
@@ -283,11 +288,11 @@ aila_extract_target_links(inf_core_links AilaInferenceCore)
 aila_assert_matches("${inf_core_links}" "AilaHostOptions"
     "AilaInferenceCore must link AilaHostOptions for precise floating point")
 aila_assert_matches("${LIBRARIES_CONTENT}"
-    "src/ops/Qwen4ExpCpuExpertOps\\.cpp PROPERTIES COMPILE_FLAGS \"/arch:AVX2\""
-    "src/ops/Qwen4ExpCpuExpertOps.cpp must retain /arch:AVX2 on MSVC")
+    "src/ops/qwen4_exp/Qwen4ExpCpuExpertOps\\.cpp PROPERTIES COMPILE_FLAGS \"/arch:AVX2\""
+    "src/ops/qwen4_exp/Qwen4ExpCpuExpertOps.cpp must retain /arch:AVX2 on MSVC")
 aila_assert_matches("${LIBRARIES_CONTENT}"
-    "src/ops/Qwen4ExpCpuExpertOps\\.cpp PROPERTIES COMPILE_FLAGS \"-mavx2 -mfma\""
-    "src/ops/Qwen4ExpCpuExpertOps.cpp must retain -mavx2 -mfma on Linux")
+    "src/ops/qwen4_exp/Qwen4ExpCpuExpertOps\\.cpp PROPERTIES COMPILE_FLAGS \"-mavx2 -mfma\""
+    "src/ops/qwen4_exp/Qwen4ExpCpuExpertOps.cpp must retain -mavx2 -mfma on Linux")
 
 # 10. Verify no non-proxy target compiles owned sub-library src/ files directly.
 # Strip out the two Windows /MT proxy targets (AilaShared under WIN32 and AilaLegacyTextSessionTests),

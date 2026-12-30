@@ -3,7 +3,7 @@
 #include "Qwen4ExpL0Decode.hpp"
 #include "Qwen4ExpBackendInternal.hpp"
 #include "ops/CpuTilePool.hpp"
-#include "ops/QsaIndexerOps.hpp"
+#include "ops/qwen4_exp/QsaIndexerOps.hpp"
 #include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"
 

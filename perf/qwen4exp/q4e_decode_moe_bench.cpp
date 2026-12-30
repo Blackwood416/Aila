@@ -21,7 +21,7 @@
 
 #include "core/Context.hpp"
 #include "MoeDecodeVariant.hpp"
-#include "ops/MoeExpertOps.hpp"
+#include "ops/moe/MoeExpertOps.hpp"
 
 #include <algorithm>
 #include <chrono>

@@ -1,6 +1,6 @@
 #include "../TestEnvUtils.hpp"
-#include "ops/GatedDeltaNetOps.hpp"
-#include "ops/GdnChunkOps.hpp"
+#include "ops/gdn/GatedDeltaNetOps.hpp"
+#include "ops/gdn/GdnChunkOps.hpp"
 #include "base/EnvUtils.hpp"
 #include <array>
 #include <chrono>

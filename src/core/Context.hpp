@@ -18,8 +18,8 @@
 #include "base/AllocationBudget.hpp"
 #include "base/LargePages.hpp"
 #include "core/AsyncErrorState.hpp"
-#include "core/GpuTopologyGuard.hpp"
-#include "core/pipeline/PipelineConfig.hpp"
+#include "base/GpuTopologyGuard.hpp"
+#include "base/PipelineConfig.hpp"
 #include "core/ExecutionTrace.hpp"
 #include "core/UncachedHostAllocation.hpp"
 #ifdef __linux__

@@ -1,4 +1,4 @@
-#include "core/pipeline/PipelineConfig.hpp"
+#include "base/PipelineConfig.hpp"
 #include "core/pipeline/PipelinePlan.hpp"
 #include "core/pipeline/StageWorker.hpp"
 

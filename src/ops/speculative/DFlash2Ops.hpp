@@ -1,7 +1,7 @@
 #pragma once
 
-#include "../core/Context.hpp"
-#include "../core/Tensor.hpp"
+#include "core/Context.hpp"
+#include "core/Tensor.hpp"
 #include <cstdint>
 #include <random>
 #include <vector>

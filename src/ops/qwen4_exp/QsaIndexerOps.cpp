@@ -1,4 +1,4 @@
-#include "ops/QsaIndexerOps.hpp"
+#include "ops/qwen4_exp/QsaIndexerOps.hpp"
 #include "base/EnvUtils.hpp"
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>

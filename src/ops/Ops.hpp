@@ -6,7 +6,7 @@
 #include "GraphControl.hpp"
 #include "HostSampling.hpp"
 #include "LoraRuntime.hpp"
-#include "QsaKvStreamOps.hpp"
+#include "KvStreamTypes.hpp"
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 #include <sycl/sycl.hpp>

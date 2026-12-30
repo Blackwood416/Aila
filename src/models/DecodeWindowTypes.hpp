@@ -39,3 +39,20 @@ struct DecodeWindowResult {
 using DecodeWindowSelector = std::function<bool(int)>;
 
 } // namespace aila::inference
+
+namespace aila {
+
+// POD descriptor of a target model's LM head weight layout for DFlash2 L0 draft graph fusion.
+struct DFlash2LmHeadL0Desc {
+    enum class Kind { None = 0, W8A16 = 1, NF4 = 2, BF16_NT = 3, MLX = 4 };
+    Kind kind = Kind::None;
+    const void* weight_ptr = nullptr;
+    const void* scale_ptr = nullptr;
+    const void* bias_ptr = nullptr;
+    bool weight_is_u8 = false;  // for W8A16 (false = I8, true = U8)
+    bool scale_is_bf16 = false;
+    int group_size = 64;
+    int bits = 4;               // for MLX affine
+};
+
+} // namespace aila

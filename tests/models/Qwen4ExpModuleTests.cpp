@@ -4,7 +4,7 @@
 #include "core/Tensor.hpp"
 #include "models/qwen4_exp/Qwen4ExpBnb4Backend.hpp"
 #include "models/qwen4_exp/Qwen4ExpPle.hpp"
-#include "ops/QsaIndexerOps.hpp"
+#include "ops/qwen4_exp/QsaIndexerOps.hpp"
 #include "utils/SafeTensors.hpp"
 #include "base/EnvUtils.hpp"
 

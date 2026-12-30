@@ -7,7 +7,7 @@
 
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
-#include "ops/MoeExpertXmx.hpp"
+#include "ops/moe/MoeExpertXmx.hpp"
 
 #include <algorithm>
 #include <array>

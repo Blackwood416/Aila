@@ -471,7 +471,7 @@ aila_add_gpu_test(AilaQwen4ExpKernelTests
     SOURCES "${AILA_REPO_ROOT}/tests/ops/Qwen4ExpKernelTests.cpp"
     DEFINES AILA_STATIC_LIB
     INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src" "${AILA_REPO_ROOT}/third_party/simdjson"
-    LIBS AilaCoreOps
+    LIBS AilaOpsQwen4Exp
     LINK_LEVEL_ZERO
     ENABLE_SYCL_PCH
     LABELS "gpu;ops;qwen4_exp"
@@ -550,7 +550,7 @@ aila_add_gpu_test(AilaQwen4ExpDecodeMiscBench
         "${AILA_REPO_ROOT}/perf/qwen4exp/HcDecodeVariant.cpp"
     DEFINES AILA_STATIC_LIB
     INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
-    LIBS AilaCoreOps
+    LIBS AilaOpsQwen4Exp
     LINK_LEVEL_ZERO
     ENABLE_SYCL_PCH
     NO_REGISTER
@@ -560,7 +560,7 @@ aila_add_gpu_test(AilaQwen4ExpCpuMoePrefillBench
     SOURCES "${AILA_REPO_ROOT}/perf/qwen4exp/q4e_cpu_moe_prefill_bench.cpp"
     DEFINES AILA_STATIC_LIB
     INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
-    LIBS AilaCoreOps TBB::tbb
+    LIBS AilaOpsQwen4Exp TBB::tbb
     LINK_LEVEL_ZERO
     ENABLE_SYCL_PCH
     NO_REGISTER
@@ -695,7 +695,7 @@ aila_add_gpu_test(AilaQwen4ExpCpuExpertTests
     SOURCES "${AILA_REPO_ROOT}/tests/ops/Qwen4ExpCpuExpertTests.cpp"
     DEFINES AILA_STATIC_LIB
     INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src" "${AILA_REPO_ROOT}/third_party/simdjson"
-    LIBS AilaCoreOps
+    LIBS AilaOpsQwen4Exp
     LABELS "gpu;ops;qwen4_exp;h2a"
     TIMEOUT 120
 )
@@ -709,7 +709,7 @@ aila_add_gpu_test(AilaQwen4ExpGpuQ8Tests
     SOURCES "${AILA_REPO_ROOT}/tests/ops/Qwen4ExpGpuQ8Tests.cpp"
     DEFINES AILA_STATIC_LIB
     INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src" "${AILA_REPO_ROOT}/third_party/simdjson"
-    LIBS AilaCoreOps
+    LIBS AilaOpsQwen4Exp
     LINK_LEVEL_ZERO
     ENABLE_SYCL_PCH
     LABELS "gpu;ops;qwen4_exp;q8"

@@ -10,7 +10,7 @@
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 #include "ops/Bnb4BitLinear.hpp"
-#include "ops/MoeExpertOps.hpp"
+#include "ops/moe/MoeExpertOps.hpp"
 #include "ops/Ops.hpp"
 #include "utils/SafeTensors.hpp"
 #include "Qwen4ExpBnb4Backend.hpp"

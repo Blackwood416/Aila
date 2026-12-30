@@ -16,7 +16,7 @@ inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(::getpid()); }
 #include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"
 #include "chat/BuiltinTemplates.hpp"
-#include "core/GpuTopologyGuard.hpp"
+#include "base/GpuTopologyGuard.hpp"
 #include "runtime/BackendCatalog.hpp"
 #include "server/EnvCatalog.hpp"
 #include "server/ServerLog.hpp"

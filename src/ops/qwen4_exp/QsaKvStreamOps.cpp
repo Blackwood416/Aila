@@ -1,4 +1,4 @@
-#include "ops/QsaKvStreamOps.hpp"
+#include "ops/qwen4_exp/QsaKvStreamOps.hpp"
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>

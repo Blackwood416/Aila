@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/DecodeWindowTypes.hpp"
+
 #include "DFlash2Config.hpp"
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
@@ -106,17 +108,7 @@ struct DFlash2DraftDist {
     std::vector<float> confidences; // [proposals] = q(chosen)
 };
 
-struct DFlash2LmHeadL0Desc {
-    enum class Kind { None = 0, W8A16 = 1, NF4 = 2, BF16_NT = 3, MLX = 4 };
-    Kind kind = Kind::None;
-    const void* weight_ptr = nullptr;
-    const void* scale_ptr = nullptr;
-    const void* bias_ptr = nullptr;
-    bool weight_is_u8 = false;  // for W8A16 (false = I8, true = U8)
-    bool scale_is_bf16 = false;
-    int group_size = 64;
-    int bits = 4;               // for MLX affine
-};
+// DFlash2LmHeadL0Desc is defined in models/DecodeWindowTypes.hpp.
 
 class DFlash2DraftModel {
 public:

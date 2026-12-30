@@ -2,12 +2,16 @@
 """Static C/C++ module include-graph verifier for Aila (stdlib only).
 
 Enforces the layered acyclic module architecture across `include/` and `src/`:
-1. Zero non-trivial strongly connected components (Tarjan SCC size >= 2).
+1. Zero non-trivial strongly connected components (Tarjan SCC size >= 2) at sub-module granularity
+   (including `src/core/*`, `src/memory/*`, `src/ops/*`, and `src/models/*`).
 2. Zero `src/` (including `../src/`) includes in `include/engine/Engine.hpp`.
 3. Zero outgoing internal module edges and zero SYCL/oneDNN includes in `src/base/`.
 4. Zero `src/ops/` or `src/generation/` includes in `src/ipc/` (only `src/base/`
    is permitted among internal modules).
 5. Zero `src/inference/Session.hpp` include in `src/models/qwen4_exp/Qwen4ExpMtpRuntime.hpp`.
+6. Zero `src/core/` (including `src/core/*`) includes in `src/server/` (host-only server boundary).
+7. Strict family-private ops isolation: `src/models/<A>/` and `src/ops/<A>/` may never include
+   another family's private ops under `src/ops/{qwen4_exp,mistral_large5,muse_glimmer,audio}/`.
 """
 
 from __future__ import annotations
@@ -78,8 +82,14 @@ def _strip_comments_preserve_lines(text: str) -> str:
     return _COMMENT_RE.sub(_repl, text)
 
 
+_SUBMODULE_ROOTS = frozenset({"core", "memory", "ops", "models"})
+_PRIVATE_OP_FAMILIES = frozenset({"qwen4_exp", "mistral_large5", "muse_glimmer", "audio"})
+
+
 def module_of(rel_posix: str) -> str:
     parts = rel_posix.split("/")
+    if len(parts) >= 4 and parts[0] == "src" and parts[1] in _SUBMODULE_ROOTS:
+        return f"{parts[0]}/{parts[1]}/{parts[2]}"
     if len(parts) >= 3:
         return f"{parts[0]}/{parts[1]}"
     return parts[0]
@@ -238,6 +248,28 @@ def check_repo(root: Path) -> CheckReport:
                         f"src/ipc/ may only depend on src/base/: "
                         f"{rel_from}:{line_no} includes \"{inc}\" -> {rel_to} ({mod_to})"
                     )
+                elif mod_from == "src/server" and (mod_to == "src/core" or mod_to.startswith("src/core/")):
+                    violations.append(
+                        f"src/server/ must not depend on src/core/: "
+                        f"{rel_from}:{line_no} includes \"{inc}\" -> {rel_to} ({mod_to})"
+                    )
+                elif mod_to.startswith("src/ops/"):
+                    dst_family = mod_to.split("/", 2)[2]
+                    if dst_family in _PRIVATE_OP_FAMILIES:
+                        if mod_from.startswith("src/models/"):
+                            src_family = mod_from.split("/", 2)[2]
+                            if src_family != dst_family:
+                                violations.append(
+                                    f"Cross-family private ops violation: "
+                                    f"{rel_from}:{line_no} ({mod_from}) includes \"{inc}\" -> {rel_to} ({mod_to})"
+                                )
+                        elif mod_from == "src/ops" or mod_from.startswith("src/ops/"):
+                            src_family = mod_from.split("/", 2)[2] if mod_from.startswith("src/ops/") else ""
+                            if src_family != dst_family:
+                                violations.append(
+                                    f"Cross-family private ops violation: "
+                                    f"{rel_from}:{line_no} ({mod_from}) includes \"{inc}\" -> {rel_to} ({mod_to})"
+                                )
 
     sccs = tarjan_scc(modules, adjacency)
     cycles = [scc for scc in sccs if len(scc) >= 2]

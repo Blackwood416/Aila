@@ -1,7 +1,7 @@
 #pragma once
 
 #include "models/IModelBackend.hpp"
-#include "models/speculative/DFlash2DraftModel.hpp"
+#include "models/DecodeWindowTypes.hpp"
 #include "memory/BatchSlotManager.hpp"
 #include "core/ExecutionPolicy.hpp"
 #include "core/Tensor.hpp"

@@ -1,7 +1,7 @@
 #include "../TestCommon.hpp"
 #include "core/Context.hpp"
 #include "models/speculative/DFlash2DraftModel.hpp"
-#include "ops/DFlash2Ops.hpp"
+#include "ops/speculative/DFlash2Ops.hpp"
 #include "simdjson.h"
 #include <algorithm>
 #include <chrono>

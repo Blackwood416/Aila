@@ -4,8 +4,8 @@
 #include "models/qwen4_exp/Qwen4ExpHostArena.hpp"
 #include "models/qwen4_exp/Qwen4ExpHotsetPolicy.hpp"
 #include "models/qwen4_exp/Qwen4ExpHotExperts.hpp"
-#include "ops/MoeExpertOps.hpp"
-#include "ops/Qwen4ExpCpuExpertOps.hpp"
+#include "ops/moe/MoeExpertOps.hpp"
+#include "ops/qwen4_exp/Qwen4ExpCpuExpertOps.hpp"
 #include "ops/CpuTilePool.hpp"
 
 #include <algorithm>

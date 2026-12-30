@@ -1,7 +1,7 @@
 #pragma once
 
 #include "models/audio/voxcpm2/VoxCPM2Layers.hpp"
-#include "ops/VoxCPM2Ops.hpp"
+#include "ops/audio/VoxCPM2Ops.hpp"
 
 #include <vector>
 #include <memory>

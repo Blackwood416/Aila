@@ -2,7 +2,7 @@
 
 #include "HybridLayerExecution.hpp"
 #include "ops/Ops.hpp"
-#include "ops/DFlash2Ops.hpp"
+#include "ops/speculative/DFlash2Ops.hpp"
 #include "base/Profiling.hpp"
 
 #include <algorithm>

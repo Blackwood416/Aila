@@ -1,7 +1,7 @@
 #pragma once
 
-#include "core/GpuTopologyGuard.hpp"
-#include "core/pipeline/PipelineConfig.hpp"
+#include "base/GpuTopologyGuard.hpp"
+#include "base/PipelineConfig.hpp"
 
 #include <algorithm>
 #include <cstddef>

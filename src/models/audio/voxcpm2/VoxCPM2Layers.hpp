@@ -4,7 +4,7 @@
 #include "core/Tensor.hpp"
 #include "ops/Ops.hpp"
 #include "utils/SafeTensors.hpp"
-#include "ops/VoxCPM2Ops.hpp"
+#include "ops/audio/VoxCPM2Ops.hpp"
 
 #include <memory>
 #include <string>

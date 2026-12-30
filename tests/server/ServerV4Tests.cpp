@@ -1,5 +1,5 @@
 #include "../TestCommon.hpp"
-#include "core/GpuTopologyGuard.hpp"
+#include "base/GpuTopologyGuard.hpp"
 #include "server/ChatCodec.hpp"
 #include "server/EnvCatalog.hpp"
 #include "server/HttpServer.hpp"

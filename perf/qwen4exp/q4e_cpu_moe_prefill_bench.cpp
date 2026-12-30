@@ -31,7 +31,7 @@
 // Gate:   compare us/row against the decode anchor; the coordinator owns the
 //         e2e projection (charter sec 5.3), this tool prints the arithmetic.
 
-#include "ops/Qwen4ExpCpuExpertOps.hpp"
+#include "ops/qwen4_exp/Qwen4ExpCpuExpertOps.hpp"
 
 #include <tbb/task_arena.h>
 

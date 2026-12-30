@@ -1,6 +1,5 @@
 #include "engine/EngineImpl.hpp"
 #include "lifecycle/KvQuantPolicy.hpp"
-#include "lifecycle/ModelLifecycle.hpp"
 #include "ops/Ops.hpp"
 
 bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,

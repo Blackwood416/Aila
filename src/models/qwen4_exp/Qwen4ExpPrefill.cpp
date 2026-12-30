@@ -1,7 +1,7 @@
 #include "Qwen4ExpBnb4Backend.hpp"
 #include "ops/AttentionOps.hpp"
-#include "ops/QsaIndexerOps.hpp"
-#include "ops/Qwen4ExpAttentionPair.hpp"
+#include "ops/qwen4_exp/QsaIndexerOps.hpp"
+#include "ops/qwen4_exp/Qwen4ExpAttentionPair.hpp"
 #include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"
 #include <algorithm>

@@ -20,7 +20,8 @@ set(CORE_CPU_SOURCES
     src/audio/AudioPreprocessor.cpp
 )
 
-# Core SYCL/Aurex operator sources (no model backends; Context/InterGpuTransport live in AilaSyclContext)
+# Core SYCL/Aurex operator sources (shared generic primitives + MoE/GDN/speculative tap helpers;
+# family-private ops live in AilaOpsQwen4Exp, AilaModelDense, AilaModelMistral5, AilaDFlash2Draft, AilaModelAudio)
 set(CORE_OPS_SOURCES
     src/memory/KVCache.cpp
     src/utils/SafeTensors.cpp
@@ -30,6 +31,7 @@ set(CORE_OPS_SOURCES
     src/ops/Linear.cpp
     src/ops/Bnb4BitLinear.cpp
     src/ops/MlxAffineLinear.cpp
+    src/ops/MlxAffineCpuOps.cpp
     src/ops/Projection.cpp
     src/ops/NormOps.cpp
     src/ops/AttentionOps.cpp
@@ -38,24 +40,21 @@ set(CORE_OPS_SOURCES
     src/ops/SamplingOps.cpp
     src/ops/Transpose.cpp
     src/ops/ConvOps.cpp
-    src/ops/DFlash2Ops.cpp
-    src/ops/DFlash2L0Ops.cpp
-    src/ops/GatedDeltaNetOps.cpp
-    src/ops/GdnChunkOps.cpp
-    src/ops/HyperConnectionOps.cpp
-    src/ops/MoeRouterOps.cpp
-    src/ops/MoeDecodeOps.cpp
-    src/ops/MoePrefillOps.cpp
-    src/ops/MoeExpertXmx.cpp
-    src/ops/Qwen4ExpCpuExpertOps.cpp
-    src/ops/QsaIndexerOps.cpp
-    src/ops/QsaKvStreamOps.cpp
-    src/ops/MuseGlimmerOps.cpp
-    src/ops/MuseGlimmerL0Ops.cpp
-    src/ops/MistralLarge5Ops.cpp
-    src/ops/MistralLarge5L0Ops.cpp
-    src/ops/MistralLarge5CpuExpertOps.cpp
-    src/ops/MlxAffineCpuOps.cpp
+    src/ops/moe/MoeRouterOps.cpp
+    src/ops/moe/MoeDecodeOps.cpp
+    src/ops/moe/MoePrefillOps.cpp
+    src/ops/moe/MoeExpertXmx.cpp
+    src/ops/gdn/GatedDeltaNetOps.cpp
+    src/ops/gdn/GdnChunkOps.cpp
+    src/ops/speculative/DFlash2Ops.cpp
+)
+
+# Qwen4Exp family-private operator sources (decoupled from AilaCoreOps so non-Q4E targets avoid Q4E op bloat)
+set(OPS_QWEN4EXP_SOURCES
+    src/ops/qwen4_exp/HyperConnectionOps.cpp
+    src/ops/qwen4_exp/QsaIndexerOps.cpp
+    src/ops/qwen4_exp/QsaKvStreamOps.cpp
+    src/ops/qwen4_exp/Qwen4ExpCpuExpertOps.cpp
 )
 
 # Shared MoE expert cache & Host Arena storage substrate (zero src/ops or src/models deps)
@@ -66,11 +65,16 @@ set(MOE_CACHE_SOURCES
 
 # Family-scoped model & engine source lists (acyclic DAG)
 set(MODEL_DENSE_SOURCES
+    src/ops/muse_glimmer/MuseGlimmerOps.cpp
+    src/ops/muse_glimmer/MuseGlimmerL0Ops.cpp
     src/models/qwen3/Qwen3Backend.cpp
     src/models/muse_glimmer/MuseGlimmerBackend.cpp
 )
 
 set(MODEL_MISTRAL5_SOURCES
+    src/ops/mistral_large5/MistralLarge5Ops.cpp
+    src/ops/mistral_large5/MistralLarge5L0Ops.cpp
+    src/ops/mistral_large5/MistralLarge5CpuExpertOps.cpp
     src/models/mistral_large5/MistralLarge5ExpertCache.cpp
     src/models/mistral_large5/MistralLarge5Backend.cpp
 )
@@ -110,7 +114,7 @@ set(MODEL_AUDIO_SOURCES
     src/audio/SpeakerEncoder.cpp
     src/audio/GpuSpeakerEncoder.cpp
     src/audio/MimiEncoder.cpp
-    src/ops/VoxCPM2Ops.cpp
+    src/ops/audio/VoxCPM2Ops.cpp
     src/models/audio/voxcpm2/VoxCPM2Layers.cpp
     src/models/audio/voxcpm2/VoxCPM2DiT.cpp
     src/models/audio/voxcpm2/VoxCPM2LocEnc.cpp
@@ -129,7 +133,7 @@ set(MODEL_DIFFUSION_SOURCES
 # Engine orchestration sources (Session/Request/Scheduler live in AilaInferenceCore;
 # public C API wrapper src/api/aila_api.cpp lives in AilaApiObjects).
 set(ENGINE_SOURCES
-    src/models/BackendFactory.cpp
+    src/engine/BackendFactory.cpp
     src/lifecycle/ModelLifecycle.cpp
     src/engine/EngineLoad.cpp
     src/engine/EngineContext.cpp
@@ -352,13 +356,22 @@ target_include_directories(AilaCoreOps PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
     "${PROJECT_SOURCE_DIR}/src"
 )
+add_library(AilaOpsQwen4Exp STATIC ${OPS_QWEN4EXP_SOURCES})
+target_compile_definitions(AilaOpsQwen4Exp PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaOpsQwen4Exp PRIVATE AilaSyclKernelOptions)
+target_link_libraries(AilaOpsQwen4Exp PUBLIC AilaCoreOps)
+target_include_directories(AilaOpsQwen4Exp PUBLIC
+    "${PROJECT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/src"
+)
+
 if(MSVC)
-    set_source_files_properties(src/ops/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
-    set_source_files_properties(src/ops/MistralLarge5CpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
+    set_source_files_properties(src/ops/qwen4_exp/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
+    set_source_files_properties(src/ops/mistral_large5/MistralLarge5CpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
     set_source_files_properties(src/ops/MlxAffineCpuOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
 else()
-    set_source_files_properties(src/ops/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
-    set_source_files_properties(src/ops/MistralLarge5CpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
+    set_source_files_properties(src/ops/qwen4_exp/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
+    set_source_files_properties(src/ops/mistral_large5/MistralLarge5CpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
     set_source_files_properties(src/ops/MlxAffineCpuOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
 endif()
 
@@ -401,7 +414,7 @@ target_include_directories(AilaMoeCache PUBLIC
 add_library(AilaModelQwen4ExpArena STATIC ${MODEL_QWEN4EXP_ARENA_SOURCES})
 target_compile_definitions(AilaModelQwen4ExpArena PRIVATE AILA_STATIC_LIB)
 target_link_libraries(AilaModelQwen4ExpArena PRIVATE AilaSyclKernelOptions)
-target_link_libraries(AilaModelQwen4ExpArena PUBLIC AilaCoreOps AilaMoeCache)
+target_link_libraries(AilaModelQwen4ExpArena PUBLIC AilaOpsQwen4Exp AilaMoeCache)
 target_include_directories(AilaModelQwen4ExpArena PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
     "${PROJECT_SOURCE_DIR}/src"
@@ -447,6 +460,7 @@ target_include_directories(AilaModelMistral5 PUBLIC
 )
 
 add_library(AilaDFlash2Draft STATIC
+    src/ops/speculative/DFlash2L0Ops.cpp
     src/models/speculative/DFlash2DraftModel.cpp
 )
 target_compile_definitions(AilaDFlash2Draft PRIVATE AILA_STATIC_LIB)
@@ -514,15 +528,24 @@ target_link_libraries(AilaLib INTERFACE AilaEngine)
 aila_configure_sycl_pch()
 set(AILA_CORE_OPS_SYCL_PCH_SOURCES ${CORE_OPS_SOURCES})
 list(REMOVE_ITEM AILA_CORE_OPS_SYCL_PCH_SOURCES
-    src/ops/Qwen4ExpCpuExpertOps.cpp
-    src/ops/MistralLarge5CpuExpertOps.cpp
     src/ops/MlxAffineCpuOps.cpp
 )
 aila_enable_sycl_pch(AilaCoreOps SOURCES ${AILA_CORE_OPS_SYCL_PCH_SOURCES})
 
+set(AILA_OPS_QWEN4EXP_SYCL_PCH_SOURCES ${OPS_QWEN4EXP_SOURCES})
+list(REMOVE_ITEM AILA_OPS_QWEN4EXP_SYCL_PCH_SOURCES
+    src/ops/qwen4_exp/Qwen4ExpCpuExpertOps.cpp
+)
+aila_enable_sycl_pch(AilaOpsQwen4Exp SOURCES ${AILA_OPS_QWEN4EXP_SYCL_PCH_SOURCES})
+
 aila_enable_sycl_pch(AilaMoeCache SOURCES ${MOE_CACHE_SOURCES})
 aila_enable_sycl_pch(AilaModelDense SOURCES ${MODEL_DENSE_SOURCES})
-aila_enable_sycl_pch(AilaModelMistral5 SOURCES ${MODEL_MISTRAL5_SOURCES})
+
+set(AILA_MODEL_MISTRAL5_SYCL_PCH_SOURCES ${MODEL_MISTRAL5_SOURCES})
+list(REMOVE_ITEM AILA_MODEL_MISTRAL5_SYCL_PCH_SOURCES
+    src/ops/mistral_large5/MistralLarge5CpuExpertOps.cpp
+)
+aila_enable_sycl_pch(AilaModelMistral5 SOURCES ${AILA_MODEL_MISTRAL5_SYCL_PCH_SOURCES})
 aila_enable_sycl_pch(AilaVisionQwen35 SOURCES ${VISION_QWEN35_SOURCES})
 aila_enable_sycl_pch(AilaModelQwen35 SOURCES ${MODEL_QWEN35_SOURCES})
 
@@ -535,7 +558,7 @@ aila_enable_sycl_pch(AilaModelQwen4ExpArena SOURCES ${AILA_QWEN4EXP_ARENA_SYCL_P
 aila_enable_sycl_pch(AilaModelQwen4Exp SOURCES ${MODEL_QWEN4EXP_SOURCES})
 aila_enable_sycl_pch(AilaModelAudio SOURCES ${MODEL_AUDIO_SOURCES})
 aila_enable_sycl_pch(AilaModelDiffusion SOURCES ${MODEL_DIFFUSION_SOURCES})
-aila_enable_sycl_pch(AilaDFlash2Draft SOURCES src/models/speculative/DFlash2DraftModel.cpp)
+aila_enable_sycl_pch(AilaDFlash2Draft SOURCES src/ops/speculative/DFlash2L0Ops.cpp src/models/speculative/DFlash2DraftModel.cpp)
 aila_enable_sycl_pch(AilaEngine SOURCES ${ENGINE_SOURCES})
 
 # ============================================================
@@ -596,6 +619,7 @@ else()
         AilaSyclContext
         AilaMoeCache
         AilaCoreOps
+        AilaOpsQwen4Exp
         AilaInferenceCore
         AilaModelDense
         AilaVisionQwen35

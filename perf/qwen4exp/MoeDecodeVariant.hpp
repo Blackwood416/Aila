@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ops/MoeExpertOps.hpp"
+#include "ops/moe/MoeExpertOps.hpp"
 
 namespace ops {
 

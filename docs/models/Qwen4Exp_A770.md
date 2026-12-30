@@ -120,7 +120,7 @@ The following decode and experimental subsystems are actively maintained and cov
 - **Multi-Token Prediction (`Qwen4ExpMtpDraft`, `Qwen4ExpMtpRuntime`)**: Speculative draft head (`mtp.layers.0`) with a dynamically sized GPU expert cache (`AILA_Q4E_MTP_DRAFT_SLOTS`, defaulting to `256` on 35B and `64` on 512-expert models), native L0 draft execution (`AILA_Q4E_MTP_L0_DRAFT=1`), and multi-row verification alignment (`AILA_Q4E_MTP_DRAFT`).
 - **DFlash 2 Block-Parallel Speculative Decoding (`DFlash2DraftModel`, `DFlash2Runtime`, `DFlash2L0Ops`)**: Opt-in external 5-layer parallel block drafter (`--dflash2-model`, `B=8` causal `sw=2048` for `Qwen4-35B-A3B`; `B=16` bidirectional for `Qwen3.5-4B`) with online `Q2/nf4` quantization (`151.4 MB` VRAM + `242.5 MB` host codebooks), monolithic L0 Draft+LM+TopK+Selector graph, single-pass 7/8-row ESIMD W8A16 LM Head, zero-barrier subgroup-16 Split-K FlashDecoding block attention, Copy Engine async GDN/PLE capture, confidence-gated adaptive 2/4-row verify chunking, 8192-aligned prefill with sliding-window tail capture, and strict mutual exclusion with built-in MTP (`MTP=0.0 MB`).
 - **CPU Heterogeneous Cold Expert Execution (`Qwen4ExpExpertExecutor`, `Qwen4ExpCpuExpertOps`)**: Bounded TBB/AVX2 worker executing cold experts directly from `Qwen4ExpHostArena` in parallel with GPU hotset execution (`StartArenaCold*`, `RunGraphColdPacket`, `StartArenaVerifyRows`).
-- **Kernel Variants (`src/ops/MoeExpertXmx.cpp`)**: Retained for decode/prefill A/B microbenchmarks (`perf/qwen4exp/`).
+- **Kernel Variants (`src/ops/moe/MoeExpertXmx.cpp`)**: Retained for decode/prefill A/B microbenchmarks (`perf/qwen4exp/`).
 
 ---
 
