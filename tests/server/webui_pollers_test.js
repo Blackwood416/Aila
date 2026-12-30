@@ -795,9 +795,167 @@ async function testAppHealthPollerAndPill() {
   assert.equal(timers.pending().length, 0, 'hidden tab with health modal open must have 0 health timers');
 }
 
+async function testWorkspaceAwareHealthPolling() {
+  const code = fs.readFileSync(appPath, 'utf8');
+  const fns = [
+    'setWorkspace',
+    'updateHealthPillDisplay',
+    'applyHealthSnapshot',
+    'clearHealthPollTimer',
+    'shouldPollHealth',
+    'getHealthPollIntervalMs',
+    'refreshHealth',
+    'scheduleHealthPoll',
+    'openHealthModal',
+  ];
+  const timers = createFakeTimers();
+  let hidden = false;
+  let streaming = false;
+  let monitorActive = false;
+  let monitorFallback = false;
+  const fetches = [];
+  const deferreds = [];
+
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const classes = id.endsWith('-modal') ? ['hidden'] : [];
+      elements.set(id, createFakeElement(id, classes));
+    }
+    return elements.get(id);
+  };
+  ['health-pill', 'health-pill-text', 'health-restart-tag', 'config-restart-dot', 'health-modal', 'auth-modal', 'health-updated-at'].forEach(getEl);
+
+  const state = {
+    workspace: 'chat',
+    viewMode: 'single',
+    apiKey: '',
+    authPromptDismissed: false,
+    healthTimer: null,
+    healthInFlight: false,
+    lastHealth: null,
+    lastTelemetry: null,
+    healthReachable: false,
+    modalities: { llm: true, vision: false, asr: false, align: false, tts: false, yolo: false },
+    autoOpenedMediaOnly: false,
+    initUi: { active: false, restarting: false },
+    server: {
+      status: 'ok',
+      maxSessions: 4,
+      restartPending: false,
+      authRequired: false,
+      dflash2Enabled: false,
+      dflash2BlockSize: 0,
+      modelState: '',
+      queuedRequests: 0,
+      decodeTokPerS: 0,
+    },
+  };
+
+  const sandbox = {
+    state,
+    $: getEl,
+    document: { get hidden() { return hidden; } },
+    window: {
+      AilaMonitor: {
+        setActive(v) { monitorActive = Boolean(v); },
+        isFallback() { return monitorFallback; },
+      },
+    },
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    t: (k) => k,
+    translateStatus: (s) => `status:${s}`,
+    anyStreaming: () => streaming,
+    apiFetch(url) {
+      fetches.push(url);
+      return new Promise((resolve) => deferreds.push(resolve));
+    },
+    fetch: () => { throw new Error('unexpected global fetch'); },
+    renderViewToggle() {},
+    updateBackdrop() {},
+    syncReasoningEffortControl() {},
+    syncDflash2TemperatureHint() {},
+    updateAuthUi() {},
+    updateModelUi() { sandbox.updateHealthPillDisplay(); },
+    renderHealthModal() {},
+    showInitOverlay() {},
+    renderInitOverlay() {},
+    loadModelInfo() {},
+    loadServerConfig() {},
+    openAuthModal() {},
+    renderSingleMessages() {},
+    renderConcurrentGrid() {},
+    isMediaOnlyMode: () => false,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Date,
+    Promise,
+  };
+
+  const bundle = "'use strict';\n" + fns.map((n) => extractFunctionSource(code, n)).join('\n\n') +
+    '\nObject.assign(this, { ' + fns.join(', ') + ' });';
+  vm.runInNewContext(bundle, sandbox, { filename: appPath });
+
+  // Start in Chat with an active health poll timer
+  sandbox.scheduleHealthPoll();
+  assert.equal(timers.pending().length, 1, 'Chat workspace should schedule /health polling');
+  assert.notEqual(state.healthTimer, null);
+
+  // 1. Switch to Monitor while healthy & modal closed -> clears healthTimer and emits 0 /health polls
+  sandbox.setWorkspace('monitor');
+  assert.equal(monitorActive, true, 'Monitor should be activated');
+  assert.equal(state.healthTimer, null, 'setWorkspace(monitor) must clear state.healthTimer');
+  assert.equal(timers.pending().length, 0, 'Monitor workspace must have 0 pending /health timers');
+  assert.equal(sandbox.shouldPollHealth(), false, 'shouldPollHealth must be false in healthy Monitor');
+  assert.equal(fetches.length, 0, 'switching to Monitor must emit 0 /health polls');
+
+  // 2. Opening #health-modal while in Monitor immediately fetches /health and resumes polling
+  sandbox.openHealthModal(true);
+  assert.equal(fetches.length, 1, 'opening #health-modal must immediately fetch /health');
+  assert.equal(fetches[0], '/health');
+  deferreds.shift()({ ok: true, status: 200, json: async () => ({ status: 'ok', model_state: 'idle' }) });
+  await flushMicrotasks();
+  assert.equal(timers.pending().length, 1, 'open #health-modal in Monitor must schedule /health polling');
+  assert.equal(timers.pending()[0].delay, 1000);
+
+  // 3. Closing #health-modal pauses /health polling again
+  sandbox.openHealthModal(false);
+  assert.equal(state.healthTimer, null, 'closing #health-modal in Monitor must clear state.healthTimer');
+  assert.equal(timers.pending().length, 0, 'closing #health-modal in Monitor must pause /health polling');
+
+  // 4. Telemetry fallback mode enables /health polling in Monitor
+  monitorFallback = true;
+  assert.equal(sandbox.shouldPollHealth(), true, 'fallback mode must allow /health polling in Monitor');
+  sandbox.scheduleHealthPoll();
+  assert.equal(timers.pending().length, 1, 'fallback mode must schedule /health timer');
+  monitorFallback = false;
+  sandbox.scheduleHealthPoll();
+  assert.equal(timers.pending().length, 0, 'exiting fallback mode must pause /health timer');
+
+  // 5. initUi.active enables /health polling in Monitor
+  state.initUi.active = true;
+  assert.equal(sandbox.shouldPollHealth(), true, 'initUi.active must allow /health polling in Monitor');
+  state.initUi.active = false;
+  assert.equal(sandbox.shouldPollHealth(), false);
+
+  // 6. Switching from Monitor back to Chat triggers immediate refreshHealth and resumes polling
+  sandbox.setWorkspace('chat');
+  assert.equal(monitorActive, false, 'Monitor should be deactivated');
+  assert.equal(fetches.length, 2, 'switching from Monitor back to Chat must immediately call refreshHealth');
+  assert.equal(fetches[1], '/health');
+  deferreds.shift()({ ok: true, status: 200, json: async () => ({ status: 'ok', model_state: 'idle' }) });
+  await flushMicrotasks();
+  assert.equal(timers.pending().length, 1, 'Chat workspace must resume /health polling after refreshHealth');
+  assert.equal(timers.pending()[0].delay, 4000);
+}
+
 (async () => {
   await testMonitorPollerGating();
   await testExtrasLogPoller();
   await testAppHealthPollerAndPill();
+  await testWorkspaceAwareHealthPolling();
   console.log('All webui poller regression tests passed.');
 })();

@@ -18,7 +18,27 @@
     showAllRequests: false,
     resizeTimer: null,
     lastHexKey: '',
+    hexCanvasWidth: 0,
+    hexResizeObserver: null,
+    sparkKeys: new Map(),
+    lastWorkersKey: '',
+    lastPdStatsKey: '',
+    lastSlotsKey: '',
+    lastRecentKey: '',
+    lastGpuPerKey: '',
+    lastVramPerKey: '',
   };
+
+  function invalidateRenderCache() {
+    mon.lastHexKey = '';
+    mon.sparkKeys.clear();
+    mon.lastWorkersKey = '';
+    mon.lastPdStatsKey = '';
+    mon.lastSlotsKey = '';
+    mon.lastRecentKey = '';
+    mon.lastGpuPerKey = '';
+    mon.lastVramPerKey = '';
+  }
 
   function apiFetch(url, init) {
     if (window.AilaAuth && typeof window.AilaAuth.apiFetch === 'function') {
@@ -99,8 +119,12 @@
     const H = 44;
     const baseline = H - 3;
     const samples = Array.isArray(rawValues) ? rawValues.map(metric) : [];
+    const fixedMax = opts.fixedMax ? Number(opts.fixedMax) : 0;
+    const sparkKey = fixedMax + '|' + samples.length + '|' + samples.map((x) => (x === null ? '' : x)).join(',');
+    if (mon.sparkKeys.get(svgEl) === sparkKey) return;
+    mon.sparkKeys.set(svgEl, sparkKey);
     const known = samples.filter(x => x !== null);
-    const maxV = opts.fixedMax || Math.max(1, ...known) * 1.12;
+    const maxV = fixedMax || Math.max(1, ...known) * 1.12;
     const color = 'var(--text)';
     const parts = [];
     let run = [];
@@ -143,7 +167,7 @@
     return ((x ^ (x >>> 16)) >>> 0) / 4294967296;
   }
 
-  function drawExpertHexGrid(engine, force) {
+  function drawExpertHexGrid(engine, force, allowDirectMeasure = true) {
     const card = $('mon-hex-card');
     const canvas = $('mon-hex-canvas');
     if (!card || !canvas) return;
@@ -157,7 +181,14 @@
     const ramCount = Math.max(0, total - vramCount);
     const vramRatio = vramCount / total;
     const ramRatio = ramCount / total;
-    const cssW = Math.floor(canvas.clientWidth);
+    let cssW = mon.hexCanvasWidth;
+    if (cssW < 8 && allowDirectMeasure) {
+      const measured = Math.floor(canvas.clientWidth);
+      if (measured >= 8) {
+        mon.hexCanvasWidth = measured;
+        cssW = measured;
+      }
+    }
     if (cssW < 8) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const hexKey = [cssW, dpr, vramCount, total].join('|');
@@ -301,9 +332,15 @@
       card.classList.add('hidden');
       if (pdStats) {
         pdStats.classList.add('hidden');
-        pdStats.innerHTML = '';
+        if (mon.lastPdStatsKey !== 'hidden') {
+          pdStats.innerHTML = '';
+          mon.lastPdStatsKey = 'hidden';
+        }
       }
-      grid.innerHTML = '';
+      if (mon.lastWorkersKey !== 'hidden') {
+        grid.innerHTML = '';
+        mon.lastWorkersKey = 'hidden';
+      }
       return;
     }
 
@@ -328,18 +365,31 @@
       if (isPd) {
         const bytes = Number(model.pd_last_transfer_bytes) || 0;
         const ms = Number(model.pd_last_transfer_ms) || 0;
-        const shmText = (bytes > 0 || ms > 0)
-          ? ((bytes > 0 ? (bytes / 1048576).toFixed(1) + ' MB' : '—') + ' / ' + ms.toFixed(1) + ' ms')
-          : '—';
-        pdStats.innerHTML =
-          '<span class="mon-pd-stat"><span class="muted">' + esc(t('monPdRouted')) + '</span> <strong class="mono">' + fmtInt(model.pd_routed_requests || 0) + '</strong></span>' +
-          '<span class="mon-pd-stat"><span class="muted">' + esc(t('monPdBypassed')) + '</span> <strong class="mono">' + fmtInt(model.pd_bypassed_requests || 0) + '</strong></span>' +
-          '<span class="mon-pd-stat"><span class="muted">' + esc(t('monPdFallback')) + '</span> <strong class="mono' + (Number(model.pd_fallback_requests) > 0 ? ' is-warn' : '') + '">' + fmtInt(model.pd_fallback_requests || 0) + '</strong></span>' +
-          '<span class="mon-pd-stat"><span class="muted">' + esc(t('monPdShm')) + '</span> <strong class="mono">' + esc(shmText) + '</strong></span>';
+        const pdKey = [
+          model.pd_routed_requests || 0,
+          model.pd_bypassed_requests || 0,
+          model.pd_fallback_requests || 0,
+          bytes,
+          ms,
+        ].join('|');
+        if (mon.lastPdStatsKey !== pdKey) {
+          mon.lastPdStatsKey = pdKey;
+          const shmText = (bytes > 0 || ms > 0)
+            ? ((bytes > 0 ? (bytes / 1048576).toFixed(1) + ' MB' : '—') + ' / ' + ms.toFixed(1) + ' ms')
+            : '—';
+          pdStats.innerHTML =
+            '<span class="mon-pd-stat"><span class="muted">' + esc(t('monPdRouted')) + '</span> <strong class="mono">' + fmtInt(model.pd_routed_requests || 0) + '</strong></span>' +
+            '<span class="mon-pd-stat"><span class="muted">' + esc(t('monPdBypassed')) + '</span> <strong class="mono">' + fmtInt(model.pd_bypassed_requests || 0) + '</strong></span>' +
+            '<span class="mon-pd-stat"><span class="muted">' + esc(t('monPdFallback')) + '</span> <strong class="mono' + (Number(model.pd_fallback_requests) > 0 ? ' is-warn' : '') + '">' + fmtInt(model.pd_fallback_requests || 0) + '</strong></span>' +
+            '<span class="mon-pd-stat"><span class="muted">' + esc(t('monPdShm')) + '</span> <strong class="mono">' + esc(shmText) + '</strong></span>';
+        }
         pdStats.classList.remove('hidden');
       } else {
         pdStats.classList.add('hidden');
-        pdStats.innerHTML = '';
+        if (mon.lastPdStatsKey !== 'hidden') {
+          pdStats.innerHTML = '';
+          mon.lastPdStatsKey = 'hidden';
+        }
       }
     }
 
@@ -349,6 +399,16 @@
       const layerParts = String(model.pp_stage_layers || '').split(',').map((s) => s.trim()).filter(Boolean);
       const primaryStatus = workers.length > 0 ? String(workers[0].status || 'ready') : 'ready';
       const stOk = isHealthyStatus(primaryStatus);
+      const ppKey = 'pp|' + primaryStatus + '|' + devices.map((dev, idx) => {
+        const layers = layerParts.length === devices.length ? layerParts[idx] : '';
+        const gpu = gpuByLuidOrIndex(deviceLuids[idx], dev);
+        const load = (gpu && gpu.load_pct !== null && gpu.load_pct !== undefined && Number.isFinite(Number(gpu.load_pct)))
+          ? Number(gpu.load_pct).toFixed(0) : '';
+        const vram = (gpu && Number(gpu.vram_used_bytes) > 0) ? fmtGb(gpu.vram_used_bytes) : '';
+        return [dev || '', layers, load, vram].join(',');
+      }).join(';');
+      if (mon.lastWorkersKey === ppKey) return;
+      mon.lastWorkersKey = ppKey;
       grid.innerHTML = devices.map((dev, idx) => {
         const layers = layerParts.length === devices.length ? layerParts[idx] : '';
         const gpu = gpuByLuidOrIndex(deviceLuids[idx], dev);
@@ -375,6 +435,28 @@
       }).join('');
       return;
     }
+
+    const dpKey = 'dp|' + workers.map((w, idx) => {
+      const g = gpuByLuidOrIndex(w && w.device_luid, w && w.device_selector);
+      const gLoad = (g && g.load_pct !== null && g.load_pct !== undefined && Number.isFinite(Number(g.load_pct)))
+        ? Number(g.load_pct).toFixed(0) : '';
+      return [
+        (w && typeof w.index === 'number') ? w.index : idx,
+        String((w && w.role) || 'unified').toLowerCase(),
+        String((w && w.status) || 'unknown'),
+        (w && w.device_selector) || '',
+        Number(w && w.active_requests) || 0,
+        Number(w && w.max_sessions) || 0,
+        (Number(w && w.live_decode_tok_per_s) || 0).toFixed(1),
+        gLoad,
+        Number(w && w.usm_device_bytes) || 0,
+        Number(w && w.total_served) || 0,
+        Number(w && w.total_failed) || 0,
+        Number(w && w.prefix_hits) || 0,
+      ].join(',');
+    }).join(';');
+    if (mon.lastWorkersKey === dpKey) return;
+    mon.lastWorkersKey = dpKey;
 
     grid.innerHTML = workers.map((w, idx) => {
       const roleRaw = String((w && w.role) || 'unified').toLowerCase();
@@ -462,6 +544,28 @@
         });
       }
     }
+
+    const multiWorker = Boolean(model && (model.pd_mode || Number(model.dp_size) > 1));
+    const slotsKey = [total, mtpEnabled ? 1 : 0, dflash2Enabled ? 1 : 0, multiWorker ? 1 : 0].join('|') + '||' +
+      normalized.map((s) => [
+        s.slot || 1,
+        String(s.state || 'idle').toLowerCase(),
+        s.mode || '',
+        Number(s.session_id) || 0,
+        s.locked ? 1 : 0,
+        s.live_tok_per_s ?? '',
+        s.context_used ?? '',
+        s.context_capacity ?? '',
+        s.prompt_tokens ?? '',
+        s.cached_tokens ?? '',
+        s.cache_hit_pct ?? '',
+        s.prefill_tok_per_s ?? '',
+        s.output_tokens ?? '',
+        s.max_new_tokens ?? '',
+        typeof s.worker_index === 'number' ? s.worker_index : '',
+      ].join(',')).join(';');
+    if (mon.lastSlotsKey === slotsKey) return;
+    mon.lastSlotsKey = slotsKey;
 
     grid.innerHTML = normalized.map((s) => {
       const st = String(s.state || 'idle').toLowerCase();
@@ -568,6 +672,9 @@
     }
 
     if (!total) {
+      const emptyKey = 'empty|' + (mon.showAllRequests ? '1' : '0');
+      if (mon.lastRecentKey === emptyKey) return;
+      mon.lastRecentKey = emptyKey;
       tbody.innerHTML = '<tr><td colspan="9" class="mon-empty-cell muted">' + esc(t('monNoRequests')) + '</td></tr>';
       return;
     }
@@ -575,6 +682,21 @@
     // Most recent first (backend may return chronological or reverse; sort descending by timestamp_ms if present)
     const sorted = all.slice().sort((a, b) => (Number(b.timestamp_ms) || 0) - (Number(a.timestamp_ms) || 0));
     const shown = mon.showAllRequests ? sorted.slice(0, 64) : sorted.slice(0, DEFAULT_RECENT_LIMIT);
+
+    const recentKey = (mon.showAllRequests ? '1' : '0') + '|' + total + '|' + shown.map((r) => [
+      r.id || '',
+      Number(r.timestamp_ms) || 0,
+      String(r.status || 'completed').toLowerCase(),
+      Number(r.prompt_tokens) || 0,
+      Number(r.cached_prompt_tokens) || 0,
+      r.generated_tokens ?? '',
+      r.prefill_tok_per_s ?? '',
+      r.ttft_ms ?? '',
+      r.decode_tok_per_s ?? '',
+      r.duration_ms ?? '',
+    ].join(',')).join(';');
+    if (mon.lastRecentKey === recentKey) return;
+    mon.lastRecentKey = recentKey;
 
     tbody.innerHTML = shown.map((r) => {
       const rawStatus = String(r.status || 'completed').toLowerCase();
@@ -625,6 +747,16 @@
     }
 
     if (!mon.active) return;
+
+    // Read-before-write fallback for #mon-hex-canvas width when ResizeObserver is unavailable or uninitialized
+    const isMoe = Boolean(eng.is_moe && Number(eng.experts_total) > 0);
+    if (isMoe && mon.hexCanvasWidth < 8) {
+      const hexCanvas = $('mon-hex-canvas');
+      if (hexCanvas) {
+        const measured = Math.floor(hexCanvas.clientWidth);
+        if (measured >= 8) mon.hexCanvasWidth = measured;
+      }
+    }
 
     // Fallback banner
     const fb = $('mon-fallback-banner');
@@ -735,14 +867,21 @@
     const gpuPerEl = $('mon-gpu-per-device');
     if (gpuPerEl) {
       if (hwGpus.length > 1) {
-        gpuPerEl.innerHTML = hwGpus.map((g) => {
-          const lp = (g.load_pct !== null && g.load_pct !== undefined && Number.isFinite(Number(g.load_pct)) && Number(g.load_pct) >= 0) ? clampPct(Number(g.load_pct)) : null;
-          const loadStr = lp === null ? '—' : (lp.toFixed(0) + '%');
-          return '<span class="mon-per-gpu-item mono"><span class="muted">G' + fmtInt(g.index) + '</span><strong>' + esc(loadStr) + '</strong><span class="mon-per-gpu-bar"><span style="width:' + (lp === null ? 0 : lp).toFixed(1) + '%"></span></span></span>';
-        }).join('');
+        const gpuPerKey = hwGpus.map((g) => g.index + ':' + (g.load_pct ?? '')).join('|');
+        if (mon.lastGpuPerKey !== gpuPerKey) {
+          mon.lastGpuPerKey = gpuPerKey;
+          gpuPerEl.innerHTML = hwGpus.map((g) => {
+            const lp = (g.load_pct !== null && g.load_pct !== undefined && Number.isFinite(Number(g.load_pct)) && Number(g.load_pct) >= 0) ? clampPct(Number(g.load_pct)) : null;
+            const loadStr = lp === null ? '—' : (lp.toFixed(0) + '%');
+            return '<span class="mon-per-gpu-item mono"><span class="muted">G' + fmtInt(g.index) + '</span><strong>' + esc(loadStr) + '</strong><span class="mon-per-gpu-bar"><span style="width:' + (lp === null ? 0 : lp).toFixed(1) + '%"></span></span></span>';
+          }).join('');
+        }
         gpuPerEl.classList.remove('hidden');
       } else {
-        gpuPerEl.innerHTML = '';
+        if (mon.lastGpuPerKey !== 'hidden') {
+          gpuPerEl.innerHTML = '';
+          mon.lastGpuPerKey = 'hidden';
+        }
         gpuPerEl.classList.add('hidden');
       }
     }
@@ -768,16 +907,23 @@
     const vramPerEl = $('mon-vram-per-device');
     if (vramPerEl) {
       if (hwGpus.length > 1) {
-        vramPerEl.innerHTML = hwGpus.map((g) => {
-          const u = Number(g.vram_used_bytes || 0);
-          const tot = Number(g.vram_total_bytes || g.vram_budget_bytes || 0);
-          const pct = tot > 0 ? clampPct((100 * u) / tot) : 0;
-          const txt = fmtGb(u) + (tot > 0 ? '/' + fmtGb(tot) + 'G' : 'G');
-          return '<span class="mon-per-gpu-item mono"><span class="muted">G' + fmtInt(g.index) + '</span><strong>' + esc(txt) + '</strong><span class="mon-per-gpu-bar"><span style="width:' + pct.toFixed(1) + '%"></span></span></span>';
-        }).join('');
+        const vramPerKey = hwGpus.map((g) => g.index + ':' + (g.vram_used_bytes || 0) + '/' + (g.vram_total_bytes || g.vram_budget_bytes || 0)).join('|');
+        if (mon.lastVramPerKey !== vramPerKey) {
+          mon.lastVramPerKey = vramPerKey;
+          vramPerEl.innerHTML = hwGpus.map((g) => {
+            const u = Number(g.vram_used_bytes || 0);
+            const tot = Number(g.vram_total_bytes || g.vram_budget_bytes || 0);
+            const pct = tot > 0 ? clampPct((100 * u) / tot) : 0;
+            const txt = fmtGb(u) + (tot > 0 ? '/' + fmtGb(tot) + 'G' : 'G');
+            return '<span class="mon-per-gpu-item mono"><span class="muted">G' + fmtInt(g.index) + '</span><strong>' + esc(txt) + '</strong><span class="mon-per-gpu-bar"><span style="width:' + pct.toFixed(1) + '%"></span></span></span>';
+          }).join('');
+        }
         vramPerEl.classList.remove('hidden');
       } else {
-        vramPerEl.innerHTML = '';
+        if (mon.lastVramPerKey !== 'hidden') {
+          vramPerEl.innerHTML = '';
+          mon.lastVramPerKey = 'hidden';
+        }
         vramPerEl.classList.add('hidden');
       }
     }
@@ -833,7 +979,6 @@
     renderSparkline($('mon-spark-disk'), hist.disk_read_mbs);
 
     // 7. MoE Experts or Dense Model Runtime
-    const isMoe = Boolean(eng.is_moe && Number(eng.experts_total) > 0);
     if ($('mon-experts-title')) {
       $('mon-experts-title').textContent = t(isMoe ? 'monKpiExperts' : 'monKpiRuntime');
     }
@@ -944,7 +1089,7 @@
       busySlots !== null && maxSlots > 0 ? 100 * busySlots / maxSlots : 0);
 
     // Expert residency and live worker slots
-    drawExpertHexGrid(eng, Boolean(opts.forceHex));
+    drawExpertHexGrid(eng, Boolean(opts.forceHex), false);
     renderWorkersPanel(data);
     renderSlots(data.slots, model.max_sessions, Boolean(eng.mtp_enabled), dflash2Enabled, model);
 
@@ -1135,6 +1280,15 @@
     };
   }
 
+  function setFallbackState(nextFallback) {
+    const next = Boolean(nextFallback);
+    if (mon.isFallback === next) return;
+    mon.isFallback = next;
+    if (mon.host && typeof mon.host.onFallbackChange === 'function') {
+      mon.host.onFallbackChange(mon.isFallback);
+    }
+  }
+
   async function pollTelemetry() {
     if (!mon.active || document.hidden || mon.inFlight) return;
     mon.inFlight = true;
@@ -1143,25 +1297,24 @@
       const resp = await apiFetch('/api/telemetry', { skipAuthPrompt: true, cache: 'no-store' });
       if (resp.ok) {
         const data = await resp.json();
-        mon.isFallback = false;
+        setFallbackState(false);
 
         renderTelemetry(data);
         return;
       }
       // Graceful fallback when /api/telemetry is not supported (e.g. 404 or fake worker)
+      setFallbackState(true);
       if (mon.host && typeof mon.host.getLastHealth === 'function') {
         const h = mon.host.getLastHealth();
         if (h) {
-          mon.isFallback = true;
-
           renderTelemetry(synthesizeFromHealth(h));
         }
       }
     } catch {
+      setFallbackState(true);
       if (mon.host && typeof mon.host.getLastHealth === 'function') {
         const h = mon.host.getLastHealth();
         if (h) {
-          mon.isFallback = true;
           renderTelemetry(synthesizeFromHealth(h));
         }
       }
@@ -1223,6 +1376,7 @@
     if (toggleBtn) {
       toggleBtn.addEventListener('click', () => {
         mon.showAllRequests = !mon.showAllRequests;
+        mon.lastRecentKey = '';
         if (mon.lastData) renderRecentRequests(mon.lastData.recent_requests);
       });
     }
@@ -1255,13 +1409,40 @@
       }
     });
 
+    const hexCanvas = $('mon-hex-canvas');
+    const ResizeObserverCtor = typeof ResizeObserver === 'function'
+      ? ResizeObserver
+      : (window && typeof window.ResizeObserver === 'function' ? window.ResizeObserver : null);
+    if (hexCanvas && ResizeObserverCtor) {
+      mon.hexResizeObserver = new ResizeObserverCtor((entries) => {
+        for (const entry of entries) {
+          const rectW = entry && entry.contentRect && Number.isFinite(entry.contentRect.width)
+            ? entry.contentRect.width
+            : hexCanvas.clientWidth;
+          const w = Math.floor(rectW);
+          if (w >= 8 && w !== mon.hexCanvasWidth) {
+            mon.hexCanvasWidth = w;
+            if (mon.active && mon.lastData) {
+              drawExpertHexGrid(mon.lastData.engine, true, false);
+            }
+          }
+        }
+      });
+      mon.hexResizeObserver.observe(hexCanvas);
+    }
+
     window.addEventListener('resize', () => {
       if (!mon.active || !mon.lastData) return;
       if (mon.resizeTimer) clearTimeout(mon.resizeTimer);
       mon.resizeTimer = setTimeout(() => {
         mon.resizeTimer = null;
         if (mon.active && mon.lastData) {
-          drawExpertHexGrid(mon.lastData.engine, true);
+          if (!mon.hexResizeObserver) {
+            const canvas = $('mon-hex-canvas');
+            const w = canvas ? Math.floor(canvas.clientWidth) : 0;
+            if (w >= 8) mon.hexCanvasWidth = w;
+          }
+          drawExpertHexGrid(mon.lastData.engine, true, false);
         }
       }, 150);
     });
@@ -1280,6 +1461,9 @@
       if (mon.active === next) return;
       mon.active = next;
       if (mon.active) {
+        if (!mon.hexResizeObserver) {
+          mon.hexCanvasWidth = 0;
+        }
         if (mon.lastData) {
           renderTelemetry(mon.lastData, { forceHex: true });
         }
@@ -1291,11 +1475,13 @@
       }
     },
     onThemeChange() {
+      invalidateRenderCache();
       if (mon.active && mon.lastData) {
-        drawExpertHexGrid(mon.lastData.engine, true);
+        renderTelemetry(mon.lastData, { forceHex: true });
       }
     },
     onLangChange() {
+      invalidateRenderCache();
       if (mon.lastData) {
         renderTelemetry(mon.lastData, { forceHex: true });
       }
@@ -1309,6 +1495,9 @@
     },
     onAuthUpdated() {
       if (mon.active && !document.hidden) pollTelemetry();
+    },
+    isFallback() {
+      return Boolean(mon.isFallback);
     },
     getLastTelemetry() {
       return mon.lastData;
