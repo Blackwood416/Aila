@@ -375,6 +375,73 @@
 
   window.AilaToast = { show: showToast };
 
+  async function copyTextToClipboard(text) {
+    const value = text == null ? '' : String(text);
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(value);
+        return true;
+      } catch (_) {
+        // Fall through to execCommand fallback
+      }
+    }
+    if (
+      typeof document === 'undefined' ||
+      !document.body ||
+      typeof document.createElement !== 'function' ||
+      typeof document.execCommand !== 'function'
+    ) {
+      return false;
+    }
+    const prevActive = document.activeElement;
+    const textarea = document.createElement('textarea');
+    textarea.value = value;
+    if (typeof textarea.setAttribute === 'function') {
+      textarea.setAttribute('readonly', '');
+      textarea.setAttribute('aria-hidden', 'true');
+    } else {
+      textarea.readOnly = true;
+    }
+    textarea.tabIndex = -1;
+    if (textarea.style) {
+      textarea.style.position = 'fixed';
+      textarea.style.top = '-9999px';
+      textarea.style.left = '-9999px';
+      textarea.style.opacity = '0';
+      textarea.style.pointerEvents = 'none';
+    }
+    let copied = false;
+    try {
+      document.body.appendChild(textarea);
+      if (typeof textarea.focus === 'function') {
+        try { textarea.focus({ preventScroll: true }); } catch (_) { textarea.focus(); }
+      }
+      if (typeof textarea.select === 'function') {
+        textarea.select();
+      }
+      if (typeof textarea.setSelectionRange === 'function') {
+        textarea.setSelectionRange(0, value.length);
+      }
+      copied = Boolean(document.execCommand('copy'));
+    } catch (_) {
+      copied = false;
+    } finally {
+      if (textarea.parentNode && typeof textarea.parentNode.removeChild === 'function') {
+        textarea.parentNode.removeChild(textarea);
+      } else if (typeof textarea.remove === 'function') {
+        textarea.remove();
+      }
+      if (prevActive && prevActive !== textarea && typeof prevActive.focus === 'function') {
+        try {
+          prevActive.focus({ preventScroll: true });
+        } catch (_) {
+          try { prevActive.focus(); } catch (__) {}
+        }
+      }
+    }
+    return copied;
+  }
+
   // ---------- Session Export / Import & Media-Only Helpers ----------
   function sanitizeFilename(name, fallback = 'aila-session') {
     const cleaned = String(name || '')
@@ -1931,10 +1998,14 @@
         const b = $('logs-body');
         if (!b) return;
         const lines = Array.from(b.querySelectorAll('.log-line')).map((el) => el.textContent).join('\n');
-        await navigator.clipboard.writeText(lines).catch(() => {});
-        $('logs-copy-btn').textContent = t('copied');
-        showToast(t('toastCopiedLogs'), 'ok');
-        setTimeout(() => { $('logs-copy-btn').textContent = t('copy'); }, 1200);
+        const ok = await copyTextToClipboard(lines);
+        if (ok) {
+          $('logs-copy-btn').textContent = t('copied');
+          showToast(t('toastCopiedLogs'), 'ok');
+          setTimeout(() => { $('logs-copy-btn').textContent = t('copy'); }, 1200);
+        } else {
+          showToast(t('toastCopyFailed'), 'err');
+        }
       });
     }
 
@@ -2122,6 +2193,7 @@
   }
 
   window.AilaExtras = {
+    copyTextToClipboard,
     preserveFocusDuringRender,
     createAudioRecorder,
     formatFriendlyError,

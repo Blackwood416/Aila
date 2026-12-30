@@ -31,6 +31,12 @@
       window.AilaToast.show(msg, kind, ms);
     }
   };
+  const copyTextToClipboard = (text) => {
+    if (window.AilaExtras && typeof window.AilaExtras.copyTextToClipboard === 'function') {
+      return window.AilaExtras.copyTextToClipboard(text);
+    }
+    return Promise.resolve(false);
+  };
 
   const state = {
     sessions: [],
@@ -3735,10 +3741,14 @@
     const copyCodeBtn = e.target.closest('.copy-code-btn');
     if (copyCodeBtn) {
       const code = copyCodeBtn.closest('.code-block').querySelector('code').textContent;
-      await navigator.clipboard.writeText(code).catch(() => {});
-      copyCodeBtn.textContent = t('copied');
-      showToast(t('toastCopiedCode'), 'ok');
-      setTimeout(() => { copyCodeBtn.textContent = t('copy'); }, 1200);
+      const ok = await copyTextToClipboard(code);
+      if (ok) {
+        copyCodeBtn.textContent = t('copied');
+        showToast(t('toastCopiedCode'), 'ok');
+        setTimeout(() => { copyCodeBtn.textContent = t('copy'); }, 1200);
+      } else {
+        showToast(t('toastCopyFailed'), 'err');
+      }
       return true;
     }
 
@@ -3746,10 +3756,15 @@
     if (copyMsgBtn) {
       const msg = session && session.messages[Number(copyMsgBtn.dataset.idx)];
       if (msg) {
-        await navigator.clipboard.writeText(msg.content || msg.reasoning || '').catch(() => {});
-        copyMsgBtn.textContent = t('copied');
-        showToast(t('toastCopiedMessage'), 'ok');
-        setTimeout(() => { copyMsgBtn.textContent = t('copy'); }, 1200);
+        const parts = getMessageParts(msg, false);
+        const ok = await copyTextToClipboard(parts.content || parts.reasoning || '');
+        if (ok) {
+          copyMsgBtn.textContent = t('copied');
+          showToast(t('toastCopiedMessage'), 'ok');
+          setTimeout(() => { copyMsgBtn.textContent = t('copy'); }, 1200);
+        } else {
+          showToast(t('toastCopyFailed'), 'err');
+        }
       }
       return true;
     }
@@ -4439,10 +4454,14 @@
       }
       const copyBaseBtn = e.target.closest('#api-copy-base-btn');
       if (copyBaseBtn) {
-        await navigator.clipboard.writeText(copyBaseBtn.dataset.copyText || '').catch(() => {});
-        copyBaseBtn.textContent = t('copied');
-        showToast(t('toastCopiedBaseUrl'), 'ok');
-        setTimeout(() => { copyBaseBtn.textContent = t('apiCopyBaseUrl'); }, 1200);
+        const ok = await copyTextToClipboard(copyBaseBtn.dataset.copyText || '');
+        if (ok) {
+          copyBaseBtn.textContent = t('copied');
+          showToast(t('toastCopiedBaseUrl'), 'ok');
+          setTimeout(() => { copyBaseBtn.textContent = t('apiCopyBaseUrl'); }, 1200);
+        } else {
+          showToast(t('toastCopyFailed'), 'err');
+        }
         return;
       }
       if (e.target.closest('#api-open-auth-btn')) {
@@ -4452,10 +4471,14 @@
       const copyCodeBtn = e.target.closest('.copy-code-btn');
       if (copyCodeBtn) {
         const code = copyCodeBtn.closest('.code-block').querySelector('code').textContent;
-        await navigator.clipboard.writeText(code).catch(() => {});
-        copyCodeBtn.textContent = t('copied');
-        showToast(t('toastCopiedCode'), 'ok');
-        setTimeout(() => { copyCodeBtn.textContent = t('copy'); }, 1200);
+        const ok = await copyTextToClipboard(code);
+        if (ok) {
+          copyCodeBtn.textContent = t('copied');
+          showToast(t('toastCopiedCode'), 'ok');
+          setTimeout(() => { copyCodeBtn.textContent = t('copy'); }, 1200);
+        } else {
+          showToast(t('toastCopyFailed'), 'err');
+        }
       }
     });
 
