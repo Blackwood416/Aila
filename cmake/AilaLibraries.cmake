@@ -607,6 +607,10 @@ aila_define_inference_worker_core_target(
     PROTOCOL_TARGET AilaInferenceProtocol
     OPTIONS_TARGET AilaHostOptions
 )
+# InferenceWorker.cpp resolves aila::env globals (g_kv_quant_override) defined
+# in AilaCore (src/utils/ModelSpec.cpp), and the standalone worker core tests
+# link without AilaWorker/AilaLib.
+target_link_libraries(AilaInferenceWorkerCore PUBLIC AilaCore)
 
 if(WIN32)
     aila_define_inference_client_target(
