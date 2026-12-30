@@ -1201,6 +1201,80 @@
       (!hasContent ? '<p class="media-output-empty muted">' + esc(t('mediaOutputEmpty')) + '</p>' : '');
   }
 
+  function syncMediaLabReadinessInPlace() {
+    const body = $('media-lab-body');
+    if (!body) return;
+    const mods = mediaState.modalities || {};
+    const tabConfigs = {
+      asr: {
+        loaded: Boolean(mods.asr),
+        busy: Boolean(mediaState.asrBusy),
+        hintKey: 'asrNotLoadedHint',
+        buttonIds: ['media-asr-run', 'media-asr-mic-btn'],
+      },
+      align: {
+        loaded: Boolean(mods.align),
+        busy: Boolean(mediaState.alignBusy),
+        hintKey: 'alignNotLoadedHint',
+        buttonIds: ['media-align-run', 'media-align-mic-btn'],
+      },
+      tts: {
+        loaded: Boolean(mods.tts),
+        busy: Boolean(mediaState.ttsBusy),
+        hintKey: 'ttsNotLoadedHint',
+        buttonIds: ['media-tts-run'],
+      },
+      yolo: {
+        loaded: Boolean(mods.yolo),
+        busy: Boolean(mediaState.yoloBusy),
+        hintKey: 'yoloNotLoadedHint',
+        buttonIds: ['media-yolo-run'],
+      },
+    };
+    const cfg = tabConfigs[mediaState.tab] || tabConfigs.yolo;
+    const shouldDisable = cfg.busy || !cfg.loaded;
+
+    for (const id of cfg.buttonIds) {
+      const btn = $(id);
+      if (!btn) continue;
+      btn.disabled = shouldDisable;
+      if (shouldDisable) {
+        if (typeof btn.setAttribute === 'function') btn.setAttribute('disabled', '');
+      } else if (typeof btn.removeAttribute === 'function') {
+        btn.removeAttribute('disabled');
+      }
+    }
+
+    const existingBanner = typeof body.querySelector === 'function'
+      ? body.querySelector('.config-banner.warn')
+      : null;
+    if (cfg.loaded) {
+      if (existingBanner) {
+        if (typeof existingBanner.remove === 'function') {
+          existingBanner.remove();
+        } else if (existingBanner.parentNode && typeof existingBanner.parentNode.removeChild === 'function') {
+          existingBanner.parentNode.removeChild(existingBanner);
+        }
+      }
+    } else {
+      const hintText = t(cfg.hintKey);
+      if (existingBanner) {
+        existingBanner.textContent = hintText;
+      } else if (typeof document.createElement === 'function') {
+        const banner = document.createElement('div');
+        banner.className = 'config-banner warn';
+        banner.textContent = hintText;
+        if (typeof body.prepend === 'function') {
+          body.prepend(banner);
+        } else if (typeof body.insertBefore === 'function') {
+          body.insertBefore(banner, body.firstChild || null);
+        } else if (typeof body.appendChild === 'function') {
+          body.appendChild(banner);
+        }
+      }
+    }
+  }
+
   function renderMediaLab(preserveInputs = false) {
     if (preserveInputs) captureMediaInputsBeforeRender();
     updateMediaStatusPills();
@@ -2171,7 +2245,17 @@
     },
     onHealthUpdate(h) {
       if (h && h.modalities) {
+        const prevMods = mediaState.modalities || {};
+        const prevLoaded = {
+          asr: Boolean(prevMods.asr),
+          align: Boolean(prevMods.align),
+          tts: Boolean(prevMods.tts),
+          yolo: Boolean(prevMods.yolo),
+        };
         mediaState.modalities = h.modalities;
+        const modalitiesChanged = ['asr', 'align', 'tts', 'yolo'].some(
+          (m) => prevLoaded[m] !== Boolean(h.modalities[m])
+        );
         const ttsPath = (h.modality_models && h.modality_models.tts) || '';
         const prevEngine = mediaState.ttsEngine;
         const explicitTtsBackend = typeof h.tts_backend === 'string' ? h.tts_backend.toLowerCase() : '';
@@ -2182,18 +2266,19 @@
             ? 'voxcpm2' : 'qwen3_tts';
         }
         updateMediaStatusPills();
-        if (prevEngine !== mediaState.ttsEngine && $('media-modal') && !$('media-modal').classList.contains('hidden')) {
-          renderMediaLab(true);
-        }
-        if ($('media-modal') && !$('media-modal').classList.contains('hidden')) {
-          // Refresh loaded/unloaded badges without wiping user file inputs unless empty.
-          updateMediaStatusPills();
+        const modalOpen = Boolean($('media-modal') && !$('media-modal').classList.contains('hidden'));
+        if (modalOpen) {
+          if (prevEngine !== mediaState.ttsEngine) {
+            renderMediaLab(true);
+          } else if (modalitiesChanged) {
+            syncMediaLabReadinessInPlace();
+          }
         }
       }
     },
     onLangChange() {
       if (isLogsModalOpen()) renderLogsModal();
-      if ($('media-modal') && !$('media-modal').classList.contains('hidden')) renderMediaLab();
+      if ($('media-modal') && !$('media-modal').classList.contains('hidden')) renderMediaLab(true);
     },
     buildMultimodalExamples(baseUrl, authRequired = false) {
       const curlAuth = authRequired ? '  -H "Authorization: Bearer YOUR_API_KEY" \\\n' : '';
