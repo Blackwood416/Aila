@@ -21,15 +21,18 @@ int main() {
         std::string error;
         require(arena.Allocate(ctx,cfg,&error),error.c_str());
         require(arena.ResidentExperts()==8,"RAM expert count");
-        require(arena.TotalAllocatedBytes()==aila::memory::LargePageAllocationSize(8*arena.SlotBytes()),"rounded native accounting");
-        require(ctx.current_pinned_host_bytes()==initial_host+arena.TotalAllocatedBytes()+arena.SlotBytes(),"Context accounting");
-        auto* source=arena.GetExpertPointer(1,3);
 #ifdef __linux__
         constexpr bool default_pinned = true;
 #else
         constexpr bool default_pinned = false;
 #endif
         const bool pinned_arena = aila::env::read_flag("AILA_Q4E_HOST_ARENA_PINNED", default_pinned);
+        const size_t expected_alloc_bytes = pinned_arena
+            ? (8 * arena.SlotBytes())
+            : aila::memory::LargePageAllocationSize(8 * arena.SlotBytes());
+        require(arena.TotalAllocatedBytes()==expected_alloc_bytes,"rounded native accounting");
+        require(ctx.current_pinned_host_bytes()==initial_host+arena.TotalAllocatedBytes()+arena.SlotBytes(),"Context accounting");
+        auto* source=arena.GetExpertPointer(1,3);
         const auto expected_usm_kind = (pinned_arena || ctx.is_large_host_registered(source))
             ? sycl::usm::alloc::host
             : sycl::usm::alloc::unknown;
