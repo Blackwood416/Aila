@@ -2595,12 +2595,12 @@
           mediaState.ttsEngine = /voxcpm/i.test(ttsPath + ' ' + (h.model || ''))
             ? 'voxcpm2' : 'qwen3_tts';
         }
-        updateMediaStatusPills();
         const modalOpen = Boolean($('media-modal') && !$('media-modal').classList.contains('hidden'));
-        if (modalOpen) {
-          if (prevEngine !== mediaState.ttsEngine) {
-            renderMediaLab(true);
-          } else if (modalitiesChanged) {
+        if (modalOpen && prevEngine !== mediaState.ttsEngine) {
+          renderMediaLab(true);
+        } else {
+          updateMediaStatusPills();
+          if (modalOpen && modalitiesChanged) {
             syncMediaLabReadinessInPlace();
           }
         }

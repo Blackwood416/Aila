@@ -94,6 +94,7 @@
     healthReachable: false,
     modalities: { llm: true, vision: false, asr: false, align: false, tts: false, yolo: false },
     pendingImages: [], // [{ dataUrl, name }]
+    pendingImagesRender: null,
     autoOpenedMediaOnly: false,
     ttsRuntime: new Map(), // msgId -> { url, loading, open, error }
     micRecorder: null,
@@ -104,6 +105,12 @@
       restarting: false,
       targetUrl: '',
       logTimer: null,
+      logInFlight: false,
+      logAbortController: null,
+      logRequestSeq: 0,
+      logLatestSeq: 0,
+      logEntries: [],
+      logHasRendered: false,
       pollTimer: null,
     },
   };
@@ -2387,9 +2394,30 @@
       state.pendingImages.length &&
       ((state.modalities && state.modalities.vision) || state.editIndex !== null)
     );
+    const prev = state.pendingImagesRender;
+    if (prev && prev.strip === strip && prev.show === show) {
+      if (!show) return;
+      if (prev.items.length === state.pendingImages.length) {
+        let same = true;
+        for (let i = 0; i < prev.items.length; i++) {
+          const cur = state.pendingImages[i];
+          const prevItem = prev.items[i];
+          if (
+            !cur ||
+            prevItem.dataUrl !== cur.dataUrl ||
+            prevItem.name !== (cur.name || 'image')
+          ) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return;
+      }
+    }
     strip.classList.toggle('hidden', !show);
     if (!show) {
       strip.innerHTML = '';
+      state.pendingImagesRender = { strip, show: false, items: [] };
       return;
     }
     strip.innerHTML = state.pendingImages.map((item, idx) =>
@@ -2398,6 +2426,14 @@
       '<button class="composer-img-remove" type="button" data-img-idx="' + idx + '" aria-label="Remove">&times;</button>' +
       '</div>'
     ).join('');
+    state.pendingImagesRender = {
+      strip,
+      show: true,
+      items: state.pendingImages.map((item) => ({
+        dataUrl: item.dataUrl,
+        name: item.name || 'image',
+      })),
+    };
   }
 
   async function addPendingImageFiles(files) {
@@ -2722,39 +2758,136 @@
     $('init-modality-pills').innerHTML = pillsHtml;
   }
 
+  function clearInitLogPollTimer() {
+    if (state.initUi.logTimer) {
+      clearTimeout(state.initUi.logTimer);
+      state.initUi.logTimer = null;
+    }
+  }
+
+  function abortInitLogPoll() {
+    if (state.initUi.logAbortController) {
+      try {
+        state.initUi.logAbortController.abort();
+      } catch { /* ignore abort errors */ }
+      state.initUi.logAbortController = null;
+    }
+    state.initUi.logInFlight = false;
+  }
+
+  function resetInitLogState() {
+    state.initUi.logLatestSeq = 0;
+    state.initUi.logEntries = [];
+    state.initUi.logHasRendered = false;
+  }
+
+  function shouldPollInitLogs() {
+    return Boolean(state.initUi.active && !state.initUi.restarting && !document.hidden);
+  }
+
+  function scheduleInitLogPoll() {
+    clearInitLogPollTimer();
+    if (!shouldPollInitLogs() || state.initUi.logInFlight) return;
+    state.initUi.logTimer = setTimeout(() => {
+      state.initUi.logTimer = null;
+      if (!shouldPollInitLogs()) return;
+      pollInitLogs();
+    }, 800);
+  }
+
   async function pollInitLogs() {
     const box = $('init-logs-box');
-    if (!box || !state.initUi.active || state.initUi.restarting || document.hidden) return;
+    if (!box || !shouldPollInitLogs() || state.initUi.logInFlight) return;
+    state.initUi.logInFlight = true;
+    clearInitLogPollTimer();
+    const requestToken = (state.initUi.logRequestSeq || 0) + 1;
+    state.initUi.logRequestSeq = requestToken;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    state.initUi.logAbortController = controller;
     try {
-      const resp = await apiFetch('/api/logs?limit=25', { skipAuthPrompt: true });
+      const since = Number(state.initUi.logLatestSeq) || 0;
+      const fetchInit = { skipAuthPrompt: true };
+      if (controller) fetchInit.signal = controller.signal;
+      const resp = await apiFetch('/api/logs?since=' + encodeURIComponent(String(since)) + '&limit=25', fetchInit);
+      if (state.initUi.logRequestSeq !== requestToken || !shouldPollInitLogs()) return;
       if (!resp.ok) return;
       const data = await resp.json();
-      const entries = Array.isArray(data.entries) ? data.entries : [];
-      if (window.AilaExtras && typeof window.AilaExtras.renderLogLinesHtml === 'function') {
-        box.innerHTML = entries.length
-          ? window.AilaExtras.renderLogLinesHtml(entries)
+      if (state.initUi.logRequestSeq !== requestToken || !shouldPollInitLogs()) return;
+      if (!Array.isArray(state.initUi.logEntries)) state.initUi.logEntries = [];
+      let seqReset = false;
+      if (typeof data.latest_seq === 'number') {
+        if (data.latest_seq < since) {
+          state.initUi.logEntries = [];
+          seqReset = true;
+        }
+        state.initUi.logLatestSeq = data.latest_seq;
+      }
+      const newEntries = Array.isArray(data.entries) ? data.entries : [];
+      if (newEntries.length > 0) {
+        for (const entry of newEntries) {
+          state.initUi.logEntries.push(entry);
+        }
+        if (state.initUi.logEntries.length > 25) {
+          state.initUi.logEntries.splice(0, state.initUi.logEntries.length - 25);
+        }
+      }
+      if (
+        (!state.initUi.logHasRendered || seqReset || newEntries.length > 0) &&
+        window.AilaExtras &&
+        typeof window.AilaExtras.renderLogLinesHtml === 'function'
+      ) {
+        box.innerHTML = state.initUi.logEntries.length
+          ? window.AilaExtras.renderLogLinesHtml(state.initUi.logEntries)
           : '<div class="muted" style="padding:8px;">' + esc(t('logsEmpty')) + '</div>';
         box.scrollTop = box.scrollHeight;
+        state.initUi.logHasRendered = true;
       }
-    } catch { /* ignore transient poll errors */ }
+    } catch { /* ignore transient or aborted poll errors */ }
+    finally {
+      if (state.initUi.logRequestSeq === requestToken) {
+        state.initUi.logAbortController = null;
+        state.initUi.logInFlight = false;
+        scheduleInitLogPoll();
+      }
+    }
+  }
+
+  function handleInitLogVisibilityChange() {
+    if (document.hidden) {
+      clearInitLogPollTimer();
+      abortInitLogPoll();
+    } else if (state.initUi.active && !state.initUi.restarting) {
+      pollInitLogs();
+    }
   }
 
   function showInitOverlay(show, opts = {}) {
     const overlay = $('init-overlay');
     if (!overlay) return;
-    state.initUi.active = Boolean(show);
-    state.initUi.restarting = Boolean(opts.restarting);
+    const wasActive = Boolean(state.initUi.active);
+    const wasRestarting = Boolean(state.initUi.restarting);
+    const nextActive = Boolean(show);
+    const nextRestarting = Boolean(opts.restarting);
+    state.initUi.active = nextActive;
+    state.initUi.restarting = nextRestarting;
     if (opts.targetUrl !== undefined) state.initUi.targetUrl = opts.targetUrl;
-    overlay.classList.toggle('hidden', !show);
-    if (state.initUi.logTimer) {
-      clearInterval(state.initUi.logTimer);
-      state.initUi.logTimer = null;
+    overlay.classList.toggle('hidden', !nextActive);
+    clearInitLogPollTimer();
+    if (!nextActive || nextRestarting) {
+      abortInitLogPoll();
+      resetInitLogState();
     }
-    if (show) {
+    if (nextActive) {
       renderInitOverlay(state.lastHealth);
-      if (!state.initUi.restarting) {
-        pollInitLogs();
-        state.initUi.logTimer = setInterval(pollInitLogs, 800);
+      if (!nextRestarting) {
+        const isFreshSession = !wasActive || wasRestarting;
+        if (isFreshSession) {
+          abortInitLogPoll();
+          resetInitLogState();
+        }
+        if (!document.hidden) {
+          pollInitLogs();
+        }
       }
     }
   }
@@ -4702,6 +4835,7 @@
       } else {
         refreshHealth();
       }
+      handleInitLogVisibilityChange();
     });
     window.addEventListener('focus', () => {
       if (!document.hidden) refreshHealth();
