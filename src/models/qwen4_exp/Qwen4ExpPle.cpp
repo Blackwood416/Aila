@@ -336,28 +336,119 @@ bool Qwen4ExpPle::init(Context& ctx,
             }
         }
 
-        // 4. Index 128 embedding shards from host_view
-        shards_.reserve(NUM_SHARDS);
+        // 4. Index embedding shards from host_view (NF4 packed or BF16 dense).
+        // First scan and validate BF16 shard headers so mixed or malformed BF16
+        // shards never partially mutate dimensions or shard state.
+        struct PleShardScan {
+            HostTensorView view;
+            bool is_bf16 = false;
+        };
+        std::vector<PleShardScan> shard_scans;
+        shard_scans.reserve(NUM_SHARDS);
+        bool saw_bf16 = false;
+        bool saw_nf4 = false;
+        int derived_head_dim = head_dim_;
+        bool have_bf16_head_dim = false;
         for (int s = 0; s < NUM_SHARDS; ++s) {
             std::string shard_w = prefix + "ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight";
             if (!weights.has_host(shard_w)) break;
 
             auto w_view = weights.host_view(shard_w);
-            auto a_view = weights.host_view(shard_w + ".absmax");
-            auto q_view = weights.host_view(shard_w + ".quant_map");
-
+            PleShardScan scan;
+            scan.view = w_view;
+            if (w_view.dtype == DT_BF16) {
+                // BF16 dense shard: 2-D [rows, head_dim] row-major embeddings.
+                if (!w_view.valid() || w_view.shape.size() != 2 ||
+                    w_view.shape[0] <= 0 || w_view.shape[1] <= 0) {
+                    if (error_message) {
+                        *error_message = "Qwen4ExpPle: invalid BF16 n-gram shard shape: " + shard_w;
+                    }
+                    cleanup();
+                    return false;
+                }
+                const int64_t row_dim64 = w_view.shape[1];
+                if (row_dim64 > std::numeric_limits<int>::max() / NUM_HEADS) {
+                    if (error_message) {
+                        *error_message = "Qwen4ExpPle: BF16 n-gram shard width overflows: " + shard_w;
+                    }
+                    cleanup();
+                    return false;
+                }
+                const int row_dim = static_cast<int>(row_dim64);
+                if ((row_dim % 32) != 0) {
+                    if (error_message) {
+                        *error_message = "Qwen4ExpPle: BF16 n-gram head_dim must be a multiple of 32: " +
+                                         std::to_string(row_dim);
+                    }
+                    cleanup();
+                    return false;
+                }
+                if (!have_bf16_head_dim) {
+                    derived_head_dim = row_dim;
+                    have_bf16_head_dim = true;
+                } else if (row_dim != derived_head_dim) {
+                    if (error_message) {
+                        *error_message = "Qwen4ExpPle: inconsistent BF16 n-gram shard width: " + shard_w;
+                    }
+                    cleanup();
+                    return false;
+                }
+                if ((w_view.numel() % row_dim) != 0) {
+                    if (error_message) {
+                        *error_message = "Qwen4ExpPle: BF16 n-gram shard size is not row-aligned: " + shard_w;
+                    }
+                    cleanup();
+                    return false;
+                }
+                scan.is_bf16 = true;
+                saw_bf16 = true;
+            } else {
+                saw_nf4 = true;
+            }
+            shard_scans.push_back(std::move(scan));
+        }
+        if (saw_bf16 && saw_nf4) {
+            if (error_message) {
+                *error_message = "Qwen4ExpPle: mixed BF16/NF4 n-gram shards are not supported";
+            }
+            cleanup();
+            return false;
+        }
+        if (saw_bf16) {
+            // The BF16 dense checkpoint can carry a head width different from
+            // the config default (e.g. 128 instead of 160). Adopt it before
+            // sizing projections, norms, staging buffers and prefetch metadata.
+            head_dim_ = derived_head_dim;
+            embed_dim_ = NUM_HEADS * head_dim_;
+            hc_hidden_size_ = HC_COUNT * embed_dim_;
+            row_packed_bytes_ = head_dim_ / 2;
+            row_scales_count_ = head_dim_ / 32;
+        }
+        shards_.reserve(shard_scans.size());
+        for (size_t s = 0; s < shard_scans.size(); ++s) {
+            const auto& scan = shard_scans[s];
+            const auto& w_view = scan.view;
+            const std::string shard_w =
+                prefix + "ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight";
             PleShardRef ref;
-            ref.packed_weight = w_view.ptr;
-            ref.absmax = reinterpret_cast<const float*>(a_view.ptr);
-            ref.quant_map = reinterpret_cast<const float*>(q_view.ptr);
-            ref.rows = w_view.shape.size() > 0 ? (w_view.shape[0] / row_packed_bytes_) : 0;
+            if (scan.is_bf16) {
+                ref.bf16_weight = reinterpret_cast<const bf16*>(w_view.ptr);
+                ref.is_bf16 = true;
+                ref.rows = w_view.numel() / head_dim_;
+            } else {
+                auto a_view = weights.host_view(shard_w + ".absmax");
+                auto q_view = weights.host_view(shard_w + ".quant_map");
+                ref.packed_weight = w_view.ptr;
+                ref.absmax = reinterpret_cast<const float*>(a_view.ptr);
+                ref.quant_map = reinterpret_cast<const float*>(q_view.ptr);
+                ref.rows = w_view.shape.size() > 0 ? (w_view.shape[0] / row_packed_bytes_) : 0;
+            }
             shards_.push_back(ref);
         }
         if (!shards_.empty()) {
             rows_per_shard_ = shards_[0].rows;
         }
     }
-
     if (!defer_host_ram_offload) {
         maybe_offload_shards_to_host_ram();
     }
@@ -463,7 +554,15 @@ bool Qwen4ExpPle::init(Context& ctx,
 
 bool Qwen4ExpPle::maybe_offload_shards_to_host_ram() {
     if (resident_host_shards_) return true;
-    if (!aila::env::read_flag("AILA_Q4E_PLE_HOST_RAM", false) || shards_.empty()) return false;
+    if (shards_.empty()) return false;
+    // BF16 n-gram tables stay file-backed (SSD mmap) by design: the ~3x larger
+    // dense table must not be copied into RAM. Host-RAM offload / SHM sharing is
+    // an NF4-only optimization; --ple-host-ram is silently ignored for BF16.
+    if (std::any_of(shards_.begin(), shards_.end(),
+                    [](const PleShardRef& shard) { return shard.is_bf16; })) {
+        return false;
+    }
+    if (!aila::env::read_flag("AILA_Q4E_PLE_HOST_RAM", false)) return false;
 
     auto align64 = [](size_t n) -> size_t { return (n + 63u) & ~size_t(63u); };
     struct ShardLayout {
@@ -1001,9 +1100,14 @@ void Qwen4ExpPle::dequant_to_staging(const int64_t* ids, int num_tokens, int slo
             int64_t id = head_ids[h];
             bf16* h_out = tok_embed + h * head_dim_;
 
+            if (id < 0 || shards_.empty()) {
+                std::fill(h_out, h_out + head_dim_, bf16(0.0f));
+                continue;
+            }
+
             int shard_idx = 0;
             int64_t row_in_shard = 0;
-            if (rows_per_shard_ > 0 && !shards_.empty()) {
+            if (rows_per_shard_ > 0) {
                 shard_idx = static_cast<int>(id / rows_per_shard_);
                 row_in_shard = id % rows_per_shard_;
                 if (shard_idx >= static_cast<int>(shards_.size())) {
@@ -1011,12 +1115,23 @@ void Qwen4ExpPle::dequant_to_staging(const int64_t* ids, int num_tokens, int slo
                 }
             }
 
-            if (shards_.empty() || !shards_[shard_idx].packed_weight) {
+            const auto& shard = shards_[shard_idx];
+            if (shard.is_bf16) {
+                // BF16 dense shard: straight row copy, no nibble unpack / dequant.
+                if (!shard.bf16_weight || row_in_shard < 0 || row_in_shard >= shard.rows) {
+                    std::fill(h_out, h_out + head_dim_, bf16(0.0f));
+                    continue;
+                }
+                const bf16* src_row = shard.bf16_weight + row_in_shard * head_dim_;
+                std::copy_n(src_row, head_dim_, h_out);
+                continue;
+            }
+
+            if (!shard.packed_weight) {
                 std::fill(h_out, h_out + head_dim_, bf16(0.0f));
                 continue;
             }
 
-            const auto& shard = shards_[shard_idx];
             const uint8_t* packed_row = shard.packed_weight + row_in_shard * row_packed_bytes_;
             const float* absmax_row = shard.absmax + row_in_shard * row_scales_count_;
             const float* qmap = shard.quant_map ? shard.quant_map : kDefaultNf4QuantMap;
@@ -1080,7 +1195,14 @@ void Qwen4ExpPle::prefetch_gather_pages(const int64_t* ids, int num_tokens) cons
                 if (shard_idx64 >= static_cast<int64_t>(shards_.size()))
                     shard_idx64 = static_cast<int64_t>(shards_.size()) - 1;
                 const auto& shard = shards_[static_cast<size_t>(shard_idx64)];
-                if (!shard.packed_weight || (shard.rows > 0 && row_in_shard >= shard.rows)) continue;
+                if (shard.rows > 0 && row_in_shard >= shard.rows) continue;
+                if (shard.is_bf16) {
+                    if (shard.bf16_weight)
+                        ranges.push_back({const_cast<bf16*>(shard.bf16_weight) + row_in_shard * head_dim_,
+                                          static_cast<SIZE_T>(head_dim_ * sizeof(bf16))});
+                    continue;
+                }
+                if (!shard.packed_weight) continue;
                 ranges.push_back({const_cast<uint8_t*>(shard.packed_weight) + row_in_shard * row_packed_bytes_,
                                   static_cast<SIZE_T>(row_packed_bytes_)});
                 if (shard.absmax && row_scales_count_ > 0)
@@ -1124,7 +1246,14 @@ void Qwen4ExpPle::prefetch_gather_pages(const int64_t* ids, int num_tokens) cons
             if (shard_idx64 >= static_cast<int64_t>(shards_.size()))
                 shard_idx64 = static_cast<int64_t>(shards_.size()) - 1;
             const auto& shard = shards_[static_cast<size_t>(shard_idx64)];
-            if (!shard.packed_weight || (shard.rows > 0 && row_in_shard >= shard.rows)) continue;
+            if (shard.rows > 0 && row_in_shard >= shard.rows) continue;
+            if (shard.is_bf16) {
+                if (shard.bf16_weight)
+                    add_range(shard.bf16_weight + row_in_shard * head_dim_,
+                              static_cast<size_t>(head_dim_ * sizeof(bf16)));
+                continue;
+            }
+            if (!shard.packed_weight) continue;
             add_range(shard.packed_weight + row_in_shard * row_packed_bytes_,
                       static_cast<size_t>(row_packed_bytes_));
             if (shard.absmax && row_scales_count_ > 0) {

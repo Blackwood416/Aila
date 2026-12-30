@@ -43,10 +43,14 @@ struct Qwen4ExpPleSnapshot {
 };
 
 struct PleShardRef {
+    // NF4 packed layout (default): two 4-bit codes per byte.
     const uint8_t* packed_weight = nullptr; // [rows_per_shard * 80]
     const float* absmax = nullptr;          // [rows_per_shard * 5]
     const float* quant_map = nullptr;       // [16]
+    // BF16 dense layout: raw per-row embeddings, no quantization metadata.
+    const bf16* bf16_weight = nullptr;     // [rows_per_shard * head_dim]
     int64_t rows = 0;
+    bool is_bf16 = false;                  // true => bf16_weight is the authoritative storage
 };
 
 struct PleMlxTableRef {

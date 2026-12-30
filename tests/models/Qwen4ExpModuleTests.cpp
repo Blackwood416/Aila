@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -101,6 +102,172 @@ void expect(bool cond, const std::string& msg) {
     if (!cond) {
         throw std::runtime_error("Test failure: " + msg);
     }
+}
+
+struct SyntheticSafeTensor {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    std::vector<uint8_t> bytes;
+};
+
+void write_synthetic_safetensors(const fs::path& file_path,
+                                 const std::vector<SyntheticSafeTensor>& tensors) {
+    std::string header = "{";
+    size_t offset = 0;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        if (i != 0) header += ",";
+        const auto& tensor = tensors[i];
+        const size_t start = offset;
+        offset += tensor.bytes.size();
+        header += "\"" + tensor.name + "\":{\"dtype\":\"" + tensor.dtype + "\",\"shape\":[";
+        for (size_t d = 0; d < tensor.shape.size(); ++d) {
+            if (d != 0) header += ",";
+            header += std::to_string(tensor.shape[d]);
+        }
+        header += "],\"data_offsets\":[" + std::to_string(start) + "," +
+                  std::to_string(offset) + "]}";
+    }
+    header += "}";
+    const size_t padded = ((header.size() + 7) / 8) * 8;
+    header.append(padded - header.size(), ' ');
+
+    std::ofstream out(file_path, std::ios::binary);
+    expect(static_cast<bool>(out), "failed to create synthetic safetensors file");
+    const uint64_t header_len = static_cast<uint64_t>(header.size());
+    out.write(reinterpret_cast<const char*>(&header_len), sizeof(header_len));
+    out.write(header.data(), static_cast<std::streamsize>(header.size()));
+    for (const auto& tensor : tensors) {
+        if (!tensor.bytes.empty()) {
+            out.write(reinterpret_cast<const char*>(tensor.bytes.data()),
+                      static_cast<std::streamsize>(tensor.bytes.size()));
+        }
+    }
+    out.close();
+    expect(static_cast<bool>(out), "failed to write synthetic safetensors file");
+}
+
+std::vector<uint8_t> bf16_bytes(const std::vector<bf16>& values) {
+    std::vector<uint8_t> bytes(values.size() * sizeof(bf16));
+    std::memcpy(bytes.data(), values.data(), bytes.size());
+    return bytes;
+}
+
+void test_ple_bf16_dense_shards(Context& ctx) {
+    std::cout << "[Test] Running PLE BF16 dense n-gram shard tests...\n";
+
+    constexpr int head_dim = 128;
+    constexpr int embed_dim = Qwen4ExpPle::NUM_HEADS * head_dim;
+    constexpr int shard0_rows = 3;
+    constexpr int shard1_rows = 2;
+
+    std::vector<bf16> shard0_vals(static_cast<size_t>(shard0_rows) * head_dim);
+    for (int r = 0; r < shard0_rows; ++r) {
+        for (int c = 0; c < head_dim; ++c) {
+            shard0_vals[static_cast<size_t>(r) * head_dim + c] =
+                bf16(static_cast<float>(1000 + r * 100 + c));
+        }
+    }
+    std::vector<bf16> shard1_vals(static_cast<size_t>(shard1_rows) * head_dim);
+    for (int r = 0; r < shard1_rows; ++r) {
+        for (int c = 0; c < head_dim; ++c) {
+            shard1_vals[static_cast<size_t>(r) * head_dim + c] =
+                bf16(static_cast<float>(2000 + r * 100 + c));
+        }
+    }
+
+    const std::string prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
+    aila::test::ScopedTempDir temp_dir("aila_ple_bf16");
+    write_synthetic_safetensors(
+        temp_dir.path() / "model.safetensors",
+        {
+            {prefix + "shard_0.weight", "BF16", {shard0_rows, head_dim}, bf16_bytes(shard0_vals)},
+            {prefix + "shard_1.weight", "BF16", {shard1_rows, head_dim}, bf16_bytes(shard1_vals)},
+        });
+
+    ModelWeights weights = LoadModelWeightsLazy(temp_dir.path().string(), &ctx);
+    aila::test::ScopedEnv host_ram("AILA_Q4E_PLE_HOST_RAM", "1");
+    Qwen4ExpPle ple;
+    std::string err;
+    const bool ok = ple.init(ctx, weights, 1, 8, 1e-6f, &err, Qwen4ExpPle::EMBED_DIM);
+    expect(ok, "BF16 PLE init failed: " + err);
+    expect(ple.head_dim() == head_dim, "BF16 PLE head_dim was not derived from shard shape");
+    expect(ple.embed_dim() == embed_dim, "BF16 PLE embed_dim was not derived from shard shape");
+    expect(ple.hc_hidden_size() == Qwen4ExpPle::HC_COUNT * embed_dim,
+           "BF16 PLE hc_hidden_size was not derived from shard shape");
+    expect(!ple.maybe_offload_shards_to_host_ram(),
+           "BF16 n-gram shards must stay file-backed instead of host-RAM offload");
+    expect(!ple.has_resident_host_shards(), "BF16 shards unexpectedly became host-resident");
+
+    // Token 0: shard 0 row 1. Token 1: shard 1 row 1. Token 2: shard 1
+    // row 2 is past shard 1's shorter row count and must be zero-filled.
+    constexpr int num_tokens = 3;
+    std::vector<int64_t> ids(static_cast<size_t>(num_tokens) * Qwen4ExpPle::NUM_HEADS);
+    for (int h = 0; h < Qwen4ExpPle::NUM_HEADS; ++h) {
+        ids[0 * Qwen4ExpPle::NUM_HEADS + h] = 1;
+        ids[1 * Qwen4ExpPle::NUM_HEADS + h] = shard0_rows + 1;
+        ids[2 * Qwen4ExpPle::NUM_HEADS + h] = shard0_rows + 2;
+    }
+    Tensor out_dev = Tensor::allocate(ctx, {num_tokens, embed_dim}, aila::DType::bf16);
+    ple.lookup_and_dequant(ctx, ids.data(), num_tokens, static_cast<bf16*>(out_dev.data()));
+    ctx.synchronize();
+    std::vector<bf16> out_host(static_cast<size_t>(num_tokens) * embed_dim);
+    ctx.memcpy_d2h(out_host.data(), out_dev.data(), out_host.size() * sizeof(bf16));
+
+    auto expect_row = [&](int token, const std::vector<bf16>& src, int src_row, int src_rows) {
+        for (int h = 0; h < Qwen4ExpPle::NUM_HEADS; ++h) {
+            for (int c = 0; c < head_dim; ++c) {
+                const size_t dst = (static_cast<size_t>(token) * embed_dim) +
+                                   static_cast<size_t>(h) * head_dim + c;
+                const bf16 expected = src_row < src_rows
+                    ? src[static_cast<size_t>(src_row) * head_dim + c]
+                    : bf16(0.0f);
+                expect(std::memcmp(&out_host[dst], &expected, sizeof(bf16)) == 0,
+                       "BF16 PLE row copy mismatch at token " + std::to_string(token) +
+                           " head " + std::to_string(h) + " col " + std::to_string(c));
+            }
+        }
+    };
+    expect_row(0, shard0_vals, 1, shard0_rows);
+    expect_row(1, shard1_vals, 1, shard1_rows);
+    expect_row(2, shard1_vals, 2, shard1_rows);
+
+    // Mixed BF16/NF4 shards must be rejected during init.
+    aila::test::ScopedTempDir mixed_dir("aila_ple_mixed");
+    std::vector<uint8_t> nf4_bytes(4 * 64, 0x12);
+    write_synthetic_safetensors(
+        mixed_dir.path() / "model.safetensors",
+        {
+            {prefix + "shard_0.weight", "BF16", {shard0_rows, head_dim}, bf16_bytes(shard0_vals)},
+            {prefix + "shard_1.weight", "U8", {4, 64}, nf4_bytes},
+        });
+    ModelWeights mixed_weights = LoadModelWeightsLazy(mixed_dir.path().string(), &ctx);
+    Qwen4ExpPle mixed_ple;
+    err.clear();
+    expect(!mixed_ple.init(ctx, mixed_weights, 1, 8, 1e-6f, &err, Qwen4ExpPle::EMBED_DIM),
+           "mixed BF16/NF4 PLE shards must be rejected");
+    expect(err.find("mixed BF16/NF4") != std::string::npos,
+           "mixed shard error message missing detail: " + err);
+    expect(!mixed_ple.is_initialized(), "failed mixed-shard init left PLE initialized");
+
+    // Inconsistent BF16 shard widths must be rejected.
+    aila::test::ScopedTempDir width_dir("aila_ple_width");
+    std::vector<bf16> wide_vals(static_cast<size_t>(shard0_rows) * 160, bf16(1.0f));
+    write_synthetic_safetensors(
+        width_dir.path() / "model.safetensors",
+        {
+            {prefix + "shard_0.weight", "BF16", {shard0_rows, head_dim}, bf16_bytes(shard0_vals)},
+            {prefix + "shard_1.weight", "BF16", {shard0_rows, 160}, bf16_bytes(wide_vals)},
+        });
+    ModelWeights width_weights = LoadModelWeightsLazy(width_dir.path().string(), &ctx);
+    Qwen4ExpPle width_ple;
+    err.clear();
+    expect(!width_ple.init(ctx, width_weights, 1, 8, 1e-6f, &err, Qwen4ExpPle::EMBED_DIM),
+           "inconsistent BF16 shard widths must be rejected");
+    expect(err.find("inconsistent BF16") != std::string::npos,
+           "inconsistent BF16 width error missing detail: " + err);
+
+    std::cout << "[PASS] PLE BF16 dense n-gram shard tests passed.\n";
 }
 
 void test_decode_pending_mlp_residual(Context& ctx) {
@@ -3049,6 +3216,7 @@ int main(int argc, char** argv) {
         test_supports_interior_checkpoint_whitelist(ctx);
         test_ple_ngram_ids_calculation();
         test_ple_lookup_and_dequant(ctx);
+        test_ple_bf16_dense_shards(ctx);
         test_ple_ticket_pipeline(ctx);
         test_qsa_indexer_long_context_dispatch(ctx);
         test_qsa_causal_prefill_append_chunk(ctx);
