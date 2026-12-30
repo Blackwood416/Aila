@@ -97,7 +97,7 @@ std::vector<std::string> ValidateTools(const Json::Value& root, std::vector<std:
                 String(function["description"], fn + ".description", true, kMaxToolDescriptionBytes);
             }
             if (function.isMember("parameters") && (!function["parameters"].isObject() ||
-                JsonText(function["parameters"]).size() > kMaxToolArgumentBytes)) {
+                EstimateCompactJsonBytes(function["parameters"], kMaxToolArgumentBytes) > kMaxToolArgumentBytes)) {
                 Invalid(fn + ".parameters", "Function parameters must be a JSON object of at most 4 MiB");
             }
             if (function.isMember("strict") && !function["strict"].isNull()) {
@@ -826,45 +826,55 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
     }
     size_t nextImageIndex = 0;
 
-    // Only this normalized object reaches the existing permissive ChatJson
-    // reader; request-provided template kwargs and overrides never do.
-    Json::Value normalized(Json::objectValue);
-    Json::Value cleanMessages(Json::arrayValue);
-    for (const auto& srcMsg : root["messages"]) {
-        Json::Value message(Json::objectValue);
-        message["role"] = srcMsg["role"];
-        if (srcMsg.isMember("name") && !srcMsg["name"].isNull()) message["name"] = srcMsg["name"];
+    // Populate chat::ChatRequest directly from the validated DOM without building
+    // a second normalized DOM or re-serializing and re-parsing JSON; request-provided
+    // template kwargs and overrides are never forwarded.
+    auto generationConfig = GenerationConfigFor(generation);
+    if (core.thinkingBudget) generationConfig.thinking_budget_tokens = static_cast<int>(*core.thinkingBudget);
+    prepared.chatRequest = chat::ChatRequest{};
+    prepared.chatRequest.generation_config = generationConfig;
+    const auto& srcMessages = root["messages"];
+    prepared.chatRequest.messages.reserve(srcMessages.size());
+    for (const auto& srcMsg : srcMessages) {
+        chat::ChatMessage message;
+        message.role = chat::role_from_string(srcMsg["role"].asString());
+        if (message.role == chat::ChatRole::Unknown) {
+            throw ApiError(400, "invalid_messages", "Could not parse validated chat messages", "messages");
+        }
+        if (srcMsg.isMember("name") && !srcMsg["name"].isNull()) {
+            message.name = srcMsg["name"].asString();
+        }
         if (srcMsg.isMember("tool_call_id") && !srcMsg["tool_call_id"].isNull()) {
-            message["tool_call_id"] = srcMsg["tool_call_id"];
+            message.tool_call_id = srcMsg["tool_call_id"].asString();
         }
         if (srcMsg.isMember("tool_calls") && !srcMsg["tool_calls"].isNull()) {
-            Json::Value cleanCalls(Json::arrayValue);
-            for (const auto& srcCall : srcMsg["tool_calls"]) {
-                Json::Value call(Json::objectValue);
-                call["id"] = srcCall["id"];
-                call["type"] = srcCall["type"];
-                Json::Value fn(Json::objectValue);
-                fn["name"] = srcCall["function"]["name"];
-                fn["arguments"] = srcCall["function"]["arguments"];
-                call["function"] = std::move(fn);
-                cleanCalls.append(std::move(call));
+            const auto& srcCalls = srcMsg["tool_calls"];
+            message.tool_calls.reserve(srcCalls.size());
+            for (const auto& srcCall : srcCalls) {
+                chat::ChatToolCall call;
+                call.id = srcCall["id"].asString();
+                call.type = srcCall["type"].asString();
+                if (call.type.empty()) call.type = "function";
+                const auto& srcFn = srcCall["function"];
+                call.function.name = srcFn["name"].asString();
+                call.function.arguments_json = srcFn["arguments"].asString();
+                message.tool_calls.push_back(std::move(call));
             }
-            message["tool_calls"] = std::move(cleanCalls);
         }
         if (srcMsg.isMember("reasoning_content") && !srcMsg["reasoning_content"].isNull()) {
-            message["reasoning_content"] = srcMsg["reasoning_content"];
+            message.reasoning_content = srcMsg["reasoning_content"].asString();
         } else if (srcMsg.isMember("reasoning") && !srcMsg["reasoning"].isNull()) {
             if (srcMsg["reasoning"].isString()) {
-                message["reasoning_content"] = srcMsg["reasoning"];
+                message.reasoning_content = srcMsg["reasoning"].asString();
             } else if (srcMsg["reasoning"].isObject() &&
                        srcMsg["reasoning"].isMember("text") &&
                        srcMsg["reasoning"]["text"].isString()) {
-                message["reasoning_content"] = srcMsg["reasoning"]["text"];
+                message.reasoning_content = srcMsg["reasoning"]["text"].asString();
             }
         }
         const auto& srcContent = srcMsg["content"];
         if (srcContent.isNull()) {
-            message["content"] = "";
+            message.content.push_back(chat::ChatContentPart::text_part({}));
         } else if (srcContent.isArray()) {
             std::string content;
             for (const auto& part : srcContent) {
@@ -876,51 +886,77 @@ ParsedChatCore PrepareChatCore(std::string_view body, const ChatSettings& settin
                 }
             }
             // Qwen's text templates expect message.content to be one string.
-            message["content"] = std::move(content);
+            message.content.push_back(chat::ChatContentPart::text_part(std::move(content)));
         } else {
-            message["content"] = srcContent;
+            message.content.push_back(chat::ChatContentPart::text_part(srcContent.asString()));
         }
-        cleanMessages.append(std::move(message));
+        prepared.chatRequest.messages.push_back(std::move(message));
     }
-    normalized["messages"] = std::move(cleanMessages);
     if (root.isMember("tools") && !root["tools"].isNull()) {
-        Json::Value cleanTools(Json::arrayValue);
-        for (const auto& srcTool : root["tools"]) {
-            Json::Value tool(Json::objectValue);
-            tool["type"] = srcTool["type"];
-            Json::Value fn(Json::objectValue);
+        const auto& srcTools = root["tools"];
+        prepared.chatRequest.tools.reserve(srcTools.size());
+        for (const auto& srcTool : srcTools) {
+            chat::ChatTool tool;
+            tool.type = srcTool["type"].asString();
+            if (tool.type.empty()) tool.type = "function";
             const auto& srcFn = srcTool["function"];
-            fn["name"] = srcFn["name"];
-            if (srcFn.isMember("description") && !srcFn["description"].isNull()) fn["description"] = srcFn["description"];
-            if (srcFn.isMember("parameters") && !srcFn["parameters"].isNull()) fn["parameters"] = srcFn["parameters"];
-            if (srcFn.isMember("strict") && !srcFn["strict"].isNull()) fn["strict"] = srcFn["strict"];
-            tool["function"] = std::move(fn);
-            cleanTools.append(std::move(tool));
+            tool.name = srcFn["name"].asString();
+            const bool hasDesc = srcFn.isMember("description") && !srcFn["description"].isNull();
+            if (hasDesc) tool.description = srcFn["description"].asString();
+            const bool hasParams = srcFn.isMember("parameters") && !srcFn["parameters"].isNull();
+            if (hasParams) {
+                tool.parameters_json = JsonText(srcFn["parameters"]);
+            }
+            const bool hasStrict = srcFn.isMember("strict") && !srcFn["strict"].isNull();
+            // Build compact clean tool raw_json directly (matching previous normalized DOM key order).
+            std::string raw;
+            raw.reserve(64 + tool.name.size() + tool.description.size() + (hasParams ? tool.parameters_json.size() : 0));
+            raw.append("{\"function\":{");
+            bool firstFnField = true;
+            if (hasDesc) {
+                raw.append("\"description\":");
+                AppendJsonEscapedString(raw, tool.description);
+                firstFnField = false;
+            }
+            if (!firstFnField) raw.push_back(',');
+            raw.append("\"name\":");
+            AppendJsonEscapedString(raw, tool.name);
+            if (hasParams) {
+                raw.append(",\"parameters\":");
+                raw.append(tool.parameters_json);
+            }
+            if (hasStrict) {
+                raw.append(",\"strict\":");
+                raw.append(srcFn["strict"].asBool() ? "true" : "false");
+            }
+            raw.append("},\"type\":");
+            AppendJsonEscapedString(raw, tool.type);
+            raw.push_back('}');
+            tool.raw_json = std::move(raw);
+            prepared.chatRequest.tools.push_back(std::move(tool));
         }
-        normalized["tools"] = std::move(cleanTools);
     }
     if (root.isMember("tool_choice") && !root["tool_choice"].isNull()) {
         const auto& choice = root["tool_choice"];
-        if (choice.isObject() && choice["type"].asString() == "allowed_tools") {
-            normalized["tool_choice"] = choice["allowed_tools"]["mode"];
-        } else if (choice.isObject() && choice["type"].asString() == "function") {
-            Json::Value cleanChoice(Json::objectValue);
-            cleanChoice["type"] = "function";
-            cleanChoice["function"]["name"] = choice["function"]["name"];
-            normalized["tool_choice"] = std::move(cleanChoice);
-        } else {
-            normalized["tool_choice"] = choice;
+        if (choice.isString()) {
+            const auto mode = choice.asString();
+            if (mode == "none") prepared.chatRequest.tool_choice = chat::ToolChoice::None;
+            else if (mode == "required") prepared.chatRequest.tool_choice = chat::ToolChoice::Required;
+            else prepared.chatRequest.tool_choice = chat::ToolChoice::Auto;
+        } else if (choice.isObject()) {
+            const auto type = choice["type"].asString();
+            if (type == "allowed_tools") {
+                const auto mode = choice["allowed_tools"]["mode"].asString();
+                prepared.chatRequest.tool_choice = (mode == "required") ? chat::ToolChoice::Required : chat::ToolChoice::Auto;
+            } else if (type == "function") {
+                prepared.chatRequest.tool_choice = chat::ToolChoice::Function;
+                prepared.chatRequest.tool_choice_function_name = choice["function"]["name"].asString();
+            }
         }
     }
-    normalized["chat_template_kwargs"]["enable_thinking"] = thinking;
+    prepared.chatRequest.template_options.enable_thinking = thinking;
     if (thinking && !requestedEffort.empty() && !effortIsOff) {
-        normalized["chat_template_kwargs"]["reasoning_effort"] = requestedEffort;
-    }
-    std::string error;
-    auto generationConfig = GenerationConfigFor(generation);
-    if (core.thinkingBudget) generationConfig.thinking_budget_tokens = static_cast<int>(*core.thinkingBudget);
-    if (!chat::parse_chat_request_json(JsonText(normalized), generationConfig, prepared.chatRequest, &error)) {
-        throw ApiError(400, "invalid_messages", "Could not parse validated chat messages", "messages");
+        prepared.chatRequest.template_options.reasoning_effort = requestedEffort;
     }
     // Leading "developer" acts as the system instruction. Any interior
     // "developer" or "system" message is normalized in-place to "user" so

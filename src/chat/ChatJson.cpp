@@ -545,7 +545,14 @@ bool parse_chat_request_json(const std::string& request_json,
     out.generation_config = defaults;
 
     try {
-        simdjson::dom::parser parser;
+        thread_local simdjson::dom::parser parser;
+        struct ParserShrinkGuard {
+            simdjson::dom::parser& p;
+            size_t bytes;
+            ~ParserShrinkGuard() {
+                if (bytes > 1024 * 1024) p = simdjson::dom::parser();
+            }
+        } shrink_guard{parser, request_json.size()};
         simdjson::dom::element root = parser.parse(request_json);
 
         simdjson::dom::array messages_arr;

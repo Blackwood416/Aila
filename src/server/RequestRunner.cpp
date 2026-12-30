@@ -178,6 +178,65 @@ SseStreamPump::PumpStep SseStreamPump::NextStep(size_t socketPendingBytes,
     return {Action::SendFrame, std::move(frame), frameBytes};
 }
 
+SseStreamPump::Action SseStreamPump::DrainBatch(size_t socketPendingBytes,
+                                                size_t streamBufferLimit,
+                                                std::chrono::milliseconds stallTimeout,
+                                                Clock::time_point now,
+                                                std::vector<std::string>& outFrames,
+                                                size_t& outMaxHandoffBytes,
+                                                size_t maxBatch) {
+    outFrames.clear();
+    outMaxHandoffBytes = 0;
+    if (socketPendingBytes == std::numeric_limits<size_t>::max() ||
+        socketPendingBytes > streamBufferLimit) {
+        return Action::TransportLimitExceeded;
+    }
+
+    size_t simulatedPending = socketPendingBytes;
+    for (size_t count = 0; count < maxBatch; ++count) {
+        if (pendingFrames_.empty()) {
+            pumpScheduled_ = false;
+            if (streamEndRequested_ && !drainStarted_) {
+                return Action::BeginDrain;
+            }
+            return Action::Idle;
+        }
+        const size_t frameBytes = pendingFrames_.front().size();
+        const size_t chunked = ChunkedFrameBytes(frameBytes);
+        if (chunked > (std::numeric_limits<size_t>::max)() - kClosingChunkBytes) {
+            outMaxHandoffBytes = std::max(outMaxHandoffBytes, frameBytes);
+            return outFrames.empty() ? Action::TransportLimitExceeded : Action::SendFrame;
+        }
+        const size_t required = chunked + kClosingChunkBytes;
+        if (simulatedPending == 0 && required > streamBufferLimit) {
+            outMaxHandoffBytes = std::max(outMaxHandoffBytes, frameBytes);
+            return outFrames.empty() ? Action::TransportLimitExceeded : Action::SendFrame;
+        }
+        if (required > streamBufferLimit - simulatedPending) {
+            if (!outFrames.empty()) {
+                return Action::SendFrame;
+            }
+            pumpScheduled_ = true;
+            outMaxHandoffBytes = std::max(outMaxHandoffBytes, frameBytes);
+            if (stalledAt_ == Clock::time_point{}) {
+                stalledAt_ = now;
+            }
+            if (now - stalledAt_ >= stallTimeout) {
+                return Action::SlowClientTimeout;
+            }
+            return Action::Stalled;
+        }
+
+        stalledAt_ = Clock::time_point{};
+        outMaxHandoffBytes = std::max(outMaxHandoffBytes, frameBytes);
+        outFrames.push_back(std::move(pendingFrames_.front()));
+        pendingFrames_.pop_front();
+        pendingFrameBytes_ -= frameBytes;
+        simulatedPending += chunked;
+    }
+    return Action::SendFrame;
+}
+
 // ---------------------------------------------------------------------------
 // RequestRun
 // ---------------------------------------------------------------------------
@@ -357,7 +416,10 @@ bool RequestRun::Offer(std::string frame, bool allowAfterTimeout) {
         shouldSchedulePump = streamPump_.Enqueue(std::move(frame));
         queuedBytes = streamPump_.PendingBytes();
     }
-    if (service) service->ObserveTransport(this, 0, queuedBytes, false);
+    if (service && queuedBytes > localPeakHandoff_) {
+        localPeakHandoff_ = queuedBytes;
+        service->ObserveTransport(this, 0, queuedBytes, false);
+    }
     if (shouldSchedulePump) {
         loop_->queueInLoop([self = shared_from_this()] { self->Pump(); });
     }
@@ -516,65 +578,97 @@ void RequestRun::Pump() {
     const auto [limit, stallTimeout] = service->SnapshotTransportLimits();
     bool wokeProducer = false;
     bool shouldFinishStream = false;
+    size_t maxPending = 0;
+    size_t maxHandoff = 0;
+    bool anyObserved = false;
+    std::vector<std::string> batch;
+    batch.reserve(32);
+
+    auto flushTransportTelemetry = [&](bool paused) noexcept {
+        if (anyObserved || paused) {
+            service->ObserveTransport(this, maxPending, maxHandoff, paused);
+        }
+    };
 
     for (;;) {
         const size_t pending = conn->pendingWriteBytes();
-        SseStreamPump::PumpStep step;
+        size_t batchMaxHandoff = 0;
+        SseStreamPump::Action action = SseStreamPump::Action::Idle;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (cancelled_.load() || ioFailed_.load()) {
                 streamPump_.ClearPumpScheduled();
                 break;
             }
-            step = streamPump_.NextStep(pending, limit, stallTimeout, Clock::now());
+            action = streamPump_.DrainBatch(pending, limit, stallTimeout, Clock::now(), batch, batchMaxHandoff);
         }
 
-        if (step.action == SseStreamPump::Action::TransportLimitExceeded) {
-            service->ObserveTransport(this, pending, 0, false);
+        if (pending != std::numeric_limits<size_t>::max()) {
+            maxPending = std::max(maxPending, pending);
+        }
+        maxHandoff = std::max(maxHandoff, batchMaxHandoff);
+
+        if (!batch.empty()) {
+            anyObserved = true;
+            bool sentDoneFrame = false;
+            for (const auto& frame : batch) {
+                if (cancelled_.load() || ioFailed_.load()) {
+                    flushTransportTelemetry(false);
+                    CloseOnLoop(true);
+                    return;
+                }
+                if (SseStreamPump::IsDoneFrame(frame)) {
+                    sentDoneFrame = true;
+                }
+                if (!stream_->send(frame)) {
+                    ioFailed_.store(true);
+                    flushTransportTelemetry(false);
+                    CloseOnLoop(true);
+                    return;
+                }
+            }
+            const size_t afterPending = conn->pendingWriteBytes();
+            if (afterPending != std::numeric_limits<size_t>::max()) {
+                maxPending = std::max(maxPending, afterPending);
+            }
+            if (sentDoneFrame) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!cancelled_.load() && !ioFailed_.load()) {
+                    deliveryComplete_.store(true);
+                }
+            }
+            wokeProducer = true;
+        }
+
+        if (action == SseStreamPump::Action::TransportLimitExceeded) {
+            service->ObserveTransport(this, pending, maxHandoff, false);
             Cancel("transport_limit");
             return;
         }
-        if (step.action == SseStreamPump::Action::Idle) {
+        if (action == SseStreamPump::Action::Idle) {
             break;
         }
-        if (step.action == SseStreamPump::Action::BeginDrain) {
+        if (action == SseStreamPump::Action::BeginDrain) {
             shouldFinishStream = true;
             break;
         }
-        if (step.action == SseStreamPump::Action::SlowClientTimeout) {
+        if (action == SseStreamPump::Action::SlowClientTimeout) {
             if (wokeProducer) changed_.notify_all();
-            service->ObserveTransport(this, pending, step.frameBytes, true);
+            anyObserved = true;
+            flushTransportTelemetry(true);
             Cancel("slow_client");
             return;
         }
-        if (step.action == SseStreamPump::Action::Stalled) {
+        if (action == SseStreamPump::Action::Stalled) {
             if (wokeProducer) changed_.notify_all();
-            service->ObserveTransport(this, pending, step.frameBytes, true);
+            anyObserved = true;
+            flushTransportTelemetry(true);
             SchedulePump();
             return;
         }
-
-        service->ObserveTransport(this, pending, step.frameBytes, false);
-        const bool isDoneFrame = SseStreamPump::IsDoneFrame(step.frame);
-        if (cancelled_.load() || ioFailed_.load()) {
-            CloseOnLoop(true);
-            return;
-        }
-        if (!stream_->send(step.frame)) {
-            ioFailed_.store(true);
-            CloseOnLoop(true);
-            return;
-        }
-        service->ObserveTransport(this, conn->pendingWriteBytes(), 0, false);
-        if (isDoneFrame) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (!cancelled_.load() && !ioFailed_.load()) {
-                deliveryComplete_.store(true);
-            }
-        }
-        wokeProducer = true;
     }
 
+    flushTransportTelemetry(false);
     if (cancelled_.load() || ioFailed_.load()) {
         CloseOnLoop(true);
         return;
@@ -1005,12 +1099,9 @@ void RequestRun::Execute() noexcept {
                 : std::nullopt;
 
             if (isPdMode && !hasVisionRequest && prepared.promptIds.size() >= 2) {
-                const size_t bestDecodeLcp = prepared.cachePrompt
-                    ? service->Pool().EstimateBestPrefixLcp(WorkerRole::Decode, prepared.promptIds, {})
-                    : 0u;
-                const size_t bestPrefillLcp = prepared.cachePrompt
-                    ? service->Pool().EstimateBestPrefixLcp(WorkerRole::Prefill, prepared.promptIds, {})
-                    : 0u;
+                const auto [bestDecodeLcp, bestPrefillLcp] = prepared.cachePrompt
+                    ? service->Pool().EstimateBestPdPrefixLcps(prepared.promptIds, {})
+                    : std::pair<size_t, size_t>{0u, 0u};
                 const bool concurrentShortOffload =
                     prepared.promptIds.size() >= 2 &&
                     prepared.promptIds.size() < configSnap.options.pdMinPrefillTokens &&
@@ -1058,6 +1149,7 @@ void RequestRun::Execute() noexcept {
                         std::shared_ptr<host::InferenceSession> pSession;
                         std::optional<size_t> pWorkerIdx;
                         bool pSessionLocked = false;
+                        const uint64_t pSlotSeq = service->Pool().SlotChangeSeq();
                         try {
                             const auto budget = RemainingBudget();
                             auto pAcq = service->Pool().AcquireWorkerSession(
@@ -1068,11 +1160,12 @@ void RequestRun::Execute() noexcept {
                                 break;
                             }
                             if (pAcq.allWorkersBusy || !pAcq.slotAcquired || !pAcq.model) {
-                                if (Clock::now() >= pdWaitDeadline) {
+                                const auto now = Clock::now();
+                                if (now >= pdWaitDeadline) {
                                     lastPdError = "Prefill workers busy past PD queue wait budget";
                                     break;
                                 }
-                                std::this_thread::sleep_for(5ms);
+                                service->Pool().WaitForSlotChange(pSlotSeq, std::min(pdWaitDeadline, now + 25ms));
                                 continue;
                             }
                             pWorkerIdx = pAcq.workerIndex;
@@ -1166,6 +1259,7 @@ void RequestRun::Execute() noexcept {
 
                             bool dForceEvict = false;
                             while (!session && Alive()) {
+                                const uint64_t dSlotSeq = service->Pool().SlotChangeSeq();
                                 try {
                                     const auto dBudget = RemainingBudget();
                                     auto dAcq = service->Pool().AcquireWorkerSession(
@@ -1174,10 +1268,11 @@ void RequestRun::Execute() noexcept {
                                         throw ApiError(503, "worker_unavailable", "No healthy Decode workers are available");
                                     }
                                     if (dAcq.allWorkersBusy || !dAcq.slotAcquired || !dAcq.model) {
-                                        if (Clock::now() >= createDeadline) {
+                                        const auto now = Clock::now();
+                                        if (now >= createDeadline) {
                                             throw ApiError(429, "server_busy", "All healthy Decode worker slots are occupied");
                                         }
-                                        std::this_thread::sleep_for(2ms);
+                                        service->Pool().WaitForSlotChange(dSlotSeq, std::min(createDeadline, now + 25ms));
                                         continue;
                                     }
                                     boundWorkerIndex = dAcq.workerIndex;
@@ -1245,7 +1340,7 @@ void RequestRun::Execute() noexcept {
                                             dForceEvict = true;
                                             continue;
                                         }
-                                        std::this_thread::sleep_for(2ms);
+                                        service->Pool().WaitForSlotChange(dSlotSeq, std::min(createDeadline, Clock::now() + 25ms));
                                         continue;
                                     }
                                     throw;
@@ -1265,7 +1360,7 @@ void RequestRun::Execute() noexcept {
                                     pForceEvict = true;
                                     continue;
                                 }
-                                std::this_thread::sleep_for(2ms);
+                                service->Pool().WaitForSlotChange(pSlotSeq, std::min(createDeadline, Clock::now() + 25ms));
                                 continue;
                             }
                             if (failedP && *failedP < skipPrefillWorkers.size() && !skipPrefillWorkers[*failedP]) {
@@ -1294,6 +1389,7 @@ void RequestRun::Execute() noexcept {
             }
 
             while (!session && Alive()) {
+                const uint64_t slotSeq = service->Pool().SlotChangeSeq();
                 try {
                     const auto budget = RemainingBudget();
                     TakeSessionResult acquired;
@@ -1314,10 +1410,11 @@ void RequestRun::Execute() noexcept {
                         throw ApiError(503, "worker_unavailable", "No healthy LLM workers are available");
                     }
                     if (acquired.allWorkersBusy || !acquired.slotAcquired || !acquired.model) {
-                        if (Clock::now() >= createDeadline) {
+                        const auto now = Clock::now();
+                        if (now >= createDeadline) {
                             throw ApiError(429, "server_busy", "All healthy worker slots are occupied");
                         }
-                        std::this_thread::sleep_for(2ms);
+                        service->Pool().WaitForSlotChange(slotSeq, std::min(createDeadline, now + 25ms));
                         continue;
                     }
                     boundWorkerIndex = acquired.workerIndex;
@@ -1364,7 +1461,7 @@ void RequestRun::Execute() noexcept {
                         continue;
                     }
                     if (!service->CanPotentiallyAcquireSession(this, failedIdx)) throw;
-                    std::this_thread::sleep_for(2ms);
+                    service->Pool().WaitForSlotChange(slotSeq, std::min(createDeadline, Clock::now() + 25ms));
                 }
             }
             if (timedOut_.load() && !cancelled_.load()) throw makeTimeoutError();

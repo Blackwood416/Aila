@@ -330,17 +330,18 @@ private:
     std::deque<TelemetryHistoryPoint> telemetryHistory_;
     int configuredCpuThreads_ = 0;
 
-    std::atomic<uint64_t> totalTokensGenerated_{0};
     uint64_t lastPromptTokens_ = 0;
     uint64_t lastCachedTokens_ = 0;
-    std::atomic<double> lastDecodeTokPerS_{0.0};
     double lastPrefillTokPerS_ = 0.0;
     double lastTtftMs_ = 0.0;
     double pendingPrefillPeakTps_ = 0.0;
 
-    std::atomic<uint64_t> peakPending_{0};
-    std::atomic<uint64_t> peakHandoff_{0};
-    std::atomic<uint64_t> pauseTicks_{0};
+    // Cache-line isolated hot atomics to prevent false sharing across concurrent SSE streams.
+    alignas(64) std::atomic<uint64_t> totalTokensGenerated_{0};
+    alignas(64) std::atomic<double> lastDecodeTokPerS_{0.0};
+    alignas(64) std::atomic<uint64_t> peakPending_{0};
+    alignas(64) std::atomic<uint64_t> peakHandoff_{0};
+    alignas(64) std::atomic<uint64_t> pauseTicks_{0};
 
     std::thread telemetryThread_;
     std::condition_variable telemetryChanged_;

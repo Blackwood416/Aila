@@ -70,12 +70,19 @@ private:
     std::thread thread_;
 };
 
+struct PrefixBlockHash {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    bool operator==(const PrefixBlockHash& other) const noexcept { return h1 == other.h1 && h2 == other.h2; }
+};
+
 struct CachedSession {
     std::shared_ptr<runtime::InferenceSession> session;
     std::vector<int32_t> tokens;
     std::vector<VisionTokenSpan> imageSpans;
     bool locked = false;
     uint64_t lastUsedSeq = 0;
+    std::vector<PrefixBlockHash> blockPrefixHashes;
 };
 
 struct LlmWorkerInstance {
@@ -170,8 +177,11 @@ public:
     WorkerPool(const WorkerPool&) = delete;
     WorkerPool& operator=(const WorkerPool&) = delete;
 
+    static constexpr size_t kPrefixBlockSize = 256;
+    static std::vector<PrefixBlockHash> ComputeBlockPrefixHashes(const std::vector<int32_t>& tokens);
+
     void Configure(bool reuseSessions, bool pdMode) noexcept;
-    void SetStopping(bool stopping) noexcept { stopping_.store(stopping); }
+    void SetStopping(bool stopping) noexcept;
 
     // Replaces the active worker set (used by startup bootstrap and CPU unit tests).
     // Returns (minContext, hasContext, hasVision, maxVisionImages).
@@ -196,6 +206,13 @@ public:
     size_t EstimateBestPrefixLcp(WorkerRole role,
                                  const std::vector<int32_t>& prompt,
                                  const std::vector<VisionTokenSpan>& spans) const;
+    // Computes {bestDecodeLcp, bestPrefillLcp} in a single lock acquisition with shared prompt block hashes.
+    std::pair<size_t, size_t> EstimateBestPdPrefixLcps(const std::vector<int32_t>& prompt,
+                                                       const std::vector<VisionTokenSpan>& spans) const;
+
+    // Slot-change sequence & condition-variable wait for busy worker slots / resource-limit retries.
+    uint64_t SlotChangeSeq() const noexcept;
+    bool WaitForSlotChange(uint64_t observedSeq, std::chrono::steady_clock::time_point deadline) const;
 
     // Prefix-aware + least-loaded worker & cached session acquisition.
     TakeSessionResult AcquireWorkerSession(
@@ -249,6 +266,8 @@ private:
     void PdReleaseLoop() noexcept;
 
     mutable std::mutex poolMutex_;
+    mutable std::condition_variable slotAvailableCv_;
+    uint64_t slotChangeSeq_ = 0;
     std::vector<LlmWorkerInstance> workers_;
     bool reuseSessions_ = true;
     bool pdMode_ = false;

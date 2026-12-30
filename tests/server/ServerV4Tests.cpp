@@ -13,6 +13,7 @@
 #include "server/ServerTelemetryCollector.hpp"
 #include "server/SystemTelemetry.hpp"
 #include "server/WorkerPool.hpp"
+#include "server/ServerJson.hpp"
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -2845,7 +2846,7 @@ void TestWorkerPoolRoutingCacheAndPdRelease() {
                "First DP AcquireWorkerSession must succeed");
         auto s0 = t0.model->CreateSession();
         const uint64_t s0LocalId = s0->Info().sessionId;
-        pool.KeepSession(t0.workerIndex, CachedSession{s0, {10, 20, 30, 40}, {}, false, 0});
+        pool.KeepSession(t0.workerIndex, CachedSession{s0, {10, 20, 30, 40}, {}, false, 0, {}});
         pool.ReleaseWorkerSlot(t0.workerIndex);
 
         // Request sharing only 50% of cached prefix (2 of 4 tokens) must NOT steal the cached session
@@ -2861,7 +2862,7 @@ void TestWorkerPoolRoutingCacheAndPdRelease() {
         auto t1 = pool.AcquireWorkerSession({10, 20, 30, 40, 50});
         Expect(t1.slotAcquired && t1.workerIndex == t0.workerIndex && t1.session && t1.commonPrefix == 4,
                "Prefix-aware DP routing must route to cached worker and reuse matching session");
-        pool.KeepSession(t1.workerIndex, CachedSession{t1.session, {10, 20, 30, 40, 50}, {}, false, 0});
+        pool.KeepSession(t1.workerIndex, CachedSession{t1.session, {10, 20, 30, 40, 50}, {}, false, 0, {}});
         pool.ReleaseWorkerSlot(t1.workerIndex);
 
         // Lock the cached session via EncodePublicSessionId + SetCachedSessionLock.
@@ -2871,9 +2872,9 @@ void TestWorkerPoolRoutingCacheAndPdRelease() {
         // Fill capacity on t0.workerIndex with an unlocked session, then insert a third session:
         // tiered LRU must evict the unlocked session and preserve the locked session!
         auto sUnlocked = t0.model->CreateSession();
-        pool.KeepSession(t0.workerIndex, CachedSession{sUnlocked, {90, 91}, {}, false, 0});
+        pool.KeepSession(t0.workerIndex, CachedSession{sUnlocked, {90, 91}, {}, false, 0, {}});
         auto sNew = t0.model->CreateSession();
-        pool.KeepSession(t0.workerIndex, CachedSession{sNew, {92, 93}, {}, false, 0});
+        pool.KeepSession(t0.workerIndex, CachedSession{sNew, {92, 93}, {}, false, 0, {}});
 
         // Verify locked session still exists by unlocking it (returns true only if still cached).
         Expect(pool.SetCachedSessionLock(pubId, false), "Locked cached session must survive LRU eviction");
@@ -3304,6 +3305,131 @@ void TestGlobalResourceConfigAndTiers() {
     }
 }
 
+
+void TestBatch2BServerPerformanceContracts() {
+    using namespace aila::server;
+
+    // 1. WorkerPool block prefix hashing parity with ComputeMultimodalPrefixLcp across multi-block prompts.
+    {
+        std::vector<int32_t> cached(1500);
+        for (size_t i = 0; i < cached.size(); ++i) cached[i] = static_cast<int32_t>(i * 7 + 13);
+        const std::vector<size_t> divergePoints = {0, 1, 255, 256, 257, 512, 777, 1024, 1499, 1500};
+        WorkerPool pool(true, true);
+        std::vector<LlmWorkerInstance> workers;
+        workers.push_back(MakeMockWorker(0, WorkerRole::Decode, 2, "00000000000000000000000000000011"));
+        workers.push_back(MakeMockWorker(1, WorkerRole::Prefill, 2, "00000000000000000000000000000012"));
+        auto dSess = workers[0].model->CreateSession();
+        auto pSess = workers[1].model->CreateSession();
+        pool.SetWorkers(std::move(workers), 4096);
+
+        std::vector<int32_t> pSub(cached.begin(), cached.begin() + 600);
+        pool.KeepSession(0, CachedSession{dSess, cached, {}, false, 0, {}});
+        pool.KeepSession(1, CachedSession{pSess, pSub, {}, false, 0, {}});
+
+        for (const size_t dp : divergePoints) {
+            std::vector<int32_t> prompt = cached;
+            if (dp < prompt.size()) prompt[dp] ^= 0x55AA;
+            prompt.push_back(99999);
+
+            const size_t expectedDecode = ComputeMultimodalPrefixLcp(cached, {}, prompt, {}, prompt.size() - 1);
+            const size_t expectedPrefill = ComputeMultimodalPrefixLcp(pSub, {}, prompt, {}, prompt.size() - 1);
+
+            const auto [gotDecode, gotPrefill] = pool.EstimateBestPdPrefixLcps(prompt, {});
+            Expect(gotDecode == expectedDecode, "Block-hashed Decode LCP must match exact linear LCP");
+            Expect(gotPrefill == expectedPrefill, "Block-hashed Prefill LCP must match exact linear LCP");
+            Expect(pool.EstimateBestPrefixLcp(WorkerRole::Decode, prompt, {}) == expectedDecode,
+                   "EstimateBestPrefixLcp(Decode) must match exact linear LCP");
+        }
+        pool.ShutdownAllWorkers(std::chrono::seconds(2));
+    }
+
+    // 2. WorkerPool WaitForSlotChange wakes immediately on ReleaseWorkerSlot.
+    {
+        WorkerPool pool(true, false);
+        std::vector<LlmWorkerInstance> workers(1);
+        workers[0].role = WorkerRole::Unified;
+        workers[0].maxSessions = 1;
+        workers[0].sessionCapacity = 1;
+        workers[0].activeSlots = 1;
+        pool.SetWorkers(std::move(workers), 4096);
+
+        const uint64_t seq = pool.SlotChangeSeq();
+        std::thread releaser([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            pool.ReleaseWorkerSlot(0);
+        });
+        const auto start = std::chrono::steady_clock::now();
+        const bool woke = pool.WaitForSlotChange(seq, start + std::chrono::milliseconds(500));
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        releaser.join();
+        Expect(woke, "WaitForSlotChange must wake when ReleaseWorkerSlot frees a slot");
+        Expect(elapsedMs < 200, "WaitForSlotChange must wake promptly rather than waiting for timeout");
+    }
+
+    // 3. SseStreamPump::DrainBatch drains multiple frames under one lock and preserves stall/drain semantics.
+    {
+        SseStreamPump pump;
+        const auto now = SseStreamPump::Clock::now();
+        pump.Enqueue("data: 1\n\n");
+        pump.Enqueue("data: 2\n\n");
+        pump.Enqueue("data: 3\n\n");
+        pump.RequestEnd();
+
+        std::vector<std::string> batch;
+        size_t maxHandoff = 0;
+        const auto action = pump.DrainBatch(0, 4096, std::chrono::milliseconds(100), now, batch, maxHandoff, 32);
+        Expect(action == SseStreamPump::Action::BeginDrain, "DrainBatch must finish with BeginDrain when all frames fit");
+        Expect(batch.size() == 3, "DrainBatch must drain all 3 queued frames");
+        Expect(batch[0] == "data: 1\n\n" && batch[2] == "data: 3\n\n", "DrainBatch must preserve FIFO frame order");
+        Expect(maxHandoff == 9, "DrainBatch must report peak frame bytes");
+
+        // Tight limit: first frame fits, second must stall on subsequent call.
+        SseStreamPump tight;
+        tight.Enqueue("data: 1234567890\n\n");
+        tight.Enqueue("data: abcdefghij\n\n");
+        const size_t oneFrameLimit = SseStreamPump::ChunkedFrameBytes(18) + SseStreamPump::kClosingChunkBytes;
+        const auto a1 = tight.DrainBatch(0, oneFrameLimit, std::chrono::milliseconds(50), now, batch, maxHandoff, 32);
+        Expect(a1 == SseStreamPump::Action::SendFrame && batch.size() == 1,
+               "DrainBatch must return SendFrame after draining the frame that fits");
+        const auto a2 = tight.DrainBatch(oneFrameLimit - 2, oneFrameLimit, std::chrono::milliseconds(50), now, batch, maxHandoff, 32);
+        Expect(a2 == SseStreamPump::Action::Stalled && batch.empty(),
+               "DrainBatch must report Stalled when socket buffer has no room for next frame");
+    }
+
+    // 4. ServerJson single-pass strict checks (BOM, escaped dup key, depth limit, compact size estimate, escaping).
+    {
+        StrictJsonParseOptions opts;
+        opts.maxBytes = 4096;
+        opts.stackLimit = 4;
+
+        const auto ok = ParseStrictJsonObject(R"({"a":1,"b":"hi\n\"world\"","c":[true,null,2.5]})", opts);
+        Expect(ok["a"].asInt64() == 1 && ok["b"].asString() == "hi\n\"world\"", "Single-pass parse must preserve values");
+
+        ValidateStrictJsonObject(R"({"x":{"y":[1,2,3]}})", opts);
+        Expect(EstimateCompactJsonBytes(ok, 4096) == JsonText(ok).size(),
+               "EstimateCompactJsonBytes must match JsonText size on typical objects");
+
+        std::string escaped;
+        AppendJsonEscapedString(escaped, std::string_view("a\"b\\c\n\t\x01", 8));
+        Expect(escaped == "\"a\\\"b\\\\c\\n\\t\\u0001\"", "AppendJsonEscapedString must match RFC-8259 escaping");
+
+        auto expectReject = [&](std::string_view bad, const char* label) {
+            bool threw = false;
+            try { (void)ParseStrictJsonObject(bad, opts); } catch (const ApiError&) { threw = true; }
+            Expect(threw, label);
+            threw = false;
+            try { ValidateStrictJsonObject(bad, opts); } catch (const ApiError&) { threw = true; }
+            Expect(threw, label);
+        };
+        expectReject(std::string("\xEF\xBB\xBF{\"a\":1}"), "Must reject UTF-8 BOM");
+        expectReject(R"({"a":1,"a":2})", "Must reject duplicate keys");
+        expectReject(R"({"a":1,"\u0061":2})", "Must reject duplicate keys after unescaping");
+        expectReject(R"({"a":{"b":{"c":{"d":{"e":1}}}}})", "Must reject nesting beyond stackLimit");
+        expectReject(R"([1,2,3])", "Must reject non-object root");
+    }
+}
+
 int main() {
     try {
         TestServerLog();
@@ -3337,6 +3463,7 @@ int main() {
         TestGlobalResourceConfigAndTiers();
         TestMuseGlimmerAndMistralLarge5Inference();
         TestBackendCatalogAndApiConfigPayload();
+        TestBatch2BServerPerformanceContracts();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

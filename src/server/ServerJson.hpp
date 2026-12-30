@@ -31,12 +31,22 @@ struct StrictJsonParseOptions {
     std::string_view invalidObjectMessage = "Request body must be one strict JSON object without duplicate keys";
 };
 
-// Two-pass strict JSON object parser:
-//   1. Byte ceiling (413) + UTF-8 validation (400) + simdjson full RFC-8259 grammar check (400).
-//   2. JsonCpp strict object parse rejecting comments, trailing commas, single quotes,
-//      numeric keys, duplicate keys after unescaping, special floats, BOM, and exceeding stackLimit.
-//   3. Recursive scalar UTF-8 and finite-float validation.
+// Single-pass strict JSON object parser using a thread-local simdjson DOM parser:
+//   1. Byte ceiling (413), BOM rejection (400), SIMD UTF-8 and full RFC-8259 grammar check (400).
+//   2. Direct conversion to Json::Value rejecting duplicate keys after unescaping,
+//      non-finite floats, non-object roots, and nesting exceeding stackLimit.
 Json::Value ParseStrictJsonObject(std::string_view body, const StrictJsonParseOptions& options);
+
+// Validates a strict UTF-8 JSON object (duplicate keys, stackLimit, finite floats)
+// without allocating a Json::Value DOM tree.
+void ValidateStrictJsonObject(std::string_view body, const StrictJsonParseOptions& options);
+
+// Appends a JSON-escaped, double-quoted UTF-8 string directly to `out` (matching emitUTF8=true).
+void AppendJsonEscapedString(std::string& out, std::string_view value);
+
+// Estimates compact JSON byte length without allocating an output string, stopping early once
+// `stopAfterBytes` is exceeded (returns a value > stopAfterBytes on early exit).
+size_t EstimateCompactJsonBytes(const Json::Value& value, size_t stopAfterBytes);
 
 // Compact UTF-8 JSON serializer with comments disabled and special floats disallowed.
 std::string JsonText(const Json::Value& value);

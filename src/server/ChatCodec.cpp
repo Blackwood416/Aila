@@ -90,7 +90,10 @@ std::string ToolCallId(const Json::Value& value, const std::string& param, size_
 
 std::string ToolArguments(const Json::Value& value, const std::string& param) {
     const auto text = String(value, param, false, kMaxToolArgumentBytes);
-    try { (void)ParseBody(text); return text; }
+    StrictJsonParseOptions options;
+    options.maxBytes = kMaxToolArgumentBytes;
+    options.stackLimit = 64;
+    try { ValidateStrictJsonObject(text, options); return text; }
     catch (const ApiError&) { Invalid(param, "Function arguments must encode one strict JSON object"); }
 }
 

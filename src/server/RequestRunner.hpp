@@ -91,6 +91,18 @@ public:
                       std::chrono::milliseconds stallTimeout,
                       Clock::time_point now);
 
+    // Drains up to `maxBatch` ready frames under a single lock while respecting
+    // `streamBufferLimit` against simulated chunked growth. Returns the terminal
+    // Action after the drained frames (SendFrame indicates the batch limit or
+    // simulated buffer budget was reached with at least one frame dequeued).
+    Action DrainBatch(size_t socketPendingBytes,
+                      size_t streamBufferLimit,
+                      std::chrono::milliseconds stallTimeout,
+                      Clock::time_point now,
+                      std::vector<std::string>& outFrames,
+                      size_t& outMaxHandoffBytes,
+                      size_t maxBatch = 32);
+
 private:
     std::deque<std::string> pendingFrames_;
     size_t pendingFrameBytes_ = 0;
@@ -188,6 +200,7 @@ private:
     std::atomic<bool> sessionLocked_{false};
     std::atomic<uint64_t> peakPendingBytes_{0};
     std::atomic<uint64_t> pauseCount_{0};
+    size_t localPeakHandoff_{0};
     std::atomic<uint64_t> liveTokenCount_{0};
     std::atomic<int64_t> lastTokenAtNs_{0};
     std::atomic<double> liveDecodeTps_{0.0};

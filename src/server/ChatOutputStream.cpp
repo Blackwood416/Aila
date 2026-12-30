@@ -263,6 +263,8 @@ struct ChatOutput::State {
     bool explicitTokenMode = false;
     uint64_t reasoningTokens = 0;
     std::string pendingUtf8;
+    std::string sseChatChunkTail;
+    std::string sseTextChunkTail;
     std::string rawText;
     std::string content;
     std::string reasoning;
@@ -312,6 +314,32 @@ struct ChatOutput::State {
                 }
             }
         }
+        if (stream) {
+            // Pre-format invariant SSE envelope tails (keys in lexicographical order
+            // to stay byte-identical with Json::Value compact serialization).
+            std::string commonTail;
+            commonTail.reserve(128 + identity.id.size() + identity.model.size());
+            commonTail.append(",\"created\":");
+            commonTail.append(std::to_string(identity.createdUnixSeconds));
+            commonTail.append(",\"id\":");
+            AppendJsonEscapedString(commonTail, identity.id);
+            commonTail.append(",\"model\":");
+            AppendJsonEscapedString(commonTail, identity.model);
+            commonTail.append(",\"object\":");
+            AppendJsonEscapedString(commonTail, isTextCompletion ? "text_completion" : "chat.completion.chunk");
+            if (includeUsage) {
+                commonTail.append(",\"usage\":null");
+            }
+            commonTail.append("}\n\n");
+
+            sseChatChunkTail.reserve(40 + commonTail.size());
+            sseChatChunkTail.append("},\"finish_reason\":null,\"index\":0}]");
+            sseChatChunkTail.append(commonTail);
+
+            sseTextChunkTail.reserve(8 + commonTail.size());
+            sseTextChunkTail.append("}]");
+            sseTextChunkTail.append(commonTail);
+        }
         if (startsInReasoning) {
             std::vector<chat::StructuredStreamEvent> ignored;
             parser.push("<think>", ignored);
@@ -331,15 +359,33 @@ struct ChatOutput::State {
         return result;
     }
 
+    void AddRawFrame(std::string frame, std::vector<std::string>& frames) {
+        if (frame.size() > normalLimit - emittedBytes) {
+            throw ApiError(502, "output_limit_exceeded", "Serialized chat output exceeds the configured byte limit");
+        }
+        emittedBytes += frame.size();
+        frames.push_back(std::move(frame));
+    }
+
     void AddCompletionChunk(std::string_view text, std::vector<std::string>& frames, const char* finishReason = nullptr) {
         if (!stream) return;
+        if (!finishReason) {
+            static constexpr std::string_view kPrefix =
+                "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"logprobs\":null,\"text\":";
+            std::string frame;
+            frame.reserve(kPrefix.size() + text.size() + 16 + sseTextChunkTail.size());
+            frame.append(kPrefix);
+            AppendJsonEscapedString(frame, text);
+            frame.append(sseTextChunkTail);
+            AddRawFrame(std::move(frame), frames);
+            return;
+        }
         auto value = Envelope(true);
         Json::Value choice(Json::objectValue);
         choice["text"] = std::string(text);
         choice["index"] = 0;
         choice["logprobs"] = Json::nullValue;
-        if (finishReason) choice["finish_reason"] = finishReason;
-        else choice["finish_reason"] = Json::nullValue;
+        choice["finish_reason"] = finishReason;
         value["choices"].append(std::move(choice));
         AddFrame(value, frames);
     }
@@ -362,10 +408,34 @@ struct ChatOutput::State {
     }
 
     void AddFrame(const Json::Value& value, std::vector<std::string>& frames) {
-        auto frame = "data: " + JsonText(value) + "\n\n";
-        if (frame.size() > normalLimit - emittedBytes) throw ApiError(502, "output_limit_exceeded", "Serialized chat output exceeds the configured byte limit");
-        emittedBytes += frame.size();
-        frames.push_back(std::move(frame));
+        const std::string json = JsonText(value);
+        std::string frame;
+        frame.reserve(8 + json.size());
+        frame.append("data: ", 6);
+        frame.append(json);
+        frame.append("\n\n", 2);
+        AddRawFrame(std::move(frame), frames);
+    }
+
+    void AddSimpleDelta(std::string_view field, std::string_view text, std::vector<std::string>& frames) {
+        if (!stream) return;
+        static constexpr std::string_view kPrefix = "data: {\"choices\":[{\"delta\":{";
+        const bool emitRole = !roleEmitted;
+        if (emitRole) roleEmitted = true;
+        std::string frame;
+        frame.reserve(kPrefix.size() + field.size() + text.size() + (emitRole ? 32 : 16) + sseChatChunkTail.size());
+        frame.append(kPrefix);
+        if (emitRole && field > std::string_view("role")) {
+            frame.append("\"role\":\"assistant\",");
+        }
+        AppendJsonEscapedString(frame, field);
+        frame.push_back(':');
+        AppendJsonEscapedString(frame, text);
+        if (emitRole && field < std::string_view("role")) {
+            frame.append(",\"role\":\"assistant\"");
+        }
+        frame.append(sseChatChunkTail);
+        AddRawFrame(std::move(frame), frames);
     }
 
     void AddDelta(Json::Value delta, std::vector<std::string>& frames, const char* finishReason = nullptr) {
@@ -429,9 +499,7 @@ struct ChatOutput::State {
             if (end == offset) {
                 end = std::min(text.size(), offset + kMaxTextDeltaBytes);
             }
-            Json::Value delta(Json::objectValue);
-            delta[field] = text.substr(offset, end - offset);
-            AddDelta(delta, frames);
+            AddSimpleDelta(field, std::string_view(text.data() + offset, end - offset), frames);
             offset = end;
         }
         text.clear();

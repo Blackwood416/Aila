@@ -25,6 +25,82 @@ namespace host = runtime;
 
 constexpr uint64_t kSessionReuseMinPercent = 90;
 
+inline uint64_t MixSplit64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+size_t ClampLcpToVisionSpans(size_t lcp,
+                             const std::vector<VisionTokenSpan>& cachedSpans,
+                             const std::vector<VisionTokenSpan>& promptSpans) noexcept {
+    if (lcp == 0) return 0;
+    size_t ci = 0;
+    size_t pi = 0;
+    while (true) {
+        const bool hasC = (ci < cachedSpans.size() && cachedSpans[ci].startToken < lcp);
+        const bool hasP = (pi < promptSpans.size() && promptSpans[pi].startToken < lcp);
+        if (!hasC && !hasP) break;
+        if (!hasC) {
+            lcp = std::min(lcp, promptSpans[pi].startToken);
+            break;
+        }
+        if (!hasP) {
+            lcp = std::min(lcp, cachedSpans[ci].startToken);
+            break;
+        }
+        const auto& cs = cachedSpans[ci];
+        const auto& ps = promptSpans[pi];
+        if (cs.startToken != ps.startToken || cs.endToken != ps.endToken || cs.sha256 != ps.sha256) {
+            lcp = std::min(lcp, std::min(cs.startToken, ps.startToken));
+            break;
+        }
+        if (cs.endToken > lcp) {
+            lcp = std::min(lcp, cs.startToken);
+            break;
+        }
+        ++ci;
+        ++pi;
+    }
+    return lcp;
+}
+
+size_t ComputeFastMultimodalPrefixLcp(const std::vector<int32_t>& cachedTokens,
+                                      const std::vector<PrefixBlockHash>& cachedHashes,
+                                      const std::vector<VisionTokenSpan>& cachedSpans,
+                                      const std::vector<int32_t>& promptTokens,
+                                      const std::vector<PrefixBlockHash>& promptHashes,
+                                      const std::vector<VisionTokenSpan>& promptSpans,
+                                      size_t maxPrefix) noexcept {
+    const size_t limit = std::min({cachedTokens.size(), promptTokens.size(), maxPrefix});
+    if (limit == 0 || cachedTokens[0] != promptTokens[0]) return 0;
+
+    constexpr size_t kBlock = WorkerPool::kPrefixBlockSize;
+    const size_t fullBlocks = limit / kBlock;
+    size_t start = 0;
+    if (fullBlocks > 0 && cachedHashes.size() >= fullBlocks && promptHashes.size() >= fullBlocks) {
+        // Binary search the first block whose cumulative 128-bit prefix hash differs.
+        size_t lo = 0;
+        size_t hi = fullBlocks;
+        while (lo < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1);
+            if (cachedHashes[mid] == promptHashes[mid]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        start = lo * kBlock;
+    }
+
+    size_t lcp = start;
+    while (lcp < limit && cachedTokens[lcp] == promptTokens[lcp]) ++lcp;
+    if (lcp == 0) return 0;
+    if (cachedSpans.empty() && promptSpans.empty()) return lcp;
+    return ClampLcpToVisionSpans(lcp, cachedSpans, promptSpans);
+}
+
 bool PrefixDiagEnabled() noexcept {
     static const bool enabled = aila::env::read_flag("AILA_SERVER_PREFIX_DIAG", false);
     return enabled;
@@ -47,10 +123,52 @@ WorkerPool::~WorkerPool() {
     StopPdReleaseThread();
 }
 
+std::vector<PrefixBlockHash> WorkerPool::ComputeBlockPrefixHashes(const std::vector<int32_t>& tokens) {
+    const size_t blocks = tokens.size() / kPrefixBlockSize;
+    std::vector<PrefixBlockHash> out;
+    if (blocks == 0) return out;
+    out.reserve(blocks);
+    uint64_t h1 = 0xcbf29ce484222325ULL;
+    uint64_t h2 = 0x84222325cbf29ce4ULL;
+    for (size_t b = 0; b < blocks; ++b) {
+        const size_t base = b * kPrefixBlockSize;
+        for (size_t j = 0; j < kPrefixBlockSize; ++j) {
+            const uint64_t tok = static_cast<uint64_t>(static_cast<uint32_t>(tokens[base + j]));
+            h1 ^= tok + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
+            h1 *= 0x100000001b3ULL;
+            h2 = MixSplit64(h2 ^ (tok * 0x9e3779b185ebca87ULL));
+        }
+        out.push_back(PrefixBlockHash{h1, h2});
+    }
+    return out;
+}
+
 void WorkerPool::Configure(bool reuseSessions, bool pdMode) noexcept {
     std::lock_guard<std::mutex> lock(poolMutex_);
     reuseSessions_ = reuseSessions;
     pdMode_ = pdMode;
+}
+
+void WorkerPool::SetStopping(bool stopping) noexcept {
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        stopping_.store(stopping);
+        ++slotChangeSeq_;
+    }
+    slotAvailableCv_.notify_all();
+}
+
+uint64_t WorkerPool::SlotChangeSeq() const noexcept {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    return slotChangeSeq_;
+}
+
+bool WorkerPool::WaitForSlotChange(uint64_t observedSeq,
+                                   std::chrono::steady_clock::time_point deadline) const {
+    std::unique_lock<std::mutex> lock(poolMutex_);
+    return slotAvailableCv_.wait_until(lock, deadline, [&] {
+        return slotChangeSeq_ != observedSeq || stopping_.load();
+    });
 }
 
 uint64_t WorkerPool::EncodePublicSessionIdLocked(size_t workerIndex, uint64_t localSessionId) const noexcept {
@@ -75,6 +193,11 @@ WorkerPool::PublishSummary WorkerPool::SetWorkers(std::vector<LlmWorkerInstance>
         bool hasVisionCap = false;
         for (size_t i = 0; i < workers_.size(); ++i) {
             workers_[i].index = i;
+            for (auto& cs : workers_[i].cachedSessions) {
+                if (cs.blockPrefixHashes.size() != cs.tokens.size() / kPrefixBlockSize) {
+                    cs.blockPrefixHashes = ComputeBlockPrefixHashes(cs.tokens);
+                }
+            }
             if (workers_[i].model) {
                 const uint32_t seq = workers_[i].model->Info().maxSequenceLength;
                 summary.minContext = summary.hasContext ? std::min(summary.minContext, seq) : seq;
@@ -91,7 +214,9 @@ WorkerPool::PublishSummary WorkerPool::SetWorkers(std::vector<LlmWorkerInstance>
         }
         visionTokenCountCache_.clear();
         visionTokenCountOrder_.clear();
+        ++slotChangeSeq_;
     }
+    slotAvailableCv_.notify_all();
     // Destroy previous worker captures/sessions outside poolMutex_.
     oldWorkers.clear();
     return summary;
@@ -193,6 +318,7 @@ size_t WorkerPool::EstimateBestPrefixLcp(WorkerRole role,
                                          const std::vector<int32_t>& prompt,
                                          const std::vector<VisionTokenSpan>& spans) const {
     if (prompt.size() <= 1) return 0;
+    const auto promptHashes = ComputeBlockPrefixHashes(prompt);
     std::lock_guard<std::mutex> lock(poolMutex_);
     if (!reuseSessions_) return 0;
     const size_t maxPrefix = prompt.size() - 1;
@@ -200,11 +326,33 @@ size_t WorkerPool::EstimateBestPrefixLcp(WorkerRole role,
     for (const auto& w : workers_) {
         if (w.role != role || !w.model) continue;
         for (const auto& cs : w.cachedSessions) {
-            const size_t lcp = ComputeMultimodalPrefixLcp(cs.tokens, cs.imageSpans, prompt, spans, maxPrefix);
+            const size_t lcp = ComputeFastMultimodalPrefixLcp(
+                cs.tokens, cs.blockPrefixHashes, cs.imageSpans, prompt, promptHashes, spans, maxPrefix);
             if (lcp > bestLcp) bestLcp = lcp;
         }
     }
     return bestLcp;
+}
+
+std::pair<size_t, size_t> WorkerPool::EstimateBestPdPrefixLcps(const std::vector<int32_t>& prompt,
+                                                               const std::vector<VisionTokenSpan>& spans) const {
+    if (prompt.size() <= 1) return {0u, 0u};
+    const auto promptHashes = ComputeBlockPrefixHashes(prompt);
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    if (!reuseSessions_) return {0u, 0u};
+    const size_t maxPrefix = prompt.size() - 1;
+    size_t bestDecodeLcp = 0;
+    size_t bestPrefillLcp = 0;
+    for (const auto& w : workers_) {
+        if (!w.model || (w.role != WorkerRole::Decode && w.role != WorkerRole::Prefill)) continue;
+        size_t& targetBest = (w.role == WorkerRole::Decode) ? bestDecodeLcp : bestPrefillLcp;
+        for (const auto& cs : w.cachedSessions) {
+            const size_t lcp = ComputeFastMultimodalPrefixLcp(
+                cs.tokens, cs.blockPrefixHashes, cs.imageSpans, prompt, promptHashes, spans, maxPrefix);
+            if (lcp > targetBest) targetBest = lcp;
+        }
+    }
+    return {bestDecodeLcp, bestPrefillLcp};
 }
 
 TakeSessionResult WorkerPool::AcquireWorkerSession(
@@ -215,6 +363,10 @@ TakeSessionResult WorkerPool::AcquireWorkerSession(
     const std::vector<bool>& skipWorkers,
     std::optional<WorkerRole> requiredRole,
     bool allowReuse) {
+    // Precompute incoming prompt block prefix hashes outside poolMutex_.
+    const std::vector<PrefixBlockHash> promptHashes =
+        (allowReuse && prompt.size() >= kPrefixBlockSize) ? ComputeBlockPrefixHashes(prompt) : std::vector<PrefixBlockHash>{};
+
     // Snapshot worker health outside poolMutex_ to preserve strict lock ordering.
     const auto snapClients = SnapshotClients();
     std::vector<bool> workerHealthy(snapClients.size(), false);
@@ -258,7 +410,6 @@ TakeSessionResult WorkerPool::AcquireWorkerSession(
             ? prompt.size()
             : (prompt.size() > 1 ? prompt.size() - 1 : 0);
 
-        std::vector<std::vector<size_t>> allLcps(W);
         bool hasStrong = false;
         size_t strongWorker = 0;
         size_t strongSlot = 0;
@@ -266,18 +417,17 @@ TakeSessionResult WorkerPool::AcquireWorkerSession(
         bool strongBestExact = false;
         size_t strongWorkerLoad = std::numeric_limits<size_t>::max();
 
-        if (reuseSessions_ && allowReuse) {
+        if (reuseSessions_ && allowReuse && maxPrefix > 0) {
             for (size_t wi = 0; wi < W; ++wi) {
                 if (requiredRole && workers_[wi].role != *requiredRole) continue;
                 if (!(wi < workerHealthy.size() && workerHealthy[wi] && workers_[wi].model)) continue;
                 if (workers_[wi].activeSlots >= workers_[wi].maxSessions) continue;
                 auto& csList = workers_[wi].cachedSessions;
-                allLcps[wi].resize(csList.size(), 0);
                 for (size_t si = 0; si < csList.size(); ++si) {
                     const auto& tokens = csList[si].tokens;
                     const auto& spans = csList[si].imageSpans;
-                    const size_t lcp = ComputeMultimodalPrefixLcp(tokens, spans, prompt, promptSpans, maxPrefix);
-                    allLcps[wi][si] = lcp;
+                    const size_t lcp = ComputeFastMultimodalPrefixLcp(
+                        tokens, csList[si].blockPrefixHashes, spans, prompt, promptHashes, promptSpans, maxPrefix);
                     const bool exact = (lcp == tokens.size());
                     const bool strong = !tokens.empty() &&
                         detail::IsStrongPrefixCacheMatch(lcp, tokens.size(), kSessionReuseMinPercent);
@@ -367,10 +517,16 @@ TakeSessionResult WorkerPool::AcquireWorkerSession(
                     }
                 }
                 if (!haveCachedCandidate && (forceEvict || w.cachedSessions.size() + w.activeSlots >= w.sessionCapacity)) {
+                    auto slotLcpAt = [&](size_t idx) noexcept -> size_t {
+                        if (!allowReuse || maxPrefix == 0) return 0;
+                        const auto& cs = w.cachedSessions[idx];
+                        return ComputeFastMultimodalPrefixLcp(
+                            cs.tokens, cs.blockPrefixHashes, cs.imageSpans, prompt, promptHashes, promptSpans, maxPrefix);
+                    };
                     for (size_t i = 0; i < w.cachedSessions.size(); ++i) {
                         if (w.cachedSessions[i].locked) continue;
                         const size_t candLen = w.cachedSessions[i].tokens.size();
-                        const size_t candLcp = i < allLcps[chosenWorker].size() ? allLcps[chosenWorker][i] : 0;
+                        const size_t candLcp = slotLcpAt(i);
                         const bool promptMatch = maxPrefix > 0 &&
                             (static_cast<uint64_t>(candLcp) * 100ULL >= static_cast<uint64_t>(maxPrefix) * kSessionReuseMinPercent);
                         if (promptMatch && (!haveCachedCandidate || candLcp > bestLcp ||
@@ -385,7 +541,7 @@ TakeSessionResult WorkerPool::AcquireWorkerSession(
                         for (size_t i = 0; i < w.cachedSessions.size(); ++i) {
                             if (w.cachedSessions[i].locked) continue;
                             const size_t candLen = w.cachedSessions[i].tokens.size();
-                            const size_t candLcp = i < allLcps[chosenWorker].size() ? allLcps[chosenWorker][i] : 0;
+                            const size_t candLcp = slotLcpAt(i);
                             const detail::PrefixCacheVictimCandidate cand{
                                 w.cachedSessions[i].tokens.empty() && w.cachedSessions[i].imageSpans.empty(),
                                 !w.cachedSessions[i].imageSpans.empty(),
@@ -426,7 +582,10 @@ TakeSessionResult WorkerPool::AcquireWorkerSession(
                 const size_t diagCommon = std::min(tokens.size(), prompt.size());
                 size_t diverge = 0;
                 while (diverge < diagCommon && tokens[diverge] == prompt[diverge]) ++diverge;
-                const size_t slotLcp = i < allLcps[chosenWorker].size() ? allLcps[chosenWorker][i] : 0;
+                const size_t slotLcp = (allowReuse && maxPrefix > 0)
+                    ? ComputeFastMultimodalPrefixLcp(tokens, target.cachedSessions[i].blockPrefixHashes, spans,
+                                                     prompt, promptHashes, promptSpans, maxPrefix)
+                    : 0;
                 const bool slotExact = (slotLcp == tokens.size());
                 std::snprintf(buf, sizeof(buf),
                     "[PfxDiag] take worker=%zu slot=%zu cached_len=%zu cached_imgs=%zu locked=%d prompt_len=%zu prompt_imgs=%zu "
@@ -469,18 +628,30 @@ TakeSessionResult WorkerPool::AcquireWorkerSession(
 }
 
 void WorkerPool::ReleaseWorkerSlot(size_t workerIndex) noexcept {
-    std::lock_guard<std::mutex> lock(poolMutex_);
-    if (workerIndex < workers_.size() && workers_[workerIndex].activeSlots > 0) {
-        --workers_[workerIndex].activeSlots;
+    bool released = false;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        if (workerIndex < workers_.size() && workers_[workerIndex].activeSlots > 0) {
+            --workers_[workerIndex].activeSlots;
+            ++slotChangeSeq_;
+            released = true;
+        }
+    }
+    if (released) {
+        slotAvailableCv_.notify_all();
     }
 }
 
 void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
+    if (value.blockPrefixHashes.size() != value.tokens.size() / kPrefixBlockSize) {
+        value.blockPrefixHashes = ComputeBlockPrefixHashes(value.tokens);
+    }
     std::vector<std::shared_ptr<host::InferenceSession>> evicted;
     const bool diag = PrefixDiagEnabled();
     size_t diagTokens = 0, diagImgs = 0, diagIdleBefore = 0, diagEvicted = 0;
     bool diagLocked = false, diagStored = false;
     uint32_t diagCap = 0;
+    bool notifySlot = false;
     {
         std::lock_guard<std::mutex> lock(poolMutex_);
         bool keep = workerIndex < workers_.size() && reuseSessions_ &&
@@ -541,12 +712,17 @@ void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
             }
             if (keep) {
                 csList.push_back(std::move(value));
+                ++slotChangeSeq_;
+                notifySlot = true;
             } else if (value.session) {
                 evicted.push_back(std::move(value.session));
             }
         } else if (value.session) {
             evicted.push_back(std::move(value.session));
         }
+    }
+    if (notifySlot) {
+        slotAvailableCv_.notify_all();
     }
     if (diag) {
         AILA_LOG_WARN("[PfxDiag] keep worker=%zu tokens=%zu imgs=%zu locked=%d idle_before=%zu cap=%u evicted=%zu stored=%d",
@@ -560,16 +736,29 @@ void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
 
 bool WorkerPool::SetCachedSessionLock(uint64_t publicSessionId, bool locked) {
     if (publicSessionId == 0) return false;
-    std::lock_guard<std::mutex> lock(poolMutex_);
-    for (size_t wi = 0; wi < workers_.size(); ++wi) {
-        for (auto& cs : workers_[wi].cachedSessions) {
-            if (cs.session && EncodePublicSessionIdLocked(wi, cs.session->Info().sessionId) == publicSessionId) {
-                cs.locked = locked;
-                return true;
+    bool unlockedNotify = false;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        for (size_t wi = 0; wi < workers_.size() && !found; ++wi) {
+            for (auto& cs : workers_[wi].cachedSessions) {
+                if (cs.session && EncodePublicSessionIdLocked(wi, cs.session->Info().sessionId) == publicSessionId) {
+                    const bool wasLocked = cs.locked;
+                    cs.locked = locked;
+                    if (wasLocked && !locked) {
+                        ++slotChangeSeq_;
+                        unlockedNotify = true;
+                    }
+                    found = true;
+                    break;
+                }
             }
         }
     }
-    return false;
+    if (unlockedNotify) {
+        slotAvailableCv_.notify_all();
+    }
+    return found;
 }
 
 bool WorkerPool::HasUnlockedCachedSession(std::optional<size_t> workerIndex) const {
