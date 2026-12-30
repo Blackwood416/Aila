@@ -909,6 +909,64 @@ void parse_muse_glimmer(simdjson::dom::element root, ModelSpec& spec) {
     }
 }
 
+void parse_dory2(simdjson::dom::element root, ModelSpec& spec) {
+    spec.family = ModelFamily::Dory2;
+    auto& cfg = spec.dory2;
+
+    read_int64(root, "hidden_size", cfg.hidden_size);
+    read_int64(root, "intermediate_size", cfg.intermediate_size);
+    read_int64(root, "head_dim", cfg.head_dim);
+    read_int64(root, "num_hidden_layers", cfg.num_hidden_layers);
+    read_int64(root, "num_attention_heads", cfg.num_attention_heads);
+    read_int64(root, "num_key_value_heads", cfg.num_key_value_heads);
+    read_float(root, "rms_norm_eps", cfg.rms_norm_eps);
+    read_int64(root, "vocab_size", cfg.vocab_size);
+    read_bool(root, "tie_word_embeddings", cfg.tie_word_embeddings);
+    read_int64(root, "max_position_embeddings", cfg.max_position_embeddings);
+
+    read_int64(root, "linear_num_value_heads", cfg.linear_num_value_heads);
+    read_int64(root, "linear_value_head_dim", cfg.linear_value_head_dim);
+    read_int64(root, "linear_num_key_heads", cfg.linear_num_key_heads);
+    read_int64(root, "linear_key_head_dim", cfg.linear_key_head_dim);
+    read_int64(root, "linear_conv_kernel_dim", cfg.linear_conv_kernel_dim);
+    read_int64(root, "linear_num_householder", cfg.linear_num_householder);
+
+    read_int64(root, "n_input_layers", cfg.n_input_layers);
+    read_int64(root, "n_recurrent_layers", cfg.n_recurrent_layers);
+    read_int64(root, "n_output_layers", cfg.n_output_layers);
+    read_int64(root, "n_recurrent_loops", cfg.n_recurrent_loops);
+    read_int64(root, "loop_conditioning_hidden_size", cfg.loop_conditioning_hidden_size);
+    read_int64(root, "loop_conditioning_max_loops", cfg.loop_conditioning_max_loops);
+    read_int64(root, "loop_adapter_rank", cfg.loop_adapter_rank);
+    read_bool(root, "loop_input_mixing", cfg.loop_input_mixing);
+    cfg.recurrent_kv_cache_mode =
+        read_string(root, "recurrent_kv_cache_mode", cfg.recurrent_kv_cache_mode);
+
+    read_int64(root, "bos_token_id", cfg.bos_token_id);
+    read_int64(root, "eos_token_id", cfg.eos_token_id);
+
+    std::vector<std::string> layer_types;
+    for (const char* key : {"layer_types", "block_types"}) {
+        simdjson::dom::element lt_elem;
+        if (root.at_key(key).get(lt_elem) == simdjson::SUCCESS && lt_elem.is_array()) {
+            for (auto item : lt_elem.get_array()) {
+                std::string_view sv;
+                if (item.get_string().get(sv) == simdjson::SUCCESS) layer_types.emplace_back(sv);
+            }
+            if (!layer_types.empty()) break;
+        }
+    }
+    std::string pattern;
+    pattern.reserve(layer_types.size());
+    for (const auto& t : layer_types) {
+        if (t == "linear_attention") pattern.push_back('M');
+        else if (t == "full_attention") pattern.push_back('*');
+        else if (t == "mlp") pattern.push_back('-');
+        else pattern.push_back('?');
+    }
+    cfg.layer_pattern = pattern;
+}
+
 void parse_mistral_large5(simdjson::dom::element root, ModelSpec& spec) {
     spec.family = ModelFamily::MistralLarge5;
     auto& cfg = spec.mistral_large5;
@@ -1103,6 +1161,8 @@ bool load_from_dir(const std::string& model_dir,
             parse_muse_glimmer(root, spec);
         } else if (spec.model_type == "mistral_large5" || spec.model_type == "mistral_large5_text") {
             parse_mistral_large5(root, spec);
+        } else if (spec.model_type == "dory2") {
+            parse_dory2(root, spec);
         } else {
             parse_qwen3_dense(root, spec);
         }

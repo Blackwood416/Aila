@@ -147,6 +147,7 @@ enum class ModelFamily {
     DiffusionGemma,
     MuseGlimmer,
     MistralLarge5,
+    Dory2,
     VoxCPM2,
     Unknown
 };
@@ -621,6 +622,42 @@ struct MistralLarge5TextConfig {
     std::vector<MistralLarge5BlockSpec> blocks;
 };
 
+struct Dory2TextConfig {
+    int hidden_size = 3072;
+    int intermediate_size = 12288;
+    int head_dim = 128;
+    int num_hidden_layers = 52;
+    int num_attention_heads = 24;
+    int num_key_value_heads = 8;
+    float rms_norm_eps = 1e-5f;
+    int vocab_size = 131072;
+    bool tie_word_embeddings = false;
+    int max_position_embeddings = 262144;
+
+    // Gated DeltaProduct (linear attention) geometry.
+    int linear_num_value_heads = 96;
+    int linear_value_head_dim = 32;
+    int linear_num_key_heads = 8;
+    int linear_key_head_dim = 64;
+    int linear_conv_kernel_dim = 4;
+    int linear_num_householder = 3;
+
+    // Looped (recurrent block) structure.
+    int n_input_layers = 14;
+    int n_recurrent_layers = 24;
+    int n_output_layers = 14;
+    int n_recurrent_loops = 4;
+    int loop_conditioning_hidden_size = 256;
+    int loop_conditioning_max_loops = 4;
+    int loop_adapter_rank = 256;
+    bool loop_input_mixing = true;
+    std::string recurrent_kv_cache_mode = "per_loop";  // "per_loop" | "last_loop"
+    std::string layer_pattern;  // 'M' GDP, '*' attention, '-' MLP (physical layers)
+
+    int bos_token_id = 1;
+    int eos_token_id = 11;
+};
+
 struct ModelSpec {
     ModelFamily family = ModelFamily::Qwen3Dense;
     std::string model_type;
@@ -642,6 +679,9 @@ struct ModelSpec {
 
     // MistralLarge5 / NemoChonk path (text-only)
     MistralLarge5TextConfig mistral_large5{};
+
+    // Dory 2.0 path (text-only, looped)
+    Dory2TextConfig dory2{};
 
     // Qwen3-ASR path
     AudioEncoderConfig audio{};

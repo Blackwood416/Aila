@@ -1218,6 +1218,8 @@ std::vector<std::string> supported_capabilities() {
     capabilities.emplace_back("session_state_transfer_v1");
     capabilities.emplace_back("muse_glimmer_mlx4_bf16_kv");
     capabilities.emplace_back("mistral_large5_mxfp4_bf16_kv");
+    capabilities.emplace_back("dory2_bf16_bf16_kv");
+    capabilities.emplace_back("dory2_mlx_bf16_kv");
     capabilities.emplace_back(kEngineTelemetryCapability);
     return capabilities;
 }
@@ -1234,6 +1236,8 @@ std::string_view model_capability(std::string_view backend, std::string_view kvT
     if (backend == "qwen4exp_nf4") return "qwen4exp_nf4_bf16_kv";
     if (backend == "muse_glimmer_mlx4") return "muse_glimmer_mlx4_bf16_kv";
     if (backend == "mistral_large5_mxfp4") return "mistral_large5_mxfp4_bf16_kv";
+    if (backend == "dory2_bf16") return "dory2_bf16_bf16_kv";
+    if (backend == "dory2_mlx") return "dory2_mlx_bf16_kv";
     return {};
 }
 

@@ -3,6 +3,7 @@
 #include "models/speculative/DFlash2Runtime.hpp"
 #include "models/diffusion_gemma/DiffusionGemmaBnb4Backend.hpp"
 #include "models/mistral_large5/MistralLarge5Backend.hpp"
+#include "models/dory2/Dory2Backend.hpp"
 #include "models/muse_glimmer/MuseGlimmerBackend.hpp"
 #include "models/qwen35/Qwen35HybridBackend.hpp"
 #include "models/audio/Qwen3ASRBackend.hpp"
@@ -1266,6 +1267,8 @@ std::unique_ptr<IModelBackend> CreateModelBackend(ModelFamily family) {
             return std::make_unique<MuseGlimmerBackend>();
         case ModelFamily::MistralLarge5:
             return std::make_unique<MistralLarge5Backend>();
+        case ModelFamily::Dory2:
+            return std::make_unique<Dory2Backend>();
         case ModelFamily::DiffusionGemma:
             return std::make_unique<DiffusionGemmaBnb4Backend>();
         case ModelFamily::Qwen3TTS:
@@ -1287,9 +1290,12 @@ bool ValidateSharedModelSpec(const ModelSpec& spec,
     const bool qwen4exp = expectedFamily == ModelFamily::Qwen4Exp;
     const bool museGlimmer = expectedFamily == ModelFamily::MuseGlimmer;
     const bool mistralLarge5 = expectedFamily == ModelFamily::MistralLarge5;
+    const bool dory2 = expectedFamily == ModelFamily::Dory2;
     const bool supportedQuant =
         (museGlimmer
             ? (spec.is_mlx_affine() && spec.quantization.bits == 4 && spec.quantization.group_size == 64)
+            : dory2
+                ? (spec.is_mlx_affine() && spec.quantization.group_size == 64)
             : mistralLarge5
                 ? spec.is_mlx_mxfp4()
                 : ((spec.is_bitsandbytes_4bit() && spec.quantization.bnb_4bit_quant_type == "nf4") ||
@@ -1301,10 +1307,12 @@ bool ValidateSharedModelSpec(const ModelSpec& spec,
         if (errorMessage) {
             *errorMessage =
                 denseWeights ? (hybrid ? "This shared-model loader requires unquantized Qwen3.5 Hybrid BF16"
+                                       : dory2 ? "This shared-model loader requires unquantized Dory2 BF16"
                                        : "This shared-model loader requires unquantized Qwen3 BF16")
                 : hybrid ? "This shared-model loader requires Qwen3.5 Hybrid NF4 or MLX affine"
                 : qwen4exp ? "This shared-model loader requires Qwen4Exp NF4 or MLX 4-bit"
                 : museGlimmer ? "This shared-model loader requires MuseGlimmer MLX 4-bit (group_size=64)"
+                : dory2 ? "This shared-model loader requires Dory2 MLX affine (group_size=64)"
                 : mistralLarge5 ? "This shared-model loader requires MistralLarge5 MXFP4"
                                 : "This shared-model loader requires Qwen3 NF4 or MLX affine";
         }

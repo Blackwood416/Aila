@@ -62,6 +62,14 @@ public:
         const std::string& directory, InferenceModelOptions options) override {
         return Load(directory, options, inference::LoadedModel::LoadMistralLarge5Mxfp4);
     }
+    std::shared_ptr<InferenceModel> LoadDory2Bf16(
+        const std::string& directory, InferenceModelOptions options) override {
+        return Load(directory, options, inference::LoadedModel::LoadDory2Bf16);
+    }
+    std::shared_ptr<InferenceModel> LoadDory2Mlx(
+        const std::string& directory, InferenceModelOptions options) override {
+        return Load(directory, options, inference::LoadedModel::LoadDory2Mlx);
+    }
 
     std::string RuntimeFaultMessage() const override {
         return runtime ? runtime->FaultMessage().value_or(std::string{}) : std::string{};

@@ -58,6 +58,14 @@ public:
         const std::string& /*directory*/, InferenceModelOptions /*options*/) {
         throw aila::inference::Error(aila::inference::ErrorCode::UnsupportedModel, "MistralLarge5 backend not supported by this factory");
     }
+    virtual std::shared_ptr<InferenceModel> LoadDory2Bf16(
+        const std::string& /*directory*/, InferenceModelOptions /*options*/) {
+        throw aila::inference::Error(aila::inference::ErrorCode::UnsupportedModel, "Dory2 backend not supported by this factory");
+    }
+    virtual std::shared_ptr<InferenceModel> LoadDory2Mlx(
+        const std::string& /*directory*/, InferenceModelOptions /*options*/) {
+        throw aila::inference::Error(aila::inference::ErrorCode::UnsupportedModel, "Dory2 backend not supported by this factory");
+    }
     // Called on the lifecycle executor after resource destruction. A recorded
     // asynchronous error must propagate even when a destructor could not throw.
     virtual std::string RuntimeFaultMessage() const { return {}; }

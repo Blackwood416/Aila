@@ -87,6 +87,8 @@ Tensor* InferenceEngine::forward_prompt_tokens(const std::vector<int>& token_ids
                 legacy_chunk_env = "AILA_ML5_PREFILL_CHUNK";
             } else if (impl_->model_spec_.family == ModelFamily::MuseGlimmer) {
                 legacy_chunk_env = "AILA_MG_PREFILL_CHUNK";
+            } else if (impl_->model_spec_.family == ModelFamily::Dory2) {
+                legacy_chunk_env = "AILA_DORY2_PREFILL_CHUNK";
             }
             const int configured = aila::config::ResolvePrefillChunkSize(default_chunk, legacy_chunk_env);
             if (configured > 0) {
@@ -271,6 +273,7 @@ std::string InferenceEngine::current_model_family_name() const {
         case ModelFamily::DiffusionGemma: return "diffusion_gemma";
         case ModelFamily::MuseGlimmer: return "muse_glimmer";
         case ModelFamily::MistralLarge5: return "mistral_large5";
+        case ModelFamily::Dory2: return "dory2";
         default: return "unknown";
         }
     }

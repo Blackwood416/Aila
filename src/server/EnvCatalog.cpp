@@ -379,6 +379,17 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Default Tekken v15 reasoning_effort for MistralLarge5/NemoChonk (low / high / max / none).", "",
          ConfigTier::Standard, ""},
 
+        // 6c. Dory 2.0 4B
+        {"AILA_DORY2_LOOPS", "Dory2 4B", "int", "auto",
+         "Recurrent loop count override for Dory2 4B (auto/0 uses config n_recurrent_loops; 1..loop_conditioning_max_loops overrides).", "",
+         ConfigTier::Experimental, ""},
+        {"AILA_DORY2_KV_CACHE", "Dory2 4B", "string", "auto",
+         "Recurrent attention KV cache mode for Dory2 4B: auto uses config recurrent_kv_cache_mode; per_loop or last_loop overrides.", "",
+         ConfigTier::Experimental, ""},
+        {"AILA_DORY2_PREFILL_CHUNK", "Dory2 4B", "int", "128",
+         "Prefill chunk size in tokens for Dory2 4B.", "",
+         ConfigTier::Experimental, ""},
+
         // 7. ASR / TTS / YOLO / DiffusionGemma
         {"AILA_BF16_GEMV", "ASR / TTS / YOLO / DiffusionGemma", "int", "1",
          "Native BF16 GEMV kernel for BF16 linear decode & TTS (0=fallback).", "",

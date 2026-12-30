@@ -631,6 +631,16 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 
 ---
 
+## Dory 2.0 4B (`dory2_bf16`, `dory2_mlx`, `AILA_DORY2_*`)
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_DORY2_LOOPS` | int | `auto` | Recurrent loop count override (`auto`/0 = config `n_recurrent_loops`; `1..loop_conditioning_max_loops`). Changes the loop-conditioning progress/budget vectors built at load time. |
+| `AILA_DORY2_KV_CACHE` | string | `auto` | Recurrent attention KV cache policy: `auto` = config `recurrent_kv_cache_mode`; `per_loop` (one KV cache per loop) or `last_loop` (share one cache across loops, overwritten on each loop). GDP conv/SSM state always stays per loop. |
+| `AILA_DORY2_PREFILL_CHUNK` | int | `128` | Prefill chunk size in tokens for Dory2 4B. |
+
+---
+
 ## Muse-Glimmer-1.5 (`AILA_MG_*`)
 
 | Variable | Type | Default | Description |
