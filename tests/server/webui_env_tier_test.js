@@ -147,7 +147,7 @@ function testRenderedTablistAndEmptyStatusMarkup() {
   const emptyHtml = extras.renderConfigExtraHtml(emptyCfg);
   assert.match(
     emptyHtml,
-    /<div class="muted" role="status" aria-live="polite"[^>]*>No matching items in this tier\./,
+    /<div class="muted(?:\s+[^"]*)?" role="status" aria-live="polite"[^>]*>No matching items in this tier\./,
     'Empty tier hint must include role="status" and aria-live="polite"'
   );
 }

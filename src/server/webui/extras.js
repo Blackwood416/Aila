@@ -550,6 +550,8 @@
     tier: 'standard', // 'standard' | 'experimental' | 'test' | 'all'
     group: 'ALL',
     search: '',
+    customKey: '',
+    customVal: '',
   };
 
   function itemTier(item) {
@@ -565,6 +567,8 @@
     envState.effectiveEnv = (cfg && cfg.active_env_effective && typeof cfg.active_env_effective === 'object')
       ? { ...cfg.active_env_effective } : {};
     envState.draftEnv = { ...(savRr.env && typeof savRr.env === 'object' ? savRr.env : {}) };
+    envState.customKey = '';
+    envState.customVal = '';
   }
 
   function renderEnvSectionHtml(cfg) {
@@ -573,9 +577,31 @@
       cfg._envResetDraft = false;
     }
 
+    const needle = envState.search.trim().toLowerCase();
+    const hasOverride = (item) => (
+      Object.prototype.hasOwnProperty.call(envState.draftEnv, item.key) ||
+      Object.prototype.hasOwnProperty.call(envState.activeEnv, item.key)
+    );
+    const matchesSearch = (item) => {
+      if (!needle) return true;
+      return String(item.key || '').toLowerCase().includes(needle) ||
+        String(item.group || '').toLowerCase().includes(needle) ||
+        String(item.description || '').toLowerCase().includes(needle) ||
+        Boolean(item.canonical_key && String(item.canonical_key).toLowerCase().includes(needle));
+    };
+
     const tierCounts = { standard: 0, experimental: 0, test: 0, all: envState.catalog.length };
+    const matchedCounts = { standard: 0, experimental: 0, test: 0, all: 0 };
     for (const item of envState.catalog) {
-      tierCounts[itemTier(item)] += 1;
+      const itTier = itemTier(item);
+      const overrideInStandard = itTier !== 'standard' && hasOverride(item);
+      tierCounts[itTier] += 1;
+      if (overrideInStandard) tierCounts.standard += 1;
+      if (needle && matchesSearch(item)) {
+        matchedCounts.all += 1;
+        matchedCounts[itTier] += 1;
+        if (overrideInStandard) matchedCounts.standard += 1;
+      }
     }
 
     const tierFiltered = envState.catalog.filter((item) => {
@@ -583,11 +609,7 @@
       const itTier = itemTier(item);
       if (itTier === envState.tier) return true;
       // Keep active/draft non-standard overrides visible under Standard so users never miss them.
-      if (envState.tier === 'standard') {
-        const hasDraft = Object.prototype.hasOwnProperty.call(envState.draftEnv, item.key);
-        const hasActive = Object.prototype.hasOwnProperty.call(envState.activeEnv, item.key);
-        if (hasDraft || hasActive) return true;
-      }
+      if (envState.tier === 'standard' && hasOverride(item)) return true;
       return false;
     });
 
@@ -599,22 +621,26 @@
       envState.group = 'ALL';
     }
     const catalogKeys = new Set(envState.catalog.map((x) => x.key));
-    const needle = envState.search.trim().toLowerCase();
 
     const filtered = tierFiltered.filter((item) => {
       if (envState.group !== 'ALL' && item.group !== envState.group) return false;
-      if (!needle) return true;
-      return item.key.toLowerCase().includes(needle) ||
-        item.group.toLowerCase().includes(needle) ||
-        item.description.toLowerCase().includes(needle) ||
-        (item.canonical_key && item.canonical_key.toLowerCase().includes(needle));
+      return matchesSearch(item);
     });
 
+    const tierNameMap = {
+      standard: t('cfgEnvTierStandard'),
+      experimental: t('cfgEnvTierExperimental'),
+      test: t('cfgEnvTierTest'),
+      all: t('cfgEnvTierAll'),
+    };
+    const formatTierCount = (tierId) => (
+      needle ? (matchedCounts[tierId] + '/' + tierCounts[tierId]) : String(tierCounts[tierId])
+    );
     const tierDefs = [
-      { id: 'standard', label: t('cfgEnvTierStandard') + ' (' + tierCounts.standard + ')' },
-      { id: 'experimental', label: t('cfgEnvTierExperimental') + ' (' + tierCounts.experimental + ')' },
-      { id: 'test', label: t('cfgEnvTierTest') + ' (' + tierCounts.test + ')' },
-      { id: 'all', label: t('cfgEnvTierAll') + ' (' + tierCounts.all + ')' },
+      { id: 'standard', label: tierNameMap.standard + ' (' + formatTierCount('standard') + ')' },
+      { id: 'experimental', label: tierNameMap.experimental + ' (' + formatTierCount('experimental') + ')' },
+      { id: 'test', label: tierNameMap.test + ' (' + formatTierCount('test') + ')' },
+      { id: 'all', label: tierNameMap.all + ' (' + formatTierCount('all') + ')' },
     ];
     const tierTabsHtml = tierDefs.map((td) => {
       const isSelected = envState.tier === td.id;
@@ -686,6 +712,29 @@
         }).join('')
       : '<div class="muted" style="font-size:12px;">' + esc(t('cfgEnvEmptyCustom')) + '</div>';
 
+    let emptyHtml = '<div class="muted env-empty-hint" role="status" aria-live="polite">' + esc(t('cfgEnvEmptyTierHint')) + '</div>';
+    if (!cardsHtml && needle && envState.tier !== 'all') {
+      const otherMatchingTiers = ['standard', 'experimental', 'test'].filter(
+        (tid) => tid !== envState.tier && matchedCounts[tid] > 0
+      );
+      if (otherMatchingTiers.length === 1) {
+        const targetTier = otherMatchingTiers[0];
+        const targetLabel = tierNameMap[targetTier];
+        emptyHtml = '<div class="muted env-empty-hint" role="status" aria-live="polite">' +
+          '<span>' + esc(t('cfgEnvEmptyOtherTierFmt', { count: matchedCounts[targetTier], tier: targetLabel })) + '</span>' +
+          '<button type="button" class="btn btn-xs env-tier-switch-btn" data-env-tier="' + esc(targetTier) + '">' +
+          esc(t('cfgEnvSwitchTierBtnFmt', { tier: targetLabel })) + '</button>' +
+          '</div>';
+      } else if (otherMatchingTiers.length > 1) {
+        const targetLabel = tierNameMap.all;
+        emptyHtml = '<div class="muted env-empty-hint" role="status" aria-live="polite">' +
+          '<span>' + esc(t('cfgEnvEmptyMultiTierFmt', { count: matchedCounts.all })) + '</span>' +
+          '<button type="button" class="btn btn-xs env-tier-switch-btn" data-env-tier="all">' +
+          esc(t('cfgEnvSwitchTierBtnFmt', { tier: targetLabel })) + '</button>' +
+          '</div>';
+      }
+    }
+
     return '<section class="config-section" id="cfg-env-section">' +
       '<div class="config-section-head"><div><h3>' + esc(t('cfgEnvTitle')) + '</h3>' +
       '<div class="muted">' + esc(t('cfgEnvDesc')) + '</div></div>' +
@@ -697,14 +746,14 @@
       '<div id="env-tier-panel" class="env-tier-panel" role="tabpanel" aria-labelledby="env-tier-tab-' + esc(envState.tier) + '">' +
       '<div class="env-group-tabs">' + tabsHtml + '</div>' +
       '<div class="config-grid env-grid">' +
-      (cardsHtml || '<div class="muted" role="status" aria-live="polite" style="font-size:12px;padding:8px 0;">' + esc(t('cfgEnvEmptyTierHint')) + '</div>') +
+      (cardsHtml || emptyHtml) +
       '</div>' +
       '</div>' +
       '<div class="env-custom-box">' +
       '<div class="env-custom-title">' + esc(t('cfgEnvCustomTitle')) + '</div>' +
       '<div class="env-custom-add">' +
-      '<input id="env-custom-key-input" type="text" placeholder="' + esc(t('cfgEnvKeyPlaceholder')) + '">' +
-      '<input id="env-custom-val-input" type="text" placeholder="' + esc(t('cfgEnvValPlaceholder')) + '">' +
+      '<input id="env-custom-key-input" type="text" value="' + esc(envState.customKey) + '" placeholder="' + esc(t('cfgEnvKeyPlaceholder')) + '">' +
+      '<input id="env-custom-val-input" type="text" value="' + esc(envState.customVal) + '" placeholder="' + esc(t('cfgEnvValPlaceholder')) + '">' +
       '<button id="env-custom-add-btn" type="button" class="btn btn-sm">' + esc(t('cfgEnvAddBtn')) + '</button>' +
       '</div>' +
       '<div id="env-custom-list" class="env-custom-list">' + customRowsHtml + '</div>' +
@@ -765,14 +814,19 @@
       focusWithoutScroll(targetTab, false);
       if (envState.tier !== nextTier) {
         envState.tier = nextTier;
+        envState.group = 'ALL';
         refreshEnvSectionInModal();
       }
     });
 
     formBody.addEventListener('click', (e) => {
-      const tierBtn = e.target.closest('.env-tier-tab');
+      const tierBtn = e.target.closest('[data-env-tier]');
       if (tierBtn) {
-        envState.tier = tierBtn.dataset.envTier || 'standard';
+        const nextTier = tierBtn.dataset.envTier || 'standard';
+        if (nextTier !== envState.tier) {
+          envState.tier = nextTier;
+          envState.group = 'ALL';
+        }
         refreshEnvSectionInModal();
         return;
       }
@@ -794,14 +848,16 @@
       if (e.target.closest('#env-custom-add-btn')) {
         const keyEl = $('env-custom-key-input');
         const valEl = $('env-custom-val-input');
-        const key = (keyEl ? keyEl.value : '').trim();
-        const val = valEl ? valEl.value : '';
+        const key = (keyEl ? keyEl.value : envState.customKey).trim();
+        const val = valEl ? valEl.value : envState.customVal;
         if (!key || /[\s=]/.test(key)) {
           if (hostCtx) hostCtx.showConfigBanner('err', 'Invalid environment variable name: ' + (key || '(empty)'));
           return;
         }
         if (!envState.draftEnv) envState.draftEnv = {};
         envState.draftEnv[key] = val;
+        envState.customKey = '';
+        envState.customVal = '';
         if (keyEl) keyEl.value = '';
         if (valEl) valEl.value = '';
         refreshEnvSectionInModal();
@@ -812,6 +868,14 @@
       if (e.target.id === 'env-search-input') {
         envState.search = e.target.value;
         refreshEnvSectionInModal();
+        return;
+      }
+      if (e.target.id === 'env-custom-key-input') {
+        envState.customKey = e.target.value;
+        return;
+      }
+      if (e.target.id === 'env-custom-val-input') {
+        envState.customVal = e.target.value;
         return;
       }
       const envInput = e.target.closest('.env-input');

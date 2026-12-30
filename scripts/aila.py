@@ -220,6 +220,7 @@ WEBUI_TEST_SUITES: tuple[str, ...] = (
     "tests/server/webui_clipboard_test.js",
     "tests/server/webui_media_config_sync_test.js",
     "tests/server/webui_env_tier_test.js",
+    "tests/server/webui_env_panel_test.js",
 )
 
 WEBUI_BROWSER_TEST_SUITES: tuple[str, ...] = (
