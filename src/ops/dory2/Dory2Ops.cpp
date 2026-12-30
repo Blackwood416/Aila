@@ -256,8 +256,8 @@ void dory2_gdp_norm_qk(Context& ctx, const Tensor& conv_out, Tensor& qkn,
 
 namespace {
 
-// One work-item per (token, value head, value dimension) with the DK state
-// column kept in private registers.
+// One work-item per (value head, value dimension) looping sequentially over
+// tokens, with the DK state column kept in private registers.
 template <int M, int HV, int HK, int DK, int DV>
 void dory2_gdp_scan_impl(Context& ctx, const Tensor& qkn, const Tensor& conv_out,
                          const Tensor& a_out, const Tensor& b_out, const Tensor& a_log,
@@ -277,25 +277,15 @@ void dory2_gdp_scan_impl(Context& ctx, const Tensor& qkn, const Tensor& conv_out
     auto* state = state_f32.data_as<float>();
     auto* out = out_bf16.data_as<bf16>();
 
-    const size_t total = static_cast<size_t>(tokens) * HV * DV;
+    const size_t total = static_cast<size_t>(HV) * static_cast<size_t>(DV);
     ctx.queue().parallel_for(sycl::range<1>(total), [=](sycl::id<1> gid) {
         const size_t id = gid[0];
         const int dv = static_cast<int>(id % static_cast<size_t>(DV));
-        const int hv = static_cast<int>((id / static_cast<size_t>(DV)) % static_cast<size_t>(HV));
-        const int t = static_cast<int>(id / (static_cast<size_t>(DV) * HV));
+        const int hv = static_cast<int>(id / static_cast<size_t>(DV));
         const int hk = hv / hv_per_hk;
 
         const float neg_exp_a = -sycl::exp(bf16_to_f32(alp[hv]));
         const float dtb = bf16_to_f32(dtp[hv]);
-        const float a_in = bf16_to_f32(ap[static_cast<size_t>(t) * HV + hv]);
-        const float sp = a_in > 20.0f
-                             ? a_in
-                             : (a_in < -20.0f ? sycl::exp(a_in) : sycl::log1p(sycl::exp(a_in)));
-        const float g0 = sycl::exp(neg_exp_a * sp);
-
-        const bf16* q_row = qp + static_cast<size_t>(t) * qkn_row + M * HK * DK +
-                            static_cast<size_t>(hk) * DK;
-        const bf16* conv_v = cp + static_cast<size_t>(t) * conv_dim;  // v slice at offset 0
 
         float* S = state + static_cast<size_t>(hv) * DK * DV;
         float s_col[DK];
@@ -303,31 +293,43 @@ void dory2_gdp_scan_impl(Context& ctx, const Tensor& qkn, const Tensor& conv_out
             s_col[k] = S[k * DV + dv];
         }
 
-        float result = 0.0f;
-        for (int s = 0; s < M; ++s) {
-            const float beta = 1.0f / (1.0f + sycl::exp(-bf16_to_f32(
-                bp[static_cast<size_t>(t) * (M * HV) + static_cast<size_t>(s) * HV + hv])));
-            const bf16* k_row = qp + static_cast<size_t>(t) * qkn_row +
-                                (static_cast<size_t>(s) * HK + hk) * DK;
-            const float v_val = bf16_to_f32(
-                conv_v[(static_cast<size_t>(s) * HV + hv) * DV + dv]);
-            if (s == 0) {
-                for (int k = 0; k < DK; ++k) s_col[k] *= g0;
+        for (int t = 0; t < tokens; ++t) {
+            const float a_in = bf16_to_f32(ap[static_cast<size_t>(t) * HV + hv]) + dtb;
+            const float sp = a_in > 20.0f
+                                 ? a_in
+                                 : (a_in < -20.0f ? sycl::exp(a_in) : sycl::log1p(sycl::exp(a_in)));
+            const float g0 = sycl::exp(neg_exp_a * sp);
+
+            const bf16* q_row = qp + static_cast<size_t>(t) * qkn_row + M * HK * DK +
+                                static_cast<size_t>(hk) * DK;
+            const bf16* conv_v = cp + static_cast<size_t>(t) * conv_dim;  // v slice at offset 0
+
+            float result = 0.0f;
+            for (int s = 0; s < M; ++s) {
+                const float beta = 1.0f / (1.0f + sycl::exp(-bf16_to_f32(
+                    bp[static_cast<size_t>(t) * (M * HV) + static_cast<size_t>(s) * HV + hv])));
+                const bf16* k_row = qp + static_cast<size_t>(t) * qkn_row +
+                                    (static_cast<size_t>(s) * HK + hk) * DK;
+                const float v_val = bf16_to_f32(
+                    conv_v[(static_cast<size_t>(s) * HV + hv) * DV + dv]);
+                if (s == 0) {
+                    for (int k = 0; k < DK; ++k) s_col[k] *= g0;
+                }
+                float acc = 0.0f;
+                for (int k = 0; k < DK; ++k) acc += s_col[k] * bf16_to_f32(k_row[k]);
+                const float d = (v_val - acc) * beta;
+                for (int k = 0; k < DK; ++k) s_col[k] += bf16_to_f32(k_row[k]) * d;
+                if (s == M - 1) {
+                    float o = 0.0f;
+                    for (int k = 0; k < DK; ++k) o += s_col[k] * bf16_to_f32(q_row[k]);
+                    result = o * scale;
+                }
             }
-            float acc = 0.0f;
-            for (int k = 0; k < DK; ++k) acc += s_col[k] * bf16_to_f32(k_row[k]);
-            const float d = (v_val - acc) * beta;
-            for (int k = 0; k < DK; ++k) s_col[k] += bf16_to_f32(k_row[k]) * d;
-            if (s == M - 1) {
-                float o = 0.0f;
-                for (int k = 0; k < DK; ++k) o += s_col[k] * bf16_to_f32(q_row[k]);
-                result = o * scale;
-            }
+            out[(static_cast<size_t>(t) * HV + hv) * DV + dv] = f32_to_bf16(result);
         }
         for (int k = 0; k < DK; ++k) {
             S[k * DV + dv] = s_col[k];
         }
-        out[(static_cast<size_t>(t) * HV + hv) * DV + dv] = f32_to_bf16(result);
     });
 }
 
@@ -359,6 +361,7 @@ void dory2_gdp_gate_norm(Context& ctx, const Tensor& scan_out, const Tensor& z,
         const int g = static_cast<int>(id % static_cast<size_t>(groups));
         const int t = static_cast<int>(id / static_cast<size_t>(groups));
         const size_t base = (static_cast<size_t>(t) * groups + g) * static_cast<size_t>(group_dim);
+        const size_t w_base = static_cast<size_t>(g) * static_cast<size_t>(group_dim);
         float sum_sq = 0.0f;
         for (int i = 0; i < group_dim; ++i) {
             const float o = bf16_to_f32(sp[base + i]);
@@ -373,7 +376,7 @@ void dory2_gdp_gate_norm(Context& ctx, const Tensor& scan_out, const Tensor& z,
             const float zv = bf16_to_f32(zp[base + i]);
             const float silu = zv / (1.0f + sycl::exp(-zv));
             const float xf = o * silu;
-            op[base + i] = f32_to_bf16(xf * inv * bf16_to_f32(wp[base + i]));
+            op[base + i] = f32_to_bf16(xf * inv * bf16_to_f32(wp[w_base + i]));
         }
     });
 }

@@ -120,10 +120,15 @@ struct HostLinear {
 // conditioning / seam matrices that are only needed at load time.
 HostLinear make_host_linear(const ModelWeights& weights, const std::string& base, int gs) {
     HostLinear L;
+    if (!weights.has_host(base + ".weight")) return L;
     const auto wv = weights.host_view(base + ".weight");
     if (!wv.valid() || wv.shape.size() != 2) return L;
-    const auto sv = weights.host_view(base + ".scales");
-    const auto bv = weights.host_view(base + ".biases");
+    HostTensorView sv;
+    HostTensorView bv;
+    if (weights.has_host(base + ".scales") && weights.has_host(base + ".biases")) {
+        sv = weights.host_view(base + ".scales");
+        bv = weights.host_view(base + ".biases");
+    }
     if (sv.valid() && bv.valid()) {
         if (sv.shape.size() != 2 || bv.shape.size() != 2 || wv.dtype != DT_U32) return L;
         const int64_t out = wv.shape[0];
@@ -161,7 +166,8 @@ HostLinear make_host_linear(const ModelWeights& weights, const std::string& base
         const int64_t n = host_numel(wv);
         for (int64_t i = 0; i < n; ++i) L.W[static_cast<size_t>(i)] = host_elem_f32(wv, i);
     }
-    const auto biasv = weights.host_view(base + ".bias");
+    const auto biasv = weights.has_host(base + ".bias") ? weights.host_view(base + ".bias")
+                                                       : HostTensorView{};
     if (biasv.valid()) {
         L.bias.resize(static_cast<size_t>(L.out));
         for (int r = 0; r < L.out; ++r) {
@@ -328,6 +334,7 @@ void Dory2Backend::LoadDenseBf16(Context& ctx, const ModelWeights& weights,
                                  const std::string& name,
                                  const std::vector<int64_t>& shape,
                                  Tensor& dst) {
+    if (!weights.has_host(name)) throw std::runtime_error("Dory2: missing tensor " + name);
     const auto hv = weights.host_view(name);
     if (!hv.valid()) throw std::runtime_error("Dory2: missing tensor " + name);
     int64_t expected = 1;
@@ -358,13 +365,21 @@ void Dory2Backend::LoadOneD(Context& ctx, const ModelWeights& weights,
 bool Dory2Backend::LoadLinear(Context& ctx, const ModelWeights& weights,
                               const std::string& base, int group_size, DLinear& dst,
                               bool require_bias, std::string* err) {
+    if (!weights.has_host(base + ".weight")) {
+        set_err(err, "Dory2: missing 2D weight " + base + ".weight");
+        return false;
+    }
     const auto wv = weights.host_view(base + ".weight");
     if (!wv.valid() || wv.shape.size() != 2) {
         set_err(err, "Dory2: missing 2D weight " + base + ".weight");
         return false;
     }
-    const auto sv = weights.host_view(base + ".scales");
-    const auto bv = weights.host_view(base + ".biases");
+    HostTensorView sv;
+    HostTensorView bv;
+    if (weights.has_host(base + ".scales") && weights.has_host(base + ".biases")) {
+        sv = weights.host_view(base + ".scales");
+        bv = weights.host_view(base + ".biases");
+    }
     if (sv.valid() && bv.valid()) {
         // Apple MLX affine quantized linear.
         if (sv.shape.size() != 2 || bv.shape.size() != 2 || wv.dtype != DT_U32) {
@@ -444,7 +459,8 @@ bool Dory2Backend::LoadLinear(Context& ctx, const ModelWeights& weights,
         dst.out_features = static_cast<int>(out);
     }
 
-    const auto biasv = weights.host_view(base + ".bias");
+    const auto biasv = weights.has_host(base + ".bias") ? weights.host_view(base + ".bias")
+                                                       : HostTensorView{};
     if (biasv.valid()) {
         const int64_t n = dst.out_features;
         if (host_numel(biasv) != n) {
@@ -469,12 +485,19 @@ bool Dory2Backend::LoadLinear(Context& ctx, const ModelWeights& weights,
 
 void Dory2Backend::LoadEmbedding(Context& ctx, const ModelWeights& weights,
                                  const std::string& base, int group_size, Tensor& dst) {
+    if (!weights.has_host(base + ".weight")) {
+        throw std::runtime_error("Dory2: missing embedding " + base + ".weight");
+    }
     const auto wv = weights.host_view(base + ".weight");
     if (!wv.valid() || wv.shape.size() != 2) {
         throw std::runtime_error("Dory2: missing embedding " + base + ".weight");
     }
-    const auto sv = weights.host_view(base + ".scales");
-    const auto bv = weights.host_view(base + ".biases");
+    HostTensorView sv;
+    HostTensorView bv;
+    if (weights.has_host(base + ".scales") && weights.has_host(base + ".biases")) {
+        sv = weights.host_view(base + ".scales");
+        bv = weights.host_view(base + ".biases");
+    }
     const int64_t out = wv.shape[0];
     if (sv.valid() && bv.valid()) {
         if (sv.shape.size() != 2 || bv.shape.size() != 2 || wv.dtype != DT_U32) {
