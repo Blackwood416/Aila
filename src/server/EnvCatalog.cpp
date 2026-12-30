@@ -326,7 +326,7 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Enable single-queue native Level Zero decode replay on Qwen4Exp (dense and sparse QSA, BF16/INT8 and direct/streamed KV, rows=1..4).", "",
          ConfigTier::Test, ""},
         {"AILA_Q4E_VISION_TEXT_REPLAY", "Qwen3.8-Flash-Next", "bool", "0",
-         "Experimental Qwen4Exp L0 and MTP text decode after images. Requires Aurex RoPE delta support.", "",
+         "Experimental Qwen4Exp L0, MTP and DFlash 2 text decode after images. Requires Aurex RoPE delta support.", "",
          ConfigTier::Experimental, ""},
 
         // 6b. MuseGlimmer-1.5 & MistralLarge5 (NemoChonk)
