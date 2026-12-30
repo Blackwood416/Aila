@@ -71,6 +71,9 @@
     activeStreams: new Map(), // sessionId -> { abortController, assistantMsg, thinkTimer }
     editIndex: null,
     paneEditIndex: new Map(), // paneIdx -> msgIdx
+    paneEditImages: new Map(), // paneIdx -> string[] (preserved multimodal images while editing)
+    lastStorageWarnKey: '',
+    lastStorageWarnAt: 0,
     searchQuery: '',
     apiTab: 'curl',
     workspace: 'chat', // 'chat' | 'monitor'
@@ -275,27 +278,144 @@
     }
   }
 
-  function saveState() {
-    try {
-      localStorage.setItem(STORAGE_SESSIONS, JSON.stringify(state.sessions));
-    } catch {
-      // QuotaExceeded fallback: persist sessions without inline base64 images.
-      try {
-        const compact = state.sessions.map((s) => ({
-          ...s,
-          messages: Array.isArray(s.messages)
-            ? s.messages.map((m) => (m && m.images ? { ...m, images: undefined } : m))
-            : [],
-        }));
-        localStorage.setItem(STORAGE_SESSIONS, JSON.stringify(compact));
-      } catch { /* ignore storage quota errors */ }
+  function notifyStorageWarning(warnKey, msg, kind = 'warn') {
+    const now = Date.now();
+    if (state.lastStorageWarnKey === warnKey && (now - state.lastStorageWarnAt) < 8000) {
+      return;
     }
+    state.lastStorageWarnKey = warnKey;
+    state.lastStorageWarnAt = now;
+    showToast(msg, kind, 5000);
+  }
+
+  function saveSettings() {
+    try {
+      localStorage.setItem(STORAGE_SETTINGS, JSON.stringify(state.settings));
+    } catch { /* ignore storage quota errors */ }
+  }
+
+  function saveUiState() {
     try {
       localStorage.setItem(STORAGE_ACTIVE, state.activeId || '');
-      localStorage.setItem(STORAGE_SETTINGS, JSON.stringify(state.settings));
       localStorage.setItem(STORAGE_VIEW, state.viewMode);
       localStorage.setItem(STORAGE_GRID_COUNT, String(state.gridCount));
     } catch { /* ignore storage quota errors */ }
+  }
+
+  function buildPrunedSessionsSnapshot(stripRefs, stripCount) {
+    const strippedSet = new Set();
+    for (let i = 0; i < stripCount && i < stripRefs.length; i++) {
+      strippedSet.add(stripRefs[i].key);
+    }
+    return state.sessions.map((s, sIdx) => {
+      if (!s || !Array.isArray(s.messages)) return s;
+      let changed = false;
+      const nextMsgs = s.messages.map((m, mIdx) => {
+        if (m && Array.isArray(m.images) && m.images.length && strippedSet.has(sIdx + ':' + mIdx)) {
+          changed = true;
+          const copy = { ...m };
+          delete copy.images;
+          return copy;
+        }
+        return m;
+      });
+      return changed ? { ...s, messages: nextMsgs } : s;
+    });
+  }
+
+  function saveSessions() {
+    try {
+      localStorage.setItem(STORAGE_SESSIONS, JSON.stringify(state.sessions));
+      state.lastStorageWarnKey = '';
+      return { ok: true, strippedImages: 0 };
+    } catch {
+      // QuotaExceeded fallback: non-destructively prune images from oldest non-active sessions first,
+      // keeping in-memory state.sessions untouched and warning the user.
+      const visibleIds = new Set();
+      if (state.activeId) visibleIds.add(state.activeId);
+      if (state.viewMode === 'grid' && Array.isArray(state.paneSessionIds)) {
+        for (let i = 0; i < state.gridCount; i++) {
+          if (state.paneSessionIds[i]) visibleIds.add(state.paneSessionIds[i]);
+        }
+      }
+      const imageEntries = [];
+      let totalImages = 0;
+      for (let sIdx = 0; sIdx < state.sessions.length; sIdx++) {
+        const s = state.sessions[sIdx];
+        if (!s || !Array.isArray(s.messages)) continue;
+        const isVisible = visibleIds.has(s.id) ? 1 : 0;
+        const stamp = Number(s.updatedAt || s.createdAt || 0);
+        for (let mIdx = 0; mIdx < s.messages.length; mIdx++) {
+          const m = s.messages[mIdx];
+          if (m && Array.isArray(m.images) && m.images.length) {
+            totalImages += m.images.length;
+            imageEntries.push({
+              key: sIdx + ':' + mIdx,
+              isVisible,
+              stamp,
+              sIdx,
+              mIdx,
+              imageCount: m.images.length,
+            });
+          }
+        }
+      }
+      // Evict oldest non-visible sessions first, and oldest messages within each session first.
+      imageEntries.sort((a, b) =>
+        (a.isVisible - b.isVisible) ||
+        (a.stamp - b.stamp) ||
+        (b.sIdx - a.sIdx) ||
+        (a.mIdx - b.mIdx)
+      );
+
+      if (imageEntries.length > 0) {
+        const tryWriteCount = (count) => {
+          try {
+            const snapshot = buildPrunedSessionsSnapshot(imageEntries, count);
+            localStorage.setItem(STORAGE_SESSIONS, JSON.stringify(snapshot));
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        if (tryWriteCount(imageEntries.length)) {
+          let lo = 1;
+          let hi = imageEntries.length;
+          let best = imageEntries.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (tryWriteCount(mid)) {
+              best = mid;
+              hi = mid;
+            } else {
+              lo = mid + 1;
+            }
+          }
+          // Ensure the minimal-pruned snapshot is what remains stored in localStorage.
+          if (best !== imageEntries.length) {
+            tryWriteCount(best);
+          }
+          let strippedImages = 0;
+          for (let i = 0; i < best; i++) strippedImages += imageEntries[i].imageCount;
+          const keptImages = Math.max(0, totalImages - strippedImages);
+          notifyStorageWarning(
+            'pruned:' + strippedImages + ':' + keptImages,
+            t('toastStorageQuotaImagesPruned', { stripped: strippedImages, kept: keptImages }),
+            'warn'
+          );
+          return { ok: true, strippedImages, keptImages };
+        }
+      }
+
+      notifyStorageWarning('failed', t('toastStorageSaveFailed'), 'err');
+      return { ok: false, strippedImages: 0 };
+    }
+  }
+
+  function saveState() {
+    saveSessions();
+    saveUiState();
+    saveSettings();
   }
 
   function applyTheme(theme) {
@@ -341,10 +461,11 @@
     };
     state.sessions.unshift(s);
     if (activate) {
+      resetSingleEditState();
       state.activeId = s.id;
-      state.editIndex = null;
     }
-    saveState();
+    saveSessions();
+    saveUiState();
     if (activate) renderAll();
     else refreshPaneSelectOptions();
     return s;
@@ -358,6 +479,9 @@
         role: m.role,
         content: m.content !== undefined ? String(m.content) : '',
       };
+      if (Array.isArray(m.images) && m.images.length) {
+        copy.images = m.images.slice();
+      }
       if (m.role === 'assistant') {
         if (m.model) copy.model = m.model;
         if (m.reasoning) copy.reasoning = String(m.reasoning);
@@ -391,12 +515,13 @@
     };
     state.sessions.unshift(forked);
     if (state.viewMode === 'single') {
+      resetSingleEditState();
       state.activeId = forked.id;
-      state.editIndex = null;
-      saveState();
+      saveSessions();
+      saveUiState();
       renderAll();
     } else {
-      saveState();
+      saveSessions();
       renderSessions();
       refreshPaneSelectOptions();
     }
@@ -543,7 +668,7 @@
     $('val-top-p').textContent = state.settings.topP.toFixed(2);
     syncReasoningEffortControl();
     syncDflash2TemperatureHint();
-    saveState();
+    saveSettings();
     updateModelUi();
     if (!$('api-modal').classList.contains('hidden')) renderApiModal();
   }
@@ -1151,10 +1276,11 @@
       state.viewMode === 'single' &&
       (!activeSession || (activeSession.messages.length === 0 && !isSessionStreaming(activeSession.id)))
     ) {
+      resetSingleEditState();
       state.activeId = imported[0].id;
-      state.editIndex = null;
     }
-    saveState();
+    saveSessions();
+    saveUiState();
     renderSessions();
     refreshPaneSelectOptions();
     if (state.viewMode === 'single') {
@@ -1281,7 +1407,7 @@
     }
 
     if (live && state.paneEditIndex.has(paneIdx)) {
-      state.paneEditIndex.delete(paneIdx);
+      clearPaneEditState(paneIdx);
     }
     const editing = !live && state.paneEditIndex.has(paneIdx);
     const editBanner = pane.querySelector('.pane-edit-banner');
@@ -1350,7 +1476,7 @@
 
     for (const existing of Array.from(grid.querySelectorAll('.concurrent-pane'))) {
       if (Number(existing.dataset.paneIdx) >= state.gridCount) {
-        state.paneEditIndex.delete(Number(existing.dataset.paneIdx));
+        clearPaneEditState(Number(existing.dataset.paneIdx));
         existing.remove();
       }
     }
@@ -1513,20 +1639,53 @@
     updateModelUi();
   }
 
+  function resetSingleEditState(opts = {}) {
+    const wasEditing = state.editIndex !== null;
+    state.editIndex = null;
+    const shouldClearInput = Boolean(opts.forceClearInput || (wasEditing && opts.clearInput !== false));
+    const shouldClearImages = Boolean(opts.forceClearImages || (wasEditing && opts.clearImages !== false));
+    if (shouldClearInput) {
+      const promptEl = $('prompt-input');
+      if (promptEl) {
+        promptEl.value = '';
+        autoResizeInput();
+      }
+    }
+    if (shouldClearImages && state.pendingImages.length) {
+      state.pendingImages = [];
+      renderPendingImages();
+    }
+  }
+
+  function clearPaneEditState(paneIdx) {
+    state.paneEditIndex.delete(paneIdx);
+    state.paneEditImages.delete(paneIdx);
+  }
+
+  function clearAllPaneEdits() {
+    state.paneEditIndex.clear();
+    state.paneEditImages.clear();
+  }
+
   function setEditMode(idx) {
     const session = getActiveSession();
     if (!session || isSessionStreaming(session.id) || !session.messages[idx]) return;
+    const msg = session.messages[idx];
     state.editIndex = idx;
-    $('prompt-input').value = session.messages[idx].content;
+    $('prompt-input').value = msg.content || '';
+    const imgs = Array.isArray(msg.images) ? msg.images.filter(Boolean) : [];
+    state.pendingImages = imgs.map((dataUrl, i) => ({
+      dataUrl,
+      name: 'image-' + (i + 1),
+    }));
+    renderPendingImages();
     autoResizeInput();
     renderComposerState();
     $('prompt-input').focus();
   }
 
   function cancelEdit() {
-    state.editIndex = null;
-    $('prompt-input').value = '';
-    autoResizeInput();
+    resetSingleEditState({ forceClearInput: true, forceClearImages: true });
     renderComposerState();
   }
 
@@ -1534,7 +1693,11 @@
     if (!session || isSessionStreaming(session.id) || !session.messages[idx]) return;
     const pane = $('concurrent-grid').querySelector('.concurrent-pane[data-pane-idx="' + paneIdx + '"]');
     if (!pane) return;
+    const msg = session.messages[idx];
     state.paneEditIndex.set(paneIdx, idx);
+    const imgs = Array.isArray(msg.images) ? msg.images.filter(Boolean) : [];
+    if (imgs.length) state.paneEditImages.set(paneIdx, imgs.slice());
+    else state.paneEditImages.delete(paneIdx);
     const banner = pane.querySelector('.pane-edit-banner');
     if (banner) {
       banner.classList.remove('hidden');
@@ -1548,14 +1711,14 @@
     }
     const input = pane.querySelector('.pane-input');
     if (input) {
-      input.value = session.messages[idx].content;
+      input.value = msg.content || '';
       autoResizePaneInput(input);
       input.focus();
     }
   }
 
   function cancelPaneEdit(paneIdx) {
-    state.paneEditIndex.delete(paneIdx);
+    clearPaneEditState(paneIdx);
     const pane = $('concurrent-grid').querySelector('.concurrent-pane[data-pane-idx="' + paneIdx + '"]');
     if (!pane) return;
     const banner = pane.querySelector('.pane-edit-banner');
@@ -1910,7 +2073,7 @@
       delete assistantMsg._thinkState;
       state.activeStreams.delete(session.id);
       session.updatedAt = Date.now();
-      saveState();
+      saveSessions();
       if (state.viewMode === 'single' && session.id === state.activeId) {
         renderSingleMessages(true);
       } else if (state.viewMode === 'grid') {
@@ -1942,7 +2105,7 @@
     const userMsg = { id: uid(), role: 'user', content: text };
     if (imgs.length) userMsg.images = imgs;
     session.messages.push(userMsg);
-    saveState();
+    saveSessions();
     await streamAssistantResponse(session);
   }
 
@@ -1951,7 +2114,9 @@
     const session = ensureSession();
     if (isSessionStreaming(session.id)) return;
     const text = (overrideText !== undefined ? overrideText : $('prompt-input').value).trim();
-    const attached = overrideText === undefined && state.modalities && state.modalities.vision
+    const allowPendingImages = overrideText === undefined &&
+      ((state.modalities && state.modalities.vision) || (state.editIndex !== null && state.pendingImages.length > 0));
+    const attached = allowPendingImages
       ? state.pendingImages.map((item) => item.dataUrl)
       : [];
     if (!text && !attached.length) return;
@@ -1996,12 +2161,12 @@
     session.messages = session.messages.slice(0, targetIdx);
     if (!session.messages.length) return;
     if (state.viewMode === 'single' && state.activeId === session.id) {
-      state.editIndex = null;
+      resetSingleEditState();
     }
     for (const [pIdx, pSid] of state.paneSessionIds.entries()) {
-      if (pSid === session.id) state.paneEditIndex.delete(pIdx);
+      if (pSid === session.id) clearPaneEditState(pIdx);
     }
-    saveState();
+    saveSessions();
     await streamAssistantResponse(session);
   }
 
@@ -2206,7 +2371,11 @@
   function renderPendingImages() {
     const strip = $('composer-images');
     if (!strip) return;
-    const show = Boolean(state.modalities && state.modalities.vision && !isMediaOnlyMode() && state.pendingImages.length);
+    const show = Boolean(
+      !isMediaOnlyMode() &&
+      state.pendingImages.length &&
+      ((state.modalities && state.modalities.vision) || state.editIndex !== null)
+    );
     strip.classList.toggle('hidden', !show);
     if (!show) {
       strip.innerHTML = '';
@@ -3552,7 +3721,7 @@
       const hidden = body.classList.toggle('hidden');
       if (session && session.messages[idx]) {
         session.messages[idx].thinkExpanded = !hidden;
-        saveState();
+        saveSessions();
       }
       thinkBtn.lastElementChild.textContent = t(hidden ? 'show' : 'hide');
       return true;
@@ -3825,7 +3994,7 @@
     $('view-mode-btn').addEventListener('click', () => {
       state.viewMode = state.viewMode === 'single' ? 'grid' : 'single';
       if (state.viewMode === 'grid') ensurePaneSessions();
-      saveState();
+      saveUiState();
       renderAll();
     });
 
@@ -3833,7 +4002,7 @@
       btn.addEventListener('click', () => {
         state.gridCount = Math.min(4, Math.max(2, Number(btn.dataset.slots) || 2));
         ensurePaneSessions();
-        saveState();
+        saveUiState();
         renderConcurrentGrid();
       });
     }
@@ -3851,26 +4020,29 @@
       const input = pane.querySelector('.pane-input');
       if (!input || !session || isSessionStreaming(session.id)) return;
       const val = input.value;
-      if (!val.trim()) return;
-      if (state.paneEditIndex.has(paneIdx)) {
+      const isEditing = state.paneEditIndex.has(paneIdx);
+      const editImages = isEditing ? (state.paneEditImages.get(paneIdx) || []).slice() : [];
+      if (!val.trim() && !editImages.length) return;
+      if (isEditing) {
         const editIdx = state.paneEditIndex.get(paneIdx);
-        state.paneEditIndex.delete(paneIdx);
+        if (!checkVisionImageLimit(session.messages, editImages.length, editIdx)) return;
+        clearPaneEditState(paneIdx);
         session.messages = session.messages.slice(0, editIdx);
         const banner = pane.querySelector('.pane-edit-banner');
         if (banner) banner.classList.add('hidden');
       }
       input.value = '';
       autoResizePaneInput(input);
-      sendToSession(session, val);
+      sendToSession(session, val, editImages);
     };
 
     $('concurrent-grid').addEventListener('change', (e) => {
       const sel = e.target.closest('.pane-select');
       if (!sel) return;
       const paneIdx = Number(sel.dataset.paneIdx);
-      state.paneEditIndex.delete(paneIdx);
+      clearPaneEditState(paneIdx);
       state.paneSessionIds[paneIdx] = sel.value;
-      saveState();
+      saveUiState();
       syncConcurrentPane(paneIdx, { clearInput: true });
     });
 
@@ -3897,9 +4069,9 @@
       if (e.target.closest('.pane-clear-btn')) {
         if (session && !isSessionStreaming(sid)) {
           revokeTtsForSession(session);
-          state.paneEditIndex.delete(paneIdx);
+          clearPaneEditState(paneIdx);
           session.messages = [];
-          saveState();
+          saveSessions();
           syncConcurrentPane(paneIdx);
           renderSessions();
           updateModelUi();
@@ -4007,27 +4179,34 @@
         if (!window.confirm(t('confirmDeleteSession', { title }))) return;
       }
       revokeTtsForSession(targetSession);
+      const wasActive = state.activeId === id;
       state.sessions = state.sessions.filter((s) => s.id !== id);
       state.paneSessionIds = state.paneSessionIds.filter((pid) => pid !== id);
-      if (state.activeId === id) state.activeId = state.sessions[0] ? state.sessions[0].id : null;
+      if (wasActive) {
+        resetSingleEditState();
+        state.activeId = state.sessions[0] ? state.sessions[0].id : null;
+      }
       if (!state.sessions.length) {
-        state.paneEditIndex.clear();
+        resetSingleEditState();
+        clearAllPaneEdits();
         createSession(true);
       } else if (state.viewMode === 'grid') {
         ensurePaneSessions();
-        saveState();
+        saveSessions();
+        saveUiState();
         renderSessions();
         for (const pane of $('concurrent-grid').querySelectorAll('.concurrent-pane')) {
           const pIdx = Number(pane.dataset.paneIdx);
           if (pane.dataset.sessionId !== state.paneSessionIds[pIdx]) {
-            state.paneEditIndex.delete(pIdx);
+            clearPaneEditState(pIdx);
             syncConcurrentPane(pIdx, { clearInput: true });
           }
         }
         refreshPaneSelectOptions();
         updateModelUi();
       } else {
-        saveState();
+        saveSessions();
+        saveUiState();
         renderAll();
       }
       restoreFocusAfterDelete(source, deletedIndex);
@@ -4046,9 +4225,10 @@
       if (anyStreaming()) return;
       if (!window.confirm(t('confirmClearAllSessions'))) return;
       revokeAllTts();
+      resetSingleEditState();
       state.sessions = [];
       state.paneSessionIds = [];
-      state.paneEditIndex.clear();
+      clearAllPaneEdits();
       createSession(true);
       showToast(t('toastClearedAllSessions'), 'info');
     });
@@ -4083,7 +4263,7 @@
         const name = window.prompt(t('renamePrompt'), s.title);
         if (name !== null && name.trim()) {
           s.title = name.trim().slice(0, 80);
-          saveState();
+          saveSessions();
           if (state.viewMode === 'grid') {
             renderSessions();
             refreshPaneSelectOptions();
@@ -4094,10 +4274,14 @@
         }
         return;
       }
+      if (state.activeId !== id) {
+        resetSingleEditState();
+      } else {
+        state.editIndex = null;
+      }
       state.activeId = id;
-      state.editIndex = null;
       if (state.viewMode === 'grid') state.viewMode = 'single';
-      saveState();
+      saveUiState();
       renderAll();
     });
 
@@ -4218,7 +4402,7 @@
         maxTokens: 0,
       };
       syncSettingsInputs();
-      saveState();
+      saveSettings();
       updateModelUi();
     });
 
@@ -4468,7 +4652,7 @@
           rawSavedMax >= state.server.contextLength - 256) {
         // Auto-migrate legacy default (contextLength - 128) that caused turn-2 context_length_exceeded.
         state.settings.maxTokens = 0;
-        saveState();
+        saveSettings();
       } else if (Number.isFinite(rawSavedMax) && rawSavedMax > 0) {
         // Restore user-chosen value that was clamped before server maxCompletionTokens was known.
         state.settings.maxTokens = rawSavedMax;
