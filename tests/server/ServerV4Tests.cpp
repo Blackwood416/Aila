@@ -3430,6 +3430,53 @@ void TestBatch2BServerPerformanceContracts() {
     }
 }
 
+void TestRestartExitCodeAndWorkerPoolRollback() {
+    using namespace aila::server;
+    using Clock = std::chrono::steady_clock;
+
+    // 1. ResolveHttpServerExitCode: requested restarts always return 0 for respawn handoff;
+    //    non-restart shutdowns preserve truthful exit codes (0 clean, 2 non-graceful, 3 worker fault).
+    Expect(detail::ResolveHttpServerExitCode(true, false, false) == 0, "clean non-restart exit must be 0");
+    Expect(detail::ResolveHttpServerExitCode(false, false, false) == 2, "unclean non-restart exit must be 2");
+    Expect(detail::ResolveHttpServerExitCode(true, true, false) == 3, "worker fault non-restart exit must be 3");
+    Expect(detail::ResolveHttpServerExitCode(false, true, false) == 3, "worker fault + unclean non-restart exit must be 3");
+    Expect(detail::ResolveHttpServerExitCode(true, false, true) == 0, "clean restart exit must be 0");
+    Expect(detail::ResolveHttpServerExitCode(false, false, true) == 0, "restart after drain timeout must return 0");
+    Expect(detail::ResolveHttpServerExitCode(true, true, true) == 0, "restart after worker fault must return 0");
+    Expect(detail::ResolveHttpServerExitCode(false, true, true) == 0, "restart after degraded fault teardown must return 0");
+
+    // 2. WorkerPool::RollbackWorkerSlot wakes busy-slot waiters without waking ResourceLimit capacity waiters.
+    WorkerPool pool(/*reuseSessions=*/true, /*pdMode=*/false);
+    std::vector<LlmWorkerInstance> workers;
+    workers.push_back(MakeMockWorker(0, WorkerRole::Unified, 1, "00000000000000000000000000000011"));
+    pool.SetWorkers(std::move(workers), 1024);
+
+    const uint64_t slotSeq0 = pool.SlotChangeSeq();
+    const uint64_t capSeq0 = pool.CapacityReleaseSeq();
+    auto acq = pool.AcquireWorkerSession({1, 2, 3});
+    Expect(acq.slotAcquired, "AcquireWorkerSession must acquire slot");
+
+    // Rollback failed ResourceLimit acquisition: slotChangeSeq advances, capacityReleaseSeq does NOT.
+    pool.RollbackWorkerSlot(acq.workerIndex);
+    Expect(pool.SlotChangeSeq() == slotSeq0 + 1, "RollbackWorkerSlot must advance SlotChangeSeq");
+    Expect(pool.CapacityReleaseSeq() == capSeq0, "RollbackWorkerSlot must NOT advance CapacityReleaseSeq");
+
+    const auto t0 = Clock::now();
+    const bool wokenByRollback = pool.WaitForCapacityRelease(capSeq0, t0 + std::chrono::milliseconds(30));
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+    Expect(!wokenByRollback, "WaitForCapacityRelease must time out when only rollback occurred");
+    Expect(elapsedMs >= 15, "WaitForCapacityRelease must actually sleep instead of busy-spinning");
+
+    // Genuine ReleaseWorkerSlot advances both sequences and wakes WaitForCapacityRelease immediately.
+    auto acq2 = pool.AcquireWorkerSession({4, 5, 6});
+    Expect(acq2.slotAcquired, "Second AcquireWorkerSession must succeed after rollback");
+    const uint64_t capSeq1 = pool.CapacityReleaseSeq();
+    pool.ReleaseWorkerSlot(acq2.workerIndex);
+    Expect(pool.CapacityReleaseSeq() == capSeq1 + 1, "ReleaseWorkerSlot must advance CapacityReleaseSeq");
+    Expect(pool.WaitForCapacityRelease(capSeq1, Clock::now() + std::chrono::milliseconds(50)),
+           "WaitForCapacityRelease must wake immediately after ReleaseWorkerSlot");
+}
+
 int main() {
     try {
         TestServerLog();
@@ -3464,6 +3511,7 @@ int main() {
         TestMuseGlimmerAndMistralLarge5Inference();
         TestBackendCatalogAndApiConfigPayload();
         TestBatch2BServerPerformanceContracts();
+        TestRestartExitCodeAndWorkerPoolRollback();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

@@ -319,6 +319,14 @@ int RunHttpServer(const ServerOptions& options,
         file.close();
         if (!file) throw std::runtime_error("Could not write the server shutdown report");
     }
+    const bool requestedRestart = runner->IsRestartRequested();
+    if (requestedRestart && (!shutdownSucceeded.load() || workerFaultExit.load())) {
+        DefaultServerLog().Warn("server",
+            "AilaServer restart requested after degraded teardown (shutdownSucceeded=" +
+            std::string(shutdownSucceeded.load() ? "true" : "false") +
+            ", workerFaultExit=" + std::string(workerFaultExit.load() ? "true" : "false") +
+            "); proceeding with restart handoff");
+    }
     DefaultServerLog().Info("server",
         std::string("AilaServer shutdown ") + (shutdownSucceeded.load() ? "complete" : "failed"));
     DefaultServerLog().CloseFile();
@@ -326,12 +334,10 @@ int RunHttpServer(const ServerOptions& options,
         std::cout << "AilaServer shutdown " << (shutdownSucceeded.load() ? "complete" : "failed") << std::endl;
     }
     if (restartRequested) {
-        *restartRequested = runner->IsRestartRequested();
+        *restartRequested = requestedRestart;
     }
-    if (workerFaultExit.load() && !runner->IsRestartRequested()) {
-        return 3;
-    }
-    return shutdownSucceeded.load() ? 0 : 2;
+    return aila::server::detail::ResolveHttpServerExitCode(
+        shutdownSucceeded.load(), workerFaultExit.load(), requestedRestart);
 }
 
 } // namespace aila::server

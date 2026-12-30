@@ -401,4 +401,15 @@ inline PpTopologyInfo ReadPpTopologyEnv(const MapT& envMap) {
     return info;
 }
 
+inline int ResolveHttpServerExitCode(
+    bool shutdownSucceeded, bool workerFaultExit, bool restartRequested) noexcept {
+    if (restartRequested) {
+        return 0;
+    }
+    if (workerFaultExit) {
+        return 3;
+    }
+    return shutdownSucceeded ? 0 : 2;
+}
+
 } // namespace aila::server::detail

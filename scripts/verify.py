@@ -198,8 +198,18 @@ def exe_name(base: str, is_win: bool = IS_WIN) -> str:
     return f"{base}.exe" if is_win else base
 
 
-def default_build_dir(is_win: bool = IS_WIN) -> str:
-    return "build-aot" if is_win else "build-dg2"
+def default_build_dir(profile: str = "release", is_win: bool = IS_WIN) -> str:
+    if is_win:
+        return {
+            "dev": "build-dev",
+            "dev-aot": "build-aot",
+            "release": "build-release",
+        }[profile]
+    return {
+        "dev": "build-dg2",
+        "dev-aot": "build-dg2",
+        "release": "build-dg2-release",
+    }[profile]
 
 
 def resolve_repo_path(raw: str | Path, repo_root: Path = REPO_ROOT) -> Path:
@@ -486,8 +496,8 @@ def plan_steps(
                 cmd=[bin_path("AilaMistralLarge5Tests"), "--real-only", "--model", mstr],
             ))
         elif family == "qwen3":
-            # Qwen3SessionTests asserts NF4/BF16-specific KV guards; MLX models are verified via CLI/Server/Bench.
-            if quant != "mlx":
+            # Qwen3SessionTests loads via LoadedModel::LoadQwen3Nf4 only; dense/MLX models use CLI/Server/Bench.
+            if quant == "bnb_nf4":
                 steps.append(VerificationStep(
                     name="qwen3:real:AilaQwen3SessionTests",
                     family=family,
@@ -496,14 +506,15 @@ def plan_steps(
                     cmd=[bin_path("AilaQwen3SessionTests"), "--model", mstr],
                 ))
         elif family == "qwen35":
-            # Qwen35SessionTests only accepts --storage nf4|bf16; MLX models are verified via CLI/Server/Bench.
-            if quant != "mlx":
+            # Qwen35SessionTests defaults to NF4 and requires --storage bf16 for dense checkpoints; MLX uses CLI/Server/Bench.
+            if quant in ("bnb_nf4", "dense"):
+                storage_args = ["--storage", "bf16"] if quant == "dense" else ["--storage", "nf4"]
                 steps.append(VerificationStep(
                     name="qwen35:real:AilaQwen35SessionTests",
                     family=family,
                     tier="real",
                     kind="exec",
-                    cmd=[bin_path("AilaQwen35SessionTests"), "--model", mstr],
+                    cmd=[bin_path("AilaQwen35SessionTests"), "--model", mstr, *storage_args],
                 ))
         elif family == "dflash2":
             if target_model_dir is None:
@@ -732,16 +743,35 @@ def _run_voxcpm2_smoke(step: VerificationStep, env: dict[str, str], artifact_dir
     return StepResult(step.name, step.family, step.tier, "PASS", elapsed, f"WAV ok ({size} bytes)", metrics={"wav_bytes": size})
 
 
+def _write_synthetic_bmp(path: Path, width: int = 64, height: int = 64) -> None:
+    """Write a valid uncompressed 24-bit BGR BMP decodable by Windows WIC and standard decoders."""
+    row_stride = (width * 3 + 3) & ~3
+    pixel_bytes = row_stride * height
+    file_size = 14 + 40 + pixel_bytes
+    file_header = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, 54)
+    info_header = struct.pack("<IIIHHIIIIII", 40, width, height, 1, 24, 0, pixel_bytes, 2835, 2835, 0, 0)
+    row = (bytes([192, 64, 128]) * width) + bytes(row_stride - width * 3)
+    path.write_bytes(file_header + info_header + row * height)
+
+
 def _run_yolo26_smoke(step: VerificationStep, env: dict[str, str], artifact_dir: Path) -> StepResult:
     t0 = time.monotonic()
+    if not IS_WIN:
+        return StepResult(
+            step.name,
+            step.family,
+            step.tier,
+            "FAIL",
+            0.0,
+            "YOLO26 --detect file decoding requires Windows WIC (unsupported on non-Windows hosts)",
+        )
     exe = Path(step.cmd[0])
     if not exe.is_file():
         return StepResult(step.name, step.family, step.tier, "FAIL", 0.0, f"Missing executable: {exe}")
 
-    ppm_path = artifact_dir / "yolo26_synthetic_64x64.ppm"
-    # Minimal valid binary P6 PPM (64x64 RGB)
-    ppm_path.write_bytes(b"P6\n64 64\n255\n" + bytes([128, 64, 192]) * (64 * 64))
-    cmd = [*step.cmd, "--detect", str(ppm_path)]
+    bmp_path = artifact_dir / "yolo26_synthetic_64x64.bmp"
+    _write_synthetic_bmp(bmp_path, 64, 64)
+    cmd = [*step.cmd, "--detect", str(bmp_path)]
     print(f"[verify.py] $ {' '.join(cmd)}", flush=True)
     proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     elapsed = time.monotonic() - t0
@@ -1020,7 +1050,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 def cmd_run(args: argparse.Namespace) -> int:
     manifest = load_models_manifest(Path(args.models_file) if args.models_file else None)
     env = dict(os.environ)
-    build_dir = resolve_repo_path(args.build_dir or default_build_dir())
+    build_dir = resolve_repo_path(args.build_dir or default_build_dir(args.profile))
     server_dir = resolve_server_dir(build_dir, args.server_dir)
 
     explicit_model = Path(args.model).expanduser().resolve() if args.model else None
@@ -1163,7 +1193,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="real",
         help="Verification tier: fast | real | server | bench | all",
     )
-    pr.add_argument("--build-dir", help="Override worker/core build directory (default: build-aot on Win, build-dg2 on Linux)")
+    pr.add_argument("--build-dir", help="Override worker/core build directory (defaults to profile dir matching scripts/aila.py)")
     pr.add_argument("--server-dir", help="Override server build directory")
     pr.add_argument("--profile", choices=["dev", "dev-aot", "release"], default="release")
     pr.add_argument("--build", action="store_true", help="Run incremental build before verification")

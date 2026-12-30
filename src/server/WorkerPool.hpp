@@ -210,9 +210,11 @@ public:
     std::pair<size_t, size_t> EstimateBestPdPrefixLcps(const std::vector<int32_t>& prompt,
                                                        const std::vector<VisionTokenSpan>& spans) const;
 
-    // Slot-change sequence & condition-variable wait for busy worker slots / resource-limit retries.
+    // Slot-change sequence (busy-slot waits) & capacity-release sequence (ResourceLimit retries).
     uint64_t SlotChangeSeq() const noexcept;
     bool WaitForSlotChange(uint64_t observedSeq, std::chrono::steady_clock::time_point deadline) const;
+    uint64_t CapacityReleaseSeq() const noexcept;
+    bool WaitForCapacityRelease(uint64_t observedSeq, std::chrono::steady_clock::time_point deadline) const;
 
     // Prefix-aware + least-loaded worker & cached session acquisition.
     TakeSessionResult AcquireWorkerSession(
@@ -225,6 +227,7 @@ public:
         bool allowReuse = true);
 
     void ReleaseWorkerSlot(size_t workerIndex) noexcept;
+    void RollbackWorkerSlot(size_t workerIndex) noexcept;
     void KeepSession(size_t workerIndex, CachedSession value);
     bool SetCachedSessionLock(uint64_t publicSessionId, bool locked);
     bool HasUnlockedCachedSession(std::optional<size_t> workerIndex = std::nullopt) const;
@@ -268,6 +271,7 @@ private:
     mutable std::mutex poolMutex_;
     mutable std::condition_variable slotAvailableCv_;
     uint64_t slotChangeSeq_ = 0;
+    uint64_t capacityReleaseSeq_ = 0;
     std::vector<LlmWorkerInstance> workers_;
     bool reuseSessions_ = true;
     bool pdMode_ = false;

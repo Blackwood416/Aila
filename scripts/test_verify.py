@@ -126,12 +126,87 @@ class VerifyEnvAndPlanningTests(unittest.TestCase):
             self.assertEqual(verify.infer_model_quant(q4_nf4), "bnb_nf4")
             self.assertEqual(verify.infer_model_quant(q3_dense), "dense")
 
+            q3_nf4 = root / "q3_nf4"
+            _write_json(q3_nf4 / "config.json", {
+                "model_type": "qwen3",
+                "quantization_config": {"quant_method": "bitsandbytes", "bnb_4bit_quant_type": "nf4"},
+            })
+            q35_dense = root / "q35_dense"
+            _write_json(q35_dense / "config.json", {"model_type": "qwen3_5"})
+            q35_nf4 = root / "q35_nf4"
+            _write_json(q35_nf4 / "config.json", {
+                "model_type": "qwen3_5",
+                "quantization_config": {"quant_method": "bitsandbytes", "bnb_4bit_quant_type": "nf4"},
+            })
+            q35_mlx = root / "q35_mlx"
+            _write_json(q35_mlx / "config.json", {"model_type": "qwen3_5", "quantization": {"group_size": 64, "bits": 4}})
+
             bdir = Path("/tmp/build-aot")
             sdir = Path("/tmp/build-server")
+            # Qwen3SessionTests is NF4-only; dense and MLX fall back to cli_smoke
             mlx_steps = verify.plan_steps("qwen3", "real", bdir, sdir, q3_mlx, is_win=False)
             self.assertEqual([s.kind for s in mlx_steps], ["cli_smoke"])
             dense_steps = verify.plan_steps("qwen3", "real", bdir, sdir, q3_dense, is_win=False)
-            self.assertTrue(any("AilaQwen3SessionTests" in s.name for s in dense_steps))
+            self.assertEqual([s.kind for s in dense_steps], ["cli_smoke"])
+            nf4_steps = verify.plan_steps("qwen3", "real", bdir, sdir, q3_nf4, is_win=False)
+            self.assertTrue(any("AilaQwen3SessionTests" in s.name for s in nf4_steps))
+
+            # Qwen35SessionTests passes --storage bf16 for dense, --storage nf4 for NF4, and skips MLX
+            q35_dense_steps = verify.plan_steps("qwen35", "real", bdir, sdir, q35_dense, is_win=False)
+            q35_dense_sess = [s for s in q35_dense_steps if "AilaQwen35SessionTests" in s.name]
+            self.assertEqual(len(q35_dense_sess), 1)
+            self.assertIn("--storage", q35_dense_sess[0].cmd)
+            self.assertIn("bf16", q35_dense_sess[0].cmd)
+
+            q35_nf4_steps = verify.plan_steps("qwen35", "real", bdir, sdir, q35_nf4, is_win=False)
+            q35_nf4_sess = [s for s in q35_nf4_steps if "AilaQwen35SessionTests" in s.name]
+            self.assertEqual(len(q35_nf4_sess), 1)
+            self.assertIn("nf4", q35_nf4_sess[0].cmd)
+
+            q35_mlx_steps = verify.plan_steps("qwen35", "real", bdir, sdir, q35_mlx, is_win=False)
+            self.assertEqual([s.kind for s in q35_mlx_steps], ["cli_smoke"])
+
+    def test_default_build_dir_matches_aila_profiles(self) -> None:
+        self.assertEqual(verify.default_build_dir("dev", is_win=True), "build-dev")
+        self.assertEqual(verify.default_build_dir("dev-aot", is_win=True), "build-aot")
+        self.assertEqual(verify.default_build_dir("release", is_win=True), "build-release")
+        self.assertEqual(verify.default_build_dir("dev", is_win=False), "build-dg2")
+        self.assertEqual(verify.default_build_dir("dev-aot", is_win=False), "build-dg2")
+        self.assertEqual(verify.default_build_dir("release", is_win=False), "build-dg2-release")
+
+    def test_yolo26_smoke_writes_valid_bmp_and_guards_non_windows(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bmp = root / "test.bmp"
+            verify._write_synthetic_bmp(bmp, 64, 64)
+            raw = bmp.read_bytes()
+            self.assertEqual(raw[:2], b"BM")
+            self.assertEqual(len(raw), 54 + 64 * 64 * 3)
+
+            step = verify.VerificationStep(
+                name="yolo26:real:smoke",
+                family="yolo26",
+                tier="real",
+                kind="yolo26_smoke",
+                cmd=[str(root / "AilaYolo26Tests.exe"), "--model", str(root)],
+            )
+            with mock.patch.object(verify, "IS_WIN", False):
+                res = verify._run_yolo26_smoke(step, {}, root)
+            self.assertEqual(res.status, "FAIL")
+            self.assertIn("Windows WIC", res.detail)
+
+            fake_exe = root / "AilaYolo26Tests.exe"
+            fake_exe.write_bytes(b"stub")
+            captured = {}
+            def fake_run(cmd, **_kwargs):
+                captured["cmd"] = cmd
+                return mock.Mock(returncode=0, stdout="ok", stderr="")
+            with mock.patch.object(verify, "IS_WIN", True), mock.patch.object(verify.subprocess, "run", side_effect=fake_run):
+                res = verify._run_yolo26_smoke(step, {}, root)
+            self.assertEqual(res.status, "PASS")
+            self.assertTrue(captured["cmd"][-1].endswith(".bmp"))
+            self.assertTrue(Path(captured["cmd"][-1]).read_bytes().startswith(b"BM"))
 
     def test_all_registered_fast_targets_exist_in_cmake(self) -> None:
         cm = (REPO_ROOT / "tests" / "CMakeLists.txt").read_text(encoding="utf-8")

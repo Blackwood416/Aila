@@ -1116,8 +1116,8 @@ public:
                     context, caches, slot.tokenIds.data_as<int>(), tokens.data(), allGreedyNoCapture);
                 submitted.Complete();
             }
-            for (auto* member : members) {
-                if (member->specState) member->specState->Invalidate();
+            for (size_t i = 0; i < rowCount; ++i) {
+                if (members[i]->specState) members[i]->specState->Invalidate();
             }
             if (!logits->valid() || logits->dtype() != aila::DType::bf16 ||
                 logits->ndim() != 2 || logits->shape(0) != static_cast<int64_t>(rows.size()) ||
@@ -1218,7 +1218,8 @@ public:
         } catch (const aila::memory::AllocationLimitExceeded& error) {
             device.DrainNoThrow();
             device.CheckUsable();
-            for (auto* member : members) {
+            for (size_t i = 0; i < rowCount; ++i) {
+                auto* member = members[i];
                 ExecutionScope reset(device.trace.get(), ExecutionStage::SessionReset, member->TraceFields());
                 member->MutateCache([&] { member->sessionCap->ResetSession(*member->cache); });
                 reset.Complete();

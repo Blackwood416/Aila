@@ -366,7 +366,9 @@ int run(const Handles& handles) {
         UniqueHandle done_event;
         std::mutex mu;
         std::condition_variable cv;
+        std::condition_variable done_cv;
         std::function<void()> job;
+        bool running = false;
         bool stop = false;
         std::thread worker;
 
@@ -382,8 +384,18 @@ int run(const Handles& handles) {
                         task = std::move(job);
                         job = nullptr;
                     }
+                    struct FinishGuard {
+                        PersistentStreamRunner* self;
+                        ~FinishGuard() {
+                            {
+                                std::lock_guard<std::mutex> lock(self->mu);
+                                self->running = false;
+                            }
+                            if (self->done_event) SetEvent(self->done_event.get());
+                            self->done_cv.notify_all();
+                        }
+                    } finish_guard{this};
                     task();
-                    if (done_event) SetEvent(done_event.get());
                 }
             });
         }
@@ -392,19 +404,25 @@ int run(const Handles& handles) {
                 std::lock_guard<std::mutex> lock(mu);
                 stop = true;
             }
-            cv.notify_one();
+            cv.notify_all();
             if (worker.joinable()) worker.join();
         }
         void Start(std::function<void()> task) {
-            if (done_event) ResetEvent(done_event.get());
             {
-                std::lock_guard<std::mutex> lock(mu);
+                std::unique_lock<std::mutex> lock(mu);
+                done_cv.wait(lock, [&] { return !running && !job; });
+                if (done_event) ResetEvent(done_event.get());
                 job = std::move(task);
+                running = true;
             }
             cv.notify_one();
         }
         void WaitDone() {
-            if (done_event) WaitForSingleObject(done_event.get(), INFINITE);
+            if (done_event) {
+                (void)WaitForSingleObject(done_event.get(), INFINITE);
+            }
+            std::unique_lock<std::mutex> lock(mu);
+            done_cv.wait(lock, [&] { return !running && !job; });
         }
     } stream_runner;
     simdjson::dom::parser stream_parser;

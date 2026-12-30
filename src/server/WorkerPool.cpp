@@ -154,6 +154,7 @@ void WorkerPool::SetStopping(bool stopping) noexcept {
         std::lock_guard<std::mutex> lock(poolMutex_);
         stopping_.store(stopping);
         ++slotChangeSeq_;
+        ++capacityReleaseSeq_;
     }
     slotAvailableCv_.notify_all();
 }
@@ -168,6 +169,19 @@ bool WorkerPool::WaitForSlotChange(uint64_t observedSeq,
     std::unique_lock<std::mutex> lock(poolMutex_);
     return slotAvailableCv_.wait_until(lock, deadline, [&] {
         return slotChangeSeq_ != observedSeq || stopping_.load();
+    });
+}
+
+uint64_t WorkerPool::CapacityReleaseSeq() const noexcept {
+    std::lock_guard<std::mutex> lock(poolMutex_);
+    return capacityReleaseSeq_;
+}
+
+bool WorkerPool::WaitForCapacityRelease(uint64_t observedSeq,
+                                        std::chrono::steady_clock::time_point deadline) const {
+    std::unique_lock<std::mutex> lock(poolMutex_);
+    return slotAvailableCv_.wait_until(lock, deadline, [&] {
+        return capacityReleaseSeq_ != observedSeq || stopping_.load();
     });
 }
 
@@ -215,6 +229,7 @@ WorkerPool::PublishSummary WorkerPool::SetWorkers(std::vector<LlmWorkerInstance>
         visionTokenCountCache_.clear();
         visionTokenCountOrder_.clear();
         ++slotChangeSeq_;
+        ++capacityReleaseSeq_;
     }
     slotAvailableCv_.notify_all();
     // Destroy previous worker captures/sessions outside poolMutex_.
@@ -634,10 +649,26 @@ void WorkerPool::ReleaseWorkerSlot(size_t workerIndex) noexcept {
         if (workerIndex < workers_.size() && workers_[workerIndex].activeSlots > 0) {
             --workers_[workerIndex].activeSlots;
             ++slotChangeSeq_;
+            ++capacityReleaseSeq_;
             released = true;
         }
     }
     if (released) {
+        slotAvailableCv_.notify_all();
+    }
+}
+
+void WorkerPool::RollbackWorkerSlot(size_t workerIndex) noexcept {
+    bool rolledBack = false;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        if (workerIndex < workers_.size() && workers_[workerIndex].activeSlots > 0) {
+            --workers_[workerIndex].activeSlots;
+            ++slotChangeSeq_;
+            rolledBack = true;
+        }
+    }
+    if (rolledBack) {
         slotAvailableCv_.notify_all();
     }
 }
@@ -711,8 +742,12 @@ void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
                 diagStored = keep;
             }
             if (keep) {
+                const bool unlocked = !value.locked;
                 csList.push_back(std::move(value));
                 ++slotChangeSeq_;
+                if (unlocked || evictedCount > 0) {
+                    ++capacityReleaseSeq_;
+                }
                 notifySlot = true;
             } else if (value.session) {
                 evicted.push_back(std::move(value.session));
@@ -729,8 +764,19 @@ void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
             workerIndex, diagTokens, diagImgs, diagLocked ? 1 : 0,
             diagIdleBefore, diagCap, diagEvicted, diagStored ? 1 : 0);
     }
+    bool releasedEvicted = false;
     for (auto& session : evicted) {
-        if (session) session->Release();
+        if (session) {
+            session->Release();
+            releasedEvicted = true;
+        }
+    }
+    if (releasedEvicted) {
+        {
+            std::lock_guard<std::mutex> lock(poolMutex_);
+            ++capacityReleaseSeq_;
+        }
+        slotAvailableCv_.notify_all();
     }
 }
 
@@ -747,6 +793,7 @@ bool WorkerPool::SetCachedSessionLock(uint64_t publicSessionId, bool locked) {
                     cs.locked = locked;
                     if (wasLocked && !locked) {
                         ++slotChangeSeq_;
+                        ++capacityReleaseSeq_;
                         unlockedNotify = true;
                     }
                     found = true;

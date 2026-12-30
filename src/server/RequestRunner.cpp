@@ -1150,6 +1150,7 @@ void RequestRun::Execute() noexcept {
                         std::optional<size_t> pWorkerIdx;
                         bool pSessionLocked = false;
                         const uint64_t pSlotSeq = service->Pool().SlotChangeSeq();
+                        const uint64_t pCapSeq = service->Pool().CapacityReleaseSeq();
                         try {
                             const auto budget = RemainingBudget();
                             auto pAcq = service->Pool().AcquireWorkerSession(
@@ -1260,6 +1261,7 @@ void RequestRun::Execute() noexcept {
                             bool dForceEvict = false;
                             while (!session && Alive()) {
                                 const uint64_t dSlotSeq = service->Pool().SlotChangeSeq();
+                                const uint64_t dCapSeq = service->Pool().CapacityReleaseSeq();
                                 try {
                                     const auto dBudget = RemainingBudget();
                                     auto dAcq = service->Pool().AcquireWorkerSession(
@@ -1321,9 +1323,14 @@ void RequestRun::Execute() noexcept {
                                     break;
                                 } catch (const host::InferenceClientError& dErr) {
                                     const std::optional<size_t> failedD = boundWorkerIndex;
+                                    const bool hadDSession = static_cast<bool>(session);
                                     if (session) { session->Release(); session.reset(); }
                                     if (boundWorkerIndex) {
-                                        service->Pool().ReleaseWorkerSlot(*boundWorkerIndex);
+                                        if (dErr.RemoteCode() == wire::ErrorCode::ResourceLimit && !hadDSession) {
+                                            service->Pool().RollbackWorkerSlot(*boundWorkerIndex);
+                                        } else {
+                                            service->Pool().ReleaseWorkerSlot(*boundWorkerIndex);
+                                        }
                                         boundWorkerIndex.reset();
                                     }
                                     const bool isDFault =
@@ -1340,7 +1347,7 @@ void RequestRun::Execute() noexcept {
                                             dForceEvict = true;
                                             continue;
                                         }
-                                        service->Pool().WaitForSlotChange(dSlotSeq, std::min(createDeadline, Clock::now() + 25ms));
+                                        service->Pool().WaitForCapacityRelease(dCapSeq, std::min(createDeadline, Clock::now() + 25ms));
                                         continue;
                                     }
                                     throw;
@@ -1349,9 +1356,14 @@ void RequestRun::Execute() noexcept {
                             if (!pdCompleted) break;
                         } catch (const host::InferenceClientError& pErr) {
                             const std::optional<size_t> failedP = pWorkerIdx;
+                            const bool hadPSession = static_cast<bool>(pSession);
                             if (pSession) { pSession->Release(); pSession.reset(); }
                             if (pWorkerIdx) {
-                                service->Pool().ReleaseWorkerSlot(*pWorkerIdx);
+                                if (pErr.RemoteCode() == wire::ErrorCode::ResourceLimit && !hadPSession) {
+                                    service->Pool().RollbackWorkerSlot(*pWorkerIdx);
+                                } else {
+                                    service->Pool().ReleaseWorkerSlot(*pWorkerIdx);
+                                }
                                 pWorkerIdx.reset();
                             }
                             releaseExportedTransfer();
@@ -1360,7 +1372,7 @@ void RequestRun::Execute() noexcept {
                                     pForceEvict = true;
                                     continue;
                                 }
-                                service->Pool().WaitForSlotChange(pSlotSeq, std::min(createDeadline, Clock::now() + 25ms));
+                                service->Pool().WaitForCapacityRelease(pCapSeq, std::min(createDeadline, Clock::now() + 25ms));
                                 continue;
                             }
                             if (failedP && *failedP < skipPrefillWorkers.size() && !skipPrefillWorkers[*failedP]) {
@@ -1390,6 +1402,7 @@ void RequestRun::Execute() noexcept {
 
             while (!session && Alive()) {
                 const uint64_t slotSeq = service->Pool().SlotChangeSeq();
+                const uint64_t capSeq = service->Pool().CapacityReleaseSeq();
                 try {
                     const auto budget = RemainingBudget();
                     TakeSessionResult acquired;
@@ -1437,9 +1450,14 @@ void RequestRun::Execute() noexcept {
                     break;
                 } catch (const host::InferenceClientError& error) {
                     const std::optional<size_t> failedIdx = boundWorkerIndex;
+                    const bool hadSession = static_cast<bool>(session);
                     if (session) { session->Release(); session.reset(); }
                     if (boundWorkerIndex) {
-                        service->Pool().ReleaseWorkerSlot(*boundWorkerIndex);
+                        if (error.RemoteCode() == wire::ErrorCode::ResourceLimit && !hadSession) {
+                            service->Pool().RollbackWorkerSlot(*boundWorkerIndex);
+                        } else {
+                            service->Pool().ReleaseWorkerSlot(*boundWorkerIndex);
+                        }
                         boundWorkerIndex.reset();
                     }
                     const bool isWorkerFault =
@@ -1461,7 +1479,7 @@ void RequestRun::Execute() noexcept {
                         continue;
                     }
                     if (!service->CanPotentiallyAcquireSession(this, failedIdx)) throw;
-                    service->Pool().WaitForSlotChange(slotSeq, std::min(createDeadline, Clock::now() + 25ms));
+                    service->Pool().WaitForCapacityRelease(capSeq, std::min(createDeadline, Clock::now() + 25ms));
                 }
             }
             if (timedOut_.load() && !cancelled_.load()) throw makeTimeoutError();
