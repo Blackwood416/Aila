@@ -249,28 +249,143 @@ async function testExtrasLogPoller() {
   const timers = createFakeTimers();
   const docListeners = new Map();
   let hidden = false;
+  let activeSelection = null;
   const fetches = [];
   const deferreds = [];
+
+  function createDomNode(tagName, id = '', initialClasses = []) {
+    const base = createFakeElement(id, initialClasses);
+    const children = [];
+    let html = '';
+    let innerHTMLWrites = 0;
+    let text = '';
+    let className = initialClasses.join(' ');
+
+    const node = Object.assign(base, {
+      tagName: tagName.toUpperCase(),
+      parentNode: null,
+      children,
+      appendChild(child) {
+        if (child && child.isFragment) {
+          for (const c of child.children.slice()) {
+            c.parentNode = node;
+            children.push(c);
+          }
+          child.children.length = 0;
+          return child;
+        }
+        child.parentNode = node;
+        children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = children.indexOf(child);
+        if (idx >= 0) {
+          children.splice(idx, 1);
+          child.parentNode = null;
+        }
+        return child;
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === node) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      querySelectorAll(sel) {
+        if (sel === '.log-line') {
+          return children.filter((c) => c.classList && c.classList.contains('log-line'));
+        }
+        return [];
+      },
+    });
+    Object.defineProperties(node, {
+      firstElementChild: {
+        get() { return children[0] || null; },
+      },
+      className: {
+        get() { return className; },
+        set(val) {
+          className = String(val || '');
+          node.classList = createClassList(className.split(/\s+/).filter(Boolean));
+        },
+      },
+      textContent: {
+        get() {
+          if (children.length) return children.map((c) => c.textContent).join('');
+          return text;
+        },
+        set(val) {
+          text = String(val == null ? '' : val);
+          children.length = 0;
+        },
+      },
+      innerHTML: {
+        get() { return html; },
+        set(val) {
+          innerHTMLWrites++;
+          html = String(val == null ? '' : val);
+          children.length = 0;
+          const lineMatches = html.match(/<div class="log-line\b[^"]*">[\s\S]*?<\/div>/g);
+          if (lineMatches) {
+            for (const raw of lineMatches) {
+              const lineEl = createDomNode('div', '', ['log-line']);
+              const plain = raw.replace(/<[^>]+>/g, '');
+              lineEl.textContent = plain;
+              lineEl.parentNode = node;
+              children.push(lineEl);
+            }
+          }
+        },
+      },
+      innerHTMLWrites: {
+        get() { return innerHTMLWrites; },
+      },
+    });
+    return node;
+  }
 
   const elements = new Map();
   const getEl = (id) => {
     if (!elements.has(id)) {
       const classes = id.endsWith('-modal') ? ['hidden'] : [];
-      elements.set(id, createFakeElement(id, classes));
+      elements.set(id, createDomNode('div', id, classes));
     }
     return elements.get(id);
   };
   getEl('logs-modal');
   getEl('logs-auto-checkbox').checked = true;
+  getEl('logs-level-filter').value = 'info';
+  getEl('logs-source-filter').value = '';
+  getEl('logs-search-input').value = '';
+  const logsBody = getEl('logs-body');
+  logsBody.clientHeight = 300;
+  logsBody.scrollHeight = 1200;
+  logsBody.scrollTop = 0;
+  const logsMeta = getEl('logs-meta-line');
 
   const sandbox = {
     window: {
-      AilaI18n: { t: (k) => k },
+      AilaI18n: {
+        t: (k, params) => (params ? `${k}:${JSON.stringify(params)}` : k),
+      },
+      getSelection: () => activeSelection,
       addEventListener() {},
     },
     document: {
       get hidden() { return hidden; },
       getElementById: getEl,
+      createElement: (tag) => createDomNode(tag),
+      createDocumentFragment: () => ({
+        isFragment: true,
+        children: [],
+        appendChild(child) {
+          this.children.push(child);
+          return child;
+        },
+      }),
       addEventListener(type, fn) {
         if (!docListeners.has(type)) docListeners.set(type, []);
         docListeners.get(type).push(fn);
@@ -315,11 +430,13 @@ async function testExtrasLogPoller() {
   extras.openLogsModal(true);
   assert.equal(fetches.length, 1, 'in-flight guard must prevent overlapping /api/logs requests');
 
-  // Complete fetch -> schedules 1000ms post-completion timer
+  // Complete initial empty fetch -> renders empty placeholder once and schedules 1000ms timer
   deferreds.shift()({ ok: true, json: async () => ({ level: 'info', latest_seq: 1, entries: [] }) });
   await flushMicrotasks();
   assert.equal(timers.pending().length, 1);
   assert.equal(timers.pending()[0].delay, 1000);
+  assert.equal(logsBody.innerHTMLWrites, 1, 'initial empty poll should render placeholder once');
+  assert.ok(logsBody.innerHTML.includes('logsEmpty'), 'initial empty poll should display empty placeholder');
 
   // 2. Hiding tab pauses log polling
   hidden = true;
@@ -333,8 +450,179 @@ async function testExtrasLogPoller() {
   deferreds.shift()({ ok: true, json: async () => ({ level: 'info', latest_seq: 2, entries: [] }) });
   await flushMicrotasks();
   assert.equal(timers.pending().length, 1);
+  assert.equal(logsBody.innerHTMLWrites, 1, 'subsequent empty poll with seq bump must not rewrite empty placeholder');
 
-  // 4. Closing modal clears timer
+  // 4. First visible entries replace empty placeholder and scroll to bottom
+  timers.fireNext();
+  assert.equal(fetches.length, 3);
+  deferreds.shift()({
+    ok: true,
+    json: async () => ({
+      level: 'info',
+      latest_seq: 4,
+      entries: [
+        { seq: 3, timestamp: '10:00:01', level: 'info', source: 'server', message: 'boot ok' },
+        { seq: 4, timestamp: '10:00:02', level: 'warning', source: 'worker', message: 'warm cache' },
+      ],
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(logsBody.querySelectorAll('.log-line').length, 2, 'first visible entries must be appended');
+  assert.ok(!logsBody.innerHTML.includes('logsEmpty'), 'empty placeholder must be cleared before appending');
+  assert.equal(logsBody.scrollTop, logsBody.scrollHeight, 'autoScroll=true must scroll to bottom on new entries');
+  const writesAfterFirstEntries = logsBody.innerHTMLWrites;
+
+  // 5. Idle empty poll with unchanged latest_seq & serverLevel must not rewrite innerHTML or snap scrollTop
+  logsBody.scrollTop = 100;
+  timers.fireNext();
+  deferreds.shift()({ ok: true, json: async () => ({ level: 'info', latest_seq: 4, entries: [] }) });
+  await flushMicrotasks();
+  assert.equal(logsBody.innerHTMLWrites, writesAfterFirstEntries, 'idle empty poll must not rewrite innerHTML');
+  assert.equal(logsBody.scrollTop, 100, 'idle empty poll must not reset scrollTop');
+
+  // 6. Manual upward scroll disables autoScroll; new matching entries append incrementally without snapping scrollTop
+  logsBody.scrollTop = 120;
+  logsBody.dispatchEvent({ type: 'scroll' });
+  timers.fireNext();
+  deferreds.shift()({
+    ok: true,
+    json: async () => ({
+      level: 'info',
+      latest_seq: 6,
+      entries: [
+        { seq: 5, timestamp: '10:00:03', level: 'debug', source: 'server', message: 'filtered out' },
+        { seq: 6, timestamp: '10:00:04', level: 'error', source: 'worker', message: 'disk slow' },
+      ],
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(logsBody.innerHTMLWrites, writesAfterFirstEntries, 'incremental append must not rewrite innerHTML');
+  assert.equal(logsBody.querySelectorAll('.log-line').length, 3, 'only matching new entry should be appended');
+  assert.equal(logsBody.scrollTop, 120, 'manual upward scroll must preserve scrollTop on incremental append');
+  assert.ok(logsMeta.textContent.includes('"shown":3') && logsMeta.textContent.includes('"seq":6'), 'meta line must reflect updated count and seq');
+
+  // 7. Clicking #logs-bottom-btn restores autoScroll and jumps to bottom
+  getEl('logs-bottom-btn').dispatchEvent({ type: 'click' });
+  assert.equal(logsBody.scrollTop, logsBody.scrollHeight, '#logs-bottom-btn must scroll to bottom');
+
+  // Subsequent incremental append auto-scrolls again
+  logsBody.scrollHeight = 1400;
+  timers.fireNext();
+  deferreds.shift()({
+    ok: true,
+    json: async () => ({
+      level: 'info',
+      latest_seq: 7,
+      entries: [
+        { seq: 7, timestamp: '10:00:05', level: 'info', source: 'server', message: 'ready' },
+      ],
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(logsBody.innerHTMLWrites, writesAfterFirstEntries, 'incremental append after bottom-btn must not rewrite innerHTML');
+  assert.equal(logsBody.querySelectorAll('.log-line').length, 4);
+  assert.equal(logsBody.scrollTop, 1400, 'autoScroll restored by #logs-bottom-btn must follow new entries');
+
+  // 8. Active text selection inside #logs-body prevents scrollTop reset and defers full render on seq reset
+  const selectedLine = logsBody.querySelectorAll('.log-line')[1];
+  activeSelection = {
+    isCollapsed: false,
+    rangeCount: 1,
+    anchorNode: selectedLine,
+    focusNode: selectedLine,
+  };
+  logsBody.scrollTop = 450;
+  logsBody.scrollHeight = 1600;
+  timers.fireNext();
+  deferreds.shift()({
+    ok: true,
+    json: async () => ({
+      level: 'info',
+      latest_seq: 8,
+      entries: [
+        { seq: 8, timestamp: '10:00:06', level: 'info', source: 'server', message: 'while selected' },
+      ],
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(logsBody.innerHTMLWrites, writesAfterFirstEntries, 'active selection must prevent innerHTML rewrite');
+  assert.equal(logsBody.scrollTop, 450, 'active selection must prevent scrollTop reset even when autoScroll=true');
+  assert.equal(logsBody.querySelectorAll('.log-line').length, 5);
+
+  // Sequence reset while selection is active defers full render until selection clears
+  timers.fireNext();
+  deferreds.shift()({
+    ok: true,
+    json: async () => ({
+      level: 'info',
+      latest_seq: 1,
+      entries: [
+        { seq: 1, timestamp: '10:01:00', level: 'info', source: 'server', message: 'restarted' },
+      ],
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(logsBody.innerHTMLWrites, writesAfterFirstEntries, 'seq reset during active selection must defer innerHTML replacement');
+
+  // Clearing selection flushes deferred full render on next poll
+  activeSelection = { isCollapsed: true, rangeCount: 0 };
+  timers.fireNext();
+  deferreds.shift()({ ok: true, json: async () => ({ level: 'info', latest_seq: 1, entries: [] }) });
+  await flushMicrotasks();
+  assert.equal(logsBody.innerHTMLWrites, writesAfterFirstEntries + 1, 'deferred full render must flush once selection clears');
+  assert.equal(logsBody.querySelectorAll('.log-line').length, 1);
+  assert.ok(logsBody.querySelectorAll('.log-line')[0].textContent.includes('restarted'));
+
+  // 9. Filter change, search input, clear button, and onLangChange trigger full re-renders
+  const writesBeforeFilters = logsBody.innerHTMLWrites;
+  getEl('logs-search-input').value = 'nope';
+  getEl('logs-search-input').dispatchEvent({ type: 'input' });
+  assert.equal(logsBody.innerHTMLWrites, writesBeforeFilters + 1, 'search input must trigger full re-render');
+  assert.ok(logsBody.innerHTML.includes('logsEmpty'));
+
+  getEl('logs-search-input').value = '';
+  getEl('logs-search-input').dispatchEvent({ type: 'input' });
+  assert.equal(logsBody.innerHTMLWrites, writesBeforeFilters + 2, 'clearing search must trigger full re-render');
+  assert.equal(logsBody.querySelectorAll('.log-line').length, 1);
+
+  extras.onLangChange();
+  assert.equal(logsBody.innerHTMLWrites, writesBeforeFilters + 3, 'onLangChange must trigger full re-render when modal open');
+
+  // 10. Trimming past 500 entries removes leading DOM nodes incrementally without rewriting innerHTML
+  const batch500 = [];
+  for (let i = 2; i <= 500; i++) {
+    batch500.push({ seq: i, timestamp: '10:02:00', level: 'info', source: 'server', message: 'line ' + i });
+  }
+  timers.fireNext();
+  deferreds.shift()({ ok: true, json: async () => ({ level: 'info', latest_seq: 500, entries: batch500 }) });
+  await flushMicrotasks();
+  assert.equal(logsBody.querySelectorAll('.log-line').length, 500);
+  const writesAt500 = logsBody.innerHTMLWrites;
+
+  timers.fireNext();
+  deferreds.shift()({
+    ok: true,
+    json: async () => ({
+      level: 'info',
+      latest_seq: 502,
+      entries: [
+        { seq: 501, timestamp: '10:02:01', level: 'info', source: 'server', message: 'line 501' },
+        { seq: 502, timestamp: '10:02:02', level: 'info', source: 'server', message: 'line 502' },
+      ],
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(logsBody.innerHTMLWrites, writesAt500, 'trimming past 500 entries must remove leading nodes without innerHTML rewrite');
+  assert.equal(logsBody.querySelectorAll('.log-line').length, 500, 'DOM line count must stay capped at 500');
+  assert.ok(logsBody.querySelectorAll('.log-line')[0].textContent.includes('line 3'), 'oldest 2 lines must be trimmed');
+  assert.ok(logsBody.querySelectorAll('.log-line')[499].textContent.includes('line 502'), 'newest line must be appended');
+
+  // 11. Clear button performs full render and hides prior entries
+  getEl('logs-clear-btn').dispatchEvent({ type: 'click' });
+  assert.equal(logsBody.innerHTMLWrites, writesAt500 + 1, '#logs-clear-btn must trigger full re-render');
+  assert.ok(logsBody.innerHTML.includes('logsEmpty'));
+
+  // 12. Closing modal clears timer
   extras.openLogsModal(false);
   assert.equal(timers.pending().length, 0, 'closing Logs modal must stop log polling');
 }

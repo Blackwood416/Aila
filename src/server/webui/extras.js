@@ -822,6 +822,13 @@
     timer: null,
     inFlight: false,
     autoScroll: true,
+    hasRendered: false,
+    lastFilterKey: null,
+    lastClearedBeforeSeq: 0,
+    lastRenderedSeq: 0,
+    lastRenderedCount: 0,
+    showingEmpty: false,
+    pendingFullRender: false,
   };
 
   function isLogsModalOpen() {
@@ -829,13 +836,80 @@
     return Boolean(m && !m.classList.contains('hidden'));
   }
 
-  function renderLogsModal() {
+  function hasActiveLogSelection(body) {
+    if (!body || typeof window === 'undefined' || typeof window.getSelection !== 'function') {
+      return false;
+    }
+    try {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) return false;
+      if (typeof sel.rangeCount === 'number' && sel.rangeCount === 0) return false;
+      const anchor = sel.anchorNode;
+      const focus = sel.focusNode;
+      if (typeof body.contains === 'function') {
+        if ((anchor && body.contains(anchor)) || (focus && body.contains(focus))) return true;
+      }
+      if (typeof sel.getRangeAt === 'function' && (!('rangeCount' in sel) || sel.rangeCount > 0)) {
+        const range = sel.getRangeAt(0);
+        const common = range && range.commonAncestorContainer;
+        if (common && (common === body || (typeof body.contains === 'function' && body.contains(common)))) {
+          return true;
+        }
+      }
+      if (anchor === body || focus === body) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function createLogLineElement(e) {
+    const line = document.createElement('div');
+    const levelClass = String(e.level || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    line.className = 'log-line log-lv-' + levelClass;
+    const ts = document.createElement('span');
+    ts.className = 'log-ts';
+    ts.textContent = e.timestamp == null ? '' : String(e.timestamp);
+    const lvl = document.createElement('span');
+    lvl.className = 'log-lvl';
+    lvl.textContent = '[' + String(e.level || '').toUpperCase() + ']';
+    const src = document.createElement('span');
+    src.className = 'log-src';
+    src.textContent = '[' + (e.source == null ? '' : String(e.source)) + ']';
+    const msg = document.createElement('span');
+    msg.className = 'log-msg';
+    msg.textContent = e.message == null ? '' : String(e.message);
+    line.appendChild(ts);
+    line.appendChild(lvl);
+    line.appendChild(src);
+    line.appendChild(msg);
+    return line;
+  }
+
+  function trimLeadingLogLines(body, count) {
+    let removed = 0;
+    if (typeof body.removeChild === 'function') {
+      while (removed < count) {
+        const first = body.firstElementChild || (body.children && body.children[0]);
+        if (!first) break;
+        body.removeChild(first);
+        removed++;
+      }
+      return removed === count;
+    }
+    return false;
+  }
+
+  function renderLogsModal(options) {
     const body = $('logs-body');
     const meta = $('logs-meta-line');
     if (!body) return;
+    const forceFull = Boolean(options && options.forceFull === true);
+    const fromPoll = Boolean(options && options.fromPoll === true);
     const minLevel = ($('logs-level-filter') && $('logs-level-filter').value) || 'info';
     const srcFilter = ($('logs-source-filter') && $('logs-source-filter').value) || '';
     const search = ($('logs-search-input') ? $('logs-search-input').value : '').trim().toLowerCase();
+    const filterKey = minLevel + '\0' + srcFilter + '\0' + search;
     const order = { verbose: -1, debug: 0, info: 1, warning: 2, error: 3 };
     const minRank = order[minLevel] !== undefined ? order[minLevel] : 1;
 
@@ -857,12 +931,81 @@
       });
     }
 
-    if (!visible.length) {
-      body.innerHTML = '<div class="muted" style="padding:12px;">' + esc(t('logsEmpty')) + '</div>';
+    const selectionActive = hasActiveLogSelection(body);
+    const filterChanged = !logState.hasRendered ||
+      logState.lastFilterKey !== filterKey ||
+      logState.lastClearedBeforeSeq !== logState.clearedBeforeSeq;
+    const canAppendDom = typeof document.createElement === 'function' && typeof body.appendChild === 'function';
+    const canIncremental = logState.hasRendered &&
+      !forceFull &&
+      !filterChanged &&
+      !logState.pendingFullRender &&
+      canAppendDom;
+
+    if (canIncremental) {
+      if (!visible.length) {
+        if (logState.showingEmpty) return;
+      } else {
+        const newEntries = visible.filter((e) => e.seq > logState.lastRenderedSeq);
+        const trimmedCount = (logState.lastRenderedCount + newEntries.length) - visible.length;
+        if (trimmedCount >= 0) {
+          let trimOk = true;
+          if (trimmedCount > 0) {
+            if (selectionActive) {
+              logState.pendingFullRender = true;
+            } else {
+              trimOk = trimLeadingLogLines(body, trimmedCount);
+            }
+          }
+          if (trimOk) {
+            if (newEntries.length) {
+              if (logState.showingEmpty) {
+                body.innerHTML = '';
+                logState.showingEmpty = false;
+              }
+              const frag = typeof document.createDocumentFragment === 'function'
+                ? document.createDocumentFragment()
+                : null;
+              for (const entry of newEntries) {
+                const node = createLogLineElement(entry);
+                if (frag) frag.appendChild(node);
+                else body.appendChild(node);
+              }
+              if (frag) body.appendChild(frag);
+              logState.lastRenderedSeq = visible[visible.length - 1].seq;
+              logState.lastRenderedCount = selectionActive && trimmedCount > 0
+                ? logState.lastRenderedCount + newEntries.length
+                : visible.length;
+              if (logState.autoScroll && !selectionActive) {
+                body.scrollTop = body.scrollHeight;
+              }
+            } else if (trimmedCount > 0 && !selectionActive) {
+              logState.lastRenderedCount = visible.length;
+            }
+            return;
+          }
+        }
+      }
+    }
+
+    if (fromPoll && selectionActive && logState.hasRendered) {
+      logState.pendingFullRender = true;
       return;
     }
 
-    const wasAtBottom = logState.autoScroll || (body.scrollHeight - body.scrollTop - body.clientHeight < 40);
+    logState.hasRendered = true;
+    logState.lastFilterKey = filterKey;
+    logState.lastClearedBeforeSeq = logState.clearedBeforeSeq;
+    logState.pendingFullRender = false;
+
+    if (!visible.length) {
+      body.innerHTML = '<div class="muted" style="padding:12px;">' + esc(t('logsEmpty')) + '</div>';
+      logState.showingEmpty = true;
+      logState.lastRenderedSeq = 0;
+      logState.lastRenderedCount = 0;
+      return;
+    }
+
     body.innerHTML = visible.map((e) =>
       '<div class="log-line log-lv-' + esc(e.level) + '">' +
       '<span class="log-ts">' + esc(e.timestamp) + '</span>' +
@@ -871,7 +1014,10 @@
       '<span class="log-msg">' + esc(e.message) + '</span>' +
       '</div>'
     ).join('');
-    if (wasAtBottom) {
+    logState.showingEmpty = false;
+    logState.lastRenderedSeq = visible[visible.length - 1].seq;
+    logState.lastRenderedCount = visible.length;
+    if (logState.autoScroll && !selectionActive) {
       body.scrollTop = body.scrollHeight;
     }
   }
@@ -894,6 +1040,9 @@
     logState.inFlight = true;
     clearLogPollTimer();
     try {
+      const prevLatestSeq = logState.latestSeq;
+      const prevServerLevel = logState.serverLevel;
+      let seqReset = false;
       const resp = await doFetch('/api/logs?since=' + encodeURIComponent(String(logState.latestSeq)) + '&limit=500');
       if (!resp.ok) return;
       const data = await resp.json();
@@ -902,10 +1051,12 @@
         if (data.latest_seq < logState.latestSeq) {
           logState.entries = [];
           logState.clearedBeforeSeq = 0;
+          seqReset = true;
         }
         logState.latestSeq = data.latest_seq;
       }
-      if (Array.isArray(data.entries) && data.entries.length) {
+      const hasNewEntries = Array.isArray(data.entries) && data.entries.length > 0;
+      if (hasNewEntries) {
         for (const entry of data.entries) {
           logState.entries.push(entry);
         }
@@ -913,7 +1064,10 @@
           logState.entries.splice(0, logState.entries.length - 500);
         }
       }
-      if (isLogsModalOpen()) renderLogsModal();
+      const metaChanged = logState.latestSeq !== prevLatestSeq || logState.serverLevel !== prevServerLevel;
+      if (isLogsModalOpen() && (!logState.hasRendered || seqReset || hasNewEntries || metaChanged || logState.pendingFullRender)) {
+        renderLogsModal({ forceFull: seqReset, fromPoll: true });
+      }
     } catch { /* ignore transient poll errors */ }
     finally {
       logState.inFlight = false;
@@ -1981,6 +2135,13 @@
     if ($('logs-level-filter')) $('logs-level-filter').addEventListener('change', renderLogsModal);
     if ($('logs-source-filter')) $('logs-source-filter').addEventListener('change', renderLogsModal);
     if ($('logs-search-input')) $('logs-search-input').addEventListener('input', renderLogsModal);
+    if ($('logs-body')) {
+      $('logs-body').addEventListener('scroll', () => {
+        const b = $('logs-body');
+        if (!b) return;
+        logState.autoScroll = (b.scrollHeight - b.scrollTop - b.clientHeight) < 24;
+      });
+    }
     if ($('logs-bottom-btn')) {
       $('logs-bottom-btn').addEventListener('click', () => {
         const b = $('logs-body');
@@ -1990,7 +2151,7 @@
     if ($('logs-clear-btn')) {
       $('logs-clear-btn').addEventListener('click', () => {
         logState.clearedBeforeSeq = logState.latestSeq;
-        renderLogsModal();
+        renderLogsModal({ forceFull: true });
       });
     }
     if ($('logs-copy-btn')) {
@@ -2264,7 +2425,7 @@
       }
     },
     onLangChange() {
-      if (isLogsModalOpen()) renderLogsModal();
+      if (isLogsModalOpen()) renderLogsModal({ forceFull: true });
       if ($('media-modal') && !$('media-modal').classList.contains('hidden')) renderMediaLab();
     },
     buildMultimodalExamples(baseUrl, authRequired = false) {
