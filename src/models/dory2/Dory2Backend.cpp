@@ -237,7 +237,7 @@ Dory2Backend::Session::Session(Context& ctx,
         if (kind == 'M') {
             ls.is_gdp = true;
             ls.conv_state = Tensor::allocate(ctx, {K - 1, conv_dim}, aila::DType::bf16);
-            ls.ssm_state = Tensor::allocate(ctx, {hv, dk, dv}, aila::DType::f32);
+            ls.ssm_state = Tensor::allocate(ctx, {hv, dv, dk}, aila::DType::f32);
             ctx.queue().memset(ls.conv_state.data(), 0, ls.conv_state.size_bytes());
             ctx.queue().memset(ls.ssm_state.data(), 0, ls.ssm_state.size_bytes());
             cache_bytes_ += ls.conv_state.size_bytes() + ls.ssm_state.size_bytes();

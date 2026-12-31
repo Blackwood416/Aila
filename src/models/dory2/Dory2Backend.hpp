@@ -44,7 +44,7 @@ public:
             bool is_attn = false;
             int kv_alias = -1;  // attention: virtual layer owning the shared KV cache
             Tensor conv_state;  // GDP: [K-1, conv_dim] bf16
-            Tensor ssm_state;   // GDP: [hv, dk, dv] f32
+            Tensor ssm_state;   // GDP: [hv, dv, dk] f32
             Tensor k_cache;     // attention: [nkv, max_seq, hd] bf16
             Tensor v_cache;     // attention: [nkv, max_seq, hd] bf16
         };

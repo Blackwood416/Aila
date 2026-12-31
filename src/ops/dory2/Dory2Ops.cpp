@@ -256,42 +256,46 @@ void dory2_gdp_norm_qk(Context& ctx, const Tensor& conv_out, Tensor& qkn,
 
 namespace {
 
-// One work-item per (value head, value dimension) looping sequentially over
-// tokens, with the DK state column kept in private registers.
+// Subgroup-parallel DeltaProduct scan for the Dory 2.0 4B geometry.
+// One 16-lane subgroup owns one (value head, value dimension) column; lane l
+// holds 4 contiguous DK entries (state layout [hv, dv, dk]) in 4 registers.
+// Both the k dot product and the q readout use a hardware subgroup reduction,
+// so the 64-wide inner loop is vectorised across lanes with coalesced loads
+// and no private-memory spills.
 template <int M, int HV, int HK, int DK, int DV>
-void dory2_gdp_scan_impl(Context& ctx, const Tensor& qkn, const Tensor& conv_out,
-                         const Tensor& a_out, const Tensor& b_out, const Tensor& a_log,
-                         const Tensor& dt_bias, Tensor& state_f32, Tensor& out_bf16,
-                         int tokens) {
-    constexpr int conv_dim = M * HV * DV + M * HK * DK + HK * DK;
-    constexpr int qkn_row = M * HK * DK + HK * DK;
-    constexpr int hv_per_hk = HV / HK;
-    constexpr float scale = 0.125f;  // 1 / sqrt(DK)
+struct Dory2GdpScanSubgroupKernel {
+    const bf16* qp;
+    const bf16* cp;
+    const bf16* ap;
+    const bf16* bp;
+    const bf16* alp;
+    const bf16* dtp;
+    float* state;
+    bf16* out;
+    int tokens;
 
-    const auto* qp = qkn.data_as<bf16>();
-    const auto* cp = conv_out.data_as<bf16>();
-    const auto* ap = a_out.data_as<bf16>();
-    const auto* bp = b_out.data_as<bf16>();
-    const auto* alp = a_log.data_as<bf16>();
-    const auto* dtp = dt_bias.data_as<bf16>();
-    auto* state = state_f32.data_as<float>();
-    auto* out = out_bf16.data_as<bf16>();
+    static constexpr int conv_dim = M * HV * DV + M * HK * DK + HK * DK;
+    static constexpr int qkn_row = M * HK * DK + HK * DK;
+    static constexpr int hv_per_hk = HV / HK;
+    static constexpr float scale = 0.125f;  // 1 / sqrt(DK)
 
-    const size_t total = static_cast<size_t>(HV) * static_cast<size_t>(DV);
-    ctx.queue().parallel_for(sycl::range<1>(total), [=](sycl::id<1> gid) {
-        const size_t id = gid[0];
-        const int dv = static_cast<int>(id % static_cast<size_t>(DV));
-        const int hv = static_cast<int>(id / static_cast<size_t>(DV));
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const auto sg = item.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_id()[0]);
+        const size_t wg = item.get_group(0);
+        const int dv = static_cast<int>(wg % static_cast<size_t>(DV));
+        const int hv = static_cast<int>(wg / static_cast<size_t>(DV));
         const int hk = hv / hv_per_hk;
+        const int koff = lane * 4;
 
         const float neg_exp_a = -sycl::exp(bf16_to_f32(alp[hv]));
         const float dtb = bf16_to_f32(dtp[hv]);
 
-        float* S = state + static_cast<size_t>(hv) * DK * DV;
-        float s_col[DK];
-        for (int k = 0; k < DK; ++k) {
-            s_col[k] = S[k * DV + dv];
-        }
+        float* S = state + (static_cast<size_t>(hv) * DV + static_cast<size_t>(dv)) * DK;
+        float s0 = S[koff];
+        float s1 = S[koff + 1];
+        float s2 = S[koff + 2];
+        float s3 = S[koff + 3];
 
         for (int t = 0; t < tokens; ++t) {
             const float a_in = bf16_to_f32(ap[static_cast<size_t>(t) * HV + hv]) + dtb;
@@ -313,25 +317,42 @@ void dory2_gdp_scan_impl(Context& ctx, const Tensor& qkn, const Tensor& conv_out
                 const float v_val = bf16_to_f32(
                     conv_v[(static_cast<size_t>(s) * HV + hv) * DV + dv]);
                 if (s == 0) {
-                    for (int k = 0; k < DK; ++k) s_col[k] *= g0;
+                    s0 *= g0;
+                    s1 *= g0;
+                    s2 *= g0;
+                    s3 *= g0;
                 }
-                float acc = 0.0f;
-                for (int k = 0; k < DK; ++k) acc += s_col[k] * bf16_to_f32(k_row[k]);
+                const float k0 = bf16_to_f32(k_row[koff]);
+                const float k1 = bf16_to_f32(k_row[koff + 1]);
+                const float k2 = bf16_to_f32(k_row[koff + 2]);
+                const float k3 = bf16_to_f32(k_row[koff + 3]);
+                const float acc = sycl::reduce_over_group(
+                    sg, s0 * k0 + s1 * k1 + s2 * k2 + s3 * k3, sycl::plus<float>());
                 const float d = (v_val - acc) * beta;
-                for (int k = 0; k < DK; ++k) s_col[k] += bf16_to_f32(k_row[k]) * d;
+                s0 += k0 * d;
+                s1 += k1 * d;
+                s2 += k2 * d;
+                s3 += k3 * d;
                 if (s == M - 1) {
-                    float o = 0.0f;
-                    for (int k = 0; k < DK; ++k) o += s_col[k] * bf16_to_f32(q_row[k]);
+                    const float q0 = bf16_to_f32(q_row[koff]);
+                    const float q1 = bf16_to_f32(q_row[koff + 1]);
+                    const float q2 = bf16_to_f32(q_row[koff + 2]);
+                    const float q3 = bf16_to_f32(q_row[koff + 3]);
+                    const float o = sycl::reduce_over_group(
+                        sg, s0 * q0 + s1 * q1 + s2 * q2 + s3 * q3, sycl::plus<float>());
                     result = o * scale;
                 }
             }
-            out[(static_cast<size_t>(t) * HV + hv) * DV + dv] = f32_to_bf16(result);
+            if (lane == 0) {
+                out[(static_cast<size_t>(t) * HV + hv) * DV + dv] = f32_to_bf16(result);
+            }
         }
-        for (int k = 0; k < DK; ++k) {
-            S[k * DV + dv] = s_col[k];
-        }
-    });
-}
+        S[koff] = s0;
+        S[koff + 1] = s1;
+        S[koff + 2] = s2;
+        S[koff + 3] = s3;
+    }
+};
 
 }  // namespace
 
@@ -343,8 +364,13 @@ void dory2_gdp_scan(Context& ctx, const Tensor& qkn, const Tensor& conv_out,
     if (m != kGdpM || hv != kGdpHv || hk != kGdpHk || dk != kGdpDk || dv != kGdpDv) {
         throw std::invalid_argument("dory2_gdp_scan: unsupported GDP geometry");
     }
-    dory2_gdp_scan_impl<kGdpM, kGdpHv, kGdpHk, kGdpDk, kGdpDv>(
-        ctx, qkn, conv_out, a_out, b_out, a_log, dt_bias, state_f32, out_bf16, tokens);
+    const size_t groups = static_cast<size_t>(kGdpHv) * static_cast<size_t>(kGdpDv);
+    ctx.queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(groups * 16), sycl::range<1>(16)),
+        Dory2GdpScanSubgroupKernel<kGdpM, kGdpHv, kGdpHk, kGdpDk, kGdpDv>{
+            qkn.data_as<bf16>(), conv_out.data_as<bf16>(), a_out.data_as<bf16>(),
+            b_out.data_as<bf16>(), a_log.data_as<bf16>(), dt_bias.data_as<bf16>(),
+            state_f32.data_as<float>(), out_bf16.data_as<bf16>(), tokens});
 }
 
 void dory2_gdp_gate_norm(Context& ctx, const Tensor& scan_out, const Tensor& z,
