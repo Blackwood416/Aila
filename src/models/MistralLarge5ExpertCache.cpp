@@ -534,7 +534,7 @@ void MistralLarge5ExpertCache::Release() noexcept {
         if (i < host_chunk_large_.size() && host_chunk_large_[i] && ctx_) {
             try { ctx_->free_host(hc); } catch (...) {}
         } else {
-            _aligned_free(hc);
+            std::free(hc);
         }
     }
     host_chunks_.clear();
@@ -826,7 +826,7 @@ bool MistralLarge5ExpertCache::AllocatePools(Context& ctx, int num_gpu_slots, st
                 }
             }
             if (!hc) {
-                hc = static_cast<uint8_t*>(_aligned_malloc(raw_bytes, 64));
+                hc = static_cast<uint8_t*>(std::aligned_alloc(64, ((raw_bytes + 63) / 64) * 64));
                 if (!hc) return false;
                 alloc_bytes = raw_bytes;
                 is_large = false;

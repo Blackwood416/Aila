@@ -766,7 +766,7 @@ inline void build_grouped_w2_chunk_sparse(
                 if (m) {
                     _mm256_store_ps(tmp, v);
                     do {
-                        unsigned long bit = 0;
+                        unsigned bit = 0;
                         _BitScanForward(&bit, m);
                         active_cols_dst[n_act] = static_cast<uint16_t>(j + static_cast<int>(bit));
                         col_counts_dst[n_act] = 1u;
@@ -797,7 +797,7 @@ inline void build_grouped_w2_chunk_sparse(
                 const __m256 v = _mm256_loadu_ps(h + j);
                 unsigned m = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
                 while (m) {
-                    unsigned long bit = 0;
+                    unsigned bit = 0;
                     _BitScanForward(&bit, m);
                     const int col = j + static_cast<int>(bit);
                     active_cols_dst[n_act] = static_cast<uint16_t>(col);
@@ -847,7 +847,7 @@ inline void build_grouped_w2_chunk_sparse(
                 const __m256 v = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16));
                 unsigned m = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
                 while (m) {
-                    unsigned long bit = 0;
+                    unsigned bit = 0;
                     _BitScanForward(&bit, m);
                     col_mask[j + static_cast<int>(bit)] |= bit_r;
                     m &= (m - 1u);
@@ -866,7 +866,7 @@ inline void build_grouped_w2_chunk_sparse(
                 const __m256 v = _mm256_loadu_ps(h + j);
                 unsigned m = static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_GT_OQ)));
                 while (m) {
-                    unsigned long bit = 0;
+                    unsigned bit = 0;
                     _BitScanForward(&bit, m);
                     col_mask[j + static_cast<int>(bit)] |= bit_r;
                     m &= (m - 1u);
@@ -916,7 +916,7 @@ inline void build_grouped_w2_chunk_sparse(
         const unsigned eq = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi16(mv, z256)));
         unsigned nz_even = (~eq) & 0x55555555u;
         while (nz_even) {
-            unsigned long bit = 0;
+            unsigned bit = 0;
             _BitScanForward(&bit, nz_even);
             const int col = j + static_cast<int>(bit >> 1);
             emit_col(col, col_mask[col]);
