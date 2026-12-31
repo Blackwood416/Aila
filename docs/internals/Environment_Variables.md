@@ -638,6 +638,9 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_DORY2_LOOPS` | int | `auto` | Recurrent loop count override (`auto`/0 = config `n_recurrent_loops`; `1..loop_conditioning_max_loops`). Changes the loop-conditioning progress/budget vectors built at load time. |
 | `AILA_DORY2_KV_CACHE` | string | `auto` | Recurrent attention KV cache policy: `auto` = config `recurrent_kv_cache_mode`; `per_loop` (one KV cache per loop) or `last_loop` (share one cache across loops, overwritten on each loop). GDP conv/SSM state always stays per loop. |
 | `AILA_DORY2_PREFILL_CHUNK` | int | `128` | Prefill chunk size in tokens for Dory2 4B. |
+| `AILA_DORY2_L0_GRAPH` | bool | `1` | Enable (`1`) or disable (`0`) the native Level Zero Regular Command List decode graph for Dory2 4B MLX affine single-token decode. |
+| `AILA_DORY2_DISABLE_FUSE` | bool | `0` | Disable horizontal projection fusion (`InitMlxAffineFusedRows`) in Dory2 4B for A/B debugging. |
+| `AILA_DORY2_CHECK_FUSE` | bool | `0` | Enable runtime numerical cross-check between fused and unfused Dory2 4B projections (debug). |
 
 ---
 

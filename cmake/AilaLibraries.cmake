@@ -81,7 +81,9 @@ set(MODEL_MISTRAL5_SOURCES
 
 set(MODEL_DORY2_SOURCES
     src/ops/dory2/Dory2Ops.cpp
+    src/ops/dory2/Dory2L0Ops.cpp
     src/models/dory2/Dory2Backend.cpp
+    src/models/dory2/Dory2L0Decode.cpp
 )
 
 set(VISION_QWEN35_SOURCES

@@ -1,4 +1,5 @@
 #include "models/dory2/Dory2Backend.hpp"
+#include "models/dory2/Dory2L0Decode.hpp"
 
 #include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"
@@ -1256,6 +1257,12 @@ Tensor& Dory2Backend::Forward(Context& ctx, Session& session, const int* token_i
     }
     const int chunk = std::min(count, prefill_chunk_);
     EnsureScratch(ctx, chunk);
+    if (count == 1) {
+        Tensor* l0_out = nullptr;
+        if (TryForwardL0Decode(ctx, session, token_ids_device, options, l0_out)) {
+            return *l0_out;
+        }
+    }
     const int D = hidden_;
     const float eps = cfg_.rms_norm_eps;
 

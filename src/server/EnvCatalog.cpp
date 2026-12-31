@@ -389,6 +389,15 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
         {"AILA_DORY2_PREFILL_CHUNK", "Dory2 4B", "int", "128",
          "Prefill chunk size in tokens for Dory2 4B.", "",
          ConfigTier::Experimental, ""},
+        {"AILA_DORY2_L0_GRAPH", "Dory2 4B", "bool", "1",
+         "Enable (1) or disable (0) the native Level Zero decode graph for Dory2 4B MLX affine.", "",
+         ConfigTier::Experimental, ""},
+        {"AILA_DORY2_DISABLE_FUSE", "Dory2 4B", "bool", "0",
+         "Disable horizontal projection fusion in Dory2 4B for A/B debugging.", "",
+         ConfigTier::Experimental, ""},
+        {"AILA_DORY2_CHECK_FUSE", "Dory2 4B", "bool", "0",
+         "Enable numerical cross-check between fused and unfused Dory2 4B projections.", "",
+         ConfigTier::Experimental, ""},
 
         // 7. ASR / TTS / YOLO / DiffusionGemma
         {"AILA_BF16_GEMV", "ASR / TTS / YOLO / DiffusionGemma", "int", "1",

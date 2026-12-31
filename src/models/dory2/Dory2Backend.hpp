@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+struct Dory2L0DecodePlan;
+
 // Native NVIDIA Nemotron-Labs Dory 2.0 4B backend.
 // Looped hybrid: input block, recurrent block (Gated DeltaProduct + NoPE GQA
 // attention + ReLU^2 MLP) run 1..4 times with loop conditioning, output block.
@@ -59,6 +61,8 @@ public:
         int max_seq_len_ = 0;
         int current_len_ = 0;
         std::size_t cache_bytes_ = 0;
+        std::unique_ptr<Dory2L0DecodePlan> l0_plan;
+        bool l0_failed = false;
     };
 
     Dory2Backend();
@@ -208,6 +212,16 @@ private:
     void ExecuteLayer(Context& ctx, Session& session, int il, Tensor& h, int T, int kv_pos);
     void EmbedTokens(Context& ctx, const int* ids_device, const int* ids_host, int T,
                      Tensor& out);
+    // Native Level Zero decode graph (single-token decode).
+    bool IsL0DecodeEligible(Context& ctx, const Session& session,
+                            const ForwardOptions& options) const;
+    std::vector<uint64_t> BuildL0Fingerprint(const Session& session) const;
+    std::unique_ptr<Dory2L0DecodePlan> BuildL0DecodePlan(Context& ctx, Session& session,
+                                                         bool token_host_mode,
+                                                         const void* token_src_device,
+                                                         std::vector<uint64_t> fingerprint);
+    bool TryForwardL0Decode(Context& ctx, Session& session, const int* token_ids_device,
+                            const ForwardOptions& options, Tensor*& out_logits);
 
     Dory2TextConfig cfg_{};
     aila::ExecutionPolicy policy_{};
