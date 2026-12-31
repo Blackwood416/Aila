@@ -881,7 +881,8 @@ bool Dory2Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
                                               ? cfg_.max_position_embeddings
                                               : max_seq_len);
     loops_ = resolve_dory2_loops(cfg_);
-    last_loop_kv_ = (resolve_dory2_kv_mode(cfg_) == "last_loop");
+    cfg_.recurrent_kv_cache_mode = resolve_dory2_kv_mode(cfg_);
+    last_loop_kv_ = (cfg_.recurrent_kv_cache_mode == "last_loop");
     prefill_chunk_ = std::clamp(aila::env::read_int("AILA_DORY2_PREFILL_CHUNK", 128), 1,
                                 std::max(1, max_seq_len_));
     group_size_ = 64;
