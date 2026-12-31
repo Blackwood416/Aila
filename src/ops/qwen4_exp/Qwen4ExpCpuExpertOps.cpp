@@ -1,4 +1,5 @@
 #include "Qwen4ExpCpuExpertOps.hpp"
+#include "Qwen4ExpCpuExpertOpsAvx512.hpp"
 #include "base/Profiling.hpp"
 #include "base/EnvUtils.hpp"
 #include "ops/CpuTilePool.hpp"
@@ -23,9 +24,53 @@
 #include <tbb/parallel_for.h>
 #include <tbb/task_arena.h>
 #include <tbb/task_group.h>
+#if !defined(_MSC_VER) && (defined(__x86_64__) || defined(__i386__))
+#include <cpuid.h>
+#endif
 
 namespace ops {
 namespace cpu {
+
+// Runtime AVX-512 VBMI/FMA gate (modeled on Strata's cpu_avx512_ok): CPUID + XCR0 state.
+// Kept in this AVX2 baseline TU so no AVX-512 instruction can appear in the gate.
+bool avx512_runtime_ok() {
+    // Opt-in: measured ~4% slower than AVX2 on i5-11400 + A770 (AVX-512 downclock,
+    // ~20% cold-expert share). Enable explicitly with AILA_Q4E_USE_AVX512=1.
+    const char* use = std::getenv("AILA_Q4E_USE_AVX512");
+    if (use == nullptr || use[0] != '1') return false;
+    if (const char* e = std::getenv("AILA_Q4E_FORCE_AVX2"); e != nullptr && e[0] == '1') return false;
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
+    unsigned r[4] = {0, 0, 0, 0};
+    auto cpuid = [&](unsigned leaf, unsigned sub) {
+#if defined(_MSC_VER)
+        int x[4];
+        __cpuidex(x, static_cast<int>(leaf), static_cast<int>(sub));
+        for (int i = 0; i < 4; ++i) r[i] = static_cast<unsigned>(x[i]);
+#else
+        __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+#endif
+    };
+    cpuid(0, 0);
+    if (r[0] < 7) return false;
+    cpuid(1, 0);
+    if (!((r[2] >> 27) & 1u)) return false;  // OSXSAVE
+#if defined(_MSC_VER)
+    const unsigned long long xcr0 = _xgetbv(0);
+#else
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    const unsigned long long xcr0 = (static_cast<unsigned long long>(hi) << 32) | lo;
+#endif
+    if ((xcr0 & 0xE6u) != 0xE6u) return false;  // OS saves ZMM state
+    cpuid(7, 0);
+    const unsigned ebx = r[1], ecx = r[2];
+    // AVX512F(16) BW(30) VL(31) DQ(17) VBMI(1) VNNI(11)
+    return ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) &&
+           ((ebx >> 31) & 1u) && ((ecx >> 1) & 1u) && ((ecx >> 11) & 1u);
+#else
+    return false;
+#endif
+}
 
 static constexpr float kDefaultNf4QuantMap[16] = {
     -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
@@ -108,6 +153,21 @@ inline void unpack_nf4_16bytes_avx2(
 constexpr int kMaxStackTokens = 4;
 
 } // namespace
+
+namespace avx512_kernels {
+thread_local bool g_in_selftest = false;
+bool self_test();
+bool available() {
+    static const bool ok = [] {
+        const bool gate = avx512_runtime_ok();
+        if (!gate) return false;
+        const bool pass = self_test();
+        std::fprintf(stderr, "[Q4E CPU AVX512] runtime gate enabled (self_test=%s)\n", pass ? "PASS" : "FAIL");
+        return pass;
+    }();
+    return ok;
+}
+} // namespace avx512_kernels
 
 // =========================================================================
 // Scalar Implementations
@@ -570,6 +630,11 @@ static inline __attribute__((always_inline)) float nf4_q8_dot_activation64(const
     const MoeNestedScaleHost& nested, size_t row, const int8_t* input,
     const float* input_scales, __m128i lut, float lut_scale, bool nf4_scale_shift) {
     static_assert(Columns > 0 && Columns % 64 == 0, "NF4Q8 A64 requires complete 64-weight blocks");
+    if (!avx512_kernels::g_in_selftest && avx512_kernels::available()) {
+        return avx512_kernels::nf4_q8_dot_activation64(packed, absmax, nested, row,
+            input, input_scales, lut, lut_scale, nf4_scale_shift,
+            static_cast<int>(Mode), Columns);
+    }
     const auto mask = _mm256_set1_epi8(15);
     const auto ones = _mm256_set1_epi16(1);
     const auto table = _mm256_broadcastsi128_si256(lut);
@@ -736,6 +801,11 @@ static inline __attribute__((always_inline)) void nf4_q8_dot_activation64_rows4(
     const int8_t* input, const float* input_scales, __m128i lut, float lut_scale,
     bool nf4_scale_shift, float* output) {
     static_assert(Columns > 0 && Columns % 64 == 0, "NF4Q8 A64 requires complete 64-weight blocks");
+    if (!avx512_kernels::g_in_selftest && avx512_kernels::available()) {
+        avx512_kernels::nf4_q8_dot_activation64_rows4(packed, absmax, nested, row0, row1, row2, row3,
+            input, input_scales, lut, lut_scale, nf4_scale_shift, static_cast<int>(Mode), Columns, output);
+        return;
+    }
     const auto mask = _mm256_set1_epi8(15);
     const auto ones = _mm256_set1_epi16(1);
     const auto table = _mm256_broadcastsi128_si256(lut);
@@ -1650,6 +1720,12 @@ static void cpu_expert_gate_up_swiglu_avx2_impl(
     int in_features,
     int intermediate_size,
     int blocksize) {
+    if (blocksize == 64 && (in_features % 64) == 0 && tokens >= 1 &&
+        tokens <= 4 && !avx512_kernels::g_in_selftest && avx512_kernels::available()) {
+        avx512_kernels::gate_up_swiglu(slot, x_f32, h, r_begin, r_end, tokens,
+                                       quant_map, in_features, intermediate_size, blocksize);
+        return;
+    }
     const float* qmap = resolve_quant_map(quant_map);
     const int num_blocks = in_features / blocksize;
     const int bytes_per_block = blocksize / 2;
@@ -1761,6 +1837,12 @@ static void cpu_expert_down_avx2_impl(
     int intermediate_size,
     int out_features,
     int blocksize) {
+    if (blocksize == 64 && (intermediate_size % 64) == 0 && tokens >= 1 &&
+        tokens <= 4 && !avx512_kernels::g_in_selftest && avx512_kernels::available()) {
+        avx512_kernels::down(slot, h_f32, out, row_begin, row_end, tokens,
+                             quant_map, weight, accumulate, intermediate_size, out_features, blocksize);
+        return;
+    }
     const float* qmap = resolve_quant_map(quant_map);
     const int num_blocks = intermediate_size / blocksize;
     const int bytes_per_block = blocksize / 2;
@@ -1831,6 +1913,48 @@ static void cpu_expert_down_avx2_impl(
 }
 
 #endif // __AVX2__
+
+void nf4_q8_dot_activation64_rows4_avx2_ref(const uint8_t* packed, const float* absmax,
+    const MoeNestedScaleHost& nested, size_t row0, size_t row1, size_t row2, size_t row3,
+    const int8_t* input, const float* input_scales, __m128i lut, float lut_scale,
+    bool nf4_scale_shift, int scale_mode, int columns, float* output) {
+    if (columns == 2048 && scale_mode == static_cast<int>(A64ScaleMode::FlatF32))
+        nf4_q8_dot_activation64_rows4<2048, A64ScaleMode::FlatF32>(packed, absmax, nested,
+            row0, row1, row2, row3, input, input_scales, lut, lut_scale, nf4_scale_shift, output);
+    else if (columns == 2048 && scale_mode == static_cast<int>(A64ScaleMode::Nested256))
+        nf4_q8_dot_activation64_rows4<2048, A64ScaleMode::Nested256>(packed, absmax, nested,
+            row0, row1, row2, row3, input, input_scales, lut, lut_scale, nf4_scale_shift, output);
+}
+
+float nf4_q8_dot_activation64_avx2_ref(const uint8_t* packed, const float* absmax,
+    const MoeNestedScaleHost& nested, size_t row, const int8_t* input,
+    const float* input_scales, __m128i lut, float lut_scale, bool nf4_scale_shift,
+    int scale_mode, int columns) {
+    if (columns == 2048 && scale_mode == static_cast<int>(A64ScaleMode::FlatF32))
+        return nf4_q8_dot_activation64<2048, A64ScaleMode::FlatF32>(packed, absmax, nested, row, input,
+            input_scales, lut, lut_scale, nf4_scale_shift);
+    if (columns == 2048 && scale_mode == static_cast<int>(A64ScaleMode::Nested256))
+        return nf4_q8_dot_activation64<2048, A64ScaleMode::Nested256>(packed, absmax, nested, row, input,
+            input_scales, lut, lut_scale, nf4_scale_shift);
+    if (columns == 512 && scale_mode == static_cast<int>(A64ScaleMode::Nested256))
+        return nf4_q8_dot_activation64<512, A64ScaleMode::Nested256>(packed, absmax, nested, row, input,
+            input_scales, lut, lut_scale, nf4_scale_shift);
+    return 0.0f;
+}
+
+void gate_up_swiglu_avx2_ref(const MoeExpertSlotHost& slot, const float* x_f32, bf16* h,
+                             int r_begin, int r_end, int tokens, const float* quant_map,
+                             int in_features, int intermediate_size, int blocksize) {
+    cpu_expert_gate_up_swiglu_avx2_impl(slot, x_f32, h, r_begin, r_end, tokens, quant_map,
+                                        in_features, intermediate_size, blocksize);
+}
+void down_avx2_ref(const MoeExpertSlotHost& slot, const float* h_f32, float* out,
+                   int row_begin, int row_end, int tokens, const float* quant_map,
+                   float weight, bool accumulate, int intermediate_size, int out_features,
+                   int blocksize) {
+    cpu_expert_down_avx2_impl(slot, h_f32, out, row_begin, row_end, tokens, quant_map,
+                              weight, accumulate, intermediate_size, out_features, blocksize);
+}
 
 void cpu_expert_gate_up_swiglu_avx2(
     const MoeExpertSlotHost& slot,
