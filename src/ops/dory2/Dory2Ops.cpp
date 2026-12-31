@@ -64,17 +64,19 @@ void dory2_entry_mix(Context& ctx, const Tensor& normed, const Tensor& input_h,
     });
 }
 
-void dory2_scale_gate_inplace(Context& ctx, Tensor& inout, const Tensor& gate,
-                              int rows, int dim) {
+void dory2_gate_residual(Context& ctx, Tensor& h, const Tensor& u, const Tensor& gate,
+                         int rows, int dim) {
     if (rows <= 0 || dim <= 0) return;
-    auto* xp = inout.data_as<bf16>();
+    auto* hp = h.data_as<bf16>();
+    const auto* up = u.data_as<bf16>();
     const auto* gp = gate.data_as<bf16>();
     const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(dim);
     ctx.queue().parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
         const size_t i = idx[0];
         const int c = static_cast<int>(i % static_cast<size_t>(dim));
         const float scale = 1.0f + bf16_to_f32(gp[c]);
-        xp[i] = f32_to_bf16(bf16_to_f32(xp[i]) * scale);
+        const bf16 gated = f32_to_bf16(bf16_to_f32(up[i]) * scale);
+        hp[i] = f32_to_bf16(bf16_to_f32(hp[i]) + bf16_to_f32(gated));
     });
 }
 
@@ -107,38 +109,21 @@ void dory2_state_beta(Context& ctx, const Tensor& proj, const Tensor& alpha_f32,
     });
 }
 
-void dory2_lerp_vec(Context& ctx, const Tensor& a, const Tensor& b, const Tensor& t_vec,
-                    Tensor& out, int rows, int dim) {
+void dory2_state_update(Context& ctx, Tensor& state, const Tensor& h, const Tensor& beta,
+                        const Tensor& exit_gate, int rows, int dim) {
     if (rows <= 0 || dim <= 0) return;
-    const auto* ap = a.data_as<bf16>();
-    const auto* bp = b.data_as<bf16>();
-    const auto* tp = t_vec.data_as<bf16>();
-    auto* op = out.data_as<bf16>();
+    auto* sp = state.data_as<bf16>();
+    const auto* hp = h.data_as<bf16>();
+    const auto* bp = beta.data_as<bf16>();
+    const auto* ep = exit_gate.data_as<bf16>();
     const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(dim);
     ctx.queue().parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
         const size_t i = idx[0];
         const int c = static_cast<int>(i % static_cast<size_t>(dim));
-        const float av = bf16_to_f32(ap[i]);
-        const float bv = bf16_to_f32(bp[i]);
-        const float tv = bf16_to_f32(tp[c]);
-        op[i] = f32_to_bf16(av + (bv - av) * tv);
-    });
-}
-
-void dory2_lerp_rows(Context& ctx, const Tensor& a, const Tensor& b, const Tensor& t_rows,
-                     Tensor& out, int rows, int dim) {
-    if (rows <= 0 || dim <= 0) return;
-    const auto* ap = a.data_as<bf16>();
-    const auto* bp = b.data_as<bf16>();
-    const auto* tp = t_rows.data_as<bf16>();
-    auto* op = out.data_as<bf16>();
-    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(dim);
-    ctx.queue().parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
-        const size_t i = idx[0];
-        const float av = bf16_to_f32(ap[i]);
-        const float bv = bf16_to_f32(bp[i]);
-        const float tv = bf16_to_f32(tp[i]);
-        op[i] = f32_to_bf16(av + (bv - av) * tv);
+        const float s0 = bf16_to_f32(sp[i]);
+        const float hv = bf16_to_f32(hp[i]);
+        const float ns = bf16_to_f32(f32_to_bf16(s0 + (hv - s0) * bf16_to_f32(bp[i])));
+        sp[i] = f32_to_bf16(s0 + (ns - s0) * bf16_to_f32(ep[c]));
     });
 }
 
@@ -162,6 +147,30 @@ void dory2_relu2(Context& ctx, const Tensor& x, Tensor& out, int64_t n) {
         const float v = bf16_to_f32(xp[i]);
         const float r = v > 0.0f ? v : 0.0f;
         op[i] = f32_to_bf16(r * r);
+    });
+}
+
+void dory2_split3(Context& ctx, const Tensor& src, Tensor& d0, int w0, Tensor& d1, int w1,
+                  Tensor& d2, int w2, int rows) {
+    const int total_cols = w0 + w1 + w2;
+    if (rows <= 0 || w0 < 0 || w1 < 0 || w2 < 0 || total_cols <= 0) return;
+    const auto* sp = src.data_as<bf16>();
+    auto* p0 = w0 > 0 ? d0.data_as<bf16>() : nullptr;
+    auto* p1 = w1 > 0 ? d1.data_as<bf16>() : nullptr;
+    auto* p2 = w2 > 0 ? d2.data_as<bf16>() : nullptr;
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(total_cols);
+    ctx.queue().parallel_for(sycl::range<1>(total), [=](sycl::id<1> idx) {
+        const size_t i = idx[0];
+        const size_t r = i / static_cast<size_t>(total_cols);
+        const int c = static_cast<int>(i % static_cast<size_t>(total_cols));
+        const bf16 v = sp[i];
+        if (c < w0) {
+            p0[r * static_cast<size_t>(w0) + static_cast<size_t>(c)] = v;
+        } else if (c < w0 + w1) {
+            p1[r * static_cast<size_t>(w1) + static_cast<size_t>(c - w0)] = v;
+        } else {
+            p2[r * static_cast<size_t>(w2) + static_cast<size_t>(c - w0 - w1)] = v;
+        }
     });
 }
 

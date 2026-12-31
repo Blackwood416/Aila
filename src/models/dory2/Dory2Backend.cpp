@@ -483,6 +483,132 @@ bool Dory2Backend::LoadLinear(Context& ctx, const ModelWeights& weights,
     return true;
 }
 
+void Dory2Backend::ReleaseLinearGroup(const std::vector<DLinear*>& srcs) {
+    for (DLinear* s : srcs) {
+        s->w = Tensor{};
+        s->s = Tensor{};
+        s->b = Tensor{};
+        s->bias = Tensor{};
+        s->has_bias = false;
+        s->proj = Projection{};
+    }
+}
+
+bool Dory2Backend::FuseLinearGroup(Context& ctx, const std::vector<DLinear*>& srcs,
+                                   DLinear& dst, std::string* err) {
+    if (aila::env::read_int("AILA_DORY2_DISABLE_FUSE", 0) != 0) return false;
+    if (srcs.size() < 2 || srcs.size() > 4) return false;
+    const DLinear* ref = srcs.front();
+    if (!ref || !ref->valid() || ref->in_features <= 0) return false;
+    bool all_mlx = true;
+    bool all_bf16 = true;
+    bool any_bias = false;
+    int64_t total_out = 0;
+    for (const DLinear* s : srcs) {
+        if (!s || !s->valid() || s->in_features != ref->in_features ||
+            s->out_features <= 0 || (s->out_features % 32) != 0) {
+            return false;
+        }
+        all_mlx = all_mlx && s->proj.IsMlxAffine();
+        all_bf16 = all_bf16 && s->proj.IsBf16();
+        any_bias = any_bias || s->has_bias;
+        total_out += s->out_features;
+    }
+    if (!all_mlx && !all_bf16) return false;
+
+    if (all_mlx) {
+        bool ok = false;
+        if (srcs.size() == 2) {
+            ok = dst.proj.InitMlxAffineFusedRows(ctx, srcs[0]->proj, srcs[1]->proj, err);
+        } else if (srcs.size() == 3) {
+            ok = dst.proj.InitMlxAffineFusedRows(ctx, srcs[0]->proj, srcs[1]->proj,
+                                                 srcs[2]->proj, err);
+        } else {
+            ok = dst.proj.InitMlxAffineFusedRows(ctx, srcs[0]->proj, srcs[1]->proj,
+                                                 srcs[2]->proj, srcs[3]->proj, err);
+        }
+        if (!ok) {
+            set_err(err, "Dory2: MLX affine row fusion failed");
+            return false;
+        }
+    } else {
+        dst.w = Tensor::allocate(ctx, {total_out, ref->in_features}, aila::DType::bf16);
+        int64_t off = 0;
+        for (const DLinear* s : srcs) {
+            ctx.queue().memcpy(static_cast<uint8_t*>(dst.w.data()) + static_cast<size_t>(off) * 2,
+                               s->w.data(), s->w.size_bytes());
+            off += s->out_features;
+        }
+        ctx.synchronize();
+        if (!dst.proj.InitBf16(ctx, dst.w, ref->in_features, static_cast<int>(total_out),
+                               /*preprocessed=*/false, /*prepare_gemv=*/true)) {
+            set_err(err, "Dory2: BF16 row fusion failed");
+            return false;
+        }
+    }
+    dst.in_features = ref->in_features;
+    dst.out_features = static_cast<int>(total_out);
+
+    static const bool check_ = aila::env::read_int("AILA_DORY2_CHECK_FUSE", 0) != 0;
+    if (check_) {
+        for (int M : {8, 1, 3}) {
+            std::vector<bf16> hx(static_cast<size_t>(M) * ref->in_features);
+            for (size_t i = 0; i < hx.size(); ++i) hx[i] = bf16(std::sin(static_cast<float>(i) * 0.13f));
+            Tensor x = Tensor::allocate(ctx, {M, ref->in_features}, aila::DType::bf16);
+            Tensor yf = Tensor::allocate(ctx, {M, total_out}, aila::DType::bf16);
+            Tensor ys = Tensor::allocate(ctx, {M, ref->out_features}, aila::DType::bf16);
+            ctx.memcpy_h2d(x.data(), hx.data(), hx.size() * sizeof(bf16));
+            ProjectionScratch scratch;
+            dst.proj.Forward(ctx, scratch, x, yf, M);
+            ctx.synchronize();
+            std::vector<uint16_t> hf(static_cast<size_t>(M) * total_out);
+            ctx.memcpy_d2h(hf.data(), yf.data(), hf.size() * sizeof(uint16_t));
+            int64_t off = 0;
+            int bad = 0;
+            for (DLinear* s : srcs) {
+                s->proj.Forward(ctx, scratch, x, ys, M);
+                ctx.synchronize();
+                std::vector<uint16_t> hs(static_cast<size_t>(M) * s->out_features);
+                ctx.memcpy_d2h(hs.data(), ys.data(), hs.size() * sizeof(uint16_t));
+                float maxd = 0.0f;
+                for (int m = 0; m < M; ++m) {
+                    for (int64_t i = 0; i < s->out_features; ++i) {
+                        const float fv = bf16_bits_to_f32(hf[static_cast<size_t>(m) * total_out + off + i]);
+                        const float sv = bf16_bits_to_f32(hs[static_cast<size_t>(m) * s->out_features + i]);
+                        maxd = std::max(maxd, std::abs(fv - sv));
+                    }
+                }
+                if (maxd > 1e-3f || std::isnan(maxd)) {
+                    ++bad;
+                    AILA_LOG_INFO("[Dory2CheckFuseM] M=%d out=%d off=%lld maxdiff=%.6f", M,
+                                  s->out_features, static_cast<long long>(off), maxd);
+                }
+                off += s->out_features;
+            }
+            if (bad == 0) AILA_LOG_INFO("[Dory2CheckFuseM] M=%d OK total_out=%lld off=%lld", M,
+                                        static_cast<long long>(total_out), static_cast<long long>(off));
+            x = Tensor{}; yf = Tensor{}; ys = Tensor{};
+        }
+    }
+
+    if (any_bias) {
+        std::vector<bf16> tmp(static_cast<size_t>(total_out), bf16(0.0f));
+        int64_t off = 0;
+        for (const DLinear* s : srcs) {
+            if (s->has_bias) {
+                ctx.synchronize();
+                ctx.memcpy_d2h(tmp.data() + off, s->bias.data(),
+                               static_cast<size_t>(s->out_features) * sizeof(bf16));
+            }
+            off += s->out_features;
+        }
+        dst.bias = Tensor::allocate(ctx, {total_out}, aila::DType::bf16);
+        ctx.memcpy_h2d(dst.bias.data(), tmp.data(), tmp.size() * sizeof(bf16));
+        dst.has_bias = true;
+    }
+    return true;
+}
+
 void Dory2Backend::LoadEmbedding(Context& ctx, const ModelWeights& weights,
                                  const std::string& base, int group_size, Tensor& dst) {
     if (!weights.has_host(base + ".weight")) {
@@ -709,12 +835,18 @@ void Dory2Backend::EnsureScratch(Context& ctx, int max_chunk) {
     mlp_act_ = Tensor::allocate(ctx, {T, cfg_.intermediate_size}, aila::DType::bf16);
     const int q_dim = cfg_.num_attention_heads * cfg_.head_dim;
     const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    attn_qkv_ = Tensor::allocate(ctx, {T, q_dim + 2 * kv_dim}, aila::DType::bf16);
     q_ = Tensor::allocate(ctx, {T, q_dim}, aila::DType::bf16);
     k_ = Tensor::allocate(ctx, {T, kv_dim}, aila::DType::bf16);
     v_ = Tensor::allocate(ctx, {T, kv_dim}, aila::DType::bf16);
     attn_out_ = Tensor::allocate(ctx, {T, q_dim}, aila::DType::bf16);
-    gdp_v_ = Tensor::allocate(ctx, {T, m_ * vd_}, aila::DType::bf16);
-    gdp_k_ = Tensor::allocate(ctx, {T, m_ * kd_}, aila::DType::bf16);
+
+    const int gdp_v_dim = m_ * vd_;
+    const int gdp_k_dim = m_ * kd_;
+    gdp_proj1_ = Tensor::allocate(ctx, {T, gdp_v_dim + gdp_k_dim + kd_}, aila::DType::bf16);
+    gdp_proj2_ = Tensor::allocate(ctx, {T, vd_ + hv_ + m_ * hv_}, aila::DType::bf16);
+    gdp_v_ = Tensor::allocate(ctx, {T, gdp_v_dim}, aila::DType::bf16);
+    gdp_k_ = Tensor::allocate(ctx, {T, gdp_k_dim}, aila::DType::bf16);
     gdp_q_ = Tensor::allocate(ctx, {T, kd_}, aila::DType::bf16);
     gdp_a_ = Tensor::allocate(ctx, {T, hv_}, aila::DType::bf16);
     gdp_b_ = Tensor::allocate(ctx, {T, m_ * hv_}, aila::DType::bf16);
@@ -729,7 +861,6 @@ void Dory2Backend::EnsureScratch(Context& ctx, int max_chunk) {
     proj_out_ = Tensor::allocate(ctx, {T, D}, aila::DType::bf16);
     ids_dev_buf_ = Tensor::allocate(ctx, {T}, aila::DType::s32);
     beta_ = Tensor::allocate(ctx, {T, D}, aila::DType::bf16);
-    new_state_ = Tensor::allocate(ctx, {T, D}, aila::DType::bf16);
 }
 
 bool Dory2Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
@@ -866,6 +997,39 @@ bool Dory2Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
             }
         }
 
+        // Horizontal fusion of same-input projections into single GEMM/GEMV launches.
+        for (int p = 0; p < n_phys_; ++p) {
+            auto& lw = layers_[static_cast<size_t>(p)];
+            std::string ferr;
+            if (lw.kind == 'M') {
+                DLinear f1, f2;
+                const bool ok1 = FuseLinearGroup(
+                    ctx, {&lw.v_proj, &lw.k_proj, &lw.q_proj}, f1, &ferr);
+                const bool ok2 = ok1 && FuseLinearGroup(
+                    ctx, {&lw.z_proj, &lw.a_proj, &lw.b_proj}, f2, &ferr);
+                if (ok1 && ok2) {
+                    lw.gdp_qkv = std::move(f1);
+                    lw.gdp_zab = std::move(f2);
+                    lw.fused_gdp = true;
+                    ReleaseLinearGroup({&lw.v_proj, &lw.k_proj, &lw.q_proj, &lw.z_proj, &lw.a_proj,
+                                        &lw.b_proj});
+                } else {
+                    AILA_LOG_DEBUG("[Dory2] GDP projection fusion disabled at layer %d: %s",
+                                   p, ferr.c_str());
+                }
+            } else if (lw.kind == '*') {
+                DLinear f1;
+                if (FuseLinearGroup(ctx, {&lw.aq_proj, &lw.ak_proj, &lw.av_proj}, f1, &ferr)) {
+                    lw.attn_qkv = std::move(f1);
+                    lw.fused_attn = true;
+                    ReleaseLinearGroup({&lw.aq_proj, &lw.ak_proj, &lw.av_proj});
+                } else {
+                    AILA_LOG_DEBUG("[Dory2] Attention projection fusion disabled at layer %d: %s",
+                                   p, ferr.c_str());
+                }
+            }
+        }
+
         if (!LoadLinear(ctx, weights, "model.state_update.proj", group_size_, state_proj_,
                         /*require_bias=*/true, error_message)) {
             return false;
@@ -958,6 +1122,14 @@ void Dory2Backend::ExecuteLayer(Context& ctx, Session& session, int il, Tensor& 
     const int D = hidden_;
     const float eps = cfg_.rms_norm_eps;
 
+    auto fwd_proj = [&](DLinear& p, Tensor& in, Tensor& out, int rows) {
+        if (p.has_bias) {
+            p.proj.ForwardBias(ctx, linear_scratch_, in, p.bias, out, rows);
+        } else {
+            p.proj.Forward(ctx, linear_scratch_, in, out, rows);
+        }
+    };
+
     ops::rms_norm(ctx, h, lw.norm_w, eps, norm_, T, D);
     Tensor* mixer_in = &norm_;
     if (vl.has_cond) {
@@ -975,55 +1147,105 @@ void Dory2Backend::ExecuteLayer(Context& ctx, Session& session, int il, Tensor& 
         mixer_in = &mix_;
     }
 
+    auto make_view = [&](bf16* base, int cols) -> Tensor {
+        return Tensor::view(ctx, base, {T, cols}, aila::DType::bf16);
+    };
+
     if (vl.kind == 'M') {
         auto& ls = session.vlayers_[static_cast<size_t>(il)];
-        lw.v_proj.proj.Forward(ctx, linear_scratch_, *mixer_in, gdp_v_, T);
-        lw.k_proj.proj.Forward(ctx, linear_scratch_, *mixer_in, gdp_k_, T);
-        lw.q_proj.proj.Forward(ctx, linear_scratch_, *mixer_in, gdp_q_, T);
-        lw.z_proj.proj.Forward(ctx, linear_scratch_, *mixer_in, gdp_z_, T);
-        lw.a_proj.proj.Forward(ctx, linear_scratch_, *mixer_in, gdp_a_, T);
-        lw.b_proj.proj.Forward(ctx, linear_scratch_, *mixer_in, gdp_b_, T);
+        Tensor gv, gk, gq, gz, ga, gb;
+        Tensor *pv = &gdp_v_, *pk = &gdp_k_, *pq = &gdp_q_;
+        Tensor *pz = &gdp_z_, *pa = &gdp_a_, *pb = &gdp_b_;
+        const int gdp_v_dim = m_ * vd_;
+        const int gdp_k_dim = m_ * kd_;
+        if (lw.fused_gdp) {
+            fwd_proj(lw.gdp_qkv, *mixer_in, gdp_proj1_, T);
+            fwd_proj(lw.gdp_zab, *mixer_in, gdp_proj2_, T);
+            if (T == 1) {
+                auto* p1 = gdp_proj1_.data_as<bf16>();
+                auto* p2 = gdp_proj2_.data_as<bf16>();
+                gv = make_view(p1, gdp_v_dim);
+                gk = make_view(p1 + static_cast<size_t>(gdp_v_dim), gdp_k_dim);
+                gq = make_view(p1 + static_cast<size_t>(gdp_v_dim + gdp_k_dim), kd_);
+                gz = make_view(p2, vd_);
+                ga = make_view(p2 + static_cast<size_t>(vd_), hv_);
+                gb = make_view(p2 + static_cast<size_t>(vd_ + hv_), m_ * hv_);
+                pv = &gv; pk = &gk; pq = &gq; pz = &gz; pa = &ga; pb = &gb;
+            } else {
+                // Fused output is row-major [T, total_out]; split per projection.
+                ops::dory2_split3(ctx, gdp_proj1_, gdp_v_, gdp_v_dim, gdp_k_, gdp_k_dim,
+                                  gdp_q_, kd_, T);
+                ops::dory2_split3(ctx, gdp_proj2_, gdp_z_, vd_, gdp_a_, hv_, gdp_b_, m_ * hv_,
+                                  T);
+            }
+        } else {
+            fwd_proj(lw.v_proj, *mixer_in, gdp_v_, T);
+            fwd_proj(lw.k_proj, *mixer_in, gdp_k_, T);
+            fwd_proj(lw.q_proj, *mixer_in, gdp_q_, T);
+            fwd_proj(lw.z_proj, *mixer_in, gdp_z_, T);
+            fwd_proj(lw.a_proj, *mixer_in, gdp_a_, T);
+            fwd_proj(lw.b_proj, *mixer_in, gdp_b_, T);
+        }
         const int K = cfg_.linear_conv_kernel_dim;
-        ops::dory2_gdp_conv1d_silu(ctx, gdp_v_, gdp_k_, gdp_q_, lw.conv_w, ls.conv_state,
+        ops::dory2_gdp_conv1d_silu(ctx, *pv, *pk, *pq, lw.conv_w, ls.conv_state,
                                    conv_out_, T, m_ * vd_, m_ * kd_, kd_, K);
         ops::dory2_gdp_norm_qk(ctx, conv_out_, qkn_, T, m_, m_ * vd_, m_ * kd_, kd_, hk_, dk_);
-        ops::dory2_gdp_scan(ctx, qkn_, conv_out_, gdp_a_, gdp_b_, lw.a_log, lw.dt_bias,
+        ops::dory2_gdp_scan(ctx, qkn_, conv_out_, *pa, *pb, lw.a_log, lw.dt_bias,
                             ls.ssm_state, gdp_o_, T, m_, hv_, hk_, dk_, dv_);
         const int groups = hk_;
         const int group_dim = vd_ / hk_;
-        ops::dory2_gdp_gate_norm(ctx, gdp_o_, gdp_z_, lw.gdp_norm, gdp_n_, T, groups,
+        ops::dory2_gdp_gate_norm(ctx, gdp_o_, *pz, lw.gdp_norm, gdp_n_, T, groups,
                                  group_dim, eps);
-        lw.out_proj.proj.Forward(ctx, linear_scratch_, gdp_n_, u_, T);
+        fwd_proj(lw.out_proj, gdp_n_, u_, T);
     } else if (vl.kind == '*') {
         auto& kvls = session.vlayers_[static_cast<size_t>(vl.kv_alias)];
-        lw.aq_proj.proj.Forward(ctx, linear_scratch_, *mixer_in, q_, T);
-        lw.ak_proj.proj.Forward(ctx, linear_scratch_, *mixer_in, k_, T);
-        lw.av_proj.proj.Forward(ctx, linear_scratch_, *mixer_in, v_, T);
-        ops::copy_to_cache(ctx, k_, kvls.k_cache, T, kv_pos, cfg_.num_key_value_heads,
+        Tensor qv, kv, vv;
+        Tensor *pq = &q_, *pk = &k_, *pv = &v_;
+        const int q_dim = cfg_.num_attention_heads * cfg_.head_dim;
+        const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+        if (lw.fused_attn) {
+            fwd_proj(lw.attn_qkv, *mixer_in, attn_qkv_, T);
+            if (T == 1) {
+                auto* ap = attn_qkv_.data_as<bf16>();
+                qv = make_view(ap, q_dim);
+                kv = make_view(ap + static_cast<size_t>(q_dim), kv_dim);
+                vv = make_view(ap + static_cast<size_t>(q_dim + kv_dim), kv_dim);
+                pq = &qv; pk = &kv; pv = &vv;
+            } else {
+                ops::dory2_split3(ctx, attn_qkv_, q_, q_dim, k_, kv_dim, v_, kv_dim, T);
+            }
+        } else {
+            fwd_proj(lw.aq_proj, *mixer_in, q_, T);
+            fwd_proj(lw.ak_proj, *mixer_in, k_, T);
+            fwd_proj(lw.av_proj, *mixer_in, v_, T);
+        }
+        ops::copy_to_cache(ctx, *pk, kvls.k_cache, T, kv_pos, cfg_.num_key_value_heads,
                            cfg_.head_dim, max_seq_len_);
-        ops::copy_to_cache(ctx, v_, kvls.v_cache, T, kv_pos, cfg_.num_key_value_heads,
+        ops::copy_to_cache(ctx, *pv, kvls.v_cache, T, kv_pos, cfg_.num_key_value_heads,
                            cfg_.head_dim, max_seq_len_);
         if (T == 1) {
-            ops::attention_decode(ctx, q_, kvls.k_cache, kvls.v_cache, attn_out_,
+            ops::attention_decode(ctx, *pq, kvls.k_cache, kvls.v_cache, attn_out_,
                                   decode_scores_, cfg_.num_attention_heads,
                                   cfg_.num_key_value_heads, cfg_.head_dim, kv_pos + 1, nullptr);
         } else {
-            ops::attention_prefill_cached(ctx, q_, kvls.k_cache, kvls.v_cache, attn_out_,
+            ops::attention_prefill_cached(ctx, *pq, kvls.k_cache, kvls.v_cache, attn_out_,
                                           dummy_scores_, T, kv_pos, cfg_.num_attention_heads,
                                           cfg_.num_key_value_heads, cfg_.head_dim, max_seq_len_);
         }
-        lw.ao_proj.proj.Forward(ctx, linear_scratch_, attn_out_, u_, T);
+        fwd_proj(lw.ao_proj, attn_out_, u_, T);
     } else {
-        lw.up_proj.proj.Forward(ctx, linear_scratch_, *mixer_in, mlp_up_, T);
+        fwd_proj(lw.up_proj, *mixer_in, mlp_up_, T);
         ops::dory2_relu2(ctx, mlp_up_, mlp_act_,
                          static_cast<int64_t>(T) * cfg_.intermediate_size);
-        lw.down_proj.proj.Forward(ctx, linear_scratch_, mlp_act_, u_, T);
+        fwd_proj(lw.down_proj, mlp_act_, u_, T);
     }
 
     if (vl.has_cond) {
-        ops::dory2_scale_gate_inplace(ctx, u_, lw.vecs.gate[static_cast<size_t>(vl.cond_slot)], T, D);
+        ops::dory2_gate_residual(ctx, h, u_, lw.vecs.gate[static_cast<size_t>(vl.cond_slot)],
+                                 T, D);
+    } else {
+        ops::residual_add(ctx, h, u_, static_cast<int>(static_cast<int64_t>(T) * D));
     }
-    ops::residual_add(ctx, h, u_, static_cast<int>(static_cast<int64_t>(T) * D));
 }
 
 Tensor& Dory2Backend::Forward(Context& ctx, Session& session, const int* token_ids_device,
@@ -1076,11 +1298,10 @@ Tensor& Dory2Backend::Forward(Context& ctx, Session& session, const int* token_i
             state_proj_.proj.ForwardBias(ctx, linear_scratch_, loop_in_, state_proj_.bias,
                                          proj_out_, T);
             ops::dory2_state_beta(ctx, proj_out_, state_alpha_f32_, beta_, T, D);
-            ops::dory2_lerp_rows(ctx, state_, h_, beta_, new_state_, T, D);
             Tensor egate = Tensor::view(ctx, seam_exit_gate_.data_as<bf16>() +
                                                 static_cast<size_t>(k) * D,
                                         {D}, aila::DType::bf16);
-            ops::dory2_lerp_vec(ctx, state_, new_state_, egate, state_, T, D);
+            ops::dory2_state_update(ctx, state_, h_, beta_, egate, T, D);
         }
 
         ops::copy_tensor(ctx, state_, h_, T * D);

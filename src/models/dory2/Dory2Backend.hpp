@@ -166,12 +166,17 @@ private:
         CondVecs vecs;
         // GDP ('M')
         DLinear q_proj, k_proj, v_proj, z_proj, a_proj, b_proj, out_proj;
+        DLinear gdp_qkv;  // horizontal fusion of [v_proj, k_proj, q_proj]
+        DLinear gdp_zab;  // horizontal fusion of [z_proj, a_proj, b_proj]
+        bool fused_gdp = false;
         Tensor conv_w;   // [conv_dim, K] bf16
         Tensor a_log;    // [hv] bf16
         Tensor dt_bias;  // [hv] bf16
         Tensor gdp_norm; // [hv*dv] bf16
         // Attention ('*')
         DLinear aq_proj, ak_proj, av_proj, ao_proj;
+        DLinear attn_qkv; // horizontal fusion of [aq_proj, ak_proj, av_proj]
+        bool fused_attn = false;
         // MLP ('-')
         DLinear up_proj, down_proj;
     };
@@ -186,6 +191,9 @@ private:
     };
 
     // Loaders
+    static void ReleaseLinearGroup(const std::vector<DLinear*>& srcs);
+    static bool FuseLinearGroup(Context& ctx, const std::vector<DLinear*>& srcs,
+                                DLinear& dst, std::string* err);
     void LoadDenseBf16(Context& ctx, const ModelWeights& weights, const std::string& name,
                        const std::vector<int64_t>& shape, Tensor& dst);
     bool LoadLinear(Context& ctx, const ModelWeights& weights, const std::string& base,
@@ -241,10 +249,10 @@ private:
     int buf_cap_ = 0;
     Tensor embed_buf_, h_, norm_, mix_, u_, adapter_, adapter_g_, adapter_out_;
     Tensor mlp_up_, mlp_act_;
-    Tensor q_, k_, v_, attn_out_;
-    Tensor gdp_v_, gdp_k_, gdp_q_, gdp_a_, gdp_b_, gdp_z_;
+    Tensor q_, k_, v_, attn_out_, attn_qkv_;
+    Tensor gdp_v_, gdp_k_, gdp_q_, gdp_a_, gdp_b_, gdp_z_, gdp_proj1_, gdp_proj2_;
     Tensor conv_out_, qkn_, gdp_o_, gdp_n_;
-    Tensor input_h_, state_, loop_in_, proj_out_, beta_, new_state_;
+    Tensor input_h_, state_, loop_in_, proj_out_, beta_;
     Tensor logits_;
     Tensor decode_scores_;
     Tensor dummy_scores_;
