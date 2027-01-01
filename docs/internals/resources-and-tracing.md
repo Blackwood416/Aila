@@ -7,6 +7,7 @@ Aila tracks explicit device USM, pinned host, and session host payload allocatio
 - Quotas apply to Aila-managed allocations (they are not OS total-RSS or driver-wide VRAM caps).
 - Exhausting a quota fails the admitting request/session cleanly without tearing down unrelated sessions or triggering a device-domain fault.
 - Reservations are released on cancellation, session teardown, or error unwinding.
+- Cross-backend P1 global resource controls (canonical `AILA_VRAM_RESERVE_MB`, `AILA_HOST_RAM_BUDGET_MB`, `AILA_CPU_THREADS`, `AILA_ARENA_FILL_THREADS`, `AILA_PREFILL_CHUNK`, `AILA_GPU_LAYERS`, `AILA_SKIP_VISION`, and `AILA_HOST_ARENA_LARGE_PAGES`, with legacy backend-specific alias fallback such as `AILA_Q4E_VRAM_RESERVE_MB`) are resolved centrally in `src/base/ResourceConfig.hpp`.
 
 ## 2. Runtime Memory Snapshots (`runtime_memory_v1`)
 
@@ -24,6 +25,6 @@ Enabled by `AILA_EXECUTION_TRACE_DIR=<dir>` (via the process environment, `AilaS
 ## 4. Verification
 
 ```powershell
-ctest --test-dir build-dg2 -R '^Aila(ExecutionResources|SessionMemory|ModelAllocation|RuntimeFault)Tests$' --output-on-failure
+ctest --test-dir build-dg2 -R '^Aila(ExecutionResources|SessionMemory|ModelAllocation|RuntimeFault|ResourceConfig)Tests$' --output-on-failure
 ctest --test-dir build-dg2 -L 'cpu|abi' --output-on-failure
 ```
