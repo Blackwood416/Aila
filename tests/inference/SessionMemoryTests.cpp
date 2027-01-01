@@ -8,6 +8,12 @@
 #include <stdexcept>
 #include <string>
 
+// Provide storage for EnvUtils extern globals in standalone test binary.
+namespace aila::env {
+int g_q35_prefill_step_override = 0;
+bool g_kv_quant_override = false;
+}  // namespace aila::env
+
 namespace {
 
 void Expect(bool condition, const char* message) {

@@ -268,7 +268,7 @@ public:
         Expect(response.kind == wire::ResponseKind::Result, "Session create failed: " + response.message);
         return response.session.sessionId;
     }
-    uint64_t Submit(uint64_t session, uint32_t count, int32_t token = 1) {
+    uint64_t Submit(uint64_t session, uint32_t count, int32_t token = 1, bool readEvents = true) {
         wire::Command command;
         command.method = wire::Method::RequestSubmit;
         command.sessionId = session;
@@ -277,7 +277,7 @@ public:
         command.generation.maxNewTokens = count;
         command.generation.doSample = false;
         const auto id = Send(command);
-        const auto accepted = Wait(id);
+        const auto accepted = Wait(id, readEvents);
         Expect(accepted.kind == wire::ResponseKind::Accepted, "submit was not accepted: " + accepted.message);
         return id;
     }
@@ -917,7 +917,7 @@ void TestHighRateEventPumping() {
     const auto model = h.Load();
     const auto session = h.Create(model);
     constexpr uint32_t kTokens = 100;
-    const auto request = h.Submit(session, kTokens);
+    const auto request = h.Submit(session, kTokens, 1, /*readEvents=*/false);
 
     const auto start = Clock::now();
     uint64_t receivedTokens = 0;
