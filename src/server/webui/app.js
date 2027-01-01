@@ -97,6 +97,7 @@
     modalities: { llm: true, vision: false, asr: false, align: false, tts: false, yolo: false },
     pendingImages: [], // [{ dataUrl, name }]
     pendingImagesRender: null,
+    imagePreviewReturnFocus: null,
     autoOpenedMediaOnly: false,
     ttsRuntime: new Map(), // msgId -> { url, loading, open, error }
     micRecorder: null,
@@ -1129,7 +1130,11 @@
         let imgsHtml = '';
         if (Array.isArray(msg.images) && msg.images.length) {
           imgsHtml = '<div class="msg-images">' +
-            msg.images.map((src) => '<img class="msg-img-thumb" src="' + esc(src) + '" alt="image" />').join('') +
+            msg.images.map((src) =>
+              '<button class="msg-img-btn" type="button" aria-label="' + esc(t('imagePreviewOpenLabel')) + '">' +
+              '<img class="msg-img-thumb" src="' + esc(src) + '" alt="' + esc(t('imagePreviewAlt')) + '" />' +
+              '</button>'
+            ).join('') +
             '</div>';
         }
         el.innerHTML =
@@ -2378,13 +2383,17 @@
       reader.onerror = () => reject(new Error(t('vlBadImageErr')));
       reader.onload = () => {
         const rawUrl = String(reader.result || '');
+        if (!/^data:image\//i.test(rawUrl)) {
+          reject(new Error(t('vlBadImageErr')));
+          return;
+        }
         const img = new Image();
-        img.onerror = () => resolve(rawUrl);
+        img.onerror = () => reject(new Error(t('vlBadImageErr')));
         img.onload = () => {
           const maxSide = 1024;
           let w = img.naturalWidth || img.width;
           let h = img.naturalHeight || img.height;
-          if (!w || !h) { resolve(rawUrl); return; }
+          if (!w || !h) { reject(new Error(t('vlBadImageErr'))); return; }
           if (w <= maxSide && h <= maxSide && file.size <= 512 * 1024) {
             resolve(rawUrl);
             return;
@@ -3841,6 +3850,68 @@
     bodyEl.innerHTML = html;
   }
 
+  function openImagePreviewModal(open, opts = {}) {
+    const modal = $('image-preview-modal');
+    const img = $('image-preview-img');
+    if (!modal || !img) return false;
+    if (!open) {
+      modal.classList.add('hidden');
+      if (typeof img.removeAttribute === 'function') img.removeAttribute('src');
+      else img.src = '';
+      img.alt = '';
+      const returnFocus = state.imagePreviewReturnFocus;
+      state.imagePreviewReturnFocus = null;
+      if (
+        returnFocus &&
+        returnFocus.isConnected !== false &&
+        typeof returnFocus.focus === 'function'
+      ) {
+        returnFocus.focus();
+      }
+      return true;
+    }
+    const src = String(opts.src || '').trim();
+    if (!/^data:image\//i.test(src)) return false;
+    const fallbackFocus =
+      document.activeElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null;
+    state.imagePreviewReturnFocus = opts.triggerEl || fallbackFocus;
+    img.src = src;
+    img.alt = String(opts.alt || '').trim() || t('imagePreviewAlt');
+    modal.classList.remove('hidden');
+    const closeBtn = $('image-preview-close-btn');
+    if (closeBtn && typeof closeBtn.focus === 'function') {
+      closeBtn.focus();
+    }
+    return true;
+  }
+
+  function openImagePreviewFromTarget(target) {
+    const btn = target && typeof target.closest === 'function' ? target.closest('.msg-img-btn') : null;
+    const thumb =
+      (target && typeof target.closest === 'function' ? target.closest('.msg-img-thumb') : null) ||
+      (btn && typeof btn.querySelector === 'function' ? btn.querySelector('.msg-img-thumb') : null);
+    if (!thumb) return false;
+    const src = String(
+      (typeof thumb.getAttribute === 'function' ? thumb.getAttribute('src') : '') ||
+      thumb.src ||
+      ''
+    ).trim();
+    if (/^data:image\//i.test(src)) {
+      const alt = (typeof thumb.getAttribute === 'function' ? thumb.getAttribute('alt') : '') || '';
+      openImagePreviewModal(true, { src, alt, triggerEl: btn || thumb });
+    }
+    return true;
+  }
+
+  function canAcceptSingleChatImagePaste() {
+    if (!state.modalities || !state.modalities.vision || isMediaOnlyMode()) return false;
+    if (state.workspace !== 'chat' || state.viewMode !== 'single') return false;
+    if (document.querySelector('.modal:not(.hidden)')) return false;
+    return true;
+  }
+
   function openApiModal(open) {
     const modal = $('api-modal');
     modal.classList.toggle('hidden', !open);
@@ -4329,6 +4400,7 @@
     });
 
     $('concurrent-grid').addEventListener('click', async (e) => {
+      if (openImagePreviewFromTarget(e.target)) return;
       const pane = e.target.closest('.concurrent-pane');
       if (!pane) return;
       const paneIdx = Number(pane.dataset.paneIdx);
@@ -4571,16 +4643,20 @@
     });
 
     $('chat-messages').addEventListener('click', async (e) => {
-      const thumb = e.target.closest('.msg-img-thumb');
-      if (thumb && thumb.src) {
-        window.open(thumb.src, '_blank', 'noopener');
-        return;
-      }
+      if (openImagePreviewFromTarget(e.target)) return;
       const session = getActiveSession();
       if (await handleMessageClick(e, session)) return;
       const editBtn = e.target.closest('.edit-msg-btn');
       if (editBtn) { setEditMode(Number(editBtn.dataset.idx)); }
     });
+    if ($('image-preview-close-btn')) {
+      $('image-preview-close-btn').addEventListener('click', () => openImagePreviewModal(false));
+    }
+    if ($('image-preview-modal')) {
+      $('image-preview-modal').addEventListener('click', (e) => {
+        if (e.target === $('image-preview-modal')) openImagePreviewModal(false);
+      });
+    }
 
     if ($('attach-img-btn') && $('chat-img-file')) {
       $('attach-img-btn').addEventListener('click', () => $('chat-img-file').click());
@@ -4626,9 +4702,7 @@
       });
     }
     document.addEventListener('paste', async (e) => {
-      if (!state.modalities || !state.modalities.vision || isMediaOnlyMode()) return;
-      const mediaModal = $('media-modal');
-      if (mediaModal && !mediaModal.classList.contains('hidden')) return;
+      if (!canAcceptSingleChatImagePaste()) return;
       const items = e.clipboardData && e.clipboardData.items;
       if (!items) return;
       const files = [];
@@ -4851,6 +4925,7 @@
       }
       const openModals = [
         { id: 'auth-modal', close: () => openAuthModal(false, { dismissed: true }) },
+        { id: 'image-preview-modal', close: () => openImagePreviewModal(false) },
         { id: 'media-modal', close: () => window.AilaExtras && window.AilaExtras.openMediaModal(false) },
         { id: 'logs-modal', close: () => window.AilaExtras && window.AilaExtras.openLogsModal(false) },
         { id: 'api-modal', close: () => openApiModal(false) },

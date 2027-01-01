@@ -224,12 +224,14 @@ WEBUI_TEST_SUITES: tuple[str, ...] = (
     "tests/server/webui_media_config_sync_test.js",
     "tests/server/webui_env_tier_test.js",
     "tests/server/webui_env_panel_test.js",
+    "tests/server/webui_vision_image_test.js",
 )
 
 WEBUI_BROWSER_TEST_SUITES: tuple[str, ...] = (
     "tests/server/webui_delete_a11y_test.py",
     "tests/server/webui_env_tier_a11y_test.py",
     "tests/server/webui_katex_lazy_test.py",
+    "tests/server/webui_vision_image_browser_test.py",
 )
 
 SOCKET_FAKE_SUITES: tuple[tuple[str, str, tuple[str, ...]], ...] = (

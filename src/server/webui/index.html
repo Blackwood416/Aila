@@ -831,6 +831,23 @@
     </div>
   </div>
 
+  <div id="image-preview-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="image-preview-modal-title">
+    <div class="modal-card modal-card-image-preview">
+      <div class="modal-header">
+        <div class="console-identity">
+          <div class="console-kicker" aria-hidden="true">AILA // IMAGE</div>
+          <h2 id="image-preview-modal-title" data-i18n="imagePreviewTitle">Image Preview</h2>
+        </div>
+        <div class="modal-actions">
+          <button id="image-preview-close-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="close">Close</button>
+        </div>
+      </div>
+      <div class="modal-body image-preview-body">
+        <img id="image-preview-img" class="image-preview-img" alt="" />
+      </div>
+    </div>
+  </div>
+
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 </body>
 </html>
