@@ -1687,7 +1687,8 @@ void MuseGlimmerBnb4Backend::SetExecutionPolicy(const aila::ExecutionPolicy& pol
     const bool changed = policy_affects_muse_decode(policy_, policy);
     policy_ = policy;
     has_explicit_policy_ = true;
-    for (int i = stage_layer_begin(); i < stage_layer_end(); ++i) {
+    const int layer_end = std::min(stage_layer_end(), static_cast<int>(layers_.size()));
+    for (int i = stage_layer_begin(); i < layer_end; ++i) {
         auto& layer = layers_[static_cast<size_t>(i)];
         layer.qkv_proj.ApplyPolicy(policy_);
         layer.attn_gate_proj.ApplyPolicy(policy_);

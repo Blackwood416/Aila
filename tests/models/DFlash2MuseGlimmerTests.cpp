@@ -502,10 +502,14 @@ void test_real_muse_draft(Context& ctx, const std::string& dir) {
 
     auto state = draft.CreateState(ctx, 32768);
     const int n_kv_layers = cfg.num_hidden_layers;
-    const size_t exp_kv_bytes = static_cast<size_t>(cfg.sliding_window + cfg.block_size) *
+    const int expect_ring_cap = (cfg.sliding_window >= 256)
+        ? std::max(4096, cfg.sliding_window + cfg.block_size)
+        : (cfg.sliding_window + cfg.block_size);
+    const size_t exp_kv_bytes = static_cast<size_t>(expect_ring_cap) *
         static_cast<size_t>(n_kv_layers) * 2u /*K,V*/ * 2u /*bf16*/ *
         static_cast<size_t>(cfg.num_key_value_heads) * static_cast<size_t>(cfg.head_dim);
-    check(state->kv_capacity == 2048 + 16, "real draft ring KV capacity == sliding_window + block_size");
+    check(state->kv_capacity == expect_ring_cap,
+          "real draft ring KV capacity == " + std::to_string(expect_ring_cap));
     check(state->device_bytes == exp_kv_bytes,
           "real draft KV state bytes == " + std::to_string(exp_kv_bytes));
 

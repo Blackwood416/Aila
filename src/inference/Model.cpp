@@ -1594,6 +1594,8 @@ private:
         try {
             mutate();
             device.context.synchronize();
+        } catch (const std::invalid_argument& error) {
+            throw Error(ErrorCode::InvalidArgument, error.what());
         } catch (const std::exception& error) {
             device.RecordFaultNoThrow(error.what());
             device.DrainNoThrow();
