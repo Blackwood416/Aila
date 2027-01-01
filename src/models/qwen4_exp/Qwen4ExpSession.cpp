@@ -2503,6 +2503,10 @@ bool Qwen4ExpBnb4Backend::LoadVisionEncoder(
     if (!spec.vision.enabled) {
         return false;
     }
+    if (spec.is_ct_pack_int4()) {
+        AILA_LOG_INFO("%s Qwen4Exp compressed-tensors W4A16 text-only build: vision disabled", prefix);
+        return false;
+    }
     auto encoder = std::make_unique<aila::vision::Qwen35VisionEncoder>();
     std::string vision_error;
     try {
@@ -2543,6 +2547,7 @@ bool Qwen4ExpBnb4Backend::LoadVisionEncoder(
 }
 
 bool Qwen4ExpBnb4Backend::IncludeVisualInLazyWeights(const ModelSpec& spec) const noexcept {
+    if (spec.is_ct_pack_int4()) return false;
     return spec.vision.enabled && !aila::config::ResolveSkipVision("AILA_Q4E_SKIP_VISION");
 }
 

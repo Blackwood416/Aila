@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/Qwen4ExpHostArena.hpp"
+#include "models/qwen4_exp/Qwen4ExpAwqInt4.hpp"
 #include "base/EnvUtils.hpp"
 #include "base/LargePages.hpp"
 #include <cstring>
@@ -13,6 +14,23 @@
 static void require(bool ok,const char* message) { if (!ok) throw std::runtime_error(message); }
 int main() {
     try {
+        // compressed-tensors INT4 g128 -> MLX4 g64 scale/bias equivalence.
+        {
+            using bf16 = sycl::ext::oneapi::bfloat16;
+            const bf16 src[4] = {bf16(0.25f), bf16(0.03125f), bf16(0.0625f), bf16(0.125f)};
+            bf16 dst_s[8] = {}, dst_b[8] = {};
+            aila::qwen4exp::awq::expand_scales_to_mlx_g64(src, 1, 4, 2, dst_s, dst_b);
+            for (int g = 0; g < 4; ++g) {
+                const float expected_s = static_cast<float>(src[g]);
+                const float expected_b = expected_s * -8.0f;
+                for (int j = 0; j < 2; ++j) {
+                    require(static_cast<float>(dst_s[2 * g + j]) == expected_s,
+                            "AWQ g128 scale expansion mismatch");
+                    require(static_cast<float>(dst_b[2 * g + j]) == expected_b,
+                            "AWQ g128 bias expansion mismatch");
+                }
+            }
+        }
         Context ctx;
         const size_t initial_host=ctx.current_pinned_host_bytes(), initial_device=ctx.current_allocated_bytes();
         aila::HostArenaConfig cfg;

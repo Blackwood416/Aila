@@ -290,6 +290,12 @@ bool Qwen4ExpBnb4Backend::load(
     spec_ = spec;
     cfg_ = spec.qwen4exp_text;
     is_mlx_ = spec.is_mlx_affine();
+    is_ct_int4_ = spec.is_ct_pack_int4();
+    expert_is_mlx4_ = is_mlx_ || is_ct_int4_;
+    // MLX checkpoints store norms already shifted to standard scale; the
+    // bitsandbytes and compressed-tensors checkpoints keep upstream Qwen4
+    // unit-offset RMSNorm weights (forward multiplies by 1 + weight).
+    raw_hf_norms_ = is_mlx_;
     weight_prefix_ = (weights.has_host("model.embed_tokens.weight") ||
                       weights.has_host("model.layers.0.mlp.gate.weight"))
         ? "model." : "model.language_model.";
@@ -377,6 +383,9 @@ bool Qwen4ExpBnb4Backend::load(
     };
 
     auto erase_quant = [&](const std::string& weight_name) {
+        if (is_ct_int4_) {
+            return;
+        }
         if (is_mlx_) {
             const std::string base = (weight_name.size() > 7 && weight_name.compare(weight_name.size() - 7, 7, ".weight") == 0)
                 ? weight_name.substr(0, weight_name.size() - 7) : weight_name;
@@ -388,9 +397,50 @@ bool Qwen4ExpBnb4Backend::load(
         }
     };
 
+    auto upload_fused_bf16_rows = [&](const std::string& key,
+                                      const std::vector<std::string>& names,
+                                      int in_dim) -> Tensor& {
+        int64_t total_rows = 0;
+        std::vector<HostTensorView> views;
+        views.reserve(names.size());
+        for (const auto& n : names) {
+            HostTensorView v = weights.host_view(n);
+            if (!v.valid() || v.dtype != DT_BF16 || v.shape.size() != 2 ||
+                v.shape[1] != in_dim || v.shape[0] <= 0) {
+                throw std::runtime_error("Invalid BF16 fused-row source tensor: " + n);
+            }
+            total_rows += v.shape[0];
+            views.push_back(v);
+        }
+        Tensor fused = Tensor::allocate(ctx, {total_rows, in_dim}, aila::DType::bf16);
+        size_t row_off = 0;
+        for (const auto& v : views) {
+            const size_t bytes = static_cast<size_t>(v.shape[0]) * static_cast<size_t>(in_dim) * sizeof(bf16);
+            ctx.memcpy_h2d(fused.data_as<bf16>() + row_off, v.ptr, bytes);
+            row_off += static_cast<size_t>(v.shape[0]) * static_cast<size_t>(in_dim);
+        }
+        weights.replace(key, std::move(fused));
+        return weights.get(key);
+    };
+
     static const bool s_q4e_async_dequant = aila::env::read_flag("AILA_Q4E_ASYNC_DEQUANT", true);
     auto init_quant_linear = [&](const std::string& name, Projection& proj) -> bool {
         std::string local_error;
+        if (is_ct_int4_) {
+            if (!weights.has_host(name)) {
+                if (error_message) *error_message = "Missing BF16 weight: " + name;
+                return false;
+            }
+            HostTensorView v = weights.host_view(name);
+            if (!v.valid() || v.dtype != DT_BF16 || v.shape.size() != 2 || v.shape[0] <= 0 || v.shape[1] <= 0) {
+                if (error_message) *error_message = "Invalid BF16 weight layout: " + name;
+                return false;
+            }
+            Tensor& tw = weights.upload(name, ctx);
+            const int out_dim = static_cast<int>(v.shape[0]);
+            const int in_dim = static_cast<int>(v.shape[1]);
+            return proj.InitBf16(ctx, tw, in_dim, out_dim, /*preprocessed=*/false, /*prepare_gemv=*/false);
+        }
         if (is_mlx_) {
             MlxAffineWeightRef ref;
             if (!LoadMlxAffineWeightRef(ctx, weights, name, ref,
@@ -497,7 +547,7 @@ bool Qwen4ExpBnb4Backend::load(
     };
 
     auto load_norm_bf16 = [&](const std::string& name) -> Tensor* {
-        if (is_mlx_) {
+        if (raw_hf_norms_) {
             if (!weights.has(name)) weights.upload(name, ctx);
             return &weights.get(name);
         }
@@ -781,29 +831,50 @@ bool Qwen4ExpBnb4Backend::load(
                 return false;
             }
 
-            Projection linear_qkv_proj, linear_z_proj, linear_a_proj, linear_b_proj;
-            if (!init_quant_linear(prefix + "linear_attn.in_proj_qkv.weight", linear_qkv_proj) ||
-                !init_quant_linear(prefix + "linear_attn.in_proj_z.weight", linear_z_proj) ||
-                !init_quant_linear(prefix + "linear_attn.in_proj_a.weight", linear_a_proj) ||
-                !init_quant_linear(prefix + "linear_attn.in_proj_b.weight", linear_b_proj)) {
-                return false;
-            }
             std::string fused_error;
-            const bool fused_ok = is_mlx_
-                ? layer.linear_all_proj.InitMlxAffineFusedRows(ctx, linear_qkv_proj, linear_z_proj, linear_a_proj, linear_b_proj, &fused_error)
-                : layer.linear_all_proj.InitNf4FusedRows(ctx, linear_qkv_proj, linear_z_proj, linear_a_proj, linear_b_proj, &fused_error);
-            if (!fused_ok) {
-                if (error_message) *error_message = fused_error;
-                return false;
+            if (is_ct_int4_) {
+                try {
+                    Tensor& fused = upload_fused_bf16_rows(
+                        prefix + "linear_all_proj.__bf16",
+                        {prefix + "linear_attn.in_proj_qkv.weight",
+                         prefix + "linear_attn.in_proj_z.weight",
+                         prefix + "linear_attn.in_proj_a.weight",
+                         prefix + "linear_attn.in_proj_b.weight"},
+                        hidden_size_);
+                    if (static_cast<int>(fused.shape(0)) != linear_all_dim_ ||
+                        !layer.linear_all_proj.InitBf16(ctx, fused, hidden_size_, linear_all_dim_,
+                                                        /*preprocessed=*/false, /*prepare_gemv=*/false)) {
+                        if (error_message) *error_message = "Failed to init BF16 fused linear_attn projections";
+                        return false;
+                    }
+                } catch (const std::exception& ex) {
+                    if (error_message) *error_message = ex.what();
+                    return false;
+                }
+            } else {
+                Projection linear_qkv_proj, linear_z_proj, linear_a_proj, linear_b_proj;
+                if (!init_quant_linear(prefix + "linear_attn.in_proj_qkv.weight", linear_qkv_proj) ||
+                    !init_quant_linear(prefix + "linear_attn.in_proj_z.weight", linear_z_proj) ||
+                    !init_quant_linear(prefix + "linear_attn.in_proj_a.weight", linear_a_proj) ||
+                    !init_quant_linear(prefix + "linear_attn.in_proj_b.weight", linear_b_proj)) {
+                    return false;
+                }
+                const bool fused_ok = is_mlx_
+                    ? layer.linear_all_proj.InitMlxAffineFusedRows(ctx, linear_qkv_proj, linear_z_proj, linear_a_proj, linear_b_proj, &fused_error)
+                    : layer.linear_all_proj.InitNf4FusedRows(ctx, linear_qkv_proj, linear_z_proj, linear_a_proj, linear_b_proj, &fused_error);
+                if (!fused_ok) {
+                    if (error_message) *error_message = fused_error;
+                    return false;
+                }
+                if (!is_mlx_ && s_bf16_absmax && !s_attn_nf4_q8_load) {
+                    layer.linear_o_proj.CompactAbsmaxToBf16(ctx);
+                    layer.linear_all_proj.CompactAbsmaxToBf16(ctx);
+                }
+                erase_quant(prefix + "linear_attn.in_proj_qkv.weight");
+                erase_quant(prefix + "linear_attn.in_proj_z.weight");
+                erase_quant(prefix + "linear_attn.in_proj_a.weight");
+                erase_quant(prefix + "linear_attn.in_proj_b.weight");
             }
-            if (!is_mlx_ && s_bf16_absmax && !s_attn_nf4_q8_load) {
-                layer.linear_o_proj.CompactAbsmaxToBf16(ctx);
-                layer.linear_all_proj.CompactAbsmaxToBf16(ctx);
-            }
-            erase_quant(prefix + "linear_attn.in_proj_qkv.weight");
-            erase_quant(prefix + "linear_attn.in_proj_z.weight");
-            erase_quant(prefix + "linear_attn.in_proj_a.weight");
-            erase_quant(prefix + "linear_attn.in_proj_b.weight");
 
             weights.upload(prefix + "linear_attn.norm.weight", ctx);
             layer.linear_norm_weight = ensure_f32(prefix + "linear_attn.norm.weight");
@@ -815,27 +886,47 @@ bool Qwen4ExpBnb4Backend::load(
             if (!init_quant_linear(prefix + "self_attn.o_proj.weight", layer.o_proj)) {
                 return false;
             }
-            Projection q_proj, k_proj, v_proj;
-            if (!init_quant_linear(prefix + "self_attn.q_proj.weight", q_proj) ||
-                !init_quant_linear(prefix + "self_attn.k_proj.weight", k_proj) ||
-                !init_quant_linear(prefix + "self_attn.v_proj.weight", v_proj)) {
-                return false;
+            if (is_ct_int4_) {
+                try {
+                    Tensor& fused = upload_fused_bf16_rows(
+                        prefix + "qkv_proj.__bf16",
+                        {prefix + "self_attn.q_proj.weight",
+                         prefix + "self_attn.k_proj.weight",
+                         prefix + "self_attn.v_proj.weight"},
+                        hidden_size_);
+                    if (static_cast<int>(fused.shape(0)) != full_fused_qkv_dim_ ||
+                        !layer.qkv_proj.InitBf16(ctx, fused, hidden_size_, full_fused_qkv_dim_,
+                                                 /*preprocessed=*/false, /*prepare_gemv=*/false)) {
+                        if (error_message) *error_message = "Failed to init BF16 fused QSA qkv projections";
+                        return false;
+                    }
+                } catch (const std::exception& ex) {
+                    if (error_message) *error_message = ex.what();
+                    return false;
+                }
+            } else {
+                Projection q_proj, k_proj, v_proj;
+                if (!init_quant_linear(prefix + "self_attn.q_proj.weight", q_proj) ||
+                    !init_quant_linear(prefix + "self_attn.k_proj.weight", k_proj) ||
+                    !init_quant_linear(prefix + "self_attn.v_proj.weight", v_proj)) {
+                    return false;
+                }
+                std::string fused_error;
+                const bool fused_ok = is_mlx_
+                    ? layer.qkv_proj.InitMlxAffineFusedRows(ctx, q_proj, k_proj, v_proj, &fused_error)
+                    : layer.qkv_proj.InitNf4FusedRows(ctx, q_proj, k_proj, v_proj, &fused_error);
+                if (!fused_ok) {
+                    if (error_message) *error_message = fused_error;
+                    return false;
+                }
+                if (!is_mlx_ && s_bf16_absmax && !s_attn_nf4_q8_load) {
+                    layer.o_proj.CompactAbsmaxToBf16(ctx);
+                    layer.qkv_proj.CompactAbsmaxToBf16(ctx);
+                }
+                erase_quant(prefix + "self_attn.q_proj.weight");
+                erase_quant(prefix + "self_attn.k_proj.weight");
+                erase_quant(prefix + "self_attn.v_proj.weight");
             }
-            std::string fused_error;
-            const bool fused_ok = is_mlx_
-                ? layer.qkv_proj.InitMlxAffineFusedRows(ctx, q_proj, k_proj, v_proj, &fused_error)
-                : layer.qkv_proj.InitNf4FusedRows(ctx, q_proj, k_proj, v_proj, &fused_error);
-            if (!fused_ok) {
-                if (error_message) *error_message = fused_error;
-                return false;
-            }
-            if (!is_mlx_ && s_bf16_absmax && !s_attn_nf4_q8_load) {
-                layer.o_proj.CompactAbsmaxToBf16(ctx);
-                layer.qkv_proj.CompactAbsmaxToBf16(ctx);
-            }
-            erase_quant(prefix + "self_attn.q_proj.weight");
-            erase_quant(prefix + "self_attn.k_proj.weight");
-            erase_quant(prefix + "self_attn.v_proj.weight");
 
             layer.q_norm_weight = load_norm_bf16(prefix + "self_attn.q_norm.weight");
             layer.k_norm_weight = load_norm_bf16(prefix + "self_attn.k_norm.weight");
@@ -874,26 +965,48 @@ bool Qwen4ExpBnb4Backend::load(
         }
         layer.shared_expert_gate.init(ctx, *layer.shared_expert_gate_w, hidden_size_, 1, false);
 
-        Projection shared_gate_proj, shared_up_proj;
-        if (!init_quant_linear(prefix + "mlp.shared_expert.gate_proj.weight", shared_gate_proj) ||
-            !init_quant_linear(prefix + "mlp.shared_expert.up_proj.weight", shared_up_proj) ||
-            !init_quant_linear(prefix + "mlp.shared_expert.down_proj.weight", layer.shared_down_proj)) {
+        if (!init_quant_linear(prefix + "mlp.shared_expert.down_proj.weight", layer.shared_down_proj)) {
             return false;
         }
-        std::string fused_gate_up_error;
-        const bool sh_fused_ok = is_mlx_
-            ? layer.shared_gate_up_proj.InitMlxAffineFusedRows(ctx, shared_gate_proj, shared_up_proj, &fused_gate_up_error)
-            : layer.shared_gate_up_proj.InitNf4FusedRows(ctx, shared_gate_proj, shared_up_proj, &fused_gate_up_error);
-        if (!sh_fused_ok) {
-            if (error_message) *error_message = fused_gate_up_error;
-            return false;
+        if (is_ct_int4_) {
+            try {
+                Tensor& fused = upload_fused_bf16_rows(
+                    prefix + "shared_gate_up_proj.__bf16",
+                    {prefix + "mlp.shared_expert.gate_proj.weight",
+                     prefix + "mlp.shared_expert.up_proj.weight"},
+                    hidden_size_);
+                const int gate_up_dim = 2 * cfg_.shared_expert_intermediate_size;
+                if (static_cast<int>(fused.shape(0)) != gate_up_dim ||
+                    !layer.shared_gate_up_proj.InitBf16(ctx, fused, hidden_size_, gate_up_dim,
+                                                         /*preprocessed=*/false, /*prepare_gemv=*/false)) {
+                    if (error_message) *error_message = "Failed to init BF16 fused shared expert projections";
+                    return false;
+                }
+            } catch (const std::exception& ex) {
+                if (error_message) *error_message = ex.what();
+                return false;
+            }
+        } else {
+            Projection shared_gate_proj, shared_up_proj;
+            if (!init_quant_linear(prefix + "mlp.shared_expert.gate_proj.weight", shared_gate_proj) ||
+                !init_quant_linear(prefix + "mlp.shared_expert.up_proj.weight", shared_up_proj)) {
+                return false;
+            }
+            std::string fused_gate_up_error;
+            const bool sh_fused_ok = is_mlx_
+                ? layer.shared_gate_up_proj.InitMlxAffineFusedRows(ctx, shared_gate_proj, shared_up_proj, &fused_gate_up_error)
+                : layer.shared_gate_up_proj.InitNf4FusedRows(ctx, shared_gate_proj, shared_up_proj, &fused_gate_up_error);
+            if (!sh_fused_ok) {
+                if (error_message) *error_message = fused_gate_up_error;
+                return false;
+            }
+            if (!is_mlx_ && s_bf16_absmax) {
+                layer.shared_down_proj.CompactAbsmaxToBf16(ctx);
+                layer.shared_gate_up_proj.CompactAbsmaxToBf16(ctx);
+            }
+            erase_quant(prefix + "mlp.shared_expert.gate_proj.weight");
+            erase_quant(prefix + "mlp.shared_expert.up_proj.weight");
         }
-        if (!is_mlx_ && s_bf16_absmax) {
-            layer.shared_down_proj.CompactAbsmaxToBf16(ctx);
-            layer.shared_gate_up_proj.CompactAbsmaxToBf16(ctx);
-        }
-        erase_quant(prefix + "mlp.shared_expert.gate_proj.weight");
-        erase_quant(prefix + "mlp.shared_expert.up_proj.weight");
     }
 
     // PLE (Layer 1): staging slots hold one forward slice (up to prefill chunk),
@@ -904,7 +1017,8 @@ bool Qwen4ExpBnb4Backend::load(
     if (stage_cfg_.is_first_stage()) {
         const int ple_embed_dim = cfg_.ple_embed_dim > 0 ? cfg_.ple_embed_dim : hidden_size_;
         AILA_LOG_INFO("[Qwen4Exp] Initializing PLE (Layer 1, embed_dim=%d, staging_cap=%d)...", ple_embed_dim, ple_chunk_cap);
-        if (!ple_.init(ctx, weights, 1, ple_chunk_cap, cfg_.rms_norm_eps, error_message, ple_embed_dim, /*defer_host_ram_offload=*/true)) {
+        if (!ple_.init(ctx, weights, 1, ple_chunk_cap, cfg_.rms_norm_eps, error_message, ple_embed_dim,
+                       /*defer_host_ram_offload=*/true, /*raw_hf_norms=*/raw_hf_norms_)) {
             return false;
         }
     }
@@ -924,6 +1038,12 @@ bool Qwen4ExpBnb4Backend::load(
     const bool mtp_enabled = !dflash2_enabled &&
                              (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
                               aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
+    if (mtp_enabled && is_ct_int4_) {
+        if (error_message) {
+            *error_message = "MTP draft is not yet supported for compressed-tensors AWQ W4A16 checkpoints (use --no-mtp)";
+        }
+        return false;
+    }
     const auto kv_stream_plan = aila::memory::qwen4exp_kv_stream_plan(max_seq_len_, 0, kv_element_bytes);
     const bool dxgi_budget_enabled = aila::env::read_flag("AILA_Q4E_DXGI_BUDGET", true);
     std::array<uint8_t, 8> dev_luid{};
@@ -1230,12 +1350,12 @@ bool Qwen4ExpBnb4Backend::load(
     cache_cfg.num_experts_per_layer=cfg_.num_experts;
     cache_cfg.hidden_size=hidden_size_;
     cache_cfg.moe_intermediate_size=cfg_.moe_intermediate_size;
-    cache_cfg.is_mlx_affine = is_mlx_;
-    cache_cfg.compact_nested = !is_mlx_;
+    cache_cfg.is_mlx_affine = expert_is_mlx4_;
+    cache_cfg.compact_nested = !expert_is_mlx4_;
     int staging_slots=aila::env::read_int_raw("AILA_Q4E_STAGING_SLOTS", 16);
     cache_cfg.staging_slots_per_buffer=std::clamp(
         staging_slots, 1, aila::AdaptiveCacheConfig::kMaxStagingSlots);
-    const size_t slot_bytes = is_mlx_
+    const size_t slot_bytes = expert_is_mlx4_
         ? (size_t(3) * hidden_size_ * cfg_.moe_intermediate_size * 9 / 16)
         : (size_t(3) * hidden_size_ * cfg_.moe_intermediate_size * 33 / 64);
     // The 32K session and prefill projections reserve more VRAM than the CLI's
@@ -1380,8 +1500,9 @@ bool Qwen4ExpBnb4Backend::load(
     arena_cfg.num_layers=cfg_.num_hidden_layers; arena_cfg.num_experts_per_layer=cfg_.num_experts;
     arena_cfg.layer_begin = stage_l_begin; arena_cfg.layer_end = stage_l_end;
     arena_cfg.hidden_size=hidden_size_; arena_cfg.moe_intermediate_size=cfg_.moe_intermediate_size;
-    arena_cfg.is_mlx_affine = is_mlx_;
-    arena_cfg.compact_nested = !is_mlx_;
+    arena_cfg.is_mlx_affine = expert_is_mlx4_;
+    arena_cfg.compact_nested = !expert_is_mlx4_;
+    arena_cfg.is_ct_int4_awq = is_ct_int4_;
     if (!host_arena_.Allocate(ctx,arena_cfg,error_message,gpu_owners)) return false;
     load_mark("host_arena.Allocate");
     AILA_LOG_INFO("[Qwen4Exp] Loading native RAM complement: %zu experts, %.2f GiB; GPU-only experts=%d (stage=%d)",
@@ -2120,12 +2241,12 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
                     reinterpret_cast<const int*>(xmx_plan_dev_[0] + xmx_ranks_off_);
                 chunk.slots = reinterpret_cast<const ops::MoeExpertSlotDev*>(
                     xmx_plan_dev_[0] + xmx_slots_off_);
-                chunk.is_mlx4 = is_mlx_;
+                chunk.is_mlx4 = expert_is_mlx4_;
                 bf16* warm_x = reinterpret_cast<bf16*>(scratch);
                 float* warm_down = reinterpret_cast<float*>(scratch + down_off);
                 ctx.queue().memset(warm_x, 0, x_bytes);
                 ctx.queue().memset(warm_down, 0, down_bytes);
-                if (is_mlx_ && !xmx_scratch_.c1_f32 && !xmx_scratch_.w_kn && !xmx_scratch_.w_f16 &&
+                if (expert_is_mlx4_ && !xmx_scratch_.c1_f32 && !xmx_scratch_.w_kn && !xmx_scratch_.w_f16 &&
                     (intermediate % 64 == 0) && (hidden % 128 == 0)) {
                     const ops::MoeExpertSlotDev src_slot = plan_slots[0];
                     auto* mlx4_dst = reinterpret_cast<aurex::MoeMlx4SlotDesc*>(plan_host + xmx_slots_off_);

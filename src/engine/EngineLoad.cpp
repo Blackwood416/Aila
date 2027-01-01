@@ -292,7 +292,12 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             }
 
             if (impl_->model_spec_.is_quantized()) {
-                if (impl_->model_spec_.is_mlx_affine()) {
+                if (impl_->model_spec_.is_ct_pack_int4()) {
+                    AILA_LOG_INFO("[ModelSpec] quantization method=compressed_tensors_pack_int4 bits=%d group_size=%d format=%s",
+                                  impl_->model_spec_.quantization.bits,
+                                  impl_->model_spec_.quantization.group_size,
+                                  impl_->model_spec_.quantization.mode.c_str());
+                } else if (impl_->model_spec_.is_mlx_affine()) {
                     AILA_LOG_INFO("[ModelSpec] quantization method=mlx_affine bits=%d group_size=%d mode=%s",
                                   impl_->model_spec_.quantization.bits,
                                   impl_->model_spec_.quantization.group_size,
@@ -364,7 +369,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             const bool is_quantized_model =
                 impl_->model_spec_.is_bitsandbytes_4bit() ||
                 impl_->model_spec_.is_mlx_affine() ||
-                impl_->model_spec_.is_mlx_mxfp4();
+                impl_->model_spec_.is_mlx_mxfp4() ||
+                impl_->model_spec_.is_ct_pack_int4();
             if (!is_quantized_model) {
                 std::string merge_error;
                 int merged = aila::lora::LoraLoader::merge_into_weights(*impl_->ctx_, lora_adapter, *impl_->weights_, &merge_error);

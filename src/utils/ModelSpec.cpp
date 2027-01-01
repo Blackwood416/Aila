@@ -122,6 +122,44 @@ void parse_quantization(simdjson::dom::element root, ModelSpec& spec) {
     read_int64(quant_elem, "group_size", quant.group_size);
     quant.mode = read_string(quant_elem, "mode");
 
+    // compressed-tensors W4A16 "pack-quantized" INT4 symmetric group_size=128.
+    // Qwen4-35B-A3B-AWQ-W4A16 stores only routed expert projections in this
+    // layout; all dense projections remain BF16.
+    if (quant.quant_method == "compressed-tensors" || quant.quant_method == "compressed_tensors") {
+        const std::string fmt = read_string(quant_elem, "format");
+        bool pack_int4_g128 = false;
+        simdjson::dom::element groups_elem;
+        if (quant_elem.at_key("config_groups").get(groups_elem) == simdjson::SUCCESS) {
+            auto groups_obj = groups_elem.get_object();
+            for (auto field : groups_obj) {
+                simdjson::dom::element weights_elem;
+                if (field.value.at_key("weights").get(weights_elem) != simdjson::SUCCESS) continue;
+                int64_t num_bits = 0, group_size = 0;
+                bool symmetric = false, dynamic = false;
+                std::string type, strategy;
+                const bool parsed =
+                    read_int64(weights_elem, "num_bits", num_bits) &&
+                    read_int64(weights_elem, "group_size", group_size) &&
+                    read_bool(weights_elem, "symmetric", symmetric) &&
+                    read_bool(weights_elem, "dynamic", dynamic) &&
+                    !(type = read_string(weights_elem, "type")).empty() &&
+                    !(strategy = read_string(weights_elem, "strategy")).empty();
+                if (parsed && fmt == "pack-quantized" && num_bits == 4 && group_size == 128 &&
+                    symmetric && !dynamic && type == "int" && strategy == "group") {
+                    pack_int4_g128 = true;
+                }
+            }
+        }
+        if (pack_int4_g128) {
+            quant.quant_method = "compressed_tensors_pack_int4";
+            quant.mode = "pack-quantized";
+            quant.bits = 4;
+            quant.group_size = 128;
+            quant.load_in_4bit = true;
+            quant.load_in_8bit = false;
+        }
+    }
+
     // MLX checkpoints often omit quant_method and encode {bits, group_size, mode: "affine"}
     // under quantization / quantization_config.
     if (quant.quant_method.empty() && quant.bits > 0 && quant.group_size > 0) {

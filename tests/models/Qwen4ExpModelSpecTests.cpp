@@ -204,6 +204,108 @@ void test_synthetic_qwen4exp_modelspec() {
     std::cout << "[Qwen4ExpModelSpecTests] Synthetic fixture passed.\n";
 }
 
+std::string qwen4exp_awq_sample_config() {
+    return R"({
+  "architectures": ["Qwen4MoeForConditionalGeneration"],
+  "image_token_id": 248056,
+  "language_model_only": false,
+  "model_type": "qwen4_moe",
+  "quantization_config": {
+    "quant_method": "compressed-tensors",
+    "format": "pack-quantized",
+    "config_groups": {
+      "group_0": {
+        "format": "pack-quantized",
+        "targets": ["Linear"],
+        "weights": {
+          "num_bits": 4,
+          "group_size": 128,
+          "symmetric": true,
+          "dynamic": false,
+          "type": "int",
+          "strategy": "group"
+        }
+      }
+    }
+  },
+  "text_config": {
+    "bos_token_id": 248044,
+    "eos_token_id": 248044,
+    "full_attention_interval": 4,
+    "hc_count": 4,
+    "hc_lowrank": 256,
+    "head_dim": 256,
+    "heads_per_ngram": 8,
+    "hidden_size": 2048,
+    "indexer_budget": 2048,
+    "indexer_compress_ratio": 4,
+    "indexer_head_dim": 128,
+    "indexer_kv_heads": 1,
+    "indexer_n_heads": 4,
+    "layer_types": ["linear_attention","linear_attention","linear_attention","full_attention"],
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 128,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 32,
+    "linear_value_head_dim": 128,
+    "make_ngram_vocab_size_divisible_by": 512,
+    "max_position_embeddings": 1048576,
+    "model_type": "qwen4_moe_text",
+    "moe_intermediate_size": 512,
+    "ngram_size": 3,
+    "ngram_vocab_size_base": 10000000,
+    "num_attention_heads": 16,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "num_hidden_layers": 40,
+    "num_key_value_heads": 2,
+    "output_gate_type": "sigmoid",
+    "ple_conv_kernel_size": 4,
+    "ple_embed_dim": 2048,
+    "ple_layer_ids": [2],
+    "rms_norm_eps": 0.000001,
+    "rope_parameters": {
+      "mrope_interleaved": true,
+      "mrope_section": [11,11,10],
+      "partial_rotary_factor": 0.25,
+      "rope_theta": 10000000.0,
+      "rope_type": "default"
+    },
+    "shared_expert_intermediate_size": 512,
+    "split_ngram_parts": 128,
+    "tie_word_embeddings": false,
+    "vocab_size": 248320
+  },
+  "tie_word_embeddings": false,
+  "video_token_id": 248057,
+  "vision_end_token_id": 248054,
+  "vision_start_token_id": 248053
+})";
+}
+
+void test_synthetic_qwen4exp_awq_modelspec() {
+    aila::test::ScopedTempDir temp_dir("aila_qwen4exp_awq_modelspec_test");
+    {
+        std::ofstream out(temp_dir.path() / "config.json");
+        out << qwen4exp_awq_sample_config();
+    }
+    ModelSpec spec;
+    std::string err;
+    expect(aila::modelspec::load_from_dir(temp_dir.path().string(), spec, &err),
+           "failed to load AWQ config.json: " + err);
+    expect(spec.family == ModelFamily::Qwen4Exp, "AWQ model family should be Qwen4Exp");
+    expect(spec.model_type == "qwen4_moe", "AWQ model_type mismatch");
+    expect(spec.is_quantized(), "AWQ checkpoint should be quantized");
+    expect(spec.is_ct_pack_int4(), "AWQ checkpoint should be compressed-tensors pack int4");
+    expect(!spec.is_mlx_affine() && !spec.is_bitsandbytes_4bit(),
+           "AWQ checkpoint must not be classified as MLX/BNB");
+    expect(spec.quantization.bits == 4, "AWQ bits mismatch");
+    expect(spec.quantization.group_size == 128, "AWQ group_size mismatch");
+    expect(spec.quantization.mode == "pack-quantized", "AWQ mode mismatch");
+    expect(is_exact_qwen4exp_text_spec(spec.qwen4exp_text), "AWQ 35B spec should be exact");
+    std::cout << "[Qwen4ExpModelSpecTests] Synthetic AWQ compressed-tensors fixture passed.\n";
+}
+
 static std::string resolve_qwen4exp_model_dir(const std::string& cli_model_dir = {}) {
     return aila::test::resolve_fixture_path(cli_model_dir, "AILA_QWEN4EXP_MODEL_DIR");
 }
@@ -261,6 +363,7 @@ int main(int argc, char** argv) {
             }
         } else {
             test_synthetic_qwen4exp_modelspec();
+            test_synthetic_qwen4exp_awq_modelspec();
             (void)test_real_qwen4exp_modelspec_if_present(cli_model_dir);
         }
         std::cout << "AilaQwen4ExpModelSpecTests: ALL PASSED\n";

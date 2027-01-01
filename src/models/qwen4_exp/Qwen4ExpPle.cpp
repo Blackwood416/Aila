@@ -63,6 +63,7 @@ Qwen4ExpPle& Qwen4ExpPle::operator=(Qwen4ExpPle&& other) noexcept {
     shards_ = std::move(other.shards_);
     mlx_tables_ = std::move(other.mlx_tables_);
     is_mlx_ = other.is_mlx_;
+    norm_plus_one_ = other.norm_plus_one_;
     rows_per_shard_ = other.rows_per_shard_;
     host_shard_arena_ = other.host_shard_arena_;
     host_shard_arena_bytes_ = other.host_shard_arena_bytes_;
@@ -178,6 +179,7 @@ void Qwen4ExpPle::cleanup() {
     shards_.clear();
     mlx_tables_.clear();
     is_mlx_ = false;
+    norm_plus_one_ = true;
     rows_per_shard_ = 0;
     release_host_shard_arena();
     dev_embed_ = Tensor();
@@ -243,7 +245,8 @@ bool Qwen4ExpPle::init(Context& ctx,
                        float eps,
                        std::string* error_message,
                        int embed_dim,
-                       bool defer_host_ram_offload) {
+                       bool defer_host_ram_offload,
+                       bool raw_hf_norms) {
     cleanup();
 
     const int eff_embed_dim = embed_dim > 0 ? embed_dim : EMBED_DIM;
@@ -272,6 +275,7 @@ bool Qwen4ExpPle::init(Context& ctx,
     is_mlx_ = weights.has_host(prefix + "ple_embedding.ngram_embedding.0.weight") &&
               weights.has_host(prefix + "ple_embedding.ngram_embedding.0.scales") &&
               weights.has_host(prefix + "ple_embedding.ngram_embedding.0.biases");
+    norm_plus_one_ = is_mlx_ ? false : !raw_hf_norms;
 
     // 1. Layer multipliers
     std::string mult_key = prefix + "ple_embedding.layer_multipliers";
@@ -468,6 +472,23 @@ bool Qwen4ExpPle::init(Context& ctx,
                 return false;
             }
             return proj.InitMlxAffine(ctx, ref, error_message);
+        }
+        const bool has_bf16_raw = weights.has_host(w_name) &&
+            !weights.has_host(w_name + ".absmax") &&
+            !weights.has_host(w_name + ".scales") &&
+            !weights.has_host(w_name + ".quant_map") &&
+            !weights.has_host(w_name + ".nested_absmax");
+        if (has_bf16_raw) {
+            HostTensorView v = weights.host_view(w_name);
+            if (!v.valid() || v.dtype != DT_BF16 || v.shape.size() != 2 ||
+                v.shape[0] <= 0 || v.shape[1] <= 0) {
+                if (error_message) *error_message = "Qwen4ExpPle: invalid BF16 projection " + w_name;
+                return false;
+            }
+            Tensor& tw = weights.upload(w_name, ctx);
+            return proj.InitBf16(ctx, tw, static_cast<int>(v.shape[1]),
+                                 static_cast<int>(v.shape[0]),
+                                 /*preprocessed=*/false, /*prepare_gemv=*/false);
         }
         Bnb4BitWeightRef ref;
         if (!upload_and_load_bnb(ctx, weights, w_name, ref, error_message, embed_dim_)) {
@@ -1764,7 +1785,7 @@ void Qwen4ExpPle::consume(
     }
 
     // 4. Grouped RMSNorm
-    const bool plus_one = !is_mlx_;
+    const bool plus_one = norm_plus_one_;
     ops::grouped_rms_norm(ctx, static_cast<const bf16*>(key_buf.data()),
                           static_cast<const float*>(norm_key_w_.data()), eps_,
                           static_cast<bf16*>(key_normed.data()),
@@ -1912,7 +1933,7 @@ void Qwen4ExpPle::consume_graph(Context& ctx, const Qwen4ExpPleGraphView& view) 
     key_proj_.ForwardDecodeRows(ctx, scratch_key_, dev_embed, key_buf, 1);
     value_proj_.ForwardDecodeRows(ctx, scratch_val_, dev_embed, value_buf, 1);
 
-    const bool plus_one = !is_mlx_;
+    const bool plus_one = norm_plus_one_;
     ops::grouped_rms_norm(ctx, view.key_buf, view.norm_key_weight, eps_,
                           view.key_normed, 1, HC_COUNT, embed_dim_, plus_one);
     ops::grouped_rms_norm(ctx, view.hidden_states, view.norm_query_weight, eps_,

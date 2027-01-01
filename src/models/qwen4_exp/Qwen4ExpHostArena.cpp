@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/Qwen4ExpHostArena.hpp"
+#include "models/qwen4_exp/Qwen4ExpAwqInt4.hpp"
 #include "memory/moe_cache/HostMemoryOps.hpp"
 #include "base/ResourceConfig.hpp"
 #include "base/EnvUtils.hpp"
@@ -55,7 +56,9 @@ bool Qwen4ExpHostArena::AllocateStorage(const HostArenaConfig& cfg,
         config_ = cfg;
         if (cfg.num_layers <= 0 || cfg.num_experts_per_layer <= 0 || cfg.hidden_size <= 0 ||
             cfg.moe_intermediate_size <= 0 || cfg.blocksize != 64 || (!cfg.compact_nested && !cfg.is_mlx_affine) ||
-            cfg.hidden_size % 64 || cfg.moe_intermediate_size % 64) {
+            cfg.hidden_size % 64 || cfg.moe_intermediate_size % 64 ||
+            (cfg.is_ct_int4_awq && (!cfg.is_mlx_affine || (cfg.hidden_size % 128) != 0 ||
+                                    (cfg.moe_intermediate_size % 128) != 0))) {
             throw std::invalid_argument("Qwen4Exp arena requires block-64 compact NF4 or MLX4 geometry");
         }
         geom_.gu_packed_bytes = size_t(2 * cfg.moe_intermediate_size) * cfg.hidden_size / 2;
@@ -361,6 +364,134 @@ void Qwen4ExpHostArena::LoadLayerDirect(int layer, const Bnb4BitHostWeightRef& g
 
 bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::string* error) {
     try {
+        if (config_.is_ct_int4_awq) {
+            // Convert compressed-tensors W4A16 pack-quantized INT4 (group 128,
+            // symmetric) into the existing MLX affine 4-bit group-64 slot
+            // layout at load time. This is an exact algebraic re-encoding:
+            //   w = q_signed * s,  q_signed in [-8, 7]
+            //     = (q_signed + 8) * s + (-8 * s)
+            // with two MLX g64 groups sharing each g128 scale. Nibble packing
+            // is already identical (LSB-first 4-bit stream), so packed words
+            // are copied verbatim.
+            const int H = config_.hidden_size;
+            const int I = config_.moe_intermediate_size;
+            const int dup = 2; // 128 -> 2 x 64
+            const int src_groups_h = H / 128;
+            const int src_groups_i = I / 128;
+            const int dst_groups_h = H / 64;
+            const int dst_groups_i = I / 64;
+            const size_t experts = static_cast<size_t>(config_.num_experts_per_layer);
+            const size_t gate_packed_bytes = geom_.gu_packed_bytes / 2;
+            const size_t gate_src_scale_bytes = static_cast<size_t>(I) * src_groups_h * sizeof(bf16);
+            const size_t dn_src_scale_bytes = static_cast<size_t>(H) * src_groups_i * sizeof(bf16);
+            const size_t gate_dst_scale_bytes = static_cast<size_t>(I) * dst_groups_h * sizeof(bf16);
+            const size_t gate_dst_bias_bytes = gate_dst_scale_bytes;
+            const size_t dn_dst_scale_bytes = static_cast<size_t>(H) * dst_groups_i * sizeof(bf16);
+            const size_t dn_dst_bias_bytes = dn_dst_scale_bytes;
+            if (gate_dst_scale_bytes * 2 != geom_.gu_absmax_bytes ||
+                gate_dst_bias_bytes * 2 != geom_.gu_biases_bytes ||
+                dn_dst_scale_bytes != geom_.dn_absmax_bytes ||
+                dn_dst_bias_bytes != geom_.dn_biases_bytes) {
+                throw std::logic_error("Qwen4Exp compressed-tensors slot geometry mismatch");
+            }
+            const std::string base_prefix =
+                weights.has_host("model.layers.0.mlp.experts.0.gate_proj.weight_packed")
+                    ? "model." : "model.language_model.";
+            static const int s_fill_threads =
+                aila::config::ResolveArenaFillThreads(4, "AILA_Q4E_ARENA_FILL_THREADS");
+#ifdef _WIN32
+            static const bool s_working_set_trim =
+                aila::env::read_flag("AILA_Q4E_ARENA_WORKING_SET_TRIM", true);
+#endif
+            arena_.WaitPendingDma();
+            uint8_t* staging = arena_.LoadStagingPtr();
+            auto expand_scales = [](const bf16* src, int rows, int src_groups,
+                                    int dup_factor, bf16* dst_scale, bf16* dst_bias) {
+                qwen4exp::awq::expand_scales_to_mlx_g64(
+                    src, rows, src_groups, dup_factor, dst_scale, dst_bias);
+            };
+            const int eff_begin = config_.eff_layer_begin();
+            const int eff_end = config_.eff_layer_end();
+            for (int layer = eff_begin; layer < eff_end; ++layer) {
+                const std::string lp = base_prefix + "layers." + std::to_string(layer) + ".mlp.experts.";
+                auto req = [&](const std::string& key, size_t expected_bytes) -> HostTensorView {
+                    if (!weights.has_host(key)) {
+                        throw std::runtime_error("Missing compressed-tensors expert tensor: " + key);
+                    }
+                    HostTensorView v = weights.host_view(key);
+                    if (!v.valid() || v.bytes != expected_bytes) {
+                        throw std::runtime_error("Invalid compressed-tensors expert tensor: " + key +
+                            " (expected " + std::to_string(expected_bytes) + " B, got " +
+                            std::to_string(v.bytes) + " B)");
+                    }
+                    return v;
+                };
+                auto copy_expert = [&](uint8_t* dst, size_t e) {
+                    const std::string ep = lp + std::to_string(e) + ".";
+                    const HostTensorView gw = req(ep + "gate_proj.weight_packed", gate_packed_bytes);
+                    const HostTensorView gs = req(ep + "gate_proj.weight_scale", gate_src_scale_bytes);
+                    const HostTensorView uw = req(ep + "up_proj.weight_packed", gate_packed_bytes);
+                    const HostTensorView us = req(ep + "up_proj.weight_scale", gate_src_scale_bytes);
+                    const HostTensorView dw = req(ep + "down_proj.weight_packed", geom_.dn_packed_bytes);
+                    const HostTensorView ds = req(ep + "down_proj.weight_scale", dn_src_scale_bytes);
+                    std::memcpy(dst + geom_.gu_packed_offset, gw.ptr, gate_packed_bytes);
+                    std::memcpy(dst + geom_.gu_packed_offset + gate_packed_bytes, uw.ptr, gate_packed_bytes);
+                    std::memcpy(dst + geom_.dn_packed_offset, dw.ptr, geom_.dn_packed_bytes);
+                    expand_scales(reinterpret_cast<const bf16*>(gs.ptr), I, src_groups_h, dup,
+                                  reinterpret_cast<bf16*>(dst + geom_.gu_absmax_offset),
+                                  reinterpret_cast<bf16*>(dst + geom_.gu_biases_offset));
+                    expand_scales(reinterpret_cast<const bf16*>(us.ptr), I, src_groups_h, dup,
+                                  reinterpret_cast<bf16*>(dst + geom_.gu_absmax_offset + gate_dst_scale_bytes),
+                                  reinterpret_cast<bf16*>(dst + geom_.gu_biases_offset + gate_dst_bias_bytes));
+                    expand_scales(reinterpret_cast<const bf16*>(ds.ptr), H, src_groups_i, dup,
+                                  reinterpret_cast<bf16*>(dst + geom_.dn_absmax_offset),
+                                  reinterpret_cast<bf16*>(dst + geom_.dn_biases_offset));
+                };
+                auto fill_ram = [&](size_t begin, size_t end) {
+                    for (size_t e = begin; e < end; ++e) {
+                        if (auto* dst = GetExpertPointer(layer, static_cast<int>(e))) {
+                            copy_expert(dst, e);
+                        }
+                    }
+                };
+                if (s_fill_threads > 1) {
+                    std::vector<std::thread> pool;
+                    pool.reserve(static_cast<size_t>(s_fill_threads));
+                    const size_t per = (experts + static_cast<size_t>(s_fill_threads) - 1) /
+                                       static_cast<size_t>(s_fill_threads);
+                    for (int t = 0; t < s_fill_threads; ++t) {
+                        const size_t b = static_cast<size_t>(t) * per;
+                        const size_t e = std::min(experts, b + per);
+                        if (b < e) pool.emplace_back(fill_ram, b, e);
+                    }
+                    for (auto& th : pool) th.join();
+                } else {
+                    fill_ram(0, experts);
+                }
+
+                sycl::event stage_ev{};
+                bool stage_pending = false;
+                for (size_t e = 0; e < experts; ++e) {
+                    if (GetExpertPointer(layer, static_cast<int>(e))) continue;
+                    if (initial_gpu_owners_.empty()) throw std::logic_error("Missing Qwen4Exp compressed-tensors expert owner");
+                    uint8_t* gpu = initial_gpu_owners_[static_cast<size_t>(layer) * experts + e];
+                    if (!gpu) throw std::logic_error("Missing Qwen4Exp compressed-tensors initial GPU owner");
+                    if (stage_pending) stage_ev.wait_and_throw();
+                    copy_expert(staging, e);
+                    stage_ev = Queue().memcpy(gpu, staging, geom_.slot_bytes);
+                    stage_pending = true;
+                }
+                Queue().wait_and_throw();
+                layer_nested_[layer].valid = true;
+#ifdef _WIN32
+                if (s_working_set_trim) {
+                    moe_cache::TrimProcessWorkingSet();
+                }
+#endif
+            }
+            initial_gpu_owners_.clear();
+            return true;
+        }
         if (config_.is_mlx_affine) {
             const int eff_begin = config_.eff_layer_begin();
             const int eff_end = config_.eff_layer_end();

@@ -886,6 +886,8 @@ public:
     bool HasResidentEmbedding() const noexcept { return (embed_host_.valid() || embed_mlx_host_.valid()) && resident_embedding_ != nullptr; }
     bool HasResidentPleShards() const noexcept { return ple_.has_resident_host_shards(); }
     bool IsMlxAffine() const noexcept { return is_mlx_; }
+    bool IsCtInt4() const noexcept { return is_ct_int4_; }
+    bool ExpertIsMlx4() const noexcept { return expert_is_mlx4_; }
     const std::string& WeightPrefix() const noexcept { return weight_prefix_; }
 
 private:
@@ -1025,6 +1027,9 @@ private:
     ModelSpec spec_;
     Qwen4ExpTextConfig cfg_;
     bool is_mlx_ = false;
+    bool is_ct_int4_ = false;
+    bool expert_is_mlx4_ = false;
+    bool raw_hf_norms_ = false;
     std::string weight_prefix_ = "model.language_model.";
     // P3: opt-in routing collector for offline hotset profile export
     // (AILA_Q4E_HOTSET_EXPORT). Populated on the adaptive pipeline and written

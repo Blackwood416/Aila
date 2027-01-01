@@ -307,6 +307,9 @@ void fill_kv_stream_write_desc(aurex::KvStreamWriteDesc& dst,
 } // namespace
 
 bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int rows, bool sparse_phase, int plan_way) {
+    // Compressed-tensors W4A16 checkpoints keep dense projections in BF16;
+    // the native L0 plan currently requires quantized dense projections.
+    if (is_ct_int4_) return false;
     if (rows < 1 || rows > 4) return false;
     const bool dims_ok =
         (hidden_size_ == 2560 && cfg_.hc_lowrank == 320 && cfg_.num_experts == 512) ||
@@ -2017,7 +2020,7 @@ void Qwen4ExpBnb4Backend::InvalidateBatchL0PlansForSession(uint64_t session_id) 
 std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePlan(
     Context& ctx, const std::vector<Session*>& sessions,
     uint32_t sparse_mask) {
-    if (is_mlx_) return nullptr;
+    if (is_mlx_ || is_ct_int4_) return nullptr;
     const int rows = static_cast<int>(sessions.size());
     if (rows < 2 || rows > 4) return nullptr;
     const bool any_sparse = (sparse_mask != 0);

@@ -493,7 +493,7 @@ std::optional<sycl::event> Qwen4ExpBnb4Backend::RunHyperConnectionCombined(
         return value == 64 || value == 128 ? value : 256;
     }();
     const int hc_down_wg = decodeHcReferenceForTest_ ? 256 : s_hc_down_wg;
-    const bool hc_plus_one = !is_mlx_;
+    const bool hc_plus_one = !raw_hf_norms_;
     const bool hc_weights_ready = hc.mlx4
         ? (hc.mix_down_mlx.packed_weight_tensor() != nullptr && hc.mix_up_mlx.packed_weight_tensor() != nullptr)
         : (hc.w8a16
@@ -1034,7 +1034,7 @@ Tensor& Qwen4ExpBnb4Backend::ForwardImpl(
         (count == 1 || (options.decode_verification && count >= 2 && count <= 4)) &&
         !is_prefill && !interior;
     DecodePendingMlpResidual pending_mlp(ctx, buf_.hidden4.data_as<bf16>(),
-        buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(), hidden_size_, count, !is_mlx_);
+        buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(), hidden_size_, count, !raw_hf_norms_);
     static const bool s_moe_front_fused = aila::env::read_flag("AILA_Q4E_MOE_FRONT_FUSED", true);
     static const bool s_front_native_gemv = aila::env::read_flag("AILA_Q4E_DENSE_GEMV", true);
     // D1 layer-boundary decode pipeline defaults.

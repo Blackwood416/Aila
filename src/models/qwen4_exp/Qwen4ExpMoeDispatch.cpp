@@ -79,7 +79,7 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
         // with the PrepareDecodeVerification scratch present (MTP path) and a
         // complete arena/GPU cover for every routed rank; otherwise the
         // per-token loop below is byte-for-byte unchanged.
-        bool arena_verify = verify_rows && count >= 2 && count <= 4 && !decodeHcReferenceForTest_ && !is_mlx_ &&
+        bool arena_verify = verify_rows && count >= 2 && count <= 4 && !decodeHcReferenceForTest_ && !expert_is_mlx4_ &&
             verify_down_.valid() && verify_weights_.valid() &&
             expert_executor_.CanExecuteArenaVerifyRows(host_arena_, count, top_k);
         if (arena_verify)
@@ -364,7 +364,7 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
                     return d;
                 };
                 if (combined_hot_count > 0) {
-                    if (is_mlx_) {
+                    if (expert_is_mlx4_) {
                         static_assert(sizeof(aurex::MoeMlx4SlotDesc) <= sizeof(aurex::MoeNf4NestedSlotDesc),
                                       "MoeMlx4SlotDesc size mismatch");
                         const size_t bank = static_cast<size_t>((layer * 2) * 4) * 16;
@@ -403,7 +403,7 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
                 for (int i = 0; i < hit_count; ++i) {
                     hot[i] = adaptive_cache_.GetResidentSlotDev(hit_slots[i], &nested_meta);
                 }
-                if (is_mlx_) {
+                if (expert_is_mlx4_) {
                     static_assert(sizeof(aurex::MoeMlx4SlotDesc) <= sizeof(aurex::MoeNf4NestedSlotDesc),
                                   "MoeMlx4SlotDesc size mismatch");
                     const size_t bank = static_cast<size_t>((layer * 2) * 4 + (t & 3)) * 16;
@@ -463,7 +463,7 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
                     cold[i] = adaptive_cache_.GetStagingSlotDev(staging.ping_pong_index, staging.staging_slots[i], &nested_meta);
                 }
                 auto* cold_h = h_base + size_t(hit_count) * intermediate;
-                if (is_mlx_) {
+                if (expert_is_mlx4_) {
                     const size_t bank = static_cast<size_t>((layer * 2 + 1) * 4 + (t & 3)) * 16;
                     auto* dst_slots = reinterpret_cast<aurex::MoeMlx4SlotDesc*>(esimd_moe_slots_host_ + bank);
                     auto* dst_ranks = esimd_moe_ranks_host_ + bank;
@@ -593,7 +593,7 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
 
         if (batch_split_gpu_join) {
             if (combined_hot_count > 0) {
-                if (is_mlx_) {
+                if (expert_is_mlx4_) {
                     const size_t bank = static_cast<size_t>((layer * 2) * 4) * 16;
                     auto* dst_slots = reinterpret_cast<aurex::MoeMlx4SlotDesc*>(esimd_moe_slots_host_ + bank);
                     auto* dst_ranks = esimd_moe_ranks_host_ + bank;
@@ -791,7 +791,7 @@ sycl::event Qwen4ExpBnb4Backend::RunAdaptivePrefill(Context& ctx,int layer,bool 
     static const bool s_bucket_route = aila::env::read_flag("AILA_Q4E_XMX_BUCKET_ROUTE", true);
     static const int s_prefill_xmx_gate_rows_top =
         std::max(0, aila::env::read_int("AILA_Q4E_PREFILL_EXPERT_XMX_GATE_ROWS", 256));
-    if (s_bucket_route && prefill_expert_xmx_ && (is_mlx_ || count >= s_prefill_xmx_gate_rows_top) &&
+    if (s_bucket_route && prefill_expert_xmx_ && (expert_is_mlx4_ || count >= s_prefill_xmx_gate_rows_top) &&
         expert_offsets_host_ && expert_curr_pos_host_ &&
         expert_map_token_host_ && expert_map_rank_host_) {
         int off = 0;
@@ -921,7 +921,7 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExperts(
     // measured 39,636 ms at M=7878 against 26,159 ms.
     static const int s_prefill_xmx_gate_rows =
         std::max(0, aila::env::read_int("AILA_Q4E_PREFILL_EXPERT_XMX_GATE_ROWS", 256));
-    if (prefill_expert_xmx_ && (is_mlx_ || count >= s_prefill_xmx_gate_rows) &&
+    if (prefill_expert_xmx_ && (expert_is_mlx4_ || count >= s_prefill_xmx_gate_rows) &&
         use_counts == nullptr && x_base == nullptr && moe_h_base == nullptr &&
         down_acc_base == nullptr && route_base == 0 && token_base == 0) {
         return RunGroupedExpertsXmx(ctx, layer, count, firstUnique, numUnique, actStart, ready,
@@ -1170,7 +1170,7 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
         auto* tokens = reinterpret_cast<int*>(host_base + tok_off);
         auto* ranks = reinterpret_cast<int*>(host_base + rnk_off);
         const bool use_online_mlx4 =
-            is_mlx_ && use_compact && !xmx_scratch_.c1_f32 && !xmx_scratch_.w_kn && !xmx_scratch_.w_f16 &&
+            expert_is_mlx4_ && use_compact && !xmx_scratch_.c1_f32 && !xmx_scratch_.w_kn && !xmx_scratch_.w_f16 &&
             (intermediate % 64 == 0) && (hidden % 128 == 0);
         auto* slots = reinterpret_cast<ops::MoeExpertSlotDev*>(host_base + slt_off);
         auto* mlx4_slots = reinterpret_cast<aurex::MoeMlx4SlotDesc*>(host_base + slt_off);
@@ -1238,7 +1238,7 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
         chunk.top_k = top_k;
         chunk.rows_per_band = rows_per_band;
         chunk.total_rows = use_compact ? total_chunk_rows : 0;
-        chunk.is_mlx4 = is_mlx_;
+        chunk.is_mlx4 = expert_is_mlx4_;
         chunk.member_row_base = reinterpret_cast<const int*>(dev_base);
         chunk.member_token_ids = reinterpret_cast<const int*>(dev_base + tok_off);
         chunk.member_ranks = reinterpret_cast<const int*>(dev_base + rnk_off);

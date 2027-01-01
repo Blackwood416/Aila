@@ -214,3 +214,15 @@ In addition to bitsandbytes NF4, `Qwen4ExpBnb4Backend` natively loads **Apple ML
 - **Execution Stack**: Uses Aurex ESIMD L0 decode kernels for MLX4 weights, online-dequant MLX4 XMX MoE prefill (no persistent BF16 materialization), and AVX2 Q8 cold-expert forward on `Qwen4ExpHostArena`.
 - **DFlash 2 Compatibility**: Because `mlx-community/Qwen4-35B-A3B-4bit` omits the built-in MTP head, pair it with `--dflash2-model` (`RadixArk/Qwen4-35B-A3B-Dflash2`). `--dflash2-quant` supports both default online `nf4` and online MLX affine modes (`mlx4`, `mlx4-all`, `mlx2`/`mlx3`/`mlx5`/`mlx6`/`mlx8`).
 - **Further Details**: See [MLX_Quantization.md](MLX_Quantization.md) for format details and cross-model MLX benchmarks.
+
+---
+
+## 9. Compressed-Tensors AWQ W4A16 Support (`Qwen4-35B-A3B-AWQ-W4A16`)
+
+`Qwen4ExpBnb4Backend` also loads **`compressed-tensors` `pack-quantized` AWQ W4A16** checkpoints whose routed expert projections are symmetric INT4 with `group_size=128`: `config.json` must carry `quantization_config.quant_method="compressed-tensors"`, `format="pack-quantized"`, and `config_groups.<g>.weights = {num_bits: 4, group_size: 128, symmetric: true, type: "int", strategy: "group", dynamic: false}`. Only exact Qwen4Exp 35B/80B hybrid specs are accepted.
+
+- **Checkpoint layout**: The checkpoint (`qwen4_moe` / `qwen4_moe_text`) keeps routed experts in per-expert `weight_packed` (`I32`), `weight_scale` (`BF16`), and `weight_shape` (`I64`) tensors, and leaves all dense projections (attention, GDN, HC, shared expert, PLE `key_proj`/`value_proj`, embed, lm_head) in BF16. The 41 GB BF16 PLE n-gram embedding table stays file-backed mmap (never copied into host RAM).
+- **Exact internal re-encoding**: packed nibbles are copied verbatim (both formats use an LSB-first 4-bit stream) and each g128 BF16 scale is expanded into two identical MLX affine g64 groups with `bias = -8 * scale`; this equals `(stored - 8) * scale` exactly and reuses the existing Aurex ESIMD/XMX and AVX2 Q8 MLX4 expert kernels with zero new kernel variants. Dense projections use native BF16 `Linear`/`Projection` (with identical host-to-GPU fused-row assembly and upstream unit-offset `RMSNorm` handling).
+- **Memory/execution (text-only MVP)**: On a 16 GB Arc A770 with 4K/12K session budget it admits ~5,940 GPU-resident expert slots (1.69 MiB/slot) and ~4,300 cold experts in the large-page host arena (~7.1 GiB) with static weights ~3.7 GB (Q8 lm_head + W8A16 HC). Decode runs the eager resident/CPU-overlap path (native L0 replay is disabled for this format because dense projections are BF16); prefill uses BF16 dense GEMM and compact online-dequant MLX4 XMX MoE.
+- **Current limitations**: Vision and built-in MTP are not yet enabled for this checkpoint; vision is skipped automatically, and `--mtp` returns a clear error. Use `--no-mtp` (also the default).
+- **Measured (A770 16 GB, `--no-mtp`, greedy, warmup enabled)**: `pp=512` **817 tok/s**, `pp=2048` **1,270 tok/s**, `pp=8192` **2,104 tok/s** (`max-seq 12288`), steady decode **~35–37 tok/s** (3.7 GB static weights, ~14.0 GB device usage at load; 5,940 GPU-resident slots at 4K, 5,507 at 12K).

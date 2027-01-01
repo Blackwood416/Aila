@@ -134,7 +134,8 @@ public:
               float eps = 1e-6f,
               std::string* error_message = nullptr,
               int embed_dim = EMBED_DIM,
-              bool defer_host_ram_offload = false);
+              bool defer_host_ram_offload = false,
+              bool raw_hf_norms = false);
 
     // Optional host-RAM offload for the N-gram lookup shards (AILA_Q4E_PLE_HOST_RAM=1).
     // Safe to call after Qwen4ExpHostArena allocation so physical RAM headroom reflects actual free memory.
@@ -301,7 +302,7 @@ public:
     const Projection& key_proj() const { return key_proj_; }
     const Projection& value_proj() const { return value_proj_; }
     bool is_mlx() const noexcept { return is_mlx_; }
-    bool norm_plus_one() const noexcept { return !is_mlx_; }
+    bool norm_plus_one() const noexcept { return norm_plus_one_; }
     Tensor& norm_key_weight() { return norm_key_w_; }
     Tensor& norm_query_weight() { return norm_query_w_; }
     Tensor& norm_conv_weight() { return norm_conv_w_; }
@@ -363,6 +364,7 @@ private:
     std::vector<PleShardRef> shards_;
     std::vector<PleMlxTableRef> mlx_tables_;
     bool is_mlx_ = false;
+    bool norm_plus_one_ = true;
     int64_t rows_per_shard_ = 0;
     void* host_shard_arena_ = nullptr;
     size_t host_shard_arena_bytes_ = 0;

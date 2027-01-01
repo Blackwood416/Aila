@@ -512,6 +512,13 @@ struct QuantizationConfig {
     bool is_mlx_mxfp4() const {
         return (quant_method == "mlx_mxfp4" || mode == "mxfp4") && bits == 4 && group_size == 32;
     }
+
+    // compressed-tensors W4A16 pack-quantized INT4, symmetric group_size=128
+    // (used by Qwen4-35B-A3B-AWQ-W4A16 for routed experts only).
+    bool is_ct_pack_int4() const {
+        return quant_method == "compressed_tensors_pack_int4" &&
+               mode == "pack-quantized" && bits == 4 && group_size == 128;
+    }
 };
 
 struct AudioEncoderConfig {
@@ -706,6 +713,7 @@ struct ModelSpec {
     bool is_bitsandbytes_4bit() const { return quantization.is_bitsandbytes_4bit(); }
     bool is_mlx_affine() const { return quantization.is_mlx_affine(); }
     bool is_mlx_mxfp4() const { return quantization.is_mlx_mxfp4(); }
+    bool is_ct_pack_int4() const { return quantization.is_ct_pack_int4(); }
 };
 
 enum class EngineErrorCode {
