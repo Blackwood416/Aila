@@ -99,7 +99,19 @@ function extractFunctionSource(source, fnName) {
   let start = source.indexOf(asyncMarker);
   if (start === -1) start = source.indexOf(syncMarker);
   assert.notEqual(start, -1, `Could not find ${fnName}`);
-  const braceStart = source.indexOf('{', start);
+  const paramStart = source.indexOf('(', start);
+  assert.notEqual(paramStart, -1, `Could not find opening paren for ${fnName}`);
+  let parenDepth = 0;
+  let paramEnd = -1;
+  for (let i = paramStart; i < source.length; i++) {
+    if (source[i] === '(') parenDepth++;
+    else if (source[i] === ')') {
+      parenDepth--;
+      if (parenDepth === 0) { paramEnd = i; break; }
+    }
+  }
+  assert.notEqual(paramEnd, -1, `Could not find closing paren for ${fnName}`);
+  const braceStart = source.indexOf('{', paramEnd);
   assert.notEqual(braceStart, -1, `Could not find opening brace for ${fnName}`);
   let depth = 0;
   let inSingle = false;
@@ -795,9 +807,438 @@ async function testAppHealthPollerAndPill() {
   assert.equal(timers.pending().length, 0, 'hidden tab with health modal open must have 0 health timers');
 }
 
+async function testRenderPendingImagesDirtyCheck() {
+  const code = fs.readFileSync(appPath, 'utf8');
+  const fns = ['renderPendingImages', 'updateComposerVisionUi'];
+  let mediaOnly = false;
+
+  const elements = new Map();
+  let stripInnerHtml = '';
+  let stripInnerHtmlWrites = 0;
+  const strip = createFakeElement('composer-images', ['hidden']);
+  Object.defineProperty(strip, 'innerHTML', {
+    get() { return stripInnerHtml; },
+    set(val) {
+      stripInnerHtmlWrites++;
+      stripInnerHtml = String(val == null ? '' : val);
+    },
+  });
+  elements.set('composer-images', strip);
+  elements.set('vision-badge', createFakeElement('vision-badge', ['hidden']));
+  elements.set('attach-img-btn', createFakeElement('attach-img-btn', ['hidden']));
+
+  const state = {
+    modalities: { llm: true, vision: true, asr: false, align: false, tts: false, yolo: false },
+    pendingImages: [
+      { dataUrl: 'data:image/png;base64,AAA111', name: 'first.png' },
+      { dataUrl: 'data:image/png;base64,BBB222', name: 'second.png' },
+    ],
+    pendingImagesRender: null,
+    editIndex: null,
+  };
+
+  const sandbox = {
+    state,
+    $: (id) => elements.get(id) || null,
+    isMediaOnlyMode: () => mediaOnly,
+    esc: (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+    Boolean,
+    Array,
+    String,
+  };
+
+  const bundle = "'use strict';\n" + fns.map((n) => extractFunctionSource(code, n)).join('\n\n') +
+    '\nObject.assign(this, { ' + fns.join(', ') + ' });';
+  vm.runInNewContext(bundle, sandbox, { filename: appPath });
+
+  // 1. 20 unchanged health ticks perform 1 initial write and 0 subsequent writes
+  for (let i = 0; i < 20; i++) {
+    sandbox.updateComposerVisionUi();
+  }
+  assert.equal(stripInnerHtmlWrites, 1, '20 unchanged health ticks must write #composer-images.innerHTML only once');
+  assert.equal(strip.classList.contains('hidden'), false);
+  assert.ok(strip.innerHTML.includes('AAA111') && strip.innerHTML.includes('BBB222'));
+
+  // 2. Adding a pending image updates immediately
+  state.pendingImages.push({ dataUrl: 'data:image/png;base64,CCC333', name: 'third.png' });
+  sandbox.renderPendingImages();
+  assert.equal(stripInnerHtmlWrites, 2, 'adding a pending image must rebuild #composer-images');
+  assert.ok(strip.innerHTML.includes('CCC333'));
+
+  // 3. Removing a pending image updates immediately
+  state.pendingImages.splice(0, 1);
+  sandbox.renderPendingImages();
+  assert.equal(stripInnerHtmlWrites, 3, 'removing a pending image must rebuild #composer-images');
+  assert.ok(!strip.innerHTML.includes('AAA111') && strip.innerHTML.includes('BBB222'));
+
+  // 4. Disabling vision hides and clears strip; subsequent unchanged ticks do 0 writes
+  state.modalities.vision = false;
+  sandbox.updateComposerVisionUi();
+  assert.equal(stripInnerHtmlWrites, 4, 'disabling vision must clear #composer-images');
+  assert.equal(strip.classList.contains('hidden'), true);
+  assert.equal(strip.innerHTML, '');
+  for (let i = 0; i < 5; i++) {
+    sandbox.updateComposerVisionUi();
+  }
+  assert.equal(stripInnerHtmlWrites, 4, 'unchanged hidden ticks must not rewrite #composer-images');
+
+  // 5. Re-enabling vision restores thumbnails immediately
+  state.modalities.vision = true;
+  sandbox.updateComposerVisionUi();
+  assert.equal(stripInnerHtmlWrites, 5, 're-enabling vision must restore #composer-images');
+  assert.equal(strip.classList.contains('hidden'), false);
+
+  // 6. Toggling media-only mode hides then restores thumbnails
+  mediaOnly = true;
+  sandbox.updateComposerVisionUi();
+  assert.equal(stripInnerHtmlWrites, 6, 'entering media-only mode must clear #composer-images');
+  assert.equal(strip.classList.contains('hidden'), true);
+
+  mediaOnly = false;
+  sandbox.updateComposerVisionUi();
+  assert.equal(stripInnerHtmlWrites, 7, 'leaving media-only mode must restore #composer-images');
+  assert.equal(strip.classList.contains('hidden'), false);
+
+  // 7. Clearing pending images hides and clears strip
+  state.pendingImages = [];
+  sandbox.renderPendingImages();
+  assert.equal(stripInnerHtmlWrites, 8, 'clearing pending images must clear #composer-images');
+  assert.equal(strip.classList.contains('hidden'), true);
+  assert.equal(strip.innerHTML, '');
+}
+
+async function testExtrasOnHealthUpdateSinglePillUpdate() {
+  const code = fs.readFileSync(extrasPath, 'utf8');
+  const elements = new Map();
+
+  function createTrackedEl(id, initialClasses = []) {
+    const el = createFakeElement(id, initialClasses);
+    let html = '';
+    let writes = 0;
+    Object.defineProperties(el, {
+      innerHTML: {
+        get() { return html; },
+        set(val) {
+          writes++;
+          html = String(val == null ? '' : val);
+        },
+      },
+      innerHTMLWrites: {
+        get() { return writes; },
+      },
+    });
+    return el;
+  }
+
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const classes = id.endsWith('-modal') ? ['hidden'] : [];
+      elements.set(id, createTrackedEl(id, classes));
+    }
+    return elements.get(id);
+  };
+
+  // Open #media-modal
+  getEl('media-modal').classList.remove('hidden');
+  const pillsEl = getEl('media-status-pills');
+  const bodyEl = getEl('media-lab-body');
+
+  const sandbox = {
+    window: {
+      AilaI18n: { t: (k) => k },
+      addEventListener() {},
+    },
+    document: {
+      hidden: false,
+      activeElement: null,
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      addEventListener() {},
+    },
+    setTimeout,
+    clearTimeout,
+    fetch: () => { throw new Error('unexpected global fetch'); },
+    console,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    Date,
+    Promise,
+    encodeURIComponent,
+  };
+
+  vm.runInNewContext(code, sandbox, { filename: extrasPath });
+  const extras = sandbox.window.AilaExtras;
+  assert.ok(extras, 'window.AilaExtras must be defined');
+
+  // 1. Initial health tick with Media Lab open writes pills exactly once
+  extras.onHealthUpdate({
+    modalities: { asr: true, align: false, tts: true, yolo: false },
+    tts_backend: 'qwen3_tts',
+  });
+  assert.equal(pillsEl.innerHTMLWrites, 1, 'onHealthUpdate with Media Lab open must update status pills exactly once');
+
+  // 2. Repeated unchanged health ticks each update status pills exactly once
+  for (let i = 0; i < 5; i++) {
+    extras.onHealthUpdate({
+      modalities: { asr: true, align: false, tts: true, yolo: false },
+      tts_backend: 'qwen3_tts',
+    });
+  }
+  assert.equal(pillsEl.innerHTMLWrites, 6, '5 subsequent health ticks must trigger exactly 5 pill updates');
+
+  // 3. Engine change triggers renderMediaLab(true) while still updating status pills only once
+  const bodyWritesBefore = bodyEl.innerHTMLWrites;
+  extras.onHealthUpdate({
+    modalities: { asr: true, align: false, tts: true, yolo: false },
+    tts_backend: 'voxcpm2',
+  });
+  assert.equal(pillsEl.innerHTMLWrites, 7, 'ttsEngine change must still update status pills exactly once');
+  assert.equal(bodyEl.innerHTMLWrites, bodyWritesBefore + 1, 'ttsEngine change must preserve renderMediaLab(true)');
+}
+
+async function testInitLogSequentialPoller() {
+  const code = fs.readFileSync(appPath, 'utf8');
+  const fns = [
+    'clearInitLogPollTimer',
+    'abortInitLogPoll',
+    'resetInitLogState',
+    'shouldPollInitLogs',
+    'scheduleInitLogPoll',
+    'pollInitLogs',
+    'handleInitLogVisibilityChange',
+    'showInitOverlay',
+  ];
+  const timers = createFakeTimers();
+  let hidden = false;
+  const requests = [];
+  const controllers = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  class FakeAbortController {
+    constructor() {
+      this.signal = {
+        aborted: false,
+        listeners: [],
+        addEventListener(type, fn) {
+          if (type === 'abort') this.listeners.push(fn);
+        },
+      };
+      controllers.push(this);
+    }
+    abort() {
+      if (this.signal.aborted) return;
+      this.signal.aborted = true;
+      for (const fn of this.signal.listeners) fn();
+    }
+  }
+
+  let boxHtml = '';
+  let boxWrites = 0;
+  const box = createFakeElement('init-logs-box');
+  box.scrollHeight = 500;
+  Object.defineProperty(box, 'innerHTML', {
+    get() { return boxHtml; },
+    set(val) {
+      boxWrites++;
+      boxHtml = String(val == null ? '' : val);
+    },
+  });
+  const overlay = createFakeElement('init-overlay', ['hidden']);
+  const elements = new Map([
+    ['init-overlay', overlay],
+    ['init-logs-box', box],
+  ]);
+
+  const state = {
+    lastHealth: null,
+    initUi: {
+      active: false,
+      restarting: false,
+      targetUrl: '',
+      logTimer: null,
+      logInFlight: false,
+      logAbortController: null,
+      logRequestSeq: 0,
+      logLatestSeq: 0,
+      logEntries: [],
+      logHasRendered: false,
+      pollTimer: null,
+    },
+  };
+
+  const sandbox = {
+    state,
+    $: (id) => elements.get(id) || null,
+    document: { get hidden() { return hidden; } },
+    window: {
+      AilaExtras: {
+        renderLogLinesHtml: (entries) => entries.map((e) => `<div class="log-line">${e.seq}:${e.message}</div>`).join(''),
+      },
+    },
+    AbortController: FakeAbortController,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    setInterval: () => { throw new Error('pollInitLogs must not use setInterval'); },
+    clearInterval: () => { throw new Error('pollInitLogs must not use clearInterval'); },
+    t: (k) => k,
+    esc: (s) => String(s == null ? '' : s),
+    renderInitOverlay() {},
+    apiFetch(url, init = {}) {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      return new Promise((resolve, reject) => {
+        const req = { url, init, settled: false };
+        const settle = (fn, val) => {
+          if (req.settled) return;
+          req.settled = true;
+          inFlight--;
+          fn(val);
+        };
+        req.resolve = (resp) => settle(resolve, resp);
+        req.reject = (err) => settle(reject, err);
+        if (init && init.signal) {
+          if (init.signal.aborted) {
+            req.reject(new Error('AbortError'));
+          } else {
+            init.signal.addEventListener('abort', () => req.reject(new Error('AbortError')));
+          }
+        }
+        requests.push(req);
+      });
+    },
+    encodeURIComponent,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Promise,
+  };
+
+  const bundle = "'use strict';\n" + fns.map((n) => extractFunctionSource(code, n)).join('\n\n') +
+    '\nObject.assign(this, { ' + fns.join(', ') + ' });';
+  vm.runInNewContext(bundle, sandbox, { filename: appPath });
+
+  // 1. Opening init overlay starts 1 request with since=0, skipAuthPrompt, and AbortController signal
+  sandbox.showInitOverlay(true);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/logs?since=0&limit=25');
+  assert.equal(requests[0].init.skipAuthPrompt, true);
+  assert.equal(requests[0].init.signal, controllers[0].signal);
+  assert.equal(timers.pending().length, 0, 'no timer scheduled while init log fetch is in-flight');
+
+  // Overlapping calls while slow response is in-flight must not start another request
+  sandbox.pollInitLogs();
+  sandbox.showInitOverlay(true);
+  assert.equal(requests.length, 1, 'in-flight guard must keep at most 1 /api/logs request active');
+
+  // Complete request #1 -> renders 2 lines and schedules 800ms sequential timeout
+  requests[0].resolve({
+    ok: true,
+    json: async () => ({
+      latest_seq: 5,
+      entries: [
+        { seq: 4, message: 'boot' },
+        { seq: 5, message: 'load' },
+      ],
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(boxWrites, 1);
+  assert.ok(box.innerHTML.includes('4:boot') && box.innerHTML.includes('5:load'));
+  assert.equal(box.scrollTop, box.scrollHeight);
+  assert.equal(timers.pending().length, 1);
+  assert.equal(timers.pending()[0].type, 'timeout');
+  assert.equal(timers.pending()[0].delay, 800);
+
+  // 2. Next sequential poll advances since=5; empty response does not rewrite #init-logs-box
+  timers.fireNext();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].url, '/api/logs?since=5&limit=25');
+  requests[1].resolve({ ok: true, json: async () => ({ latest_seq: 5, entries: [] }) });
+  await flushMicrotasks();
+  assert.equal(boxWrites, 1, 'empty init log poll must not rewrite #init-logs-box.innerHTML');
+
+  // 3. Buffer stays bounded to 25 entries
+  timers.fireNext();
+  assert.equal(requests.length, 3);
+  const batch30 = [];
+  for (let s = 6; s <= 35; s++) batch30.push({ seq: s, message: 'line-' + s });
+  requests[2].resolve({ ok: true, json: async () => ({ latest_seq: 35, entries: batch30 }) });
+  await flushMicrotasks();
+  assert.equal(state.initUi.logEntries.length, 25, 'init log buffer must be capped at 25 entries');
+  assert.equal(state.initUi.logEntries[0].seq, 11);
+  assert.equal(state.initUi.logEntries[24].seq, 35);
+  assert.equal(boxWrites, 2);
+
+  // 4. Smaller latest_seq after server restart resets buffer and cursor
+  timers.fireNext();
+  assert.equal(requests.length, 4);
+  assert.equal(requests[3].url, '/api/logs?since=35&limit=25');
+  requests[3].resolve({
+    ok: true,
+    json: async () => ({
+      latest_seq: 2,
+      entries: [
+        { seq: 1, message: 'restarted-1' },
+        { seq: 2, message: 'restarted-2' },
+      ],
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(state.initUi.logLatestSeq, 2);
+  assert.equal(state.initUi.logEntries.length, 2);
+  assert.ok(!box.innerHTML.includes('line-35') && box.innerHTML.includes('restarted-2'));
+
+  // 5. Hiding tab aborts in-flight request and pauses polling; returning to visible resumes immediately
+  timers.fireNext();
+  assert.equal(requests.length, 5);
+  assert.equal(requests[4].url, '/api/logs?since=2&limit=25');
+  const ctrlBeforeHide = controllers[controllers.length - 1];
+  hidden = true;
+  sandbox.handleInitLogVisibilityChange();
+  assert.equal(ctrlBeforeHide.signal.aborted, true, 'hiding tab must abort in-flight init log fetch');
+  await flushMicrotasks();
+  assert.equal(timers.pending().length, 0, 'hidden tab must not schedule init log timers');
+
+  hidden = false;
+  sandbox.handleInitLogVisibilityChange();
+  assert.equal(requests.length, 6, 'visible tab must resume init log polling immediately');
+  assert.equal(requests[5].url, '/api/logs?since=2&limit=25');
+
+  // 6. Entering restarting mode aborts in-flight fetch and resets buffer/cursor
+  const ctrlBeforeRestart = controllers[controllers.length - 1];
+  sandbox.showInitOverlay(true, { restarting: true });
+  assert.equal(ctrlBeforeRestart.signal.aborted, true, 'restarting mode must abort in-flight init log fetch');
+  await flushMicrotasks();
+  assert.equal(timers.pending().length, 0);
+  assert.equal(state.initUi.logLatestSeq, 0);
+  assert.equal(state.initUi.logEntries.length, 0);
+
+  // 7. Re-entering fresh init session starts from since=0, and closing overlay aborts active AbortController
+  sandbox.showInitOverlay(true);
+  assert.equal(requests.length, 7);
+  assert.equal(requests[6].url, '/api/logs?since=0&limit=25');
+  const ctrlBeforeClose = controllers[controllers.length - 1];
+  sandbox.showInitOverlay(false);
+  assert.equal(ctrlBeforeClose.signal.aborted, true, 'showInitOverlay(false) must abort active AbortController');
+  await flushMicrotasks();
+  assert.equal(timers.pending().length, 0, 'closing init overlay must leave 0 pending timers');
+  assert.equal(maxInFlight, 1, 'at most 1 /api/logs request may be in-flight at any time');
+}
+
 (async () => {
   await testMonitorPollerGating();
   await testExtrasLogPoller();
   await testAppHealthPollerAndPill();
+  await testRenderPendingImagesDirtyCheck();
+  await testExtrasOnHealthUpdateSinglePillUpdate();
+  await testInitLogSequentialPoller();
   console.log('All webui poller regression tests passed.');
 })();
