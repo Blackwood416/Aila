@@ -394,10 +394,19 @@ else()
     set_source_files_properties(src/ops/MlxAffineCpuOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
 endif()
 
+add_library(AilaVisionMuseGlimmer STATIC ${VISION_MUSE_GLIMMER_SOURCES})
+target_compile_definitions(AilaVisionMuseGlimmer PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaVisionMuseGlimmer PRIVATE AilaSyclKernelOptions)
+target_link_libraries(AilaVisionMuseGlimmer PUBLIC AilaCoreOps)
+target_include_directories(AilaVisionMuseGlimmer PUBLIC
+    "${PROJECT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/src"
+)
+
 add_library(AilaModelDense STATIC ${MODEL_DENSE_SOURCES})
 target_compile_definitions(AilaModelDense PRIVATE AILA_STATIC_LIB)
 target_link_libraries(AilaModelDense PRIVATE AilaSyclKernelOptions)
-target_link_libraries(AilaModelDense PUBLIC AilaCoreOps)
+target_link_libraries(AilaModelDense PUBLIC AilaCoreOps AilaVisionMuseGlimmer)
 if(AILA_ENABLE_ONEDNN_PREFILL)
     set(AILA_ONEDNN_ROOT "" CACHE PATH "oneDNN installation root (e.g. Intel oneAPI dnnl/latest)")
     if(WIN32 AND NOT AILA_ONEDNN_ROOT AND EXISTS "C:/Program Files (x86)/Intel/oneAPI/dnnl/latest")
@@ -424,15 +433,6 @@ target_compile_definitions(AilaVisionQwen35 PRIVATE AILA_STATIC_LIB)
 target_link_libraries(AilaVisionQwen35 PRIVATE AilaSyclKernelOptions)
 target_link_libraries(AilaVisionQwen35 PUBLIC AilaCoreOps)
 target_include_directories(AilaVisionQwen35 PUBLIC
-    "${PROJECT_SOURCE_DIR}/include"
-    "${PROJECT_SOURCE_DIR}/src"
-)
-
-add_library(AilaVisionMuseGlimmer STATIC ${VISION_MUSE_GLIMMER_SOURCES})
-target_compile_definitions(AilaVisionMuseGlimmer PRIVATE AILA_STATIC_LIB)
-target_link_libraries(AilaVisionMuseGlimmer PRIVATE AilaSyclKernelOptions)
-target_link_libraries(AilaVisionMuseGlimmer PUBLIC AilaCoreOps)
-target_include_directories(AilaVisionMuseGlimmer PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
     "${PROJECT_SOURCE_DIR}/src"
 )

@@ -5,6 +5,7 @@
 #include "ops/speculative/DFlash2Ops.hpp"
 #include "ops/muse_glimmer/MuseGlimmerBnb4L0Ops.hpp"
 #include "ops/muse_glimmer/MuseGlobalKvInt8.hpp"
+#include "vision/MuseGlimmerVisionEncoder.hpp"
 #include "base/Profiling.hpp"
 #include "base/EnvUtils.hpp"
 
@@ -431,6 +432,7 @@ void MuseGlimmerBnb4Backend::free_pp_decode_slots() noexcept {
 }
 
 MuseGlimmerBnb4Backend::~MuseGlimmerBnb4Backend() {
+    ReleaseAttachedCapabilities();
     // Same teardown order as load(): drain the head context, release the host
     // embedding buffers, abort the boundary transport so follower workers
     // never block on a boundary whose peer is being released, then destroy the
@@ -5146,4 +5148,43 @@ void MuseGlimmerBnb4Backend::ExecutePipelinePingPongStep(
     } else if (runTail) {
         run_tail_fn();
     }
+}
+
+bool MuseGlimmerBnb4Backend::LoadVisionEncoder(
+    Context& ctx, ModelWeights& weights, const ModelSpec& spec,
+    const std::string& modelDir, const char* logPrefix,
+    bool requireImageTokenId) {
+    ReleaseVisionEncoder();
+    const bool enableVision = spec.vision.enabled &&
+        aila::env::read_flag("AILA_MUSE_VISION", false);
+    if (!enableVision) {
+        weights.erase_with_prefix("model.vision_tower.");
+        weights.erase_with_prefix("model.vision_adapter.");
+        weights.erase_with_prefix("model.vision_projection.");
+        return false;
+    }
+    const char* prefix = (logPrefix && logPrefix[0] != '\0') ? logPrefix : "[MuseGlimmer]";
+    auto encoder = std::make_unique<aila::vision::MuseGlimmerVisionEncoder>();
+    std::string visionErr;
+    try {
+        if (encoder->load(ctx, weights, spec, modelDir, &visionErr) &&
+            encoder->ready() &&
+            (!requireImageTokenId || spec.vision.image_token_id >= 0)) {
+            vision_encoder_ = std::move(encoder);
+            vision_enabled_ = true;
+            vision_image_token_id_ = spec.vision.image_token_id;
+            AILA_LOG_INFO("%s Muse Glimmer vision encoder ready (out_hidden=%d image_token_id=%d)",
+                          prefix, vision_encoder_->out_hidden_size(), vision_image_token_id_);
+            return true;
+        }
+        AILA_LOG_WARN("%s Muse Glimmer vision encoder unavailable: %s (continuing text-only)",
+                      prefix, visionErr.c_str());
+    } catch (const std::exception& e) {
+        AILA_LOG_WARN("%s Muse Glimmer vision encoder threw: %s (continuing text-only)",
+                      prefix, e.what());
+    }
+    weights.erase_with_prefix("model.vision_tower.");
+    weights.erase_with_prefix("model.vision_adapter.");
+    weights.erase_with_prefix("model.vision_projection.");
+    return false;
 }

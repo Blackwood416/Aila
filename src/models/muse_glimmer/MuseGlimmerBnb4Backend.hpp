@@ -110,6 +110,7 @@ class MuseGlimmerBnb4Backend : public IModelBackend,
                                public ISessionCapability,
                                public IBatchDecodeCapability,
                                public IPipelineParallelCapability,
+                               public IVisionCapability,
                                public IAuxiliaryModelCapability {
     using bf16 = sycl::ext::oneapi::bfloat16;
     struct SessionOwner {};
@@ -449,6 +450,8 @@ public:
     const IBatchDecodeCapability* AsBatchDecodeCapability() const noexcept override { return this; }
     IPipelineParallelCapability* AsPipelineParallelCapability() noexcept override { return this; }
     const IPipelineParallelCapability* AsPipelineParallelCapability() const noexcept override { return this; }
+    IVisionCapability* AsVisionCapability() noexcept override { return this; }
+    const IVisionCapability* AsVisionCapability() const noexcept override { return this; }
     IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
     const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
 
@@ -515,11 +518,40 @@ public:
         int vocabSize, int* headTokenIdsDevice,
         std::vector<SpecDecodeRowOutput>& tailResults) override;
 
+    // IVisionCapability (opt-in via AILA_MUSE_VISION=1)
+    bool LoadVisionBeforeBackendWeights() const noexcept override { return true; }
+    bool LoadVisionEncoder(Context& ctx, ModelWeights& weights, const ModelSpec& spec,
+                           const std::string& modelDir, const char* logPrefix,
+                           bool requireImageTokenId) override;
+    void ReleaseVisionEncoder() noexcept override {
+        vision_encoder_.reset();
+        vision_enabled_ = false;
+        vision_image_token_id_ = -1;
+    }
+    bool VisionEnabled() const noexcept override { return vision_enabled_; }
+    int VisionImageTokenId() const noexcept override { return vision_image_token_id_; }
+    aila::vision::IVisionEncoder* VisionEncoder() noexcept override { return vision_encoder_.get(); }
+    const aila::vision::IVisionEncoder* VisionEncoder() const noexcept override { return vision_encoder_.get(); }
+    bool UsesFlatMropePositions() const noexcept override { return true; }
+    void SetSessionEmbeddingOverrides(
+        IBackendSession& session,
+        const std::vector<int>& positions,
+        const std::vector<bf16>& embeddings,
+        int hiddenSize) override {
+        SetEmbeddingOverrides(static_cast<Session&>(session), positions, embeddings, hiddenSize);
+    }
+    void ClearSessionEmbeddingOverrides(IBackendSession& session) override {
+        ClearEmbeddingOverrides(static_cast<Session&>(session));
+    }
+
     // IAuxiliaryModelCapability
     bool PrefersLazyWeights(const ModelSpec& spec, bool hasLora) const noexcept override {
         (void)spec;
         (void)hasLora;
         return true;
+    }
+    bool IncludeVisualInLazyWeights(const ModelSpec& spec) const noexcept override {
+        return spec.vision.enabled && aila::env::read_flag("AILA_MUSE_VISION", false);
     }
     int DefaultPrefillChunkSize(const ModelSpec& spec) const noexcept override {
         (void)spec;
@@ -798,4 +830,9 @@ private:
     Tensor wire_i8_;      // [cap, hidden] i8
     Tensor wire_scale_;   // [cap] f32
     int wire_cap_ = 0;
+
+    // Opt-in vision encoder (loaded when AILA_MUSE_VISION=1).
+    std::unique_ptr<aila::vision::IVisionEncoder> vision_encoder_;
+    bool vision_enabled_ = false;
+    int vision_image_token_id_ = -1;
 };
