@@ -78,6 +78,16 @@ bool WriteFrame(ipc::PipeHandle pipe, const ipc::Frame& frame, const wire::Frame
     return success;
 }
 
+bool WriteEventFrame(ipc::PipeHandle pipe, const wire::Event& event, const wire::Limits& limits,
+                     std::vector<std::byte>& bytes, std::atomic<int64_t>& started, std::string& error) {
+    wire::ValidationError validation;
+    if (!wire::encode_event_frame(event, bytes, validation, limits)) { error = validation.message; return false; }
+    started.store(NowMs());
+    const bool success = ipc::write_all(pipe, bytes.data(), bytes.size(), error);
+    started.store(0);
+    return success;
+}
+
 void LogCallback(int level, const char* message, void* userData) noexcept {
     if (message) static_cast<InferenceWorker*>(userData)->Log(level, message);
 }
@@ -135,13 +145,16 @@ int RunInferenceWorker(ipc::PipeHandle commandRead, ipc::PipeHandle responseWrit
         });
         eventSender = std::thread([&] {
             try {
+                std::vector<std::byte> bytes;
+                bytes.reserve(512);
+                InferenceWorkerEventOutput output;
+                std::string error;
                 while (!worker.Closed() && !worker.Failed()) {
-                    InferenceWorkerOutput output;
-                    if (!worker.ReadEvent(output, 25ms)) continue;
+                    if (!worker.ReadEventDirect(output, 25ms)) continue;
                     if (worker.Failed()) break;
-                    std::string error;
-                    if (!WriteFrame(eventWrite, output.frame, wire::frame_bounds(wire::Channel::Event, worker.Limits()),
-                                    eventStarted, error)) { worker.TransportFailed(error); break; }
+                    error.clear();
+                    if (!WriteEventFrame(eventWrite, output.event, worker.Limits(), bytes,
+                                         eventStarted, error)) { worker.TransportFailed(error); break; }
                     if (output.written) output.written();
                 }
             } catch (const std::exception& error) { worker.TransportFailed(error.what()); }

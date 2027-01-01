@@ -151,26 +151,27 @@ struct CommandFailure : std::runtime_error {
     wire::ErrorCode code;
 };
 
+template <typename T>
 struct OutputQueue {
     std::mutex mutex;
     std::condition_variable changed;
-    std::deque<InferenceWorkerOutput> frames;
+    std::deque<T> items;
     bool stopped = false;
 
-    void Push(InferenceWorkerOutput output) {
+    void Push(T output) {
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (stopped) throw std::runtime_error("Worker output queue is closed");
-            frames.push_back(std::move(output));
+            items.push_back(std::move(output));
         }
         changed.notify_one();
     }
-    bool Read(InferenceWorkerOutput& output, std::chrono::milliseconds timeout) {
+    bool Read(T& output, std::chrono::milliseconds timeout) {
         std::unique_lock<std::mutex> lock(mutex);
-        changed.wait_for(lock, timeout, [&] { return stopped || !frames.empty(); });
-        if (frames.empty()) return false;
-        output = std::move(frames.front());
-        frames.pop_front();
+        changed.wait_for(lock, timeout, [&] { return stopped || !items.empty(); });
+        if (items.empty()) return false;
+        output = std::move(items.front());
+        items.pop_front();
         return true;
     }
     void Stop() noexcept {
@@ -1429,12 +1430,11 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         if (lastEventOrdinal == (std::numeric_limits<uint64_t>::max)()) throw std::runtime_error("Event ordinals exhausted");
         event.epoch = epoch;
         event.eventOrdinal = ++lastEventOrdinal;
-        ipc::Frame frame;
         wire::ValidationError error;
-        if (!wire::make_event(event, frame, error, limits)) throw std::runtime_error(error.message);
+        if (!wire::validate_event(event, error, limits)) throw std::runtime_error(error.message);
         ++pendingEvents;
         auto weak = weak_from_this();
-        events.Push({std::move(frame), [weak, afterWriteNeedsWake = std::move(afterWriteNeedsWake), alwaysWake] {
+        events.Push({std::move(event), [weak, afterWriteNeedsWake = std::move(afterWriteNeedsWake), alwaysWake] {
             const bool cbWake = afterWriteNeedsWake ? afterWriteNeedsWake() : false;
             if (auto self = weak.lock()) {
                 const uint64_t remaining = --self->pendingEvents;
@@ -1681,9 +1681,8 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         event.eventOrdinal = lastEventOrdinal + 1;
         event.kind = wire::EventKind::Telemetry;
         event.telemetry = std::move(*payload);
-        ipc::Frame frame;
         wire::ValidationError error;
-        if (!wire::make_event(event, frame, error, limits)) {
+        if (!wire::validate_event(event, error, limits)) {
             // Never kill the worker over malformed/non-finite telemetry input.
             droppedTelemetry.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -1692,7 +1691,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         ++pendingEvents;
         inFlightTelemetry.fetch_add(1, std::memory_order_relaxed);
         auto weak = weak_from_this();
-        events.Push({std::move(frame), [weak] {
+        events.Push({std::move(event), [weak] {
             if (auto self = weak.lock()) {
                 self->inFlightTelemetry.fetch_sub(1, std::memory_order_relaxed);
                 --self->pendingEvents;
@@ -1838,7 +1837,8 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     uint64_t lastRpcId = 0, pendingCommands = 0, pendingNormalCommands = 0, ingressBytes = 0;
     bool ingressClosed = false;
     bool controlWakeup = false;
-    OutputQueue responses, events;
+    OutputQueue<InferenceWorkerOutput> responses;
+    OutputQueue<InferenceWorkerEventOutput> events;
     std::atomic<uint64_t> pendingEvents{0};
 
     std::mutex lifecycleMutex;
@@ -1887,7 +1887,21 @@ InferenceWorker::InferenceWorker(std::string epoch, std::unique_ptr<InferenceMod
 InferenceWorker::~InferenceWorker() { Stop(); }
 bool InferenceWorker::Enqueue(ipc::Frame command, std::string& error) { return state->Enqueue(std::move(command), error); }
 bool InferenceWorker::ReadResponse(InferenceWorkerOutput& output, std::chrono::milliseconds timeout) { return state->responses.Read(output, timeout); }
-bool InferenceWorker::ReadEvent(InferenceWorkerOutput& output, std::chrono::milliseconds timeout) { return state->events.Read(output, timeout); }
+bool InferenceWorker::ReadEvent(InferenceWorkerOutput& output, std::chrono::milliseconds timeout) {
+    InferenceWorkerEventOutput direct;
+    if (!state->events.Read(direct, timeout)) return false;
+    ipc::Frame frame;
+    wire::ValidationError error;
+    if (!wire::make_event(direct.event, frame, error, Limits())) {
+        throw std::runtime_error(error.message);
+    }
+    output.frame = std::move(frame);
+    output.written = std::move(direct.written);
+    return true;
+}
+bool InferenceWorker::ReadEventDirect(InferenceWorkerEventOutput& output, std::chrono::milliseconds timeout) {
+    return state->events.Read(output, timeout);
+}
 void InferenceWorker::Log(int level, std::string_view message) noexcept { state->Log(level, message); }
 void InferenceWorker::Telemetry(ipc::v2::EngineTelemetryEvent event) noexcept { state->Telemetry(std::move(event)); }
 void InferenceWorker::TransportFailed(std::string_view message) noexcept { state->Fail(message); }

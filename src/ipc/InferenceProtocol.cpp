@@ -2245,6 +2245,362 @@ bool make_event(const Event& event, Frame& frame, ValidationError& error, const 
     });
 }
 
+namespace {
+
+inline void AppendLiteral(char*& ptr, std::string_view lit) noexcept {
+    std::memcpy(ptr, lit.data(), lit.size());
+    ptr += lit.size();
+}
+
+inline bool AppendU64(char*& ptr, char* end, uint64_t value) noexcept {
+    const auto result = std::to_chars(ptr, end, value);
+    if (result.ec != std::errc{}) return false;
+    ptr = result.ptr;
+    return true;
+}
+
+bool FormatTokenEventHeader(const Event& event, const Limits& limits,
+                            char (&buf)[512], size_t& outLen, ValidationError& error) {
+    constexpr auto code = ErrorCode::ProtocolError;
+    if (event.tokenId < 0) {
+        return Fail(error, ErrorCode::InvalidArgument, "Token ID cannot be negative");
+    }
+    if (!valid_epoch(event.epoch)) {
+        return Fail(error, code, "epoch must contain exactly 32 lowercase hexadecimal digits");
+    }
+    if (!PositiveId(event.eventOrdinal)) {
+        return Fail(error, code, "Event ordinal must be positive");
+    }
+    if (!PositiveId(event.identity.inferenceId) ||
+        !PositiveId(event.identity.modelId) ||
+        !PositiveId(event.identity.sessionId)) {
+        return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
+    }
+    const std::string_view statusStr = to_string(event.summary.status);
+    if (statusStr.empty()) {
+        return Fail(error, code, "executionStatus has an unknown enum value");
+    }
+    if (event.sequence == 0 || event.sequence > limits.maxGeneratedTokens ||
+        event.summary.generatedTokens != event.sequence ||
+        event.summary.promptTokensProcessed == 0 || event.summary.promptTokensProcessed > limits.maxPromptTokens ||
+        (event.summary.status != RequestStatus::Decode && event.summary.status != RequestStatus::Finalizing)) {
+        return Fail(error, code, "Invalid token event sequence, progress, or status");
+    }
+
+    char* p = buf;
+    char* const end = buf + sizeof(buf);
+    AppendLiteral(p, "{\"protocol\":2,\"abi\":1,\"requestId\":");
+    if (!AppendU64(p, end, event.identity.inferenceId)) {
+        return Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+    }
+    AppendLiteral(p, ",\"kind\":\"event\",\"method\":\"request.event\",\"payload\":{\"epoch\":\"");
+    AppendLiteral(p, event.epoch);
+    AppendLiteral(p, "\",\"eventOrdinal\":");
+    if (!AppendU64(p, end, event.eventOrdinal)) {
+        return Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+    }
+    AppendLiteral(p, ",\"inferenceId\":");
+    if (!AppendU64(p, end, event.identity.inferenceId)) {
+        return Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+    }
+    AppendLiteral(p, ",\"modelId\":");
+    if (!AppendU64(p, end, event.identity.modelId)) {
+        return Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+    }
+    AppendLiteral(p, ",\"sessionId\":");
+    if (!AppendU64(p, end, event.identity.sessionId)) {
+        return Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+    }
+    AppendLiteral(p, ",\"sequence\":");
+    if (!AppendU64(p, end, event.sequence)) {
+        return Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+    }
+    AppendLiteral(p, ",\"event\":\"token\",\"tokenId\":");
+    if (!AppendU64(p, end, static_cast<uint32_t>(event.tokenId))) {
+        return Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+    }
+    AppendLiteral(p, ",\"executionStatus\":\"");
+    AppendLiteral(p, statusStr);
+    AppendLiteral(p, "\",\"promptTokensProcessed\":");
+    if (!AppendU64(p, end, event.summary.promptTokensProcessed)) {
+        return Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+    }
+    AppendLiteral(p, ",\"generatedTokens\":");
+    if (!AppendU64(p, end, event.summary.generatedTokens)) {
+        return Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+    }
+    AppendLiteral(p, "}}");
+
+    const size_t headerBytes = static_cast<size_t>(p - buf);
+    const FrameBounds bounds = frame_bounds(Channel::Event, limits);
+    if (headerBytes > bounds.maxHeaderBytes) {
+        return Fail(error, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+    }
+    if (static_cast<uint64_t>(headerBytes) + kFramePrefixBytes > bounds.maxFrameBytes) {
+        return Fail(error, ErrorCode::ProtocolError, "Encoded frame exceeds its channel byte bound");
+    }
+    if (!SpecificFrameSize(headerBytes, 0, limits.maxTokenFrameBytes, error)) {
+        return false;
+    }
+    outLen = headerBytes;
+    return true;
+}
+
+// Single-pass field dispatch for the hot token event path.
+// Returns:  1 = valid token event written into `event` (zero heap allocations when `event.epoch` has capacity >= 32)
+//           0 = not a token event (fall back to general event parser)
+//          -1 = validation error (`error` populated, `event` untouched)
+template <typename CheckTokenSize>
+int ParseTokenEventFastPath(Object object, uint64_t headerRequestId, Event& event,
+                            ValidationError& error, const Limits& limits,
+                            CheckTokenSize&& checkTokenSize) {
+    constexpr auto code = ErrorCode::ProtocolError;
+    constexpr uint32_t kF_epoch = 1u << 0;
+    constexpr uint32_t kF_eventOrdinal = 1u << 1;
+    constexpr uint32_t kF_inferenceId = 1u << 2;
+    constexpr uint32_t kF_modelId = 1u << 3;
+    constexpr uint32_t kF_sessionId = 1u << 4;
+    constexpr uint32_t kF_sequence = 1u << 5;
+    constexpr uint32_t kF_event = 1u << 6;
+    constexpr uint32_t kF_tokenId = 1u << 7;
+    constexpr uint32_t kF_executionStatus = 1u << 8;
+    constexpr uint32_t kF_promptTokens = 1u << 9;
+    constexpr uint32_t kF_generatedTokens = 1u << 10;
+    constexpr uint32_t kTokenAllMask = (1u << 11) - 1u;
+
+    uint32_t seen = 0;
+    std::string_view epochSv;
+    std::string_view eventKindSv;
+    uint64_t eventOrdinal = 0;
+    Identity identity;
+    uint64_t sequence = 0;
+    uint32_t tokenId = 0;
+    RequestStatus status = RequestStatus::Queued;
+    uint64_t promptTokensProcessed = 0;
+    uint64_t generatedTokens = 0;
+
+    for (const auto field : object) {
+        const std::string_view k = field.key;
+        uint32_t bit = 0;
+        if (k == "epoch") {
+            bit = kF_epoch;
+            if (field.value.get_string().get(epochSv) != simdjson::SUCCESS || !valid_epoch(epochSv)) {
+                Fail(error, code, "epoch must be a 32-character lowercase hex string");
+                return -1;
+            }
+        } else if (k == "eventOrdinal") {
+            bit = kF_eventOrdinal;
+            if (field.value.get_uint64().get(eventOrdinal) != simdjson::SUCCESS || !PositiveId(eventOrdinal)) {
+                Fail(error, code, "Event ordinal must be positive");
+                return -1;
+            }
+        } else if (k == "inferenceId") {
+            bit = kF_inferenceId;
+            if (field.value.get_uint64().get(identity.inferenceId) != simdjson::SUCCESS || !PositiveId(identity.inferenceId)) {
+                Fail(error, code, "Request event identity does not match its header");
+                return -1;
+            }
+        } else if (k == "modelId") {
+            bit = kF_modelId;
+            if (field.value.get_uint64().get(identity.modelId) != simdjson::SUCCESS || !PositiveId(identity.modelId)) {
+                Fail(error, code, "Request event identity does not match its header");
+                return -1;
+            }
+        } else if (k == "sessionId") {
+            bit = kF_sessionId;
+            if (field.value.get_uint64().get(identity.sessionId) != simdjson::SUCCESS || !PositiveId(identity.sessionId)) {
+                Fail(error, code, "Request event identity does not match its header");
+                return -1;
+            }
+        } else if (k == "sequence") {
+            bit = kF_sequence;
+            if (field.value.get_uint64().get(sequence) != simdjson::SUCCESS) {
+                Fail(error, code, "sequence must be an unsigned integer in range");
+                return -1;
+            }
+        } else if (k == "event") {
+            bit = kF_event;
+            if (field.value.get_string().get(eventKindSv) != simdjson::SUCCESS || eventKindSv.size() > 16) {
+                Fail(error, code, "event must be a bounded UTF-8 string");
+                return -1;
+            }
+            if (eventKindSv != "token") {
+                return 0;
+            }
+        } else if (k == "tokenId") {
+            bit = kF_tokenId;
+            uint64_t v = 0;
+            if (field.value.get_uint64().get(v) != simdjson::SUCCESS ||
+                v > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+                Fail(error, code, "tokenId must be an unsigned integer in range");
+                return -1;
+            }
+            tokenId = static_cast<uint32_t>(v);
+        } else if (k == "executionStatus") {
+            bit = kF_executionStatus;
+            std::string_view sv;
+            if (field.value.get_string().get(sv) != simdjson::SUCCESS ||
+                !parse_request_status(sv, status)) {
+                Fail(error, code, "executionStatus has an unknown enum value");
+                return -1;
+            }
+        } else if (k == "promptTokensProcessed") {
+            bit = kF_promptTokens;
+            uint64_t v = 0;
+            if (field.value.get_uint64().get(v) != simdjson::SUCCESS ||
+                v > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+                Fail(error, code, "promptTokensProcessed must be an unsigned integer in range");
+                return -1;
+            }
+            promptTokensProcessed = static_cast<uint32_t>(v);
+        } else if (k == "generatedTokens") {
+            bit = kF_generatedTokens;
+            uint64_t v = 0;
+            if (field.value.get_uint64().get(v) != simdjson::SUCCESS ||
+                v > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+                Fail(error, code, "generatedTokens must be an unsigned integer in range");
+                return -1;
+            }
+            generatedTokens = static_cast<uint32_t>(v);
+        } else {
+            return 0;
+        }
+        if ((seen & bit) != 0) {
+            Fail(error, code, "JSON object contains a duplicate field");
+            return -1;
+        }
+        seen |= bit;
+    }
+
+    if ((seen & kF_event) == 0 || eventKindSv != "token") {
+        return 0;
+    }
+    if (seen != kTokenAllMask) {
+        Fail(error, code, "JSON object is missing a required field");
+        return -1;
+    }
+    if (headerRequestId != identity.inferenceId) {
+        Fail(error, code, "Request event identity does not match its header");
+        return -1;
+    }
+    if (tokenId > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
+        sequence == 0 || sequence > limits.maxGeneratedTokens ||
+        generatedTokens != sequence ||
+        promptTokensProcessed == 0 || promptTokensProcessed > limits.maxPromptTokens ||
+        (status != RequestStatus::Decode && status != RequestStatus::Finalizing)) {
+        Fail(error, code, "Invalid token event sequence, progress, or status");
+        return -1;
+    }
+    if (!checkTokenSize(error)) {
+        return -1;
+    }
+
+    event.kind = EventKind::Token;
+    event.epoch.assign(epochSv.data(), epochSv.size());
+    event.identity = identity;
+    event.sequence = sequence;
+    event.eventOrdinal = eventOrdinal;
+    event.tokenId = static_cast<int32_t>(tokenId);
+    event.summary.status = status;
+    event.summary.endReason = EndReason::None;
+    event.summary.stopTokenId.reset();
+    event.summary.promptTokensProcessed = promptTokensProcessed;
+    event.summary.generatedTokens = generatedTokens;
+    event.summary.eventCount = 0;
+    event.summary.errorCode.reset();
+    event.summary.message.clear();
+    event.logLevel = 0;
+    event.errorCode.reset();
+    event.message.clear();
+    event.telemetry.reset();
+    return 1;
+}
+
+template <typename CheckTokenSize>
+bool ParseEventPayloadGeneral(std::string_view method, uint64_t headerRequestId, Object object,
+                              Event& event, ValidationError& error, const Limits& limits,
+                              CheckTokenSize&& checkTokenSize) {
+    constexpr auto code = ErrorCode::ProtocolError;
+    Event parsed;
+    if (!Epoch(object, parsed.epoch, error, code) ||
+        !Unsigned(object, "eventOrdinal", parsed.eventOrdinal, error, code) || !PositiveId(parsed.eventOrdinal)) {
+        if (error.message.empty()) Fail(error, code, "Event ordinal must be positive");
+        return false;
+    }
+    if (method == "log") {
+        uint32_t level = 0;
+        parsed.kind = EventKind::Log;
+        if (headerRequestId != 0 ||
+            !Fields(object, {"epoch", "eventOrdinal", "level", "message"}, {}, error, code) ||
+            !Unsigned(object, "level", level, error, code) || level > 3 ||
+            !Text(object, "message", parsed.message, kMaxErrorBytes, error, code, true)) {
+            if (error.message.empty()) Fail(error, code, "Invalid log event identity or level");
+            return false;
+        }
+        parsed.logLevel = static_cast<int32_t>(level);
+    } else if (method == "telemetry") {
+        parsed.kind = EventKind::Telemetry;
+        Object telemetryObj;
+        EngineTelemetryEvent telemetryVal;
+        if (headerRequestId != 0 ||
+            !Fields(object, {"epoch", "eventOrdinal", "telemetry"}, {}, error, code) ||
+            !ChildObject(object, "telemetry", telemetryObj, error, code) ||
+            !ReadEngineTelemetryEvent(telemetryObj, telemetryVal, error, code)) {
+            if (error.message.empty()) Fail(error, code, "Invalid telemetry event");
+            return false;
+        }
+        parsed.telemetry = std::move(telemetryVal);
+    } else if (method == "domain.fault") {
+        parsed.kind = EventKind::DomainFault;
+        if (headerRequestId != 0 ||
+            !Fields(object, {"epoch", "eventOrdinal", "errorCode", "message"}, {}, error, code) ||
+            !ReadError(object, parsed.errorCode, parsed.message, error) || parsed.errorCode != ErrorCode::RuntimeFault) {
+            if (error.message.empty()) Fail(error, code, "Domain fault requires request ID zero and RuntimeFault");
+            return false;
+        }
+    } else if (method == "request.event") {
+        std::string kind;
+        if (!ReadIdentity(object, parsed.identity, error) || headerRequestId != parsed.identity.inferenceId ||
+            !Unsigned(object, "sequence", parsed.sequence, error, code) ||
+            !Text(object, "event", kind, 16, error, code)) {
+            if (error.message.empty()) Fail(error, code, "Request event identity does not match its header");
+            return false;
+        }
+        if (kind == "token") {
+            uint32_t tokenId = 0;
+            parsed.kind = EventKind::Token;
+            if (!Fields(object, {"epoch", "eventOrdinal", "inferenceId", "modelId", "sessionId", "sequence", "event", "tokenId",
+                                 "executionStatus", "promptTokensProcessed", "generatedTokens"}, {}, error, code) ||
+                !Unsigned(object, "tokenId", tokenId, error, code) ||
+                !Enum(object, "executionStatus", parsed.summary.status, parse_request_status, error, code) ||
+                !Unsigned(object, "promptTokensProcessed", parsed.summary.promptTokensProcessed, error, code) ||
+                !Unsigned(object, "generatedTokens", parsed.summary.generatedTokens, error, code)) return false;
+            if (tokenId > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
+                parsed.sequence == 0 || parsed.sequence > limits.maxGeneratedTokens ||
+                parsed.summary.generatedTokens != parsed.sequence ||
+                parsed.summary.promptTokensProcessed == 0 || parsed.summary.promptTokensProcessed > limits.maxPromptTokens ||
+                (parsed.summary.status != RequestStatus::Decode && parsed.summary.status != RequestStatus::Finalizing)) {
+                return Fail(error, code, "Invalid token event sequence, progress, or status");
+            }
+            parsed.tokenId = static_cast<int32_t>(tokenId);
+            if (!checkTokenSize(error)) return false;
+        } else if (kind == "terminal") {
+            parsed.kind = EventKind::Terminal;
+            if (!Fields(object, {"epoch", "eventOrdinal", "inferenceId", "modelId", "sessionId", "sequence", "event", "executionStatus", "endReason",
+                                 "promptTokensProcessed", "generatedTokens", "eventCount", "errorCode", "message"}, {"stopTokenId"}, error, code) ||
+                !ReadSummary(object, parsed.summary, error, limits) || !is_terminal(parsed.summary.status) ||
+                parsed.sequence != parsed.summary.eventCount) {
+                if (error.message.empty()) Fail(error, code, "Terminal event requires a terminal summary and matching sequence/count");
+                return false;
+            }
+        } else return Fail(error, code, "Unknown request event kind");
+    } else return Fail(error, code, "Unknown event method");
+    event = std::move(parsed);
+    return true;
+}
+
+} // namespace
+
 bool parse_event(const Frame& frame, Event& event, ValidationError& error, const Limits& limits) {
     return Guard(error, [&] {
         constexpr auto code = ErrorCode::ProtocolError;
@@ -2253,217 +2609,191 @@ bool parse_event(const Frame& frame, Event& event, ValidationError& error, const
         size_t headerBytes = 0;
         if (!Payload(frame, Channel::Event, frame_bounds(Channel::Event, limits), parser, object, headerBytes, error) ||
             !NoAttachment(frame, error, code)) return false;
-        Event parsed;
+        const auto checkTokenSize = [&](ValidationError& err) {
+            return SpecificFrameSize(headerBytes, frame.attachment.size(), limits.maxTokenFrameBytes, err);
+        };
         if (frame.header.method == "request.event") {
-            // Single-pass field dispatch for the hot token event path (avoids O(N*M) Fields() + 11 at_key() scans).
-            constexpr uint32_t kF_epoch = 1u << 0;
-            constexpr uint32_t kF_eventOrdinal = 1u << 1;
-            constexpr uint32_t kF_inferenceId = 1u << 2;
-            constexpr uint32_t kF_modelId = 1u << 3;
-            constexpr uint32_t kF_sessionId = 1u << 4;
-            constexpr uint32_t kF_sequence = 1u << 5;
-            constexpr uint32_t kF_event = 1u << 6;
-            constexpr uint32_t kF_tokenId = 1u << 7;
-            constexpr uint32_t kF_executionStatus = 1u << 8;
-            constexpr uint32_t kF_promptTokens = 1u << 9;
-            constexpr uint32_t kF_generatedTokens = 1u << 10;
-            constexpr uint32_t kTokenAllMask = (1u << 11) - 1u;
+            const int fast = ParseTokenEventFastPath(object, frame.header.request_id, event, error, limits, checkTokenSize);
+            if (fast != 0) return fast > 0;
+        }
+        return ParseEventPayloadGeneral(frame.header.method, frame.header.request_id, object, event, error, limits, checkTokenSize);
+    });
+}
 
-            uint32_t seen = 0;
-            bool isTerminalOrOther = false;
-            std::string_view eventKindSv;
-            uint32_t tokenId = 0;
-            for (const auto field : object) {
-                const std::string_view k = field.key;
-                uint32_t bit = 0;
-                if (k == "epoch") {
-                    bit = kF_epoch;
-                    std::string_view sv;
-                    if (field.value.get_string().get(sv) != simdjson::SUCCESS || !valid_epoch(sv)) {
-                        return Fail(error, code, "epoch must be a 32-character lowercase hex string");
-                    }
-                    parsed.epoch.assign(sv.data(), sv.size());
-                } else if (k == "eventOrdinal") {
-                    bit = kF_eventOrdinal;
-                    uint64_t v = 0;
-                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS || !PositiveId(v)) {
-                        return Fail(error, code, "Event ordinal must be positive");
-                    }
-                    parsed.eventOrdinal = v;
-                } else if (k == "inferenceId") {
-                    bit = kF_inferenceId;
-                    uint64_t v = 0;
-                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS || !PositiveId(v)) {
-                        return Fail(error, code, "Request event identity does not match its header");
-                    }
-                    parsed.identity.inferenceId = v;
-                } else if (k == "modelId") {
-                    bit = kF_modelId;
-                    uint64_t v = 0;
-                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS || !PositiveId(v)) {
-                        return Fail(error, code, "Request event identity does not match its header");
-                    }
-                    parsed.identity.modelId = v;
-                } else if (k == "sessionId") {
-                    bit = kF_sessionId;
-                    uint64_t v = 0;
-                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS || !PositiveId(v)) {
-                        return Fail(error, code, "Request event identity does not match its header");
-                    }
-                    parsed.identity.sessionId = v;
-                } else if (k == "sequence") {
-                    bit = kF_sequence;
-                    uint64_t v = 0;
-                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS) {
-                        return Fail(error, code, "sequence must be an unsigned integer in range");
-                    }
-                    parsed.sequence = v;
-                } else if (k == "event") {
-                    bit = kF_event;
-                    if (field.value.get_string().get(eventKindSv) != simdjson::SUCCESS || eventKindSv.size() > 16) {
-                        return Fail(error, code, "event must be a bounded UTF-8 string");
-                    }
-                    if (eventKindSv != "token") {
-                        isTerminalOrOther = true;
-                        break;
-                    }
-                } else if (k == "tokenId") {
-                    bit = kF_tokenId;
-                    uint64_t v = 0;
-                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS ||
-                        v > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
-                        return Fail(error, code, "tokenId must be an unsigned integer in range");
-                    }
-                    tokenId = static_cast<uint32_t>(v);
-                } else if (k == "executionStatus") {
-                    bit = kF_executionStatus;
-                    std::string_view sv;
-                    if (field.value.get_string().get(sv) != simdjson::SUCCESS ||
-                        !parse_request_status(sv, parsed.summary.status)) {
-                        return Fail(error, code, "executionStatus has an unknown enum value");
-                    }
-                } else if (k == "promptTokensProcessed") {
-                    bit = kF_promptTokens;
-                    uint64_t v = 0;
-                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS ||
-                        v > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
-                        return Fail(error, code, "promptTokensProcessed must be an unsigned integer in range");
-                    }
-                    parsed.summary.promptTokensProcessed = static_cast<uint32_t>(v);
-                } else if (k == "generatedTokens") {
-                    bit = kF_generatedTokens;
-                    uint64_t v = 0;
-                    if (field.value.get_uint64().get(v) != simdjson::SUCCESS ||
-                        v > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
-                        return Fail(error, code, "generatedTokens must be an unsigned integer in range");
-                    }
-                    parsed.summary.generatedTokens = static_cast<uint32_t>(v);
-                } else {
-                    isTerminalOrOther = true;
-                    break;
-                }
-                if ((seen & bit) != 0) {
-                    return Fail(error, code, "JSON object contains a duplicate field");
-                }
-                seen |= bit;
+bool validate_event(const Event& event, ValidationError& error, const Limits& limits) {
+    return Guard(error, [&] {
+        if (event.kind == EventKind::Token) {
+            char headerBuf[512];
+            size_t headerBytes = 0;
+            return FormatTokenEventHeader(event, limits, headerBuf, headerBytes, error);
+        }
+        Frame frame;
+        return make_event(event, frame, error, limits);
+    });
+}
+
+bool encode_event_frame(const Event& event, std::vector<std::byte>& bytes, ValidationError& error, const Limits& limits) {
+    return Guard(error, [&] {
+        if (event.kind == EventKind::Token) {
+            char headerBuf[512];
+            size_t headerBytes = 0;
+            if (!FormatTokenEventHeader(event, limits, headerBuf, headerBytes, error)) {
+                return false;
             }
-            if (!isTerminalOrOther && (seen & kF_event) != 0 && eventKindSv == "token") {
-                if (seen != kTokenAllMask) {
-                    return Fail(error, code, "JSON object is missing a required field");
+            bytes.resize(kFramePrefixBytes + headerBytes);
+            write_u32_le(bytes.data(), static_cast<uint32_t>(headerBytes));
+            write_u32_le(bytes.data() + 4, 0u);
+            std::memcpy(bytes.data() + kFramePrefixBytes, headerBuf, headerBytes);
+            return true;
+        }
+        Frame frame;
+        if (!make_event(event, frame, error, limits)) return false;
+        return encode_frame(frame, bytes, error, frame_bounds(Channel::Event, limits));
+    });
+}
+
+bool decode_event_frame(const std::vector<std::byte>& bytes, Event& event, ValidationError& error, const Limits& limits) {
+    return Guard(error, [&] {
+        constexpr auto code = ErrorCode::ProtocolError;
+        const FrameBounds bounds = frame_bounds(Channel::Event, limits);
+        FrameSizes sizes;
+        if (!inspect_prefix(bytes.data(), bytes.size(), sizes, error, bounds)) return false;
+        if (sizes.totalBytes != bytes.size()) {
+            return Fail(error, code, "Frame is truncated or contains trailing bytes");
+        }
+
+        thread_local std::vector<char> paddedBuf;
+        const size_t needed = static_cast<size_t>(sizes.headerBytes) + simdjson::SIMDJSON_PADDING;
+        if (paddedBuf.size() < needed) {
+            paddedBuf.resize(needed);
+        }
+        std::memcpy(paddedBuf.data(), bytes.data() + kFramePrefixBytes, sizes.headerBytes);
+        std::memset(paddedBuf.data() + sizes.headerBytes, 0, simdjson::SIMDJSON_PADDING);
+
+        simdjson::dom::parser& parser = ThreadLocalParser();
+        Element root;
+        if (parser.parse(paddedBuf.data(), sizes.headerBytes, false).get(root) != simdjson::SUCCESS) {
+            return Fail(error, code, "Header is not valid UTF-8 JSON");
+        }
+        Object rootObj;
+        if (!GetObject(root, rootObj, error, code)) return false;
+
+        constexpr uint32_t kE_protocol = 1u << 0;
+        constexpr uint32_t kE_abi = 1u << 1;
+        constexpr uint32_t kE_requestId = 1u << 2;
+        constexpr uint32_t kE_kind = 1u << 3;
+        constexpr uint32_t kE_method = 1u << 4;
+        constexpr uint32_t kE_payload = 1u << 5;
+        constexpr uint32_t kEnvAllMask = (1u << 6) - 1u;
+
+        uint32_t envSeen = 0;
+        uint32_t protocol = 0;
+        uint32_t abi = 0;
+        uint64_t requestId = 0;
+        std::string_view kindSv;
+        std::string_view methodSv;
+        Element payloadEl;
+
+        for (const auto field : rootObj) {
+            const std::string_view k = field.key;
+            uint32_t bit = 0;
+            if (k == "protocol") {
+                bit = kE_protocol;
+                uint64_t v = 0;
+                if (field.value.get_uint64().get(v) != simdjson::SUCCESS ||
+                    v > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+                    return Fail(error, code, "protocol must be an unsigned integer in range");
                 }
-                if (frame.header.request_id != parsed.identity.inferenceId) {
-                    return Fail(error, code, "Request event identity does not match its header");
+                protocol = static_cast<uint32_t>(v);
+            } else if (k == "abi") {
+                bit = kE_abi;
+                uint64_t v = 0;
+                if (field.value.get_uint64().get(v) != simdjson::SUCCESS ||
+                    v > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+                    return Fail(error, code, "abi must be an unsigned integer in range");
                 }
-                parsed.kind = EventKind::Token;
-                if (tokenId > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
-                    parsed.sequence == 0 || parsed.sequence > limits.maxGeneratedTokens ||
-                    parsed.summary.generatedTokens != parsed.sequence ||
-                    parsed.summary.promptTokensProcessed == 0 || parsed.summary.promptTokensProcessed > limits.maxPromptTokens ||
-                    (parsed.summary.status != RequestStatus::Decode && parsed.summary.status != RequestStatus::Finalizing)) {
-                    return Fail(error, code, "Invalid token event sequence, progress, or status");
+                abi = static_cast<uint32_t>(v);
+            } else if (k == "requestId") {
+                bit = kE_requestId;
+                if (field.value.get_uint64().get(requestId) != simdjson::SUCCESS) {
+                    return Fail(error, code, "requestId must be an unsigned integer in range");
                 }
-                parsed.tokenId = static_cast<int32_t>(tokenId);
-                if (!SpecificFrameSize(headerBytes, frame.attachment.size(), limits.maxTokenFrameBytes, error)) return false;
-                event = std::move(parsed);
+            } else if (k == "kind") {
+                bit = kE_kind;
+                if (field.value.get_string().get(kindSv) != simdjson::SUCCESS ||
+                    (kindSv != "event" && !SafeText(kindSv, 16))) {
+                    return Fail(error, code, "kind must be a bounded UTF-8 string");
+                }
+            } else if (k == "method") {
+                bit = kE_method;
+                if (field.value.get_string().get(methodSv) != simdjson::SUCCESS ||
+                    (methodSv != "request.event" && !SafeText(methodSv, 64))) {
+                    return Fail(error, code, "method must be a bounded UTF-8 string");
+                }
+            } else if (k == "payload") {
+                bit = kE_payload;
+                payloadEl = field.value;
+            } else {
+                return Fail(error, code, "JSON object contains an unknown field");
+            }
+            if ((envSeen & bit) != 0) {
+                return Fail(error, code, "JSON object contains a duplicate field");
+            }
+            envSeen |= bit;
+        }
+        if (envSeen != kEnvAllMask) {
+            return Fail(error, code, "JSON object is missing a required field");
+        }
+
+        // Mirror InferChannel + Envelope(Channel::Event) validation order and error codes.
+        const bool knownKind = kindSv == "event" || kindSv == "request" ||
+                               kindSv == "result" || kindSv == "error" ||
+                               kindSv == "accepted" || kindSv == "handshake";
+        if (!knownKind) {
+            return Fail(error, code, "Unknown frame kind");
+        }
+        if (protocol != kProtocolVersion) {
+            return Fail(error, ErrorCode::UnsupportedProtocol, "IPC protocol must be 2");
+        }
+        if (abi != kPublicAbiVersion) {
+            return Fail(error, code, "IPC ABI must be 1");
+        }
+        if (methodSv.empty()) {
+            return Fail(error, code, "Invalid frame method");
+        }
+        if (kindSv != "event" || requestId == (std::numeric_limits<uint64_t>::max)()) {
+            return Fail(error, code, "Event identity is invalid");
+        }
+
+        Object payloadObj;
+        if (!GetObject(payloadEl, payloadObj, error, code)) return false;
+
+        const auto checkTokenSize = [&](ValidationError& err) {
+            if (kFramePrefixBytes + static_cast<uint64_t>(sizes.headerBytes) <= limits.maxTokenFrameBytes) {
                 return true;
             }
-            parsed = Event{};
+            size_t payloadBytes = 0;
+            if (!MinifiedElementSize(payloadEl, bounds.maxHeaderBytes, payloadBytes)) {
+                return Fail(err, ErrorCode::InvalidArgument, "JSON encoding exceeded its bound or contained invalid text/numbers");
+            }
+            FrameHeader tmpHeader;
+            tmpHeader.protocol = protocol;
+            tmpHeader.abi = abi;
+            tmpHeader.request_id = requestId;
+            tmpHeader.kind.assign(kindSv);
+            tmpHeader.method.assign(methodSv);
+            size_t minifiedHeaderBytes = 0;
+            if (!EncodedHeaderSizeV2(tmpHeader, payloadBytes, bounds.maxHeaderBytes, minifiedHeaderBytes, err)) {
+                return false;
+            }
+            return SpecificFrameSize(minifiedHeaderBytes, 0, limits.maxTokenFrameBytes, err);
+        };
+
+        if (methodSv == "request.event") {
+            const int fast = ParseTokenEventFastPath(payloadObj, requestId, event, error, limits, checkTokenSize);
+            if (fast != 0) return fast > 0;
         }
-        if (!Epoch(object, parsed.epoch, error, code) ||
-            !Unsigned(object, "eventOrdinal", parsed.eventOrdinal, error, code) || !PositiveId(parsed.eventOrdinal)) {
-            if (error.message.empty()) Fail(error, code, "Event ordinal must be positive");
-            return false;
-        }
-        if (frame.header.method == "log") {
-            uint32_t level = 0;
-            parsed.kind = EventKind::Log;
-            if (frame.header.request_id != 0 ||
-                !Fields(object, {"epoch", "eventOrdinal", "level", "message"}, {}, error, code) ||
-                !Unsigned(object, "level", level, error, code) || level > 3 ||
-                !Text(object, "message", parsed.message, kMaxErrorBytes, error, code, true)) {
-                if (error.message.empty()) Fail(error, code, "Invalid log event identity or level");
-                return false;
-            }
-            parsed.logLevel = static_cast<int32_t>(level);
-        } else if (frame.header.method == "telemetry") {
-            parsed.kind = EventKind::Telemetry;
-            Object telemetryObj;
-            EngineTelemetryEvent telemetryVal;
-            if (frame.header.request_id != 0 ||
-                !Fields(object, {"epoch", "eventOrdinal", "telemetry"}, {}, error, code) ||
-                !ChildObject(object, "telemetry", telemetryObj, error, code) ||
-                !ReadEngineTelemetryEvent(telemetryObj, telemetryVal, error, code)) {
-                if (error.message.empty()) Fail(error, code, "Invalid telemetry event");
-                return false;
-            }
-            parsed.telemetry = std::move(telemetryVal);
-        } else if (frame.header.method == "domain.fault") {
-            parsed.kind = EventKind::DomainFault;
-            if (frame.header.request_id != 0 ||
-                !Fields(object, {"epoch", "eventOrdinal", "errorCode", "message"}, {}, error, code) ||
-                !ReadError(object, parsed.errorCode, parsed.message, error) || parsed.errorCode != ErrorCode::RuntimeFault) {
-                if (error.message.empty()) Fail(error, code, "Domain fault requires request ID zero and RuntimeFault");
-                return false;
-            }
-        } else if (frame.header.method == "request.event") {
-            std::string kind;
-            if (!ReadIdentity(object, parsed.identity, error) || frame.header.request_id != parsed.identity.inferenceId ||
-                !Unsigned(object, "sequence", parsed.sequence, error, code) ||
-                !Text(object, "event", kind, 16, error, code)) {
-                if (error.message.empty()) Fail(error, code, "Request event identity does not match its header");
-                return false;
-            }
-            if (kind == "token") {
-                uint32_t tokenId = 0;
-                parsed.kind = EventKind::Token;
-                if (!Fields(object, {"epoch", "eventOrdinal", "inferenceId", "modelId", "sessionId", "sequence", "event", "tokenId",
-                                     "executionStatus", "promptTokensProcessed", "generatedTokens"}, {}, error, code) ||
-                    !Unsigned(object, "tokenId", tokenId, error, code) ||
-                    !Enum(object, "executionStatus", parsed.summary.status, parse_request_status, error, code) ||
-                    !Unsigned(object, "promptTokensProcessed", parsed.summary.promptTokensProcessed, error, code) ||
-                    !Unsigned(object, "generatedTokens", parsed.summary.generatedTokens, error, code)) return false;
-                if (tokenId > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
-                    parsed.sequence == 0 || parsed.sequence > limits.maxGeneratedTokens ||
-                    parsed.summary.generatedTokens != parsed.sequence ||
-                    parsed.summary.promptTokensProcessed == 0 || parsed.summary.promptTokensProcessed > limits.maxPromptTokens ||
-                    (parsed.summary.status != RequestStatus::Decode && parsed.summary.status != RequestStatus::Finalizing)) {
-                    return Fail(error, code, "Invalid token event sequence, progress, or status");
-                }
-                parsed.tokenId = static_cast<int32_t>(tokenId);
-                if (!SpecificFrameSize(headerBytes, frame.attachment.size(), limits.maxTokenFrameBytes, error)) return false;
-            } else if (kind == "terminal") {
-                parsed.kind = EventKind::Terminal;
-                if (!Fields(object, {"epoch", "eventOrdinal", "inferenceId", "modelId", "sessionId", "sequence", "event", "executionStatus", "endReason",
-                                     "promptTokensProcessed", "generatedTokens", "eventCount", "errorCode", "message"}, {"stopTokenId"}, error, code) ||
-                    !ReadSummary(object, parsed.summary, error, limits) || !is_terminal(parsed.summary.status) ||
-                    parsed.sequence != parsed.summary.eventCount) {
-                    if (error.message.empty()) Fail(error, code, "Terminal event requires a terminal summary and matching sequence/count");
-                    return false;
-                }
-            } else return Fail(error, code, "Unknown request event kind");
-        } else return Fail(error, code, "Unknown event method");
-        event = std::move(parsed);
-        return true;
+        return ParseEventPayloadGeneral(methodSv, requestId, payloadObj, event, error, limits, checkTokenSize);
     });
 }
 
