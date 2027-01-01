@@ -4,6 +4,7 @@
 #include "ops/AttentionOps.hpp"
 #include "ops/speculative/DFlash2Ops.hpp"
 #include "ops/muse_glimmer/MuseGlimmerBnb4L0Ops.hpp"
+#include "ops/muse_glimmer/MuseGlobalKvInt8.hpp"
 #include "base/Profiling.hpp"
 #include "base/EnvUtils.hpp"
 
@@ -270,8 +271,13 @@ MuseGlimmerBnb4Backend::Session::Session(Context& ctx,
     // (window live set + one rewind window for Truncate replay) in exact BF16;
     // full (NoPE) layers keep [0, capacity) in BF16 or symmetric INT8 when
     // AILA_MUSE_GLOBAL_KV_INT8=1.
-    const bool enable_global_i8 = false;
-    const bool host_global_kv = false;
+    const bool enable_global_i8 =
+        ops::muse_global_kv_int8_enabled() &&
+        config.head_dim == 128 &&
+        config.num_key_value_heads > 0 &&
+        config.num_attention_heads == 16 * config.num_key_value_heads;
+    const bool host_global_kv =
+        enable_global_i8 && aila::env::read_flag("AILA_MUSE_GLOBAL_KV_HOST", false);
     kvLayers_.reserve(static_cast<size_t>(cacheLayerCount_));
     size_t fullBytes = 0;
     size_t hostFullBytes = 0;
@@ -1652,6 +1658,17 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
                       1 + pp_peers_.size(), pp_transport_->Name(),
                       pp_transport_->UsesSharedContext(0) ? 1 : 0);
     }
+    // Optional C12-2 KVQSA-13Global sparse attention adapter (opt-in via AILA_MUSE_KVQSA_MODEL).
+    const std::string kvqsa_path = aila::env::read_string("AILA_MUSE_KVQSA_MODEL", "");
+    if (!kvqsa_path.empty()) {
+        const int topk = aila::env::read_int_raw("AILA_MUSE_KVQSA_TOPK", 512);
+        const int min_pos = aila::env::read_int_raw("AILA_MUSE_KVQSA_MIN_POS", 4096);
+        const int sink_p = aila::env::read_int_raw("AILA_MUSE_KVQSA_SINK_PAGES", 2);
+        const int rec_p = aila::env::read_int_raw("AILA_MUSE_KVQSA_RECENT_PAGES", 4);
+        kvqsa_ = ops::MuseKvqsa13Global::Load(
+            ctx.queue(), kvqsa_path, cfg.hidden_size, stage_l_begin, stage_l_end,
+            topk, min_pos, sink_p, rec_p);
+    }
     // C11-2: Optional Host-RAM 64-token-block Radix Prefix Cache (0.00 MiB VRAM).
     if (stage_cfg_.is_first_stage() && aila::env::read_flag("AILA_MUSE_PREFIX_CACHE", false)) {
         const int mb = std::max(64, aila::env::read_int_raw("AILA_MUSE_PREFIX_CACHE_MB", 4096));
@@ -1899,6 +1916,55 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                                       /*gate_buf=*/&buf_.attn_gate, nullptr, 0, nullptr,
                                       0, nullptr, nullptr, &ringWindow);
             }
+        } else if (kvLayer.int8_kv) {
+            ops::head_rms_norm(ctx, q_view, *layer.q_norm_weight, cfg_.rms_norm_eps,
+                               1, nHeads, headDim);
+            ops::head_rms_norm(ctx, k_view, *layer.k_norm_weight, cfg_.rms_norm_eps,
+                               1, nKv, headDim);
+            ops::store_global_kv_int8_d128(
+                ctx.queue(),
+                k_view.data_as<bf16>(), v_view.data_as<bf16>(),
+                k_cache.data_as<int8_t>(), v_cache.data_as<int8_t>(),
+                kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                1, start_pos, nKv, cacheCapacity);
+            bool kvqsa_handled = false;
+            if (kvqsa_) {
+                const int gi = kvqsa_->GlobalIndex(layerIndex);
+                if (gi >= 0) {
+                    if (!session.kvqsa_state_) {
+                        session.kvqsa_state_ = kvqsa_->CreateSessionState(ctx.queue(), session.capacity_);
+                    }
+                    if (kvqsa_->DecodeUpdateAndSelect(
+                            ctx.queue(), *session.kvqsa_state_, gi,
+                            start_pos, buf_.normed.data_as<bf16>())) {
+                        kvqsa_handled = kvqsa_->SparseAttentionDecodeInt8D128(
+                            ctx.queue(), *session.kvqsa_state_,
+                            q_view.data_as<bf16>(),
+                            k_cache.data_as<int8_t>(), v_cache.data_as<int8_t>(),
+                            kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                            buf_.attn_gate.data_as<bf16>(), buf_.attn_out.data_as<bf16>(),
+                            start_pos, nHeads, nKv, cacheCapacity);
+                    }
+                }
+            }
+            if (!kvqsa_handled) {
+                if (verify_attn_partials_rows_ < 1) {
+                    const size_t bytes = ops::muse_attn_verify_partials_bytes(16, nHeads, headDim);
+                    verify_attn_partials_ = Tensor::allocate(
+                        ctx, {static_cast<int64_t>(bytes / sizeof(float))}, aila::DType::f32);
+                    verify_attn_partials_rows_ = 16;
+                }
+                if (!ops::attention_decode_global_int8_d128(
+                        ctx.queue(),
+                        q_view.data_as<bf16>(),
+                        k_cache.data_as<int8_t>(), v_cache.data_as<int8_t>(),
+                        kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                        buf_.attn_gate.data_as<bf16>(), buf_.attn_out.data_as<bf16>(),
+                        verify_attn_partials_.data_as<float>(),
+                        start_pos, nHeads, nKv, cacheCapacity)) {
+                    throw std::runtime_error("attention_decode_global_int8_d128 failed");
+                }
+            }
         } else {
             ops::decode_prepare_qkv_partial(ctx, q_view, k_view, v_view,
                                             *layer.q_norm_weight, *layer.k_norm_weight,
@@ -2056,6 +2122,108 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                                               buf_.attn_out, buf_.scores_placeholder,
                                               rows, slice_len, nHeads, nKv, headDim,
                                               attnScale, &buf_.attn_gate);
+            }
+        } else if (kvLayer.int8_kv) {
+            if (kvqsa_) {
+                const int gi = kvqsa_->GlobalIndex(layerIndex);
+                if (gi >= 0) {
+                    if (!session.kvqsa_state_) {
+                        session.kvqsa_state_ = kvqsa_->CreateSessionState(ctx.queue(), session.capacity_);
+                    }
+                    kvqsa_->PrefillKeys(ctx.queue(), *session.kvqsa_state_, gi,
+                                        start_pos, rows, buf_.normed.data_as<bf16>());
+                }
+            }
+            ops::store_global_kv_int8_d128(
+                ctx.queue(),
+                buf_.k.data_as<bf16>(), buf_.v.data_as<bf16>(),
+                k_cache.data_as<int8_t>(), v_cache.data_as<int8_t>(),
+                kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                rows, start_pos, nKv, cacheCapacity);
+            if (rows <= 16) {
+                if (verify_attn_partials_rows_ < rows) {
+                    const size_t bytes = ops::muse_attn_verify_partials_bytes(16, nHeads, headDim);
+                    verify_attn_partials_ = Tensor::allocate(
+                        ctx, {static_cast<int64_t>(bytes / sizeof(float))}, aila::DType::f32);
+                    verify_attn_partials_rows_ = 16;
+                }
+                if (!ops::attention_verify_global_int8_d128(
+                        ctx.queue(),
+                        buf_.q.data_as<bf16>(),
+                        k_cache.data_as<int8_t>(), v_cache.data_as<int8_t>(),
+                        kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                        buf_.attn_gate.data_as<bf16>(), buf_.attn_out.data_as<bf16>(),
+                        verify_attn_partials_.data_as<float>(),
+                        rows, start_pos, nHeads, nKv, cacheCapacity)) {
+                    throw std::runtime_error("attention_verify_global_int8_d128 failed");
+                }
+            } else {
+                static const bool s_kvqsa_prefill = aila::env::read_flag("AILA_MUSE_KVQSA_PREFILL", false);
+                static const int s_kvqsa_prefill_min_pos =
+                    aila::env::read_int_raw("AILA_MUSE_KVQSA_PREFILL_MIN_POS", 16384);
+                const int gi_pf = kvqsa_ ? kvqsa_->GlobalIndex(layerIndex) : -1;
+                const bool did_sparse_prefill =
+                    s_kvqsa_prefill && gi_pf >= 0 && session.kvqsa_state_ &&
+                    start_pos >= s_kvqsa_prefill_min_pos &&
+                    kvqsa_->PrefillSparseAttentionInt8D128(
+                        ctx.queue(), *session.kvqsa_state_, gi_pf,
+                        buf_.normed.data_as<bf16>(), buf_.q.data_as<bf16>(),
+                        k_cache.data_as<int8_t>(), v_cache.data_as<int8_t>(),
+                        kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                        buf_.attn_gate.data_as<bf16>(), buf_.attn_out.data_as<bf16>(),
+                        rows, start_pos, nHeads, nKv, cacheCapacity, kvLayer.on_host);
+                if (!did_sparse_prefill) {
+                    const int8_t* prefill_k = k_cache.data_as<int8_t>();
+                    const int8_t* prefill_v = v_cache.data_as<int8_t>();
+                    const float* prefill_ks = kvLayer.k_scale.data_as<float>();
+                    const float* prefill_vs = kvLayer.v_scale.data_as<float>();
+                    int prefill_rows = cacheCapacity;
+                    if (kvLayer.on_host) {
+                        const int end_pos = start_pos + rows;
+                        if (host_kv_stage_rows_ < end_pos) {
+                            ctx.queue().wait();
+                            const int grow = std::min(cacheCapacity, ((end_pos + 65535) / 65536) * 65536);
+                            host_kv_stage_k_ = Tensor::allocate(ctx, {nKv, grow, headDim}, aila::DType::s8);
+                            host_kv_stage_v_ = Tensor::allocate(ctx, {nKv, grow, headDim}, aila::DType::s8);
+                            host_kv_stage_ks_ = Tensor::allocate(ctx, {nKv, grow}, aila::DType::f32);
+                            host_kv_stage_vs_ = Tensor::allocate(ctx, {nKv, grow}, aila::DType::f32);
+                            host_kv_stage_rows_ = grow;
+                            AILA_LOG_INFO("[MuseGlimmer] C12-2c host KV prefill stage resized: rows=%d (%.2f MiB VRAM)",
+                                          grow,
+                                          static_cast<double>(host_kv_stage_k_.size_bytes() + host_kv_stage_v_.size_bytes() +
+                                                              host_kv_stage_ks_.size_bytes() + host_kv_stage_vs_.size_bytes()) /
+                                              (1024.0 * 1024.0));
+                        }
+                        auto& q = ctx.queue();
+                        const size_t kv_bytes = static_cast<size_t>(end_pos) * static_cast<size_t>(headDim);
+                        const size_t sc_bytes = static_cast<size_t>(end_pos) * sizeof(float);
+                        for (int h = 0; h < nKv; ++h) {
+                            const size_t src_off = static_cast<size_t>(h) * static_cast<size_t>(cacheCapacity);
+                            const size_t dst_off = static_cast<size_t>(h) * static_cast<size_t>(host_kv_stage_rows_);
+                            q.memcpy(host_kv_stage_k_.data_as<int8_t>() + dst_off * headDim,
+                                     prefill_k + src_off * headDim, kv_bytes);
+                            q.memcpy(host_kv_stage_v_.data_as<int8_t>() + dst_off * headDim,
+                                     prefill_v + src_off * headDim, kv_bytes);
+                            q.memcpy(host_kv_stage_ks_.data_as<float>() + dst_off,
+                                     prefill_ks + src_off, sc_bytes);
+                            q.memcpy(host_kv_stage_vs_.data_as<float>() + dst_off,
+                                     prefill_vs + src_off, sc_bytes);
+                        }
+                        prefill_k = host_kv_stage_k_.data_as<int8_t>();
+                        prefill_v = host_kv_stage_v_.data_as<int8_t>();
+                        prefill_ks = host_kv_stage_ks_.data_as<float>();
+                        prefill_vs = host_kv_stage_vs_.data_as<float>();
+                        prefill_rows = host_kv_stage_rows_;
+                    }
+                    if (!ops::attention_prefill_global_int8_xmx_d128(
+                            ctx.queue(),
+                            buf_.q.data_as<bf16>(),
+                            prefill_k, prefill_v, prefill_ks, prefill_vs,
+                            buf_.attn_gate.data_as<bf16>(), buf_.attn_out.data_as<bf16>(),
+                            rows, start_pos, nHeads, nKv, prefill_rows)) {
+                        throw std::runtime_error("attention_prefill_global_int8_xmx_d128 failed");
+                    }
+                }
             }
         } else {
             if (!kv_already_stored) {
@@ -3544,6 +3712,33 @@ void MuseGlimmerBnb4Backend::run_decode_batch_stage(
                                           /*gate_buf=*/&gate_view, nullptr, 0, nullptr,
                                           0, nullptr, nullptr, &ringWindow);
                 }
+            } else if (kvLayer.int8_kv) {
+                ops::head_rms_norm(ctx, q_view, *layer.q_norm_weight, cfg_.rms_norm_eps,
+                                   1, nHeads, headDim);
+                ops::head_rms_norm(ctx, k_view, *layer.k_norm_weight, cfg_.rms_norm_eps,
+                                   1, nKv, headDim);
+                ops::store_global_kv_int8_d128(
+                    ctx.queue(),
+                    k_view.data_as<bf16>(), v_view.data_as<bf16>(),
+                    kCache.data_as<int8_t>(), vCache.data_as<int8_t>(),
+                    kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                    1, startPos, nKv, kvLayer.rows);
+                if (verify_attn_partials_rows_ < 1) {
+                    const size_t bytes = ops::muse_attn_verify_partials_bytes(16, nHeads, headDim);
+                    verify_attn_partials_ = Tensor::allocate(
+                        ctx, {static_cast<int64_t>(bytes / sizeof(float))}, aila::DType::f32);
+                    verify_attn_partials_rows_ = 16;
+                }
+                if (!ops::attention_decode_global_int8_d128(
+                        ctx.queue(),
+                        q_view.data_as<bf16>(),
+                        kCache.data_as<int8_t>(), vCache.data_as<int8_t>(),
+                        kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                        gate_view.data_as<bf16>(), out_view.data_as<bf16>(),
+                        verify_attn_partials_.data_as<float>(),
+                        startPos, nHeads, nKv, kvLayer.rows)) {
+                    throw std::runtime_error("attention_decode_global_int8_d128 (batch) failed");
+                }
             } else {
                 ops::decode_prepare_qkv_partial(ctx, q_view, k_view, v_view,
                                                 *layer.q_norm_weight,
@@ -4078,6 +4273,17 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
                             total_rows, max_rows, bf16_slots, c, nHeads, nKv, headDim, eff_win, is_ring)) {
                         batch_attn_done = true;
                     }
+                } else if (all_int8) {
+                    if (ops::prepare_qkv_batch_global_int8_d128(
+                            ctx.queue(), buf_.qkv.data_as<bf16>(), buf_.q.data_as<bf16>(),
+                            layer.q_norm_weight->data_as<bf16>(), layer.k_norm_weight->data_as<bf16>(),
+                            i8_slots, c, max_rows, nHeads, nKv, cfg_.rms_norm_eps) &&
+                        ops::attention_verify_global_int8_batch_d128(
+                            ctx.queue(), buf_.q.data_as<bf16>(), buf_.attn_gate.data_as<bf16>(),
+                            buf_.attn_out.data_as<bf16>(), verify_attn_partials_.data_as<float>(),
+                            total_rows, max_rows, i8_slots, c, nHeads, nKv)) {
+                        batch_attn_done = true;
+                    }
                 }
             }
         }
@@ -4138,6 +4344,20 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
                     ctx.queue(), q_p, k_cache.data_as<bf16>(), v_cache.data_as<bf16>(),
                     gate_p, out_p, verify_attn_partials_.data_as<float>(),
                     cnt, start_pos, nHeads, nKv, headDim, cacheCapacity, window, /*is_ring=*/true);
+            } else if (kvLayer.int8_kv) {
+                ops::store_global_kv_int8_d128(
+                    ctx.queue(), k_p, v_p,
+                    k_cache.data_as<int8_t>(), v_cache.data_as<int8_t>(),
+                    kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                    cnt, start_pos, nKv, cacheCapacity);
+                if (!ops::attention_verify_global_int8_d128(
+                        ctx.queue(), q_p,
+                        k_cache.data_as<int8_t>(), v_cache.data_as<int8_t>(),
+                        kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                        gate_p, out_p, verify_attn_partials_.data_as<float>(),
+                        cnt, start_pos, nHeads, nKv, cacheCapacity)) {
+                    throw std::runtime_error("MuseGlimmer verify batch: attention_verify_global_int8_d128 failed");
+                }
             } else {
                 if (!kv_stored) {
                     ops::copy_to_cache(ctx, k_s, k_cache, cnt, start_pos, nKv, headDim, cacheCapacity);
@@ -4540,6 +4760,11 @@ MuseGlimmerBnb4Backend::BuildPrefixCacheViews(Session& session) const {
     auto push_stage = [&](const MuseGlimmerBnb4Backend* b, Session& s) {
         aila::muse::MusePrefixCache::StageKvView sv;
         sv.ctx = s.context_;
+        sv.kvqsa = b->kvqsa_.get();
+        if (b->kvqsa_ && !s.kvqsa_state_ && s.context_) {
+            s.kvqsa_state_ = b->kvqsa_->CreateSessionState(s.context_->queue(), s.capacity_);
+        }
+        sv.kvqsa_state = s.kvqsa_state_.get();
         sv.layers.reserve(s.kvLayers_.size());
         for (auto& kv : s.kvLayers_) {
             aila::muse::MusePrefixCache::KvSlice sl;

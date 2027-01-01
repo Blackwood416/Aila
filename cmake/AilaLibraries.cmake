@@ -68,6 +68,9 @@ set(MODEL_DENSE_SOURCES
     src/ops/muse_glimmer/MuseGlimmerOps.cpp
     src/ops/muse_glimmer/MuseGlimmerL0Ops.cpp
     src/ops/muse_glimmer/MuseGlimmerBnb4L0Ops.cpp
+    src/ops/muse_glimmer/MuseGlobalKvInt8.cpp
+    src/ops/muse_glimmer/MuseKvqsa13Global.cpp
+    src/ops/muse_glimmer/MusePrefillAttnXmx.cpp
     src/models/qwen3/Qwen3Backend.cpp
     src/models/muse_glimmer/MuseGlimmerBackend.cpp
     src/models/muse_glimmer/MuseGlimmerBnb4Backend.cpp
