@@ -70,50 +70,81 @@ const std::vector<value> & func_args::get_args() const {
  * Function that mimics Python's array slicing.
  */
 template<typename T>
-static T slice(const T & array, int64_t start, int64_t stop, int64_t step = 1) {
-    int64_t len = static_cast<int64_t>(array.size());
-    int64_t direction = (step > 0) ? 1 : ((step < 0) ? -1 : 0);
-    int64_t start_val = 0;
-    int64_t stop_val = 0;
-    if (direction >= 0) {
-        start_val = start;
-        if (start_val < 0) {
-            start_val = std::max(len + start_val, (int64_t)0);
-        } else {
-            start_val = std::min(start_val, len);
-        }
-
-        stop_val = stop;
-        if (stop_val < 0) {
-            stop_val = std::max(len + stop_val, (int64_t)0);
-        } else {
-            stop_val = std::min(stop_val, len);
-        }
-    } else {
-        start_val = len - 1;
-        if (start_val < 0) {
-            start_val = std::max(len + start_val, (int64_t)-1);
-        } else {
-            start_val = std::min(start_val, len - 1);
-        }
-
-        stop_val = -1;
-        if (stop_val < -1) {
-            stop_val = std::max(len + stop_val, (int64_t)-1);
-        } else {
-            stop_val = std::min(stop_val, len - 1);
-        }
-    }
+static T slice(const T & array, std::optional<int64_t> start, std::optional<int64_t> stop, int64_t step = 1) {
     T result;
-    if (direction == 0) {
+    if (step == 0) {
         return result;
     }
-    for (int64_t i = start_val; direction * i < direction * stop_val; i += step) {
-        if (i >= 0 && i < len) {
+
+    const int64_t len = static_cast<int64_t>(array.size());
+    if (step > 0) {
+        int64_t start_val = 0;
+        if (start.has_value()) {
+            start_val = *start;
+            if (start_val < 0) {
+                start_val = (start_val < -len) ? 0 : (len + start_val);
+            } else if (start_val > len) {
+                start_val = len;
+            }
+        }
+
+        int64_t stop_val = len;
+        if (stop.has_value()) {
+            stop_val = *stop;
+            if (stop_val < 0) {
+                stop_val = (stop_val < -len) ? 0 : (len + stop_val);
+            } else if (stop_val > len) {
+                stop_val = len;
+            }
+        }
+
+        for (int64_t i = start_val; i < stop_val; ) {
             result.push_back(array[static_cast<size_t>(i)]);
+            if (stop_val - i <= step) {
+                break;
+            }
+            i += step;
+        }
+    } else {
+        int64_t start_val = len - 1;
+        if (start.has_value()) {
+            start_val = *start;
+            if (start_val < 0) {
+                start_val = (start_val < -len - 1) ? -1 : (len + start_val);
+            } else if (start_val >= len) {
+                start_val = len - 1;
+            }
+        }
+
+        int64_t stop_val = -1;
+        if (stop.has_value()) {
+            stop_val = *stop;
+            if (stop_val < 0) {
+                stop_val = (stop_val < -len - 1) ? -1 : (len + stop_val);
+            } else if (stop_val >= len) {
+                stop_val = len - 1;
+            }
+        }
+
+        for (int64_t i = start_val; i > stop_val; ) {
+            result.push_back(array[static_cast<size_t>(i)]);
+            if (step <= stop_val - i) {
+                break;
+            }
+            i += step;
         }
     }
     return result;
+}
+
+static std::optional<int64_t> parse_slice_bound(const value & v, const char * name) {
+    if (is_val<value_none>(v) || v->is_undefined()) {
+        return std::nullopt;
+    }
+    if (!is_val<value_int>(v)) {
+        throw raised_exception(std::string("slice ") + name + " must be an integer or none");
+    }
+    return v->as_int();
 }
 
 template<typename T>
@@ -451,8 +482,15 @@ const func_builtins & global_builtins() {
         }},
         {"test_is_divisibleby", [](const func_args & args) -> value {
             args.ensure_vals<value_int, value_int>();
-            bool res = args.get_pos(0)->val_int % args.get_pos(1)->val_int == 0;
-            return mk_val<value_bool>(res);
+            const int64_t dividend = args.get_pos(0)->val_int;
+            const int64_t divisor = args.get_pos(1)->val_int;
+            if (divisor == 0) {
+                throw raised_exception("divisibleby() divisor cannot be zero");
+            }
+            if (divisor == -1) {
+                return mk_val<value_bool>(true);
+            }
+            return mk_val<value_bool>(dividend % divisor == 0);
         }},
         {"test_is_string", test_type_fn<value_string>},
         {"test_is_integer", test_type_fn<value_int>},
@@ -701,6 +739,9 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string str = val_input->as_string().str();
             // FIXME: Support non-specified delimiter (split on consecutive (no leading or trailing) whitespace)
             std::string delim = (args.count() > 1) ? args.get_pos(1)->as_string().str() : " ";
+            if (delim.empty()) {
+                throw raised_exception("split() separator cannot be empty");
+            }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
             auto result = mk_val<value_array>();
             size_t pos = 0;
@@ -725,6 +766,9 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string str = val_input->as_string().str();
             // FIXME: Support non-specified delimiter (split on consecutive (no leading or trailing) whitespace)
             std::string delim = (args.count() > 1) ? args.get_pos(1)->as_string().str() : " ";
+            if (delim.empty()) {
+                throw raised_exception("rsplit() separator cannot be empty");
+            }
             int64_t maxsplit = (args.count() > 2) ? args.get_pos(2)->as_int() : -1;
             auto result = mk_val<value_array>();
             size_t pos = 0;
@@ -750,10 +794,25 @@ const func_builtins & value_string_t::get_builtins() const {
             if (count > 0) {
                 throw not_implemented_exception("String replace with count argument not implemented");
             }
-            size_t pos = 0;
-            while ((pos = str.find(old_str, pos)) != std::string::npos) {
-                str.replace(pos, old_str.length(), new_str);
-                pos += new_str.length();
+            if (count != 0) {
+                if (old_str.empty()) {
+                    if (!new_str.empty()) {
+                        std::string replaced;
+                        replaced.reserve(str.size() + (str.size() + 1) * new_str.size());
+                        replaced += new_str;
+                        for (char c : str) {
+                            replaced.push_back(c);
+                            replaced += new_str;
+                        }
+                        str = std::move(replaced);
+                    }
+                } else {
+                    size_t pos = 0;
+                    while ((pos = str.find(old_str, pos)) != std::string::npos) {
+                        str.replace(pos, old_str.length(), new_str);
+                        pos += new_str.length();
+                    }
+                }
             }
             auto res = mk_val<value_string>(str);
             res->val_str.mark_input_based_on(args.get_pos(0)->val_str);
@@ -806,31 +865,28 @@ const func_builtins & value_string_t::get_builtins() const {
             }
         }},
         {"slice", [](const func_args & args) -> value {
-            args.ensure_count(1, 4);
-            args.ensure_vals<value_string, value_int, value_int, value_int>(true, true, false, false);
+            args.ensure_count(2, 4);
+            auto input = args.get_pos(0);
+            if (!is_val<value_string>(input)) {
+                throw raised_exception("slice() first argument must be a string");
+            }
 
-            auto arg0 = args.get_pos(1);
-            auto arg1 = args.get_pos(2, mk_val<value_undefined>());
-            auto arg2 = args.get_pos(3, mk_val<value_undefined>());
-
-            int64_t start, stop, step;
-            if (args.count() == 1) {
-                start = 0;
-                stop = arg0->as_int();
-                step = 1;
-            } else if (args.count() == 2) {
-                start = arg0->as_int();
-                stop = arg1->as_int();
-                step = 1;
+            std::optional<int64_t> start;
+            std::optional<int64_t> stop;
+            int64_t step = 1;
+            if (args.count() == 2) {
+                stop = parse_slice_bound(args.get_pos(1), "stop");
+            } else if (args.count() == 3) {
+                start = parse_slice_bound(args.get_pos(1), "start");
+                stop = parse_slice_bound(args.get_pos(2), "stop");
             } else {
-                start = arg0->as_int();
-                stop = arg1->as_int();
-                step = arg2->as_int();
+                start = parse_slice_bound(args.get_pos(1), "start");
+                stop = parse_slice_bound(args.get_pos(2), "stop");
+                step = parse_slice_bound(args.get_pos(3), "step").value_or(1);
             }
             if (step == 0) {
                 throw raised_exception("slice step cannot be zero");
             }
-            auto input = args.get_pos(0);
             auto sliced = slice(input->as_string().str(), start, stop, step);
             auto res = mk_val<value_string>(sliced);
             res->val_str.mark_input_based_on(input->as_string());
@@ -853,7 +909,8 @@ const func_builtins & value_string_t::get_builtins() const {
             }
             std::string indent;
             if (is_val<value_int>(val_width)) {
-                indent.assign(val_width->as_int(), ' ');
+                const int64_t width = std::max<int64_t>(0, val_width->as_int());
+                indent.assign(static_cast<size_t>(width), ' ');
             } else if (is_val<value_string>(val_width)) {
                 indent = val_width->as_string().str();
             } else {
@@ -952,27 +1009,24 @@ const func_builtins & value_array_t::get_builtins() const {
             return mk_val<value_int>(static_cast<int64_t>(arr.size()));
         }},
         {"slice", [](const func_args & args) -> value {
-            args.ensure_count(1, 4);
-            args.ensure_vals<value_array, value_int, value_int, value_int>(true, true, false, false);
+            args.ensure_count(2, 4);
+            auto val = args.get_pos(0);
+            if (!is_val<value_array>(val)) {
+                throw raised_exception("slice() first argument must be an array");
+            }
 
-            auto val  = args.get_pos(0);
-            auto arg0 = args.get_pos(1);
-            auto arg1 = args.get_pos(2, mk_val<value_undefined>());
-            auto arg2 = args.get_pos(3, mk_val<value_undefined>());
-
-            int64_t start, stop, step;
-            if (args.count() == 1) {
-                start = 0;
-                stop = arg0->as_int();
-                step = 1;
-            } else if (args.count() == 2) {
-                start = arg0->as_int();
-                stop = arg1->as_int();
-                step = 1;
+            std::optional<int64_t> start;
+            std::optional<int64_t> stop;
+            int64_t step = 1;
+            if (args.count() == 2) {
+                stop = parse_slice_bound(args.get_pos(1), "stop");
+            } else if (args.count() == 3) {
+                start = parse_slice_bound(args.get_pos(1), "start");
+                stop = parse_slice_bound(args.get_pos(2), "stop");
             } else {
-                start = arg0->as_int();
-                stop = arg1->as_int();
-                step = arg2->as_int();
+                start = parse_slice_bound(args.get_pos(1), "start");
+                stop = parse_slice_bound(args.get_pos(2), "stop");
+                step = parse_slice_bound(args.get_pos(3), "step").value_or(1);
             }
             if (step == 0) {
                 throw raised_exception("slice step cannot be zero");
