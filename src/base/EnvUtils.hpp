@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -132,21 +134,32 @@ inline float read_float(const char* name, float default_value = 0.0f) {
 #endif
 }
 
-// Variant returning raw int (allows 0 or negative values)
+// Variant returning raw int (allows 0 or negative values; ignores empty/non-numeric strings)
 inline int read_int_raw(const char* name, int default_value) {
+    auto parse_strict = [default_value](const char* value) -> int {
+        if (!value || value[0] == '\0') return default_value;
+        char* end = nullptr;
+        errno = 0;
+        const long parsed = std::strtol(value, &end, 10);
+        if (end == value || errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX) {
+            return default_value;
+        }
+        while (*end == ' ' || *end == '\t') ++end;
+        if (*end != '\0') return default_value;
+        return static_cast<int>(parsed);
+    };
 #ifdef _WIN32
     char* value = nullptr;
     size_t len = 0;
     if (_dupenv_s(&value, &len, name) == 0 && value) {
-        int parsed = std::atoi(value);
+        const int parsed = parse_strict(value);
         free(value);
         return parsed;
     }
     if (value) free(value);
     return default_value;
 #else
-    const char* value = std::getenv(name);
-    return value ? std::atoi(value) : default_value;
+    return parse_strict(std::getenv(name));
 #endif
 }
 
@@ -202,6 +215,7 @@ inline void configure_sycl_runtime_defaults() {
     set_if_unset("UR_L0_BATCH_SIZE", "64");
     set_if_unset("SYCL_PI_LEVEL_ZERO_BATCH_SIZE", "64");
     set_if_unset("SYCL_UR_USE_LEVEL_ZERO_V2", "0");
+    set_if_unset("UR_LOADER_USE_LEVEL_ZERO_V2", "0");
 }
 
 inline void enable_l0_copy_engine() {
