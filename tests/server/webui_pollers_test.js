@@ -1908,6 +1908,219 @@ async function testAppStaleHealthGating() {
   );
 }
 
+async function testSaveAndRestartTimeoutRecovery() {
+  const code = fs.readFileSync(appPath, 'utf8');
+  const fns = [
+    'showConfigBanner',
+    'loadServerConfig',
+    'openConfigModal',
+    'clearInitLogPollTimer',
+    'abortInitLogPoll',
+    'resetInitLogState',
+    'showInitOverlay',
+    'clearHealthPollTimer',
+    'shouldPollHealth',
+    'getHealthPollIntervalMs',
+    'scheduleHealthPoll',
+    'saveAndRestartServer',
+  ];
+  const timers = createFakeTimers();
+  let nowMs = 1_000_000;
+  let nowImpl = () => nowMs;
+  let hidden = false;
+  const apiRequests = [];
+  const healthzRequests = [];
+  let configFetchImpl = async () => { throw new Error('Failed to fetch'); };
+  let healthzFetchImpl = async () => { throw new Error('Failed to fetch'); };
+
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const classes = (id.endsWith('-modal') || id === 'init-overlay') ? ['hidden'] : [];
+      elements.set(id, createFakeElement(id, classes));
+    }
+    return elements.get(id);
+  };
+  ['config-modal', 'config-banner', 'config-save-btn', 'config-save-restart-btn', 'init-overlay', 'health-modal'].forEach(getEl);
+
+  const state = {
+    workspace: 'chat',
+    healthTimer: null,
+    healthInFlight: false,
+    lastHealth: null,
+    initUi: {
+      active: false,
+      restarting: false,
+      targetUrl: '',
+      logTimer: null,
+      logInFlight: false,
+      logAbortController: null,
+      logLatestSeq: 0,
+      logEntries: [],
+      logHasRendered: false,
+    },
+    server: {
+      port: 8080,
+    },
+  };
+
+  const sandbox = {
+    state,
+    $: getEl,
+    document: { get hidden() { return hidden; } },
+    window: {
+      confirm: () => true,
+      location: {
+        protocol: 'http:',
+        hostname: '127.0.0.1',
+        port: '8080',
+        href: 'http://127.0.0.1:8080/',
+        reload() {},
+      },
+    },
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    Date: { now: () => nowImpl() },
+    t(key, vars = {}) {
+      if (key === 'restartTimeoutErr') return `restartTimeoutErr:${vars.url}`;
+      if (key === 'configLoadFailed') return `configLoadFailed:${vars.err}`;
+      if (key === 'configSaveFailed') return `configSaveFailed:${vars.err}`;
+      return key;
+    },
+    anyStreaming: () => false,
+    collectConfigPayload: () => ({ immediate: {}, restart_required: { port: 8080 } }),
+    applyConfigSnapshot() {},
+    renderConfigModal() {},
+    renderInitOverlay() {},
+    pollInitLogs() {},
+    refreshHealth() {},
+    async apiFetch(url, init = {}) {
+      apiRequests.push({ url, init });
+      if (url === '/api/restart') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ restarting: true, port: 8080 }),
+        };
+      }
+      if (url === '/api/config') {
+        return configFetchImpl(url, init);
+      }
+      throw new Error(`Unexpected apiFetch: ${url}`);
+    },
+    async fetch(url, init = {}) {
+      healthzRequests.push({ url, init });
+      return healthzFetchImpl(url, init);
+    },
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Error,
+    Promise,
+  };
+
+  const bundle = "'use strict';\n" + fns.map((n) => extractFunctionSource(code, n)).join('\n\n') +
+    '\nObject.assign(this, { ' + fns.join(', ') + ' });';
+  vm.runInNewContext(bundle, sandbox, { filename: appPath });
+
+  // 1. Normal openConfigModal(true) clears #config-banner and calls loadServerConfig(true)
+  getEl('config-banner').className = 'config-banner err';
+  getEl('config-banner').textContent = 'stale error';
+  sandbox.openConfigModal(true);
+  assert.equal(getEl('config-modal').classList.contains('hidden'), false, 'openConfigModal(true) must show modal');
+  assert.equal(getEl('config-banner').className, 'config-banner hidden', 'openConfigModal(true) must clear #config-banner immediately');
+  assert.equal(apiRequests.filter((r) => r.url === '/api/config').length, 1, 'openConfigModal(true) must call loadServerConfig(true)');
+  await flushMicrotasks(12);
+  assert.equal(getEl('config-banner').className, 'config-banner err');
+  assert.equal(getEl('config-banner').textContent, 'configLoadFailed:Failed to fetch');
+
+  // 2. Restart timeout keeps restartTimeoutErr with targetUrl and resumes health polling
+  apiRequests.length = 0;
+  healthzRequests.length = 0;
+  sandbox.scheduleHealthPoll();
+  assert.notEqual(state.healthTimer, null, 'precondition: health timer active before restart');
+
+  const timeoutPromise = sandbox.saveAndRestartServer();
+  await flushMicrotasks(8);
+  assert.equal(state.initUi.restarting, true, 'saveAndRestartServer must enter restarting state');
+  assert.equal(state.healthTimer, null, 'saveAndRestartServer must clear health timer while restarting');
+  assert.equal(timers.pending().length, 1, 'initial 900ms delay timer must be pending');
+  assert.equal(timers.pending()[0].delay, 900);
+
+  // Fire initial 900ms wait -> enters /healthz poll loop -> fails -> schedules 500ms retry sleep
+  nowMs += 900;
+  timers.fireNext();
+  await flushMicrotasks(12);
+  assert.equal(healthzRequests.length, 1, 'must poll /healthz after initial delay');
+  assert.equal(timers.pending().length, 1);
+  assert.equal(timers.pending()[0].delay, 500);
+
+  // Advance clock past the 60s deadline and fire retry sleep -> triggers timeout recovery
+  nowMs += 60000;
+  timers.fireNext();
+  await timeoutPromise;
+  await flushMicrotasks(12);
+
+  assert.equal(state.initUi.active, false, 'timeout recovery must hide init overlay state');
+  assert.equal(state.initUi.restarting, false, 'timeout recovery must clear restarting flag');
+  assert.equal(getEl('init-overlay').classList.contains('hidden'), true, '#init-overlay must be hidden on timeout');
+  assert.equal(getEl('config-modal').classList.contains('hidden'), false, '#config-modal must reopen on timeout');
+  assert.equal(apiRequests.filter((r) => r.url === '/api/config').length, 0, 'timeout recovery must skip loadServerConfig(true)');
+  assert.equal(getEl('config-banner').className, 'config-banner err');
+  assert.equal(
+    getEl('config-banner').textContent,
+    'restartTimeoutErr:http://127.0.0.1:8080',
+    '#config-banner must retain restartTimeoutErr with targetUrl'
+  );
+  assert.notEqual(state.healthTimer, null, 'timeout recovery must resume health polling');
+  assert.equal(timers.pending().length, 1, 'exactly one health poll timer should be scheduled');
+  assert.equal(timers.pending()[0].delay, 4000, 'resumed health poll timer must use idle 4000ms interval');
+  assert.equal(getEl('config-save-btn').disabled, false);
+  assert.equal(getEl('config-save-restart-btn').disabled, false);
+
+  // 3. Hidden tab on timeout respects shouldPollHealth() without overwriting banner
+  sandbox.clearHealthPollTimer();
+  apiRequests.length = 0;
+  healthzRequests.length = 0;
+  hidden = true;
+  const hiddenTimeoutPromise = sandbox.saveAndRestartServer();
+  await flushMicrotasks(8);
+  nowMs += 900;
+  timers.fireNext();
+  await flushMicrotasks(12);
+  nowMs += 60000;
+  timers.fireNext();
+  await hiddenTimeoutPromise;
+  await flushMicrotasks(12);
+
+  assert.equal(state.healthTimer, null, 'hidden tab must not schedule an immediate health poll timer on timeout');
+  assert.equal(timers.pending().length, 0);
+  assert.equal(apiRequests.filter((r) => r.url === '/api/config').length, 0);
+  assert.equal(getEl('config-banner').textContent, 'restartTimeoutErr:http://127.0.0.1:8080');
+
+  // 4. Error thrown while state.initUi.restarting is true dismisses overlay, reopens modal, and resumes health polling
+  hidden = false;
+  apiRequests.length = 0;
+  nowImpl = () => { throw new Error('clock failure'); };
+  const errPromise = sandbox.saveAndRestartServer();
+  await flushMicrotasks(8);
+  assert.equal(state.initUi.restarting, true);
+  timers.fireNext();
+  await errPromise;
+  await flushMicrotasks(12);
+  nowImpl = () => nowMs;
+
+  assert.equal(state.initUi.active, false, 'catch recovery must hide init overlay');
+  assert.equal(state.initUi.restarting, false, 'catch recovery must clear restarting flag');
+  assert.equal(getEl('config-modal').classList.contains('hidden'), false, 'catch recovery must reopen #config-modal');
+  assert.equal(apiRequests.filter((r) => r.url === '/api/config').length, 0, 'catch recovery must not overwrite banner with config reload');
+  assert.equal(getEl('config-banner').textContent, 'configSaveFailed:clock failure');
+  assert.notEqual(state.healthTimer, null, 'catch recovery must resume health polling');
+  assert.equal(timers.pending().length, 1);
+}
+
 (async () => {
   await testMonitorPollerGating();
   await testExtrasLogPoller();
@@ -1920,5 +2133,6 @@ async function testAppStaleHealthGating() {
   await testMonitorAbortAndGenerationGuard();
   await testMonitorSlotLockErrorAndPendingRefresh();
   await testAppStaleHealthGating();
+  await testSaveAndRestartTimeoutRecovery();
   console.log('All webui poller regression tests passed.');
 })();
