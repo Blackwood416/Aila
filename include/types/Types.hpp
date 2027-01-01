@@ -472,6 +472,24 @@ struct VisionConfig {
     int patch_size = 0;
     int temporal_patch_size = 0;
     int spatial_merge_size = 0;
+
+    // Muse Glimmer vision tower extensions (ViT-G/14 style)
+    int projector_hidden_size = 0;
+    int max_position_embeddings = 0;
+    int pos_emb_height = 0;
+    int pos_emb_width = 0;
+    int video_compression_ratio = 1;
+    float layer_norm_eps = 1e-5f;
+    float rope_theta = 10000.0f;
+    bool use_ij_pos_encoding = false;
+    std::vector<std::string> layer_types;
+
+    bool is_window_layer(int layer_idx) const {
+        if (layer_idx < 0 || static_cast<size_t>(layer_idx) >= layer_types.size()) {
+            return false;
+        }
+        return layer_types[static_cast<size_t>(layer_idx)] == "window_attention";
+    }
 };
 
 struct QuantizationConfig {

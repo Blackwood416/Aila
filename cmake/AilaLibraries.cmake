@@ -98,6 +98,10 @@ set(VISION_QWEN35_SOURCES
     src/vision/Qwen35VisionEncoder.cpp
 )
 
+set(VISION_MUSE_GLIMMER_SOURCES
+    src/vision/MuseGlimmerVisionEncoder.cpp
+)
+
 set(MODEL_QWEN35_SOURCES
     src/models/qwen35/Qwen35HybridBackend.cpp
 )
@@ -424,6 +428,15 @@ target_include_directories(AilaVisionQwen35 PUBLIC
     "${PROJECT_SOURCE_DIR}/src"
 )
 
+add_library(AilaVisionMuseGlimmer STATIC ${VISION_MUSE_GLIMMER_SOURCES})
+target_compile_definitions(AilaVisionMuseGlimmer PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaVisionMuseGlimmer PRIVATE AilaSyclKernelOptions)
+target_link_libraries(AilaVisionMuseGlimmer PUBLIC AilaCoreOps)
+target_include_directories(AilaVisionMuseGlimmer PUBLIC
+    "${PROJECT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/src"
+)
+
 add_library(AilaModelQwen35 STATIC ${MODEL_QWEN35_SOURCES})
 target_compile_definitions(AilaModelQwen35 PRIVATE AILA_STATIC_LIB)
 target_link_libraries(AilaModelQwen35 PRIVATE AilaSyclKernelOptions)
@@ -665,6 +678,7 @@ else()
         AilaInferenceCore
         AilaModelDense
         AilaVisionQwen35
+        AilaVisionMuseGlimmer
         AilaModelQwen35
         AilaModelQwen4ExpArena
         AilaModelQwen4Exp
