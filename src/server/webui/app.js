@@ -3483,12 +3483,14 @@
     }
   }
 
-  function openConfigModal(open) {
+  function openConfigModal(open, opts = {}) {
     const modal = $('config-modal');
     modal.classList.toggle('hidden', !open);
     if (open) {
       showConfigBanner(null, '');
-      loadServerConfig(true);
+      if (!opts || opts.reload !== false) {
+        loadServerConfig(true);
+      }
     }
   }
 
@@ -3634,9 +3636,15 @@
         await new Promise((resolve) => setTimeout(resolve, 500));
       }
       showInitOverlay(false);
-      openConfigModal(true);
+      scheduleHealthPoll();
+      openConfigModal(true, { reload: false });
       showConfigBanner('err', t('restartTimeoutErr', { url: targetUrl }));
     } catch (err) {
+      if (state.initUi.restarting) {
+        showInitOverlay(false);
+        scheduleHealthPoll();
+        openConfigModal(true, { reload: false });
+      }
       if (window.AilaExtras && typeof window.AilaExtras.errorToInfo === 'function') {
         showConfigBanner('err', window.AilaExtras.errorToInfo(err, 'config'));
       } else {
