@@ -69,6 +69,7 @@ set(MODEL_DENSE_SOURCES
     src/ops/muse_glimmer/MuseGlimmerL0Ops.cpp
     src/models/qwen3/Qwen3Backend.cpp
     src/models/muse_glimmer/MuseGlimmerBackend.cpp
+    src/models/muse_glimmer/MusePrefixCache.cpp
 )
 
 set(MODEL_MISTRAL5_SOURCES
