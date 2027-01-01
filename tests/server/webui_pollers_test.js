@@ -1390,6 +1390,523 @@ async function testWorkspaceAwareHealthPolling() {
   assert.equal(timers.pending()[0].delay, 4000);
 }
 
+async function testMonitorTelemetryFallbackAndErrorStates() {
+  const code = fs.readFileSync(monitorPath, 'utf8');
+  const timers = createFakeTimers();
+  const requests = [];
+  const telemetryUpdates = [];
+  let healthSnapshot = { status: 'ok', model: 'fallback-model', active_requests: 0, max_sessions: 2 };
+
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const initialClasses = (id === 'mon-fallback-banner' || id === 'mon-state-error-msg') ? ['hidden'] : [];
+      elements.set(id, createFakeElement(id, initialClasses));
+    }
+    return elements.get(id);
+  };
+
+  const statePills = ['idle', 'reading', 'generating', 'queued', 'error'].map((st) => {
+    const el = createFakeElement(`pill-${st}`);
+    el.dataset.state = st;
+    return el;
+  });
+  const pillsWrap = getEl('mon-state-pills');
+  pillsWrap.querySelectorAll = (sel) => (sel === '.mon-state-pill' ? statePills : []);
+
+  const activePillState = () => {
+    const active = statePills.filter((p) => p.classList.contains('is-active')).map((p) => p.dataset.state);
+    return active.length === 1 ? active[0] : active.join(',');
+  };
+
+  const sandbox = {
+    window: {
+      AilaI18n: { t: (k, vars) => (vars ? `${k}:${JSON.stringify(vars)}` : k) },
+      AilaAuth: {
+        apiFetch(url, init = {}) {
+          return new Promise((resolve, reject) => {
+            requests.push({ url, init, resolve, reject });
+          });
+        },
+      },
+      addEventListener() {},
+      devicePixelRatio: 1,
+    },
+    document: {
+      hidden: false,
+      getElementById: getEl,
+      documentElement: { getAttribute: () => 'dark' },
+      addEventListener() {},
+    },
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
+    fetch: () => { throw new Error('unexpected global fetch'); },
+    console,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    Date,
+    Promise,
+  };
+
+  vm.runInNewContext(code, sandbox, { filename: monitorPath });
+  const monApi = sandbox.window.AilaMonitor;
+  monApi.init({
+    onTelemetryUpdate(data) { telemetryUpdates.push(data); },
+    getLastHealth: () => healthSnapshot,
+    isStreaming: () => false,
+  });
+
+  // 1. First-load network outage (mon.lastData === null) shows error state without throwing or synthesizing fallback
+  monApi.setActive(true);
+  assert.equal(requests.length, 1);
+  requests.shift().reject(new Error('network down'));
+  await flushMicrotasks();
+  assert.equal(monApi.isFallback(), false, 'network outage must not enter fallback mode');
+  assert.equal(monApi.getLastTelemetry(), null, 'first-load outage must not synthesize lastData from health');
+  assert.equal(telemetryUpdates.length, 0, 'network outage must not emit synthesized telemetry updates');
+  assert.equal(getEl('mon-fallback-banner').classList.contains('hidden'), true, '#mon-fallback-banner must stay hidden on outage');
+  assert.equal(activePillState(), 'error', 'error pill must be active on first-load outage');
+  assert.equal(getEl('mon-state-error-msg').classList.contains('hidden'), false, '#mon-state-error-msg must be visible on outage');
+  assert.equal(getEl('mon-state-error-msg').textContent, 'monErrTelemetryOffline');
+
+  // 2. Recovery on next successful /api/telemetry clears error and populates history
+  timers.fireNext();
+  const healthyPayload = {
+    uptime_s: 120,
+    model: { id: 'qwen3-test', max_sessions: 2 },
+    state: { model_state: 'idle', error_message: '' },
+    speed: { decode_tok_per_s: 0, last_decode_tok_per_s: 45.2 },
+    hardware: {},
+    engine: { is_moe: false },
+    history: { decode_tps: [42.1, 45.2], gpu_load_pct: [50, 60] },
+    slots: [],
+    workers: [],
+    recent_requests: [],
+  };
+  requests.shift().resolve({ ok: true, status: 200, json: async () => healthyPayload });
+  await flushMicrotasks();
+  assert.equal(activePillState(), 'idle', 'successful poll must restore idle pill');
+  assert.equal(getEl('mon-state-error-msg').classList.contains('hidden'), true, 'successful poll must hide error message');
+  assert.deepEqual(monApi.getLastTelemetry().history.decode_tps, [42.1, 45.2]);
+  assert.equal(telemetryUpdates.length, 1);
+
+  // 3. Network outage after healthy poll preserves prior history and shows error state
+  timers.fireNext();
+  requests.shift().reject(new Error('ECONNREFUSED'));
+  await flushMicrotasks();
+  assert.equal(monApi.isFallback(), false);
+  assert.equal(activePillState(), 'error');
+  assert.equal(getEl('mon-fallback-banner').classList.contains('hidden'), true);
+  assert.equal(getEl('mon-state-error-msg').textContent, 'monErrTelemetryOffline');
+  assert.deepEqual(monApi.getLastTelemetry().history.decode_tps, [42.1, 45.2], 'outage must preserve prior decode_tps history');
+  assert.equal(monApi.getLastTelemetry().uptime_s, 120, 'outage must preserve prior uptime');
+  assert.equal(telemetryUpdates.length, 1, 'outage must not emit stale telemetry update');
+
+  // 4. HTTP 503 preserves history and shows HTTP error (no fallback)
+  timers.fireNext();
+  requests.shift().resolve({ ok: false, status: 503 });
+  await flushMicrotasks();
+  assert.equal(monApi.isFallback(), false, 'HTTP 503 must not trigger /health fallback');
+  assert.equal(activePillState(), 'error');
+  assert.equal(getEl('mon-fallback-banner').classList.contains('hidden'), true);
+  assert.ok(getEl('mon-state-error-msg').textContent.includes('monErrTelemetryHttpFmt'));
+  assert.ok(getEl('mon-state-error-msg').textContent.includes('503'));
+  assert.deepEqual(monApi.getLastTelemetry().history.decode_tps, [42.1, 45.2]);
+
+  // 5. HTTP 401 and 403 preserve history and show auth error (no fallback)
+  for (const status of [401, 403]) {
+    timers.fireNext();
+    requests.shift().resolve({ ok: false, status });
+    await flushMicrotasks();
+    assert.equal(monApi.isFallback(), false, `HTTP ${status} must not trigger /health fallback`);
+    assert.equal(activePillState(), 'error');
+    assert.equal(getEl('mon-fallback-banner').classList.contains('hidden'), true);
+    assert.ok(getEl('mon-state-error-msg').textContent.includes('monErrTelemetryAuthFmt'));
+    assert.ok(getEl('mon-state-error-msg').textContent.includes(String(status)));
+    assert.deepEqual(monApi.getLastTelemetry().history.decode_tps, [42.1, 45.2]);
+  }
+
+  // 6. HTTP 404 with null health does NOT synthesize fallback
+  healthSnapshot = null;
+  timers.fireNext();
+  requests.shift().resolve({ ok: false, status: 404 });
+  await flushMicrotasks();
+  assert.equal(monApi.isFallback(), false, 'HTTP 404 with null getLastHealth() must not enter fallback');
+  assert.equal(activePillState(), 'error');
+  assert.equal(getEl('mon-fallback-banner').classList.contains('hidden'), true);
+  assert.deepEqual(monApi.getLastTelemetry().history.decode_tps, [42.1, 45.2]);
+
+  // 7. HTTP 404 with reachable health DOES trigger /health fallback
+  healthSnapshot = { status: 'ok', model: 'fallback-model', active_requests: 0, max_sessions: 2 };
+  timers.fireNext();
+  requests.shift().resolve({ ok: false, status: 404 });
+  await flushMicrotasks();
+  assert.equal(monApi.isFallback(), true, 'HTTP 404 with reachable health must enter fallback mode');
+  assert.equal(getEl('mon-fallback-banner').classList.contains('hidden'), false, '#mon-fallback-banner must be visible on 404 fallback');
+  assert.equal(activePillState(), 'idle');
+  assert.equal(getEl('mon-state-error-msg').classList.contains('hidden'), true);
+  assert.equal(monApi.getLastTelemetry().model.id, 'fallback-model');
+}
+
+async function testMonitorAbortAndGenerationGuard() {
+  const code = fs.readFileSync(monitorPath, 'utf8');
+  const timers = createFakeTimers();
+  const docListeners = new Map();
+  let hidden = false;
+  const requests = [];
+  const controllers = [];
+  const telemetryUpdates = [];
+
+  class FakeAbortController {
+    constructor() {
+      this.signal = { aborted: false };
+      controllers.push(this);
+    }
+    abort() {
+      this.signal.aborted = true;
+    }
+  }
+
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, createFakeElement(id));
+    return elements.get(id);
+  };
+
+  const sandbox = {
+    window: {
+      AilaI18n: { t: (k) => k },
+      AilaAuth: {
+        apiFetch(url, init = {}) {
+          return new Promise((resolve, reject) => {
+            requests.push({ url, init, resolve, reject });
+          });
+        },
+      },
+      addEventListener() {},
+      devicePixelRatio: 1,
+    },
+    document: {
+      get hidden() { return hidden; },
+      getElementById: getEl,
+      documentElement: { getAttribute: () => 'dark' },
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+    },
+    AbortController: FakeAbortController,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
+    fetch: () => { throw new Error('unexpected global fetch'); },
+    console,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    Date,
+    Promise,
+  };
+
+  vm.runInNewContext(code, sandbox, { filename: monitorPath });
+  const monApi = sandbox.window.AilaMonitor;
+  monApi.init({
+    onTelemetryUpdate(data) { telemetryUpdates.push(data); },
+    getLastHealth: () => null,
+    isStreaming: () => false,
+  });
+
+  // 1. setActive(false) aborts in-flight request and ignores late resolution
+  monApi.setActive(true);
+  assert.equal(requests.length, 1);
+  assert.equal(controllers.length, 1);
+  assert.equal(requests[0].init.signal, controllers[0].signal);
+
+  monApi.setActive(false);
+  assert.equal(controllers[0].signal.aborted, true, 'setActive(false) must abort in-flight telemetry fetch');
+
+  // Even if the underlying fetch resolves late despite abort, state must not mutate
+  requests.shift().resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ uptime_s: 999, state: { model_state: 'idle' }, speed: {}, hardware: {}, engine: {}, history: {}, slots: [], workers: [], recent_requests: [] }),
+  });
+  await flushMicrotasks();
+  assert.equal(monApi.getLastTelemetry(), null, 'late response after setActive(false) must not update lastData');
+  assert.equal(telemetryUpdates.length, 0, 'late response after setActive(false) must not invoke onTelemetryUpdate');
+  assert.equal(timers.pending().length, 0, 'late response after setActive(false) must not schedule a timer');
+
+  // 2. Hidden tab aborts in-flight request and blocks late resolution
+  monApi.setActive(true);
+  assert.equal(requests.length, 1);
+  assert.equal(controllers.length, 2);
+  hidden = true;
+  for (const fn of (docListeners.get('visibilitychange') || [])) fn();
+  assert.equal(controllers[1].signal.aborted, true, 'hiding tab must abort in-flight telemetry fetch');
+  requests.shift().resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ uptime_s: 888, state: { model_state: 'idle' }, speed: {}, hardware: {}, engine: {}, history: {}, slots: [], workers: [], recent_requests: [] }),
+  });
+  await flushMicrotasks();
+  assert.equal(monApi.getLastTelemetry(), null, 'late response after tab hide must not update lastData');
+  assert.equal(telemetryUpdates.length, 0, 'late response after tab hide must not invoke onTelemetryUpdate');
+  assert.equal(timers.pending().length, 0, 'hidden tab must not schedule a timer');
+}
+
+async function testMonitorSlotLockErrorAndPendingRefresh() {
+  const code = fs.readFileSync(monitorPath, 'utf8');
+  const timers = createFakeTimers();
+  const requests = [];
+  const toasts = [];
+
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const initialClasses = id === 'mon-state-error-msg' ? ['hidden'] : [];
+      elements.set(id, createFakeElement(id, initialClasses));
+    }
+    return elements.get(id);
+  };
+
+  const sandbox = {
+    window: {
+      AilaI18n: { t: (k, vars) => (vars ? `${k}:${JSON.stringify(vars)}` : k) },
+      AilaAuth: {
+        apiFetch(url, init = {}) {
+          return new Promise((resolve, reject) => {
+            requests.push({ url, init, resolve, reject });
+          });
+        },
+      },
+      addEventListener() {},
+      devicePixelRatio: 1,
+    },
+    document: {
+      hidden: false,
+      getElementById: getEl,
+      documentElement: { getAttribute: () => 'dark' },
+      addEventListener() {},
+    },
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
+    fetch: () => { throw new Error('unexpected global fetch'); },
+    console,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Map,
+    Set,
+    Date,
+    Promise,
+  };
+
+  vm.runInNewContext(code, sandbox, { filename: monitorPath });
+  const monApi = sandbox.window.AilaMonitor;
+  monApi.init({
+    onTelemetryUpdate() {},
+    getLastHealth: () => null,
+    isStreaming: () => false,
+    showToast(msg, kind, ms) { toasts.push({ msg, kind, ms }); },
+  });
+
+  // Start an in-flight telemetry poll
+  monApi.setActive(true);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/telemetry');
+
+  // Click a slot lock button while telemetry poll #1 is still in flight
+  const fakeBtn = createFakeElement('lock-btn');
+  fakeBtn.getAttribute = (attr) => (attr === 'data-session-id' ? '42' : (attr === 'data-locked' ? '0' : ''));
+  fakeBtn.closest = (sel) => (sel === '.mon-slot-lock-btn' ? fakeBtn : null);
+
+  getEl('mon-slots-grid').dispatchEvent({ type: 'click', target: fakeBtn });
+  assert.equal(requests.length, 2, 'clicking slot lock button must POST /api/cache/lock');
+  assert.equal(requests[1].url, '/api/cache/lock');
+
+  // Fail /api/cache/lock with HTTP 500
+  requests[1].resolve({
+    ok: false,
+    status: 500,
+    json: async () => ({ error: 'session busy' }),
+  });
+  await flushMicrotasks(12);
+
+  assert.equal(toasts.length, 1, 'failed /api/cache/lock must call host.showToast');
+  assert.equal(toasts[0].kind, 'err');
+  assert.ok(toasts[0].msg.includes('monErrSlotLockFmt'));
+  assert.ok(toasts[0].msg.includes('session busy'));
+  assert.equal(fakeBtn.disabled, false, 'lock button must be re-enabled after request settles');
+  assert.equal(requests.length, 2, 'in-flight telemetry poll must not be overlapped immediately');
+
+  // Now complete in-flight telemetry poll #1 -> pendingRefresh must trigger an immediate follow-up poll
+  requests[0].resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ state: { model_state: 'idle' }, speed: {}, hardware: {}, engine: {}, history: {}, slots: [], workers: [], recent_requests: [] }),
+  });
+  await flushMicrotasks(12);
+  assert.equal(requests.length, 3, 'completing in-flight poll with pendingRefresh must immediately trigger follow-up /api/telemetry');
+  assert.equal(requests[2].url, '/api/telemetry');
+  assert.equal(timers.pending().length, 0, 'immediate pendingRefresh must not wait for 1000ms timer');
+
+  // Complete follow-up poll #2
+  requests[2].resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ state: { model_state: 'idle' }, speed: {}, hardware: {}, engine: {}, history: {}, slots: [], workers: [], recent_requests: [] }),
+  });
+  await flushMicrotasks(12);
+  assert.equal(timers.pending().length, 1, 'normal 1000ms timer must resume after pendingRefresh finishes');
+
+  // Fallback to #mon-state-error-msg when host.showToast is unavailable
+  monApi.init({
+    onTelemetryUpdate() {},
+    getLastHealth: () => null,
+    isStreaming: () => false,
+  });
+  const fakeBtn2 = createFakeElement('lock-btn-2');
+  fakeBtn2.getAttribute = (attr) => (attr === 'data-session-id' ? '43' : (attr === 'data-locked' ? '1' : ''));
+  fakeBtn2.closest = (sel) => (sel === '.mon-slot-lock-btn' ? fakeBtn2 : null);
+  getEl('mon-slots-grid').dispatchEvent({ type: 'click', target: fakeBtn2 });
+  // Because init() re-bound a click listener, take the latest /api/cache/lock request
+  const lockReqs = requests.filter((r) => r.url === '/api/cache/lock');
+  lockReqs[lockReqs.length - 1].reject(new Error('network error'));
+  await flushMicrotasks(12);
+  assert.equal(getEl('mon-state-error-msg').classList.contains('hidden'), false, 'lock error must fall back to #mon-state-error-msg without showToast');
+  assert.ok(getEl('mon-state-error-msg').textContent.includes('monErrSlotLockFmt'));
+}
+
+async function testAppStaleHealthGating() {
+  const code = fs.readFileSync(appPath, 'utf8');
+  const fns = [
+    'updateHealthPillDisplay',
+    'applyHealthSnapshot',
+    'clearHealthPollTimer',
+    'shouldPollHealth',
+    'getHealthPollIntervalMs',
+    'refreshHealth',
+    'scheduleHealthPoll',
+  ];
+  const timers = createFakeTimers();
+  const deferreds = [];
+
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const classes = id.endsWith('-modal') ? ['hidden'] : [];
+      elements.set(id, createFakeElement(id, classes));
+    }
+    return elements.get(id);
+  };
+  ['health-pill', 'health-pill-text', 'health-restart-tag', 'config-restart-dot', 'health-modal', 'auth-modal', 'health-updated-at'].forEach(getEl);
+
+  const state = {
+    workspace: 'chat',
+    viewMode: 'single',
+    apiKey: '',
+    authPromptDismissed: false,
+    healthTimer: null,
+    healthInFlight: false,
+    lastHealth: { status: 'ok', model: 'cached-model' },
+    lastTelemetry: null,
+    healthReachable: true,
+    modalities: { llm: true, vision: false, asr: false, align: false, tts: false, yolo: false },
+    autoOpenedMediaOnly: false,
+    initUi: { active: false, restarting: false },
+    server: {
+      status: 'ok',
+      maxSessions: 4,
+      restartPending: false,
+      authRequired: false,
+      dflash2Enabled: false,
+      dflash2BlockSize: 0,
+      modelState: '',
+      queuedRequests: 0,
+      decodeTokPerS: 0,
+    },
+  };
+
+  const sandbox = {
+    state,
+    $: getEl,
+    document: { hidden: false },
+    window: {},
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    t: (k) => k,
+    translateStatus: (s) => `status:${s}`,
+    anyStreaming: () => false,
+    apiFetch() {
+      return new Promise((resolve, reject) => deferreds.push({ resolve, reject }));
+    },
+    fetch: () => { throw new Error('unexpected global fetch'); },
+    syncReasoningEffortControl() {},
+    syncDflash2TemperatureHint() {},
+    updateAuthUi() {},
+    updateModelUi() { sandbox.updateHealthPillDisplay(); },
+    renderHealthModal() {},
+    showInitOverlay() {},
+    renderInitOverlay() {},
+    loadModelInfo() {},
+    loadServerConfig() {},
+    openAuthModal() {},
+    renderSingleMessages() {},
+    renderConcurrentGrid() {},
+    isMediaOnlyMode: () => false,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Date,
+    Promise,
+  };
+
+  const bundle = "'use strict';\n" + fns.map((n) => extractFunctionSource(code, n)).join('\n\n') +
+    '\nObject.assign(this, { ' + fns.join(', ') + ' });';
+  vm.runInNewContext(bundle, sandbox, { filename: appPath });
+
+  // 1. Offline catch in refreshHealth clears state.lastHealth and keeps topbar pill in offline state (not connecting)
+  const pOffline = sandbox.refreshHealth();
+  deferreds.shift().reject(new Error('offline'));
+  await pOffline;
+  assert.equal(state.healthReachable, false);
+  assert.equal(state.lastHealth, null, 'refreshHealth offline catch must clear stale state.lastHealth');
+  assert.equal(state.server.status, 'offline');
+  assert.equal(getEl('health-pill-text').textContent, 'healthOffline', 'topbar pill must still show offline (not connecting) after clearing lastHealth');
+
+  // 2. Verify AilaMonitor.init host wiring in app.js gates getLastHealth and exposes showToast
+  assert.match(
+    code,
+    /getLastHealth:\s*\(\)\s*=>\s*\(state\.healthReachable\s*&&\s*state\.server\.status\s*!==\s*'auth_required'\s*\?\s*state\.lastHealth\s*:\s*null\)/,
+    'AilaMonitor.init must gate getLastHealth by state.healthReachable and auth_required'
+  );
+  assert.match(
+    code,
+    /openHealthModal,\s*\n\s*showToast,/,
+    'AilaMonitor.init must expose showToast on the Monitor host object'
+  );
+}
+
 (async () => {
   await testMonitorPollerGating();
   await testExtrasLogPoller();
@@ -1398,5 +1915,9 @@ async function testWorkspaceAwareHealthPolling() {
   await testExtrasOnHealthUpdateSinglePillUpdate();
   await testInitLogSequentialPoller();
   await testWorkspaceAwareHealthPolling();
+  await testMonitorTelemetryFallbackAndErrorStates();
+  await testMonitorAbortAndGenerationGuard();
+  await testMonitorSlotLockErrorAndPendingRefresh();
+  await testAppStaleHealthGating();
   console.log('All webui poller regression tests passed.');
 })();

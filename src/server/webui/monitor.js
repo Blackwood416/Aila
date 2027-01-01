@@ -13,6 +13,10 @@
     host: null,
     timer: null,
     inFlight: false,
+    pollGeneration: 0,
+    pollAbortController: null,
+    pendingRefresh: false,
+    telemetryError: null,
     lastData: null,
     isFallback: false,
     showAllRequests: false,
@@ -1289,37 +1293,112 @@
     }
   }
 
+  function renderTelemetryError(errDesc) {
+    mon.telemetryError = errDesc || null;
+    if (!mon.active) return;
+
+    const fb = $('mon-fallback-banner');
+    if (fb) fb.classList.add('hidden');
+
+    const pillsWrap = $('mon-state-pills');
+    if (pillsWrap) {
+      for (const pill of pillsWrap.querySelectorAll('.mon-state-pill')) {
+        pill.classList.toggle('is-active', pill.dataset.state === 'error');
+      }
+    }
+
+    const errMsgEl = $('mon-state-error-msg');
+    if (errMsgEl) {
+      const msg = errDesc ? t(errDesc.key, errDesc.vars) : '';
+      errMsgEl.textContent = msg;
+      errMsgEl.classList.toggle('hidden', !msg);
+    }
+  }
+
+  function telemetryHttpErrorDescriptor(status) {
+    const code = Number(status) || 0;
+    if (code === 401 || code === 403) {
+      return { key: 'monErrTelemetryAuthFmt', vars: { status: code } };
+    }
+    return { key: 'monErrTelemetryHttpFmt', vars: { status: code || '?' } };
+  }
+
+  function cancelInFlightPoll() {
+    mon.pollGeneration += 1;
+    mon.pendingRefresh = false;
+    if (mon.pollAbortController) {
+      const ctrl = mon.pollAbortController;
+      mon.pollAbortController = null;
+      try {
+        ctrl.abort();
+      } catch { /* ignore */ }
+    }
+    mon.inFlight = false;
+  }
+
+  function requestTelemetryRefresh() {
+    if (!mon.active || document.hidden) return Promise.resolve();
+    if (mon.inFlight) {
+      mon.pendingRefresh = true;
+      return Promise.resolve();
+    }
+    return pollTelemetry();
+  }
+
   async function pollTelemetry() {
     if (!mon.active || document.hidden || mon.inFlight) return;
+    const gen = ++mon.pollGeneration;
+    const AbortControllerCtor = typeof AbortController === 'function'
+      ? AbortController
+      : (window && typeof window.AbortController === 'function' ? window.AbortController : null);
+    const ctrl = AbortControllerCtor ? new AbortControllerCtor() : null;
+    mon.pollAbortController = ctrl;
     mon.inFlight = true;
     clearTimer();
     try {
-      const resp = await apiFetch('/api/telemetry', { skipAuthPrompt: true, cache: 'no-store' });
+      const fetchInit = { skipAuthPrompt: true, cache: 'no-store' };
+      if (ctrl) fetchInit.signal = ctrl.signal;
+      const resp = await apiFetch('/api/telemetry', fetchInit);
+      if (gen !== mon.pollGeneration || !mon.active || document.hidden) return;
       if (resp.ok) {
         const data = await resp.json();
+        if (gen !== mon.pollGeneration || !mon.active || document.hidden) return;
+        mon.telemetryError = null;
         setFallbackState(false);
 
         renderTelemetry(data);
         return;
       }
-      // Graceful fallback when /api/telemetry is not supported (e.g. 404 or fake worker)
-      setFallbackState(true);
-      if (mon.host && typeof mon.host.getLastHealth === 'function') {
+      // Graceful fallback only when /api/telemetry is unsupported (404/405/501) and /health is reachable
+      const isUnsupported = resp.status === 404 || resp.status === 405 || resp.status === 501;
+      if (isUnsupported && mon.host && typeof mon.host.getLastHealth === 'function') {
         const h = mon.host.getLastHealth();
         if (h) {
+          mon.telemetryError = null;
+          setFallbackState(true);
           renderTelemetry(synthesizeFromHealth(h));
+          return;
         }
       }
+      setFallbackState(false);
+      renderTelemetryError(telemetryHttpErrorDescriptor(resp.status));
     } catch {
-      setFallbackState(true);
-      if (mon.host && typeof mon.host.getLastHealth === 'function') {
-        const h = mon.host.getLastHealth();
-        if (h) {
-          renderTelemetry(synthesizeFromHealth(h));
-        }
+      if (gen !== mon.pollGeneration || !mon.active || document.hidden || (ctrl && ctrl.signal && ctrl.signal.aborted)) {
+        return;
       }
+      setFallbackState(false);
+      renderTelemetryError({ key: 'monErrTelemetryOffline' });
     } finally {
+      if (mon.pollAbortController === ctrl) {
+        mon.pollAbortController = null;
+      }
+      if (gen !== mon.pollGeneration) return;
       mon.inFlight = false;
+      if (mon.pendingRefresh && mon.active && !document.hidden) {
+        mon.pendingRefresh = false;
+        pollTelemetry();
+        return;
+      }
       schedulePoll();
     }
   }
@@ -1354,18 +1433,36 @@
         const currentlyLocked = btn.getAttribute('data-locked') === '1';
         btn.disabled = true;
         try {
-          const fetcher = (window.AilaAuth && typeof window.AilaAuth.apiFetch === 'function')
-            ? window.AilaAuth.apiFetch
-            : fetch;
-          const res = await fetcher('/api/cache/lock', {
+          const res = await apiFetch('/api/cache/lock', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ session_id: sid, locked: !currentlyLocked }),
           });
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          await pollTelemetry();
-        } catch (_err) {
-          await pollTelemetry();
+          if (!res.ok) {
+            let detail = 'HTTP ' + res.status;
+            if (typeof res.json === 'function') {
+              try {
+                const body = await res.json();
+                const msg = body && ((body.error && body.error.message) || body.error || body.message);
+                if (typeof msg === 'string' && msg.trim()) detail = msg.trim();
+              } catch { /* ignore body parse error */ }
+            }
+            throw new Error(detail);
+          }
+          await requestTelemetryRefresh();
+        } catch (err) {
+          const detail = (err && err.message) ? String(err.message) : t('monUnavailable');
+          const errText = t('monErrSlotLockFmt', { detail });
+          if (mon.host && typeof mon.host.showToast === 'function') {
+            mon.host.showToast(errText, 'err', 4000);
+          } else {
+            const errMsgEl = $('mon-state-error-msg');
+            if (errMsgEl) {
+              errMsgEl.textContent = errText;
+              errMsgEl.classList.remove('hidden');
+            }
+          }
+          await requestTelemetryRefresh();
         } finally {
           if (btn.isConnected) btn.disabled = false;
         }
@@ -1404,6 +1501,7 @@
     document.addEventListener('visibilitychange', () => {
       if (document.hidden || !mon.active) {
         clearTimer();
+        cancelInFlightPoll();
       } else {
         pollTelemetry();
       }
@@ -1467,11 +1565,15 @@
         if (mon.lastData) {
           renderTelemetry(mon.lastData, { forceHex: true });
         }
+        if (mon.telemetryError) {
+          renderTelemetryError(mon.telemetryError);
+        }
         if (!document.hidden) {
           pollTelemetry();
         }
       } else {
         clearTimer();
+        cancelInFlightPoll();
       }
     },
     onThemeChange() {
@@ -1485,12 +1587,16 @@
       if (mon.lastData) {
         renderTelemetry(mon.lastData, { forceHex: true });
       }
+      if (mon.active && mon.telemetryError) {
+        renderTelemetryError(mon.telemetryError);
+      }
     },
     onStreamingChange() {
       if (mon.active && !document.hidden) {
         pollTelemetry();
       } else {
         clearTimer();
+        cancelInFlightPoll();
       }
     },
     onAuthUpdated() {

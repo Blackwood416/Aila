@@ -3093,6 +3093,7 @@
       }
     } catch {
       state.healthReachable = false;
+      state.lastHealth = null;
       state.server.status = 'offline';
       updateModelUi();
       if (!$('health-modal').classList.contains('hidden')) renderHealthModal(null);
@@ -4977,7 +4978,8 @@
           }
         },
         openHealthModal,
-        getLastHealth: () => state.lastHealth,
+        showToast,
+        getLastHealth: () => (state.healthReachable && state.server.status !== 'auth_required' ? state.lastHealth : null),
         isStreaming: anyStreaming,
       });
     }
