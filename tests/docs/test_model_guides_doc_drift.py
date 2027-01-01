@@ -19,6 +19,7 @@ MODEL_GUIDES: tuple[str, ...] = (
     "docs/models/VoxCPM2_A770.md",
     "docs/models/Qwen4Exp_A770.md",
     "docs/models/MuseGlimmer_A770.md",
+    "docs/models/MuseGlimmer_INT4Sym.md",
     "docs/models/MistralLarge5_A770.md",
     "docs/models/MLX_Quantization.md",
 )
