@@ -212,6 +212,7 @@ CMAKE_SCRIPT_TESTS: tuple[str, ...] = (
 
 WEBUI_TEST_SUITES: tuple[str, ...] = (
     "tests/server/webui_streaming_scanners_test.js",
+    "tests/server/webui_markdown_test.js",
     "tests/server/webui_markdown_cache_test.js",
     "tests/server/webui_targeted_updates_test.js",
     "tests/server/webui_i18n_test.js",

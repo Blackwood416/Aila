@@ -228,6 +228,17 @@
     return -1;
   }
 
+  function applyEmphasis(str) {
+    return str
+      .replace(/\*\*\*((?:[^*\n]|\*(?!\*\*))+?)\*\*\*/g, '<strong><em>$1</em></strong>')
+      .replace(/___((?:[^_\n]|_(?!__))+?)___/g, '<strong><em>$1</em></strong>')
+      .replace(/\*\*((?:[^*\n]|\*(?!\*))+?)\*\*/g, '<strong>$1</strong>')
+      .replace(/__((?:[^_\n]|_(?!_))+?)__/g, '<strong>$1</strong>')
+      .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
+      .replace(/(^|[^\w*])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>')
+      .replace(/(^|[^\w_])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>');
+  }
+
   function formatInline(raw) {
     const codeSpans = [];
     const mathSpans = [];
@@ -343,21 +354,54 @@
     }
 
     let s = escapeHtml(built);
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, label, href) => {
-      const resolvedHref = href
-        .replace(/\x00E(\d+)\x00/g, (_, idx) => escapes[Number(idx)])
-        .replace(/&amp;/g, '&');
-      const clean = safeUrl(resolvedHref);
-      if (!clean) return label;
-      return '<a href="' + escapeHtml(clean) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
-    });
-    s = s.replace(/\*\*\*((?:[^*\n]|\*(?!\*\*))+?)\*\*\*/g, '<strong><em>$1</em></strong>');
-    s = s.replace(/___((?:[^_\n]|_(?!__))+?)___/g, '<strong><em>$1</em></strong>');
-    s = s.replace(/\*\*((?:[^*\n]|\*(?!\*))+?)\*\*/g, '<strong>$1</strong>');
-    s = s.replace(/__((?:[^_\n]|_(?!_))+?)__/g, '<strong>$1</strong>');
-    s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
-    s = s.replace(/(^|[^\w*])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
-    s = s.replace(/(^|[^\w_])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>');
+    const links = [];
+    let withLinks = '';
+    let pos = 0;
+    while (pos < s.length) {
+      if (s[pos] === '[') {
+        const closeBracket = s.indexOf(']', pos + 1);
+        if (closeBracket > pos + 1 && s[closeBracket + 1] === '(') {
+          const destStart = closeBracket + 2;
+          let j = destStart;
+          let depth = 0;
+          let destEnd = -1;
+          while (j < s.length) {
+            const ch = s[j];
+            if (/\s/.test(ch)) break;
+            if (ch === '(') {
+              depth++;
+            } else if (ch === ')') {
+              if (depth === 0) {
+                destEnd = j;
+                break;
+              }
+              depth--;
+            }
+            j++;
+          }
+          if (destEnd > destStart) {
+            const label = s.slice(pos + 1, closeBracket);
+            const href = s.slice(destStart, destEnd);
+            const resolvedHref = href
+              .replace(/\x00E(\d+)\x00/g, (_, idx) => escapes[Number(idx)])
+              .replace(/&amp;/g, '&');
+            const clean = safeUrl(resolvedHref);
+            const formattedLabel = applyEmphasis(label);
+            const linkIdx = links.length;
+            links.push(clean
+              ? '<a href="' + escapeHtml(clean) + '" target="_blank" rel="noopener noreferrer">' + formattedLabel + '</a>'
+              : formattedLabel);
+            withLinks += '\x00L' + linkIdx + '\x00';
+            pos = destEnd + 1;
+            continue;
+          }
+        }
+      }
+      withLinks += s[pos];
+      pos++;
+    }
+    s = applyEmphasis(withLinks);
+    s = s.replace(/\x00L(\d+)\x00/g, (_, idx) => links[Number(idx)]);
     s = s.replace(/\x00E(\d+)\x00/g, (_, idx) => escapes[Number(idx)]);
     s = s.replace(/\x00M(\d+)\x00/g, (_, idx) => mathSpans[Number(idx)]);
     return s.replace(/\x00C(\d+)\x00/g, (_, idx) => codeSpans[Number(idx)]);
