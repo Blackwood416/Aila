@@ -719,6 +719,10 @@
       monDenseLayersFmt: '{layers} layers',
       monUnavailable: 'Unavailable',
       monFallbackBanner: 'Telemetry endpoint (/api/telemetry) unavailable — showing live /health fallback metrics.',
+      monErrTelemetryOffline: 'Unable to reach /api/telemetry — server offline or network interrupted.',
+      monErrTelemetryAuthFmt: 'Authentication required for /api/telemetry (HTTP {status}).',
+      monErrTelemetryHttpFmt: 'Telemetry request failed (HTTP {status}).',
+      monErrSlotLockFmt: 'Failed to update session cache lock ({detail}).',
       mathBlockLabel: 'Display math formula',
     },
     zh: {
@@ -1436,6 +1440,10 @@
       monDenseLayersFmt: '{layers} 层',
       monUnavailable: '不可用',
       monFallbackBanner: '遥测接口 (/api/telemetry) 暂不可用 — 当前显示 /health 实时回退数据。',
+      monErrTelemetryOffline: '无法连接 /api/telemetry — 服务端离线或网络中断。',
+      monErrTelemetryAuthFmt: '访问 /api/telemetry 需要身份验证 (HTTP {status})。',
+      monErrTelemetryHttpFmt: '遥测请求失败 (HTTP {status})。',
+      monErrSlotLockFmt: '更新会话缓存锁定状态失败（{detail}）。',
       mathBlockLabel: '数学公式',
     },
   };
