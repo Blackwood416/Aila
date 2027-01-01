@@ -3611,7 +3611,7 @@ void TestDory2ModelSpecBackendCatalogAndEnv() {
     {
         std::ofstream(badQuantDir / "config.json") << R"({
             "model_type": "dory2",
-            "quantization_config": {"quant_method": "bitsandbytes", "bnb_4bit_quant_type": "nf4", "load_in_4bit": true}
+            "quantization_config": {"quant_method": "bitsandbytes", "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16", "load_in_4bit": true}
         })";
         std::ofstream(badGroupDir / "config.json") << R"({
             "model_type": "dory2",
@@ -3629,8 +3629,8 @@ void TestDory2ModelSpecBackendCatalogAndEnv() {
 
         detail.clear();
         const auto nf4Backend = InferServerBackendFromModelDir(badQuantDir, &detail);
-        Expect(!nf4Backend.has_value() && detail.find("Dory2") != std::string::npos,
-               "InferServerBackendFromModelDir must reject Dory2 NF4 quantization");
+        Expect(!nf4Backend.has_value() && detail.find("bitsandbytes") != std::string::npos,
+               "InferServerBackendFromModelDir must reject Dory2 NF4 quantization (got: " + detail + ")");
 
         detail.clear();
         const auto badGsBackend = InferServerBackendFromModelDir(badGroupDir, &detail);
