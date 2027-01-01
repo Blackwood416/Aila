@@ -25,7 +25,7 @@ $request | .\build-dg2\Aila.exe -m $ModelDir `
   --max-tokens 256 --messages-json - --seed 42 --no-stream --log-level info
 ```
 
-For `AilaServer`, `--backend diffusion_gemma_nf4` is single-GPU only (multi-GPU PP/DP/PD flags are rejected). Unless `AILA_DG_RELEASE_VISION=1` is set, vision image inputs are accepted on `/v1/chat/completions`.
+For `AilaServer`, `--backend diffusion_gemma_nf4` is single-GPU only (multi-GPU PP/DP/PD flags are rejected). Unless `AILA_SKIP_VISION=1` is set, vision image inputs are accepted on `/v1/chat/completions`.
 
 ## Active Environment Variables
 
@@ -33,7 +33,7 @@ See [Environment_Variables.md](../internals/Environment_Variables.md) for the co
 
 - `AILA_DIFFUSION_STEPS` — Number of denoising steps per canvas (default `25`).
 - `AILA_DG_CONFIDENCE_THRESHOLD` — Early-stopping confidence threshold (`0` disables).
-- `AILA_DG_RELEASE_VISION` — Release vision encoder VRAM after load (`1` disables multimodal inputs).
+- `AILA_SKIP_VISION` — Skip/release vision encoder VRAM at load (`1` disables multimodal inputs).
 - `AILA_DG_MOE_GPU` / `AILA_DG_MOE_BATCHED` — GPU-resident / batched MoE execution controls (`AILA_DG_MOE_GPU` is opt-in, default `0` (`false`); `AILA_DG_MOE_BATCHED` defaults to `1`).
 - `AILA_DG_GPU_SAMPLING` — Opt-in pure GPU Philox4x32 Gumbel sampling (default `0` (`false`)).
 - `AILA_DG_WARMUP_CANVAS` / `AILA_DG_WARMUP_PASSES` — Init warmup configuration.

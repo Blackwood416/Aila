@@ -231,7 +231,8 @@ Aila-v0.4.3-win64/
 - `--mtp` / `--no-mtp`、`--mtp-max-context N`（默认 `262144`）：投机 MTP 草稿/验证解码。
 - `--dflash2-model <path>`、`--dflash2-quant nf4|bf16|q1|q2|q3|mlx2..mlx8|mlx4-all`（默认 `nf4`）、`--dflash2-gpu-codebooks`：启用 DFlash 2 块并行草稿器（覆盖 `Qwen4-35B-A3B` BNB/MLX4、`Muse-Glimmer-1.5-30B` INT4/BF16、`Qwen3.5-4B`；纯文本请求同时支持 greedy 与 `temperature > 0` / `top_p` / `top_k <= 64` 无损投机采样，并具备多轮快照回滚与空闲卸载能力；多模态与 penalties 自动透明回退单 token 解码；与内置 MTP 严格互斥并自动释放 `545 MB` 显存）。
 - `--ple-host-ram` / `--no-ple-host-ram`：将 128 个 PLE N-gram 分片（35B 约 `11.9 GiB`）拷入匿名主机内存（需保留至少 `4 GiB` 物理内存余量），消除 SSD 缺页抖动并自动解除 PLE SafeTensors 映射。
-- `--cpu-threads N`（`1..18`，默认 `clamp(cores/2, 1, 8)`）：限制冷专家 CPU 线程池占用。
+- `--cpu-threads <N>`（`1..18`，默认 `auto`）：全局跨后端 CPU 工作线程上限（覆盖 `Qwen4Exp`、`MuseGlimmer`、`MistralLarge5` 及 `Qwen3.5` 视觉等异构后端）。
+- `--vram-reserve-mb <N>`（`0..65536`，默认各后端自动 `950`/`1050`/`1400` MiB）：全局跨后端显存安全预留（MiB，对应 `AILA_VRAM_RESERVE_MB`）。
 - `--tui`、`--tui-compact`、`--tui-plain`、`--tui-seam block|smooth|tri`、`--tui-refresh-ms N`、`top [URL]`、`--attach URL`：内置交互式黑白终端监控（`AilaServer --model ... --tui` 或 `AilaServer top http://127.0.0.1:8080`；按 `s` 可在 `block` `▟` 与 Powerline `smooth` `` 斜切拼缝间实时切换）。
 
 ### 多卡并行推理（`PP` / `DP` / `PD` 分离）

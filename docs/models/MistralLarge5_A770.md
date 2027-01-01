@@ -71,9 +71,9 @@ Fitting a ~56.7 GB 95B-parameter MoE model onto a 16 GB Intel Arc A770 with 64 G
 
 `MistralLarge5ExpertCache` splits routed expert storage across VRAM and host RAM:
 
-- **Hot Expert `W1` VRAM Cache (`AdaptiveCache`)**: Only `W1` projections for hot experts are pinned in VRAM cache slots, enabling early launch of hot-expert compute while preserving VRAM headroom (bounded by `AILA_ML5_VRAM_RESERVE_MB`, default `950` MiB, or overridden with `AILA_ML5_GPU_SLOTS`).
+- **Hot Expert `W1` VRAM Cache (`AdaptiveCache`)**: Only `W1` projections for hot experts are pinned in VRAM cache slots, enabling early launch of hot-expert compute while preserving VRAM headroom (bounded by `AILA_VRAM_RESERVE_MB`, backend default `950` MiB, or overridden with `AILA_ML5_GPU_SLOTS`).
 - **Adaptive Hotness-Driven Swapping**: Expert residency is updated dynamically using hit/hotness tracking controlled by `AILA_ML5_ADAPTIVE_SWAP_FREQ`, `AILA_ML5_MAX_SWAPS`, `AILA_ML5_ADAPTIVE_SWAP_MIN_POS`, and optional `AILA_ML5_ADAPTIVE_SWAP_DECAY`.
-- **LargePages Host Arena & Sparse `W2_col`**: Cold experts and `W2_col` reside in a **LargePages (`MEM_LARGE_PAGES`) host arena** (`AILA_ML5_HOST_ARENA_LARGE_PAGES=1`). During model loading, shards are released incrementally as the arena is populated (`AILA_ML5_ARENA_FILL_THREADS`, `AILA_ML5_HOST_ARENA_PREFETCH`, `AILA_ML5_ARENA_WORKING_SET_TRIM`) to keep peak host RAM bounded within 64 GB.
+- **LargePages Host Arena & Sparse `W2_col`**: Cold experts and `W2_col` reside in a **LargePages (`MEM_LARGE_PAGES`) host arena** (experimental override: `AILA_HOST_ARENA_LARGE_PAGES`, default `1` on MistralLarge5). During model loading, shards are released incrementally as the arena is populated (`AILA_ML5_ARENA_FILL_THREADS`, `AILA_ML5_HOST_ARENA_PREFETCH`, `AILA_ML5_ARENA_WORKING_SET_TRIM`) to keep peak host RAM bounded within 64 GB.
 
 ### 2. Fused Level Zero Decode Graph, Pure-GPU Sparse DSA & Argmax Fast Path
 
@@ -87,8 +87,8 @@ When `AILA_ML5_L0_DECODE=1` (default), single-token decode executes inside a clo
 
 To accelerate prompt processing across 512 routed experts without saturating PCIe or VRAM:
 
-- **ESIMD GDP Linear-Attention Scans**: Custom ESIMD kernels execute the Generalized Delta-Product recurrence across chunked prefill sequences (`AILA_ML5_PREFILL_CHUNK`, default `1024`).
-- **Persistent AVX2 CPU Expert Worker Pool (`MistralLarge5CpuExpertOps`)**: Cold experts and small-batch expert rows (up to `AILA_ML5_PREFILL_CPU_MAX_ROWS`, default `36` rows per expert) run on a persistent AVX2 CPU worker pool (`AILA_ML5_CPU_THREADS`).
+- **ESIMD GDP Linear-Attention Scans**: Custom ESIMD kernels execute the Generalized Delta-Product recurrence across chunked prefill sequences (`AILA_PREFILL_CHUNK`, backend default `1024`).
+- **Persistent AVX2 CPU Expert Worker Pool (`MistralLarge5CpuExpertOps`)**: Cold experts and small-batch expert rows (up to `AILA_ML5_PREFILL_CPU_MAX_ROWS`, default `36` rows per expert) run on a persistent AVX2 CPU worker pool (`AILA_CPU_THREADS`).
 - **Non-Temporal Staging & Copy Engine Async Overlap**: Weight/activation transfers use non-temporal (NT) staging buffers (`AILA_ML5_STAGING_SLOTS`, default `6`) and overlap CPU cold-expert execution with GPU hot-expert execution (`AILA_ML5_CPU_OVERLAP=1`), pushing NemoChonk prefill throughput past **800 tok/s** on Arc A770 + Xeon.
 
 ### 4. Session Truncation & Server Integration
@@ -172,22 +172,32 @@ Per-request OpenAI `reasoning_effort` payload example:
 
 ---
 
-## Environment Variables (`AILA_ML5_*` & `AILA_MISTRAL_*`)
+## Environment Variables
 
 All defaults below match the `MistralLarge5Backend` source configuration:
 
+### Primary (Standard Tier) Controls
+
 | Variable | Default | Description |
 | --- | --- | --- |
-| `AILA_ML5_VRAM_RESERVE_MB` | `950` | VRAM safety reserve (MiB) subtracted before sizing GPU expert cache slots. |
+| `AILA_VRAM_RESERVE_MB` | `950` | VRAM safety reserve (MiB) subtracted before sizing GPU expert cache slots (also configurable via `--vram-reserve-mb`). |
+| `AILA_PREFILL_CHUNK` | `1024` | Prefill chunk size in tokens (`<= 0` falls back to backend default). |
+| `AILA_CPU_THREADS` | `auto` (`clamp(cores - 2, 1, 16)`) | Worker thread count for the persistent cold-expert AVX2 CPU pool (also configurable via `--cpu-threads`; `<= 0` falls back to backend default). |
+| `AILA_MISTRAL_REASONING_EFFORT` | `low` | Global default reasoning effort (`low`, `high`, `max`, or `none`). |
+
+### Advanced / Experimental & Diagnostic Controls
+
+Leave the backend-specific and experimental knobs below at their defaults unless troubleshooting or tuning host-arena behavior:
+
+| Variable | Default | Description |
+| --- | --- | --- |
 | `AILA_ML5_GPU_SLOTS` | `-1` (`auto`) | Override the number of GPU hot-expert `W1` cache slots (`-1` enables automatic sizing). |
 | `AILA_ML5_STAGING_SLOTS` | `6` (min `1`) | Number of staging buffer slots used for Copy Engine weight transfers. |
-| `AILA_ML5_PREFILL_CHUNK` | `1024` | Prefill chunk size in tokens. |
 | `AILA_ML5_PREFILL_CPU_MAX_ROWS` | `36` | Maximum rows per expert dispatched to the CPU AVX2 pool during heterogeneous prefill. |
-| `AILA_ML5_CPU_THREADS` | `-1` (`auto`) | Worker thread count for the persistent cold-expert AVX2 CPU pool. |
 | `AILA_ML5_CPU_OVERLAP` | `1` | Overlap CPU cold-expert execution with GPU hot-expert execution (`1` = enabled, `0` = disabled). |
 | `AILA_ML5_CPU_EXACT_F32` | `0` | Use reference FP32 CPU dequantization path for numerical verification (`0` = disabled). |
 | `AILA_ML5_L0_DECODE` | `1` | Enable the closed native Level Zero decode graph (`1` = enabled, `0` = disabled). |
-| `AILA_ML5_HOST_ARENA_LARGE_PAGES` | `1` | Allocate the host expert arena using `MEM_LARGE_PAGES` / hugepages (`1` = enabled). |
+| `AILA_HOST_ARENA_LARGE_PAGES` | `1` (backend default) | Experimental global override: allocate the host expert arena using `MEM_LARGE_PAGES` / hugepages (`1` = enabled). |
 | `AILA_ML5_HOST_ARENA_PREFETCH` | `1` | Prefetch host arena pages during initialization (`1` = enabled). |
 | `AILA_ML5_ARENA_FILL_THREADS` | `4` (clamped `1..16`) | Parallel worker threads used to populate the host expert arena while incrementally releasing shards. |
 | `AILA_ML5_ARENA_WORKING_SET_TRIM` | `using_large_pages` | Trim process working set during arena initialization (defaults to whether LargePages is active). |
@@ -196,7 +206,6 @@ All defaults below match the `MistralLarge5Backend` source configuration:
 | `AILA_ML5_ADAPTIVE_SWAP_MIN_POS` | `16` | Minimum sequence position before adaptive cache swapping activates. |
 | `AILA_ML5_ADAPTIVE_SWAP_DECAY` | unset (optional `float`) | Optional exponential decay factor applied to expert hotness counters. |
 | `AILA_ML5_PROFILE` | `0` | Profiling verbosity level for `MistralLarge5Backend`. |
-| `AILA_MISTRAL_REASONING_EFFORT` | `low` | Global default reasoning effort (`low`, `high`, `max`, or `none`). |
 
 ---
 

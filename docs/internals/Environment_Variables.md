@@ -24,11 +24,18 @@ Cross-backend global controls (preferred over legacy backend-specific aliases; l
 | `AILA_CPU_CORE_BASE` | int | `0` | First physical core index of the exclusive worker CPU partition (`0` = disabled/auto). Preferred over `AILA_Q4E_CPU_CORE_BASE`. |
 | `AILA_CPU_CORE_COUNT` | int | `0` | Physical cores in the exclusive worker CPU partition (`0` = all cores; `<4` disables partitioning). Preferred over `AILA_Q4E_CPU_CORE_COUNT`. |
 | `AILA_CPU_POOL_PIN` | bool | `1` | Pin CPU worker and `CpuTilePool` threads to physical cores. Preferred over `AILA_Q4E_CPU_POOL_PIN`. |
-| `AILA_CPU_POOL_SPIN_US` | int | `500` | Spin duration in microseconds before `CpuTilePool` workers sleep. Preferred over `AILA_Q4E_CPU_POOL_SPIN_US`. |
-| `AILA_ARENA_FILL_THREADS` | int | `4` | Parallel thread count (`1..16`) used to populate host weight arenas at model load. Preferred over `AILA_Q4E_ARENA_FILL_THREADS` and `AILA_ML5_ARENA_FILL_THREADS`. |
-| `AILA_PREFILL_CHUNK` | int | auto (backend default) | Global prompt prefill chunk size across all backends (both outer engine loop and backend inner loops). Preferred over `AILA_Q35_PREFILL_CHUNK`, `AILA_MG_PREFILL_CHUNK`, and `AILA_ML5_PREFILL_CHUNK`. |
+| `AILA_PREFILL_CHUNK` | int | auto (backend default) | Global prompt prefill chunk size across all backends (both outer engine loop and backend inner loops; values `<= 0` fall back to the backend default). Preferred over `AILA_Q35_PREFILL_CHUNK`, `AILA_MG_PREFILL_CHUNK`, and `AILA_ML5_PREFILL_CHUNK`. |
 | `AILA_GPU_LAYERS` | int | `-1` | Global override for the number of offloadable layers resident in GPU VRAM (`-1` = auto). Preferred over `AILA_MG_GPU_LAYERS`. |
 | `AILA_SKIP_VISION` | bool | `0` | Skip loading/retaining multimodal vision encoder weights for text-only runs. Preferred over `AILA_Q35_SKIP_VISION`, `AILA_Q4E_SKIP_VISION`, and `AILA_DG_RELEASE_VISION`. |
+
+## Global Resources (Experimental Tier)
+
+Cross-backend global resource knobs classified as `ConfigTier::Experimental` in `src/server/EnvCatalog.cpp`. Leave at defaults unless tuning host-arena memory or CPU spin behavior.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| `AILA_CPU_POOL_SPIN_US` | int | `500` | Spin duration in microseconds before `CpuTilePool` workers sleep. Preferred over `AILA_Q4E_CPU_POOL_SPIN_US`. |
+| `AILA_ARENA_FILL_THREADS` | int | `4` | Parallel thread count (`1..16`) used to populate host weight arenas at model load. Preferred over `AILA_Q4E_ARENA_FILL_THREADS` and `AILA_ML5_ARENA_FILL_THREADS`. |
 | `AILA_HOST_ARENA_LARGE_PAGES` | bool | auto (backend default) | Global override for `MEM_LARGE_PAGES` / hugepages on host weight arenas. Preferred over `AILA_ML5_HOST_ARENA_LARGE_PAGES`, `AILA_MG_LARGE_PAGES`, and `AILA_Q4E_EMBED_LARGE_PAGES`. |
 
 ---
@@ -229,14 +236,14 @@ Window mode is a quality/speed trade-off. Keep `WINDOW=0` for strict quality par
 | `AILA_Q35_HOST_EMBED` | bool | auto | Keep `model.language_model.embed_tokens.weight` on host mmap and gather rows via pinned async H2D instead of VRAM (`auto`: enabled when `hidden_size >= 4096` or `num_hidden_layers >= 48`, e.g. Qwen3.8-27B saves 2425 MB VRAM) |
 | `AILA_Q35_LM_HEAD_Q8` | bool | auto | Stream-quantize standalone BF16 `lm_head.weight` to block-64 INT8 (4096-row staging) and execute via Aurex `w8a16` (`auto`: enabled when `hidden_size >= 4096` or `num_hidden_layers >= 48`, cutting 27B head VRAM from 2425 MB to 1288 MB) |
 | `AILA_Q35_KV_OFFLOAD` | bool | auto | Offload full-attention KV caches to pinned host memory with a 2-slot double-buffered async prefetch/writeback copy queue (`auto`: enabled when full-GPU KV + runtime scratch + `AILA_Q35_VRAM_RESERVE_MB` exceeds available DXGI/device VRAM) |
-| `AILA_Q35_VRAM_RESERVE_MB` | int | `1400` | Free VRAM headroom (MiB) reserved by the Qwen3.5 auto KV offload budget decision |
-| `AILA_Q35_SKIP_VISION` | bool | `false` | Skip indexing and loading `model.visual.*` weights on Qwen3.5 Hybrid models (~234 MB VRAM saved for text-only serving) |
+| `AILA_Q35_VRAM_RESERVE_MB` | int | `1400` | Deprecated alias (prefer `AILA_VRAM_RESERVE_MB`). Free VRAM headroom (MiB) reserved by the Qwen3.5 auto KV offload budget decision |
+| `AILA_Q35_SKIP_VISION` | bool | `false` | Deprecated alias (prefer `AILA_SKIP_VISION`). Skip indexing and loading `model.visual.*` weights on Qwen3.5 Hybrid models (~234 MB VRAM saved for text-only serving) |
 
 ### Vision
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_Q35_VISION_THREADS` | int | `0` (auto) | CPU threads for vision image preprocessing. Auto = `std::thread::hardware_concurrency()` |
+| `AILA_Q35_VISION_THREADS` | int | `0` (auto) | Deprecated alias (prefer `AILA_CPU_THREADS`). CPU threads for vision image preprocessing. Auto = `std::thread::hardware_concurrency()` |
 | `AILA_Q35_VISION_SPLIT_QKV_BIAS_FUSED` | int | `0` | Vision split-QKV bias fusion mode (experimental) |
 | `AILA_Q35_VISION_LINEAR_BIAS_FUSED` | int | `0` | Vision linear bias fusion mode (experimental) |
 | `AILA_Q35_VISION_FC1_GELU_FUSED` | int | `0` | Vision FC1+GELU fusion mode (experimental) |
@@ -251,7 +258,7 @@ Window mode is a quality/speed trade-off. Keep `WINDOW=0` for strict quality par
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_Q35_PREFILL_CHUNK` | int | `512` (Qwen3.5; `256` if `hidden_size >= 4096`) / `8192` (Qwen4Exp) | Maximum prompt slice length per prefill forward. Caps temporary attention/runtime scratch memory during long prompt or incremental prefill (Qwen3.5 27B-class models default to `256` to preserve 16 GB VRAM headroom; Qwen4Exp defaults to `8192`). Set to `0` on Qwen3.5 to disable chunking |
+| `AILA_Q35_PREFILL_CHUNK` | int | `512` (Qwen3.5; `256` if `hidden_size >= 4096`) / `8192` (Qwen4Exp) | Deprecated alias (prefer `AILA_PREFILL_CHUNK`). Maximum prompt slice length per prefill forward. Caps temporary attention/runtime scratch memory during long prompt or incremental prefill (Qwen3.5 27B-class models default to `256` to preserve 16 GB VRAM headroom; Qwen4Exp defaults to `8192`). Values `<= 0` fall back to the backend default |
 | `AILA_Q35_PREFILL_STEP` | int | `64` | Qwen3.5 DeltaNet recurrent-state checkpoint interval used for context rollback; must be positive. Follows `Env > --q35-prefill-step > default` precedence |
 | `AILA_Q35_PREFILL_TOKENWISE` | bool | `false` | Tokenwise prefill mode (debug only — feeds tokens one at a time) |
 
@@ -278,7 +285,7 @@ larger than 4 GiB. Do not treat it as an Aila runtime requirement.
 | `AILA_DG_FUSED_DECODER` | bool | `1` (true) | Enable fused decoder post-attention and post-FFN norm & residual accumulation |
 | `AILA_DG_FUSED_GATE_UP` | bool | `0` (false) | Opt-in fused gate+up projection with activation |
 | `AILA_DG_FUSED_POST_LOGITS` | bool | `1` (true) | Enable fused post-logits soft-capping, temperature scaling, stats, and argmax |
-| `AILA_DG_RELEASE_VISION` | bool | `0` (false) | Free DiffusionGemma vision tower weights (`model.encoder.vision_tower` and `model.encoder.embed_vision`) at model load time (text-only mode) to save VRAM for diffusion generation |
+| `AILA_DG_RELEASE_VISION` | bool | `0` (false) | Deprecated alias (prefer `AILA_SKIP_VISION`). Free DiffusionGemma vision tower weights (`model.encoder.vision_tower` and `model.encoder.embed_vision`) at model load time (text-only mode) to save VRAM for diffusion generation |
 | `AILA_DG_MOE_BATCHED` | int | `1` | DiffusionGemma MoE batched-transfer path: single flat gather + one D2H for all expert groups instead of per-group blocking H2D/D2H (`0` restores per-group host path) |
 | `AILA_DG_MOE_GPU` | bool | `0` (false) | Opt-in GPU-resident MoE output path (per-expert dequant + Aurex matmul + GPU expert-order bf16 accumulation). Note: when `AILA_DG_MOE_GPU=1` is set alongside `AILA_DG_MOE_BATCHED=1`, the GPU path takes precedence |
 | `AILA_DG_MOE_HARNESS` | bool | `0` (false) | Diagnostic harness that runs the host MoE reference alongside the enabled batched/GPU path and logs `abs(float(a)-float(b)) > 0` differences per layer (does not fail exit code; validation/logging only) |
@@ -303,9 +310,9 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `AILA_Q4E_EXPERT_CACHE_MB` | int | `0` (auto) | GPU expert slot pool budget. Auto = device memory minus static weights, session KV/recurrent state for `max_seq_len`, and `AILA_Q4E_VRAM_RESERVE_MB` (floored at 1024 MB). |
-| `AILA_Q4E_VRAM_RESERVE_MB` | int | `1050` (DFlash 2 auto: `1320`/`1620` NF4, `1450`/`1750` MLX5/6, `1550`/`1850` MLX8, `1800`/`2100` BF16) | Headroom kept free by the auto cache size for runtime buffers, scratchpad, and display (~1.0–1.5 GB free VRAM at peak 8K prefill). When `AILA_DFLASH2_MODEL` is set and `AILA_Q4E_VRAM_RESERVE_MB` is unset, CLI/Server raise this automatically to account for DFlash 2 weights + scratch (`1320` NF4 / `1620` NF4 + GPU codebooks, `1450` `mlx5`/`mlx6` / `1750` `mlx5`/`mlx6` + GPU codebooks, `1550` `mlx8` / `1850` `mlx8` + GPU codebooks, `1800` BF16 / `2100` BF16 + GPU codebooks). |
-| `AILA_Q4E_VRAM_RESERVE_TAIL_ONLY` | bool | `0` | When `1` in pipeline-parallel (`PP`) mode, apply the elevated `AILA_Q4E_VRAM_RESERVE_MB` only on the last PP stage (which hosts DFlash 2) while earlier stages keep the base `1050` MiB reserve (auto-set to `1` by CLI/Server when DFlash 2 auto-reserves VRAM). |
-| `AILA_Q4E_SKIP_VISION` | bool | `false` | Skip indexing and loading `model.visual.*` weights on Qwen4Exp models (~230 MB VRAM saved for text-only serving). |
+| `AILA_Q4E_VRAM_RESERVE_MB` | int | `1050` (DFlash 2 auto: `1320`/`1620` NF4, `1450`/`1750` MLX5/6, `1550`/`1850` MLX8, `1800`/`2100` BF16) | Deprecated alias (prefer `AILA_VRAM_RESERVE_MB`). Headroom kept free by the auto cache size for runtime buffers, scratchpad, and display (~1.0–1.5 GB free VRAM at peak 8K prefill). When `AILA_DFLASH2_MODEL` is set and `AILA_VRAM_RESERVE_MB` / `AILA_Q4E_VRAM_RESERVE_MB` is unset, CLI/Server raise this automatically to account for DFlash 2 weights + scratch (`1320` NF4 / `1620` NF4 + GPU codebooks, `1450` `mlx5`/`mlx6` / `1750` `mlx5`/`mlx6` + GPU codebooks, `1550` `mlx8` / `1850` `mlx8` + GPU codebooks, `1800` BF16 / `2100` BF16 + GPU codebooks). |
+| `AILA_Q4E_VRAM_RESERVE_TAIL_ONLY` | bool | `0` | When `1` in pipeline-parallel (`PP`) mode, apply the elevated `AILA_VRAM_RESERVE_MB` only on the last PP stage (which hosts DFlash 2) while earlier stages keep the base `1050` MiB reserve (auto-set to `1` by CLI/Server when DFlash 2 auto-reserves VRAM). |
+| `AILA_Q4E_SKIP_VISION` | bool | `false` | Deprecated alias (prefer `AILA_SKIP_VISION`). Skip indexing and loading `model.visual.*` weights on Qwen4Exp models (~230 MB VRAM saved for text-only serving). |
 | `AILA_Q4E_VISION_TEXT_REPLAY` | bool | `false` | Experimental single-session Qwen4Exp text decode after images. Set to `1` before starting the worker to allow L0 replay and synchronized MTP or DFlash 2 verification once the entire four-token QSA block is past the explicit MRoPE prompt. Requires Aurex with `AUREX_HAS_QSA_ROPE_DELTA`. Older builds keep the reference path. Multi-session batch replay and multi-GPU pipeline DFlash 2 remain excluded for image prompts. |
 | `AILA_Q4E_MAX_GPU_SLOTS` | int | single-GPU: `3456`/`3360`/`3072`; PP: `stage_experts` | Upper bound on resident GPU expert slots (`num_gpu_slots = min(stage_experts, max_gpu_slots, floor(expert_cache_bytes / slot_bytes) - 2 * staging_slots)`). In PP mode, each stage uses its admitted VRAM budget (with a `768 MiB` prefill safety headroom for `>= 512`-expert models) rather than the single-GPU cap. |
 | `AILA_Q4E_HOST_ARENA_PINNED` | bool | `0` (Windows) / `1` (Linux) | Allocate `Qwen4ExpHostArena` via pinned host USM (`1`) instead of large pages (`0`: Windows `MEM_LARGE_PAGES` or Linux `MAP_HUGETLB` 2 MiB huge pages). |
@@ -336,7 +343,7 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 
 ### Prefill & Decode Kernels / State
 
-> Prompt prefill chunk size is controlled by `AILA_Q35_PREFILL_CHUNK` (default `8192` on Qwen4Exp; see [Qwen3.5 Hybrid — Debug / Prefill](#debug--prefill)).
+> Prompt prefill chunk size is controlled by `AILA_PREFILL_CHUNK` (default `8192` on Qwen4Exp; see [Global Resources (Standard Tier)](#global-resources-standard-tier)).
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
@@ -348,14 +355,14 @@ Routed experts are partitioned across two cooperating resident tiers: `Qwen4ExpA
 | `AILA_Q4E_PREFILL_EXPERT_XMX_GATE_ROWS` | int | `256` | Minimum prefill token count (`count >= N`) required to route MoE prefill through the bucketed `MoeExpertXmx` grouped GEMM path. |
 | `AILA_Q4E_PREFILL_EXPERT_XMX_COMPACT` | bool | `1` | Zero-padding compact grouped MoE prefill dispatch (`submit_gather_compact` / `submit_scatter_compact` with variable per-expert row offsets directly into Aurex `GroupedSwigluGemmLargeBf16Kernel` and `grouped_gemm_bf16_large_body`). |
 | `AILA_Q4E_CPU_OVERLAP` | bool | `true` | Enable CPU/GPU heterogeneous decode MoE execution: GPU computes resident hot experts while the physical-core-pinned CPU pool computes cold experts from `Qwen4ExpHostArena`. |
-| `AILA_Q4E_CPU_POOL_PIN` | bool | `true` | Pin host decode thread to Core `base+0`, PLE worker to Core `base+1`, `CpuWorker` to Core `base+2`, and `CpuTilePool` workers to Cores `base+3..base+count-1` (via `SetThreadGroupAffinity` on Windows and P-core-first `pthread_setaffinity_np` on Linux). |
-| `AILA_Q4E_CPU_CORE_BASE` | int | `0` (unset) | Starting physical core index for this worker's CPU affinity partition. In multi-worker DP/PD mode (`numWorkers > 1`, host physical cores `>= numWorkers * 4`), `AilaServer` automatically injects disjoint slices per worker unless explicitly overridden. |
-| `AILA_Q4E_CPU_CORE_COUNT` | int | `0` (all cores) | Number of contiguous physical cores assigned to this worker's partition (auto-sized by `AilaServer` in multi-worker DP/PD mode, e.g., `[0,8)` and `[8,16)` on a 16-core host, and also bounds `CpuTilePool` / PD copy worker counts). |
-| `AILA_Q4E_CPU_POOL_SPIN_US` | int | `500` | Spin duration in microseconds before `CpuTilePool` workers sleep on `workCv_` (lowered from `20000` to cut decode CPU load/thermals ~60% while keeping 96–98% peak throughput). |
-| `AILA_Q4E_CPU_HANDOFF_SPIN_US` | int | `500` | Spin duration in microseconds for `CpuWorker` job handoff before `condition_variable::wait` (lowered from `20000` alongside `AILA_Q4E_CPU_POOL_SPIN_US`). |
+| `AILA_Q4E_CPU_POOL_PIN` | bool | `true` | Deprecated alias (prefer `AILA_CPU_POOL_PIN`). Pin host decode thread to Core `base+0`, PLE worker to Core `base+1`, `CpuWorker` to Core `base+2`, and `CpuTilePool` workers to Cores `base+3..base+count-1` (via `SetThreadGroupAffinity` on Windows and P-core-first `pthread_setaffinity_np` on Linux). |
+| `AILA_Q4E_CPU_CORE_BASE` | int | `0` (unset) | Deprecated alias (prefer `AILA_CPU_CORE_BASE`). Starting physical core index for this worker's CPU affinity partition. In multi-worker DP/PD mode (`numWorkers > 1`, host physical cores `>= numWorkers * 4`), `AilaServer` automatically injects disjoint slices per worker unless explicitly overridden. |
+| `AILA_Q4E_CPU_CORE_COUNT` | int | `0` (all cores) | Deprecated alias (prefer `AILA_CPU_CORE_COUNT`). Number of contiguous physical cores assigned to this worker's partition (auto-sized by `AilaServer` in multi-worker DP/PD mode, e.g., `[0,8)` and `[8,16)` on a 16-core host, and also bounds `CpuTilePool` / PD copy worker counts). |
+| `AILA_Q4E_CPU_POOL_SPIN_US` | int | `500` | Deprecated alias (prefer `AILA_CPU_POOL_SPIN_US`). Spin duration in microseconds before `CpuTilePool` workers sleep on `workCv_` (lowered from `20000` to cut decode CPU load/thermals ~60% while keeping 96–98% peak throughput). |
+| `AILA_Q4E_CPU_HANDOFF_SPIN_US` | int | `500` | Spin duration in microseconds for `CpuWorker` job handoff before `condition_variable::wait` (lowered from `20000` alongside `AILA_CPU_POOL_SPIN_US`). |
 | `AILA_Q4E_CPU_RESULT_HOST_READ` | bool | `true` | Read CPU cold-expert down outputs directly from pinned host USM inside `moe_ordered_accumulate_cpu_host_rows` with by-value route weights. |
 | `AILA_Q4E_MOE_COPY_VIA_COPYQ` | bool | `true` | Route CPU-complement host copies through the dedicated in-order copy queue. |
-| `AILA_Q4E_CPU_THREADS` | int | `clamp(cores / 2, 1, 8)` | Number of `CpuTilePool` worker threads (`8` on an 18-core host, configurable via `--cpu-threads 1..18` on `Aila.exe` / `AilaServer.exe`). `PinCurrentThreadToNonWorkerCores()` automatically tracks this count. Tuning note (Arc A770 + Qwen4-35B-A3B BNB NF4 + DFlash 2 on 6P/12T i5-11400): `3` (default) measured 142–143 tok/s, `4` reached 153–154 tok/s (+7.7%), `6` measured ~143 tok/s, and `5/7/8` dropped to ~50–66 tok/s due to core-pinning contention; on `<=12`-thread CPUs try `4`. |
+| `AILA_Q4E_CPU_THREADS` | int | `clamp(cores / 2, 1, 8)` | Deprecated alias (prefer `AILA_CPU_THREADS`). Number of `CpuTilePool` worker threads (`8` on an 18-core host, configurable via `--cpu-threads 1..18` on `Aila.exe` / `AilaServer.exe`). `PinCurrentThreadToNonWorkerCores()` automatically tracks this count. Tuning note (Arc A770 + Qwen4-35B-A3B BNB NF4 + DFlash 2 on 6P/12T i5-11400): `3` (default) measured 142–143 tok/s, `4` reached 153–154 tok/s (+7.7%), `6` measured ~143 tok/s, and `5/7/8` dropped to ~50–66 tok/s due to core-pinning contention; on `<=12`-thread CPUs try `4`. |
 | `AILA_Q4E_CPU_MAX_EXPERTS` | int | `10` | Maximum number of cold experts per token offloaded to the CPU overlap pool before remaining experts fall back to GPU staging. |
 | `AILA_Q4E_CPU_MAX_TOKENS` | int | `4` | Maximum token batch size eligible for CPU cold-expert overlap execution. |
 | `AILA_Q4E_CPU_POOL_CLAIM` | int | `1` | Number of tiles claimed per atomic fetch in `CpuTilePool::Consume`. |
@@ -439,7 +446,7 @@ Opt-in external block-parallel speculative drafter for `Qwen4Exp` (`Qwen4-35B-A3
 | `AILA_Q4E_LONG_INLINE_CHECKPOINT` | bool | `true` | Allow inline checkpoint capture inside long untiled prefill slices (`count > 64`), collapsing `7760 + 4` splits into a single forward. |
 | `AILA_Q4E_SKIP_REDUNDANT_END_SNAPSHOT` | bool | `true` | Skip the redundant end-of-slice `CaptureSnapshot` when an inline interior checkpoint was already captured. |
 | `AILA_Q4E_HOST_EMBED` | bool | `true` | Gather input embedding rows from host memory instead of keeping the 1.3 GB table in VRAM. |
-| `AILA_Q4E_EMBED_LARGE_PAGES` | bool | `false` | Lock the `1.18 GiB` host `embed_tokens` copy in non-pageable `MEM_LARGE_PAGES` instead of pageable `VirtualAlloc` (default `false` saves `1.18 GiB` locked physical RAM and shares the copy with MTP draft). |
+| `AILA_Q4E_EMBED_LARGE_PAGES` | bool | `false` | Deprecated alias (prefer `AILA_HOST_ARENA_LARGE_PAGES`). Lock the `1.18 GiB` host `embed_tokens` copy in non-pageable `MEM_LARGE_PAGES` instead of pageable `VirtualAlloc` (default `false` saves `1.18 GiB` locked physical RAM and shares the copy with MTP draft). |
 | `AILA_Q4E_DENSE_GEMV` | bool | `true` | Single-row bf16 projections use native GEMV instead of dense GEMM fallback. |
 | `AILA_Q4E_HC_FUSED` | bool | `true` | Decode hyper-connection runs as two fused kernels (down + inject, up + mix). |
 | `AILA_Q4E_L0_DECODE` | bool | `true` | Enable single-queue native Level Zero decode replay (`Qwen4ExpL0Decode`) across both dense (`<= 2051`) and sparse QSA (`> 2051`) context, BF16/INT8 KV, direct/streamed KV, and `rows=1..4` (using single-pass 1/2/3/4-step ESIMD GDN) with device-routed resident MoE experts. Set to `0` to fall back to the direct SYCL/Aurex ESIMD decode path. |
@@ -611,14 +618,14 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 |----------|------|---------|-------------|
 | `AILA_ML5_GPU_SLOTS` | int | `-1` (auto) | GPU-resident W1-only MXFP4 expert slots (`-1` sizes automatically from live DXGI VRAM; full column-major `W2_col` stays permanently in the Host RAM arena, initialized in descending `router_biases` order). |
 | `AILA_ML5_STAGING_SLOTS` | int | `6` | Expert slots per ping-pong H2D staging bank (2 banks). |
-| `AILA_ML5_VRAM_RESERVE_MB` | int | `950` | Free VRAM headroom (MiB) reserved when auto-sizing GPU expert slots. |
-| `AILA_ML5_PREFILL_CHUNK` | int | `1024` | Maximum prompt tokens processed per prefill chunk. |
-| `AILA_ML5_HOST_ARENA_LARGE_PAGES` | bool | `1` | Prefer Windows 2 MiB large pages (`MEM_LARGE_PAGES`) for the complementary Host RAM expert arena (falls back to `_aligned_malloc` if unavailable). |
+| `AILA_ML5_VRAM_RESERVE_MB` | int | `950` | Deprecated alias (prefer `AILA_VRAM_RESERVE_MB`). Free VRAM headroom (MiB) reserved when auto-sizing GPU expert slots. |
+| `AILA_ML5_PREFILL_CHUNK` | int | `1024` | Deprecated alias (prefer `AILA_PREFILL_CHUNK`). Maximum prompt tokens processed per prefill chunk. |
+| `AILA_ML5_HOST_ARENA_LARGE_PAGES` | bool | `1` | Deprecated alias (prefer `AILA_HOST_ARENA_LARGE_PAGES`). Prefer Windows 2 MiB large pages (`MEM_LARGE_PAGES`) for the complementary Host RAM expert arena (falls back to `_aligned_malloc` if unavailable). |
 | `AILA_ML5_HOST_ARENA_PREFETCH` | bool | `1` | Issue advisory `PrefetchVirtualMemory` hints (1 MiB chunks) before copying each MoE layer from safetensors shards. |
 | `AILA_ML5_ARENA_FILL_THREADS` | int | `4` | Worker threads used to copy & validate cold experts into the Host RAM arena per layer (`1..16`). |
 | `AILA_ML5_ARENA_WORKING_SET_TRIM` | bool | `auto` (`1` when large pages active) | Call `SetProcessWorkingSetSize(-1, -1)` after each MoE layer finishes to release consumed mmap source pages. |
 | `AILA_ML5_CPU_OVERLAP` | bool | `1` | Overlap AVX2 CPU cold-expert execution with GPU `self_attn` + shared expert via pre-mixer routing and pinned host output readback (`0` uses pure GPU PCIe staging). |
-| `AILA_ML5_CPU_THREADS` | int | `clamp(cores - 2, 1, 16)` | `CpuTilePool` threads for cold MXFP4 experts (`16` on an 18-core host: caller pinned to core 2, 15 workers on cores 3..17, cores 0..1 reserved for OS/WDDM). |
+| `AILA_ML5_CPU_THREADS` | int | `clamp(cores - 2, 1, 16)` | Deprecated alias (prefer `AILA_CPU_THREADS`). `CpuTilePool` threads for cold MXFP4 experts (`16` on an 18-core host: caller pinned to core 2, 15 workers on cores 3..17, cores 0..1 reserved for OS/WDDM). |
 | `AILA_ML5_CPU_EXACT_F32` | bool | `0` | Use FP32-AVX2 CPU reference path (`1`) instead of default per-32 Q8/U8-AVX2 sparse-block dot products (`0`). |
 | `AILA_ML5_PREFILL_CPU_MAX_ROWS` | int | `36` | Cold-expert prefill buckets with `rows <= threshold` run asynchronously on grouped AVX2 CPU in parallel with GPU mixer/shared and zero-transpose `W2_col` XMX grouped GEMM (`0` disables). W1-hit prefill buckets automatically route sparse `W2_col` to CPU up to `max(threshold * 4, 24)` rows. |
 | `AILA_ML5_L0_DECODE` | bool | `1` | Enable monolithic single-submit native Level Zero Regular Command List decode graph (`full_cl` for `pos < index_topk`, lazily constructed pure-GPU Radix Top-K `sparse_cl` for `pos >= index_topk`) with hardware event sync (`0` falls back to Eager SYCL path). |
@@ -648,18 +655,18 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `AILA_MG_GPU_LAYERS` | int | `-1` (auto) | Optional override for equivalent GPU-resident MLP capacity (`-1` auto-sizes from live DXGI VRAM while keeping all 52 attention stacks GPU-resident; deficit MLP neurons are split to Host RAM in 64-neuron increments). |
-| `AILA_MG_VRAM_RESERVE_MB` | int | `1400` | Free VRAM headroom (MiB) reserved when auto-sizing sub-layer GPU-resident MLP neurons. |
+| `AILA_MG_GPU_LAYERS` | int | `-1` (auto) | Deprecated alias (prefer `AILA_GPU_LAYERS`). Optional override for equivalent GPU-resident MLP capacity (`-1` auto-sizes from live DXGI VRAM while keeping all 52 attention stacks GPU-resident; deficit MLP neurons are split to Host RAM in 64-neuron increments). |
+| `AILA_MG_VRAM_RESERVE_MB` | int | `1400` | Deprecated alias (prefer `AILA_VRAM_RESERVE_MB`). Free VRAM headroom (MiB) reserved when auto-sizing sub-layer GPU-resident MLP neurons. |
 | `AILA_MG_STAGING_SLOTS` | int | `1` | Lightweight GPU chunk staging slots (`~21.9 MB` each, max `2048` neurons) used for async Copy Engine H2D during `count > 16` prefill. |
 | `AILA_MG_CPU_SPLIT_LAYERS` | int | `-1` (auto: `52` w/ DFlash2+L0, else min) | Number of uniformly interleaved layers across which Host MLP neurons are distributed in 256-neuron increments (`-1` selects all 52 layers when `AILA_DFLASH2_MODEL` and `AILA_MG_L0_GRAPH=1` are active so GPU/CPU overlap maximizes throughput, else uses minimum layers). |
-| `AILA_MG_CPU_THREADS` | int | `16` (clamped to cores) | Worker thread count for `MlxAffineCpuOps` AVX2 execution of Host MLP chunks. |
+| `AILA_MG_CPU_THREADS` | int | `16` (clamped to cores) | Deprecated alias (prefer `AILA_CPU_THREADS`). Worker thread count for `MlxAffineCpuOps` AVX2 execution of Host MLP chunks (values `<= 0` fall back to `min(16, PhysicalCoreCount)`). |
 | `AILA_MG_CPU_EXACT_F32` | bool | `0` | Use exact FP32-AVX2 dot products (`1`) instead of symmetric Q8-g64 horizontal-pack AVX2 (`0`, default) for Host MLP chunks. |
-| `AILA_MG_LARGE_PAGES` | bool | `1` | Prefer Windows 2 MB large pages (`LargePages`) for the contiguous Host MLP arena (`0` forces `_aligned_malloc`). |
+| `AILA_MG_LARGE_PAGES` | bool | `1` | Deprecated alias (prefer `AILA_HOST_ARENA_LARGE_PAGES`). Prefer Windows 2 MB large pages (`LargePages`) for the contiguous Host MLP arena (`0` forces `_aligned_malloc`). |
 | `AILA_MG_L0_GRAPH` | bool | `1` | Enable the native Level Zero segmented command-list engine (`LRU 16`) with 3-in-1 RMSNorm fusion and overlapped D2H/GPU-MLP/CPU-MLP execution for `1 <= count <= 16`. |
 | `AILA_MG_DFLASH2_DYN_VLEN` | bool | `1` | Enable lossless confidence-truncated DFlash 2 verification length (`V_len in {4, 8, 12, 16}`) in `StepMuseGlimmer`. |
 | `AILA_MG_DFLASH2_MARGIN_T` | float | `3.5` | Greedy Top-1/Top-2 draft logit margin threshold used to truncate `V_len` to `{4, 8, 12, 16}` when `AILA_MG_DFLASH2_DYN_VLEN=1`. |
 | `AILA_MG_DFLASH2_CONF_T` | float | `0.45` | Sampling draft confidence `q(chosen)` threshold used to truncate `V_len` to `{4, 8, 12, 16}` when `AILA_MG_DFLASH2_DYN_VLEN=1`. |
-| `AILA_MG_PREFILL_CHUNK` | int | `512` | Maximum prompt tokens processed per prefill chunk under `DFlash2Runtime::PrefillMuseGlimmer`. |
+| `AILA_MG_PREFILL_CHUNK` | int | `512` | Deprecated alias (prefer `AILA_PREFILL_CHUNK`). Maximum prompt tokens processed per prefill chunk under `DFlash2Runtime::PrefillMuseGlimmer`. |
 | `AILA_MG_PROFILE` | bool | `0` | Print per-forward timing breakdown (`embed`, `d2h`, `cpu_mlp`, `copy_wait`, `slot_wait`, `lmhead`, `total` ms) in `MuseGlimmerBackend::Forward`, plus `[MG DynVlen]` bucket info when DFlash 2 is active. |
 
 ---
