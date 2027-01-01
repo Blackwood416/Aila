@@ -1643,6 +1643,7 @@
   }
 
   function setWorkspace(ws) {
+    const prev = state.workspace;
     const next = ws === 'monitor' ? 'monitor' : 'chat';
     state.workspace = next;
     renderViewToggle();
@@ -1659,6 +1660,12 @@
     updateBackdrop();
     if (window.AilaMonitor && typeof window.AilaMonitor.setActive === 'function') {
       window.AilaMonitor.setActive(next === 'monitor');
+    }
+    if (next === 'monitor') {
+      scheduleHealthPoll();
+    } else if (prev === 'monitor') {
+      if (shouldPollHealth()) refreshHealth();
+      else scheduleHealthPoll();
     }
     updateHealthPillDisplay();
   }
@@ -1955,7 +1962,7 @@
       window.AilaMonitor.onStreamingChange();
     }
     setTimeout(() => {
-      if (!document.hidden) refreshHealth();
+      if (shouldPollHealth()) refreshHealth();
     }, 150);
 
     streamCtx.liveTimer = setInterval(() => {
@@ -2118,7 +2125,7 @@
       renderSessions();
       renderComposerState();
       updateModelUi();
-      if (!document.hidden) {
+      if (shouldPollHealth()) {
         refreshHealth();
       } else {
         scheduleHealthPoll();
@@ -3017,6 +3024,18 @@
   function shouldPollHealth() {
     if (state.initUi.restarting) return false;
     if (document.hidden) return false;
+    if (state.workspace === 'monitor') {
+      const modalEl = $('health-modal');
+      const modalOpen = Boolean(modalEl && !modalEl.classList.contains('hidden'));
+      const telemetryFallback = Boolean(
+        window.AilaMonitor &&
+        typeof window.AilaMonitor.isFallback === 'function' &&
+        window.AilaMonitor.isFallback()
+      );
+      if (!modalOpen && !state.initUi.active && !telemetryFallback) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -4866,13 +4885,13 @@
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         clearHealthPollTimer();
-      } else {
+      } else if (shouldPollHealth()) {
         refreshHealth();
       }
       handleInitLogVisibilityChange();
     });
     window.addEventListener('focus', () => {
-      if (!document.hidden) refreshHealth();
+      if (shouldPollHealth()) refreshHealth();
     });
   }
 
@@ -4944,6 +4963,13 @@
             syncDflash2TemperatureHint();
           }
           updateHealthPillDisplay();
+        },
+        onFallbackChange(isFallback) {
+          if (isFallback && shouldPollHealth()) {
+            refreshHealth();
+          } else {
+            scheduleHealthPoll();
+          }
         },
         openLogsModal(open) {
           if (window.AilaExtras && typeof window.AilaExtras.openLogsModal === 'function') {
