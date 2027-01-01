@@ -45,6 +45,27 @@ REMOVED_SCRIPT_REF_RE = re.compile(
 )
 BENCH_SCRIPT_SUFFIXES: frozenset[str] = frozenset({".py", ".ps1", ".sh"})
 
+STALE_WARMUP_ENV_RE = re.compile(r"\bAILA_Q4E_SKIP_WARMUP\b")
+REMOVED_VERIFY_TIER_FLAG_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])-Tier\s+(?:fast|ctest|real)\b", re.IGNORECASE
+)
+CMAKE_GPU_TEST_CALL_RE = re.compile(r"\baila_add_gpu_test\s*\(\s*([A-Za-z0-9_]+)\b")
+CMAKE_GPU_TEST_KEYWORDS = frozenset(
+    {
+        "SOURCES",
+        "DEFINES",
+        "INCLUDES",
+        "LIBS",
+        "LABELS",
+        "TIMEOUT",
+        "ARGS",
+        "LINK_LEVEL_ZERO",
+        "ENABLE_SYCL_PCH",
+        "WORKING_DIRECTORY",
+        "PROPERTIES",
+    }
+)
+
 
 def list_tracked_markdown_files(repo_root: Path = REPO_ROOT) -> list[Path]:
     """Return tracked Markdown files using git ls-files, with filesystem fallback."""
@@ -281,6 +302,123 @@ def find_unindexed_bench_scripts(
         if script_path not in linked_targets:
             missing.append(script_path.relative_to(resolved_root).as_posix())
     return missing
+
+def find_stale_warmup_env_refs(text: str) -> list[tuple[int, str]]:
+    """Return (line, text) tuples citing removed AILA_Q4E_SKIP_WARMUP outside fenced blocks."""
+    findings: list[tuple[int, str]] = []
+    for lineno, line in iter_non_fenced_lines(text):
+        if STALE_WARMUP_ENV_RE.search(line):
+            findings.append((lineno, line.strip()))
+    return findings
+
+
+def find_removed_verify_tier_flags(text: str) -> list[tuple[int, str]]:
+    """Return (line, text) tuples citing removed -Tier fast|ctest|real flags outside fenced blocks."""
+    findings: list[tuple[int, str]] = []
+    for lineno, line in iter_non_fenced_lines(text):
+        if REMOVED_VERIFY_TIER_FLAG_RE.search(line):
+            findings.append((lineno, line.strip()))
+    return findings
+
+
+def _strip_cmake_comments(text: str) -> str:
+    """Strip CMake `#` line comments outside double-quoted strings."""
+    cleaned_lines: list[str] = []
+    for line in text.splitlines():
+        in_quotes = False
+        escaped = False
+        cut_at = len(line)
+        for idx, ch in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_quotes:
+                escaped = True
+                continue
+            if ch == '"':
+                in_quotes = not in_quotes
+                continue
+            if ch == "#" and not in_quotes:
+                cut_at = idx
+                break
+        cleaned_lines.append(line[:cut_at])
+    return "\n".join(cleaned_lines)
+
+
+def _tokenize_cmake_args(body: str) -> list[str]:
+    """Split a CMake argument block into tokens, preserving quoted strings."""
+    tokens: list[str] = []
+    idx = 0
+    length = len(body)
+    while idx < length:
+        while idx < length and body[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        if body[idx] == '"':
+            idx += 1
+            buf: list[str] = []
+            while idx < length and body[idx] != '"':
+                if body[idx] == "\\" and idx + 1 < length:
+                    idx += 1
+                buf.append(body[idx])
+                idx += 1
+            if idx < length and body[idx] == '"':
+                idx += 1
+            tokens.append("".join(buf))
+        else:
+            start = idx
+            while idx < length and not body[idx].isspace():
+                idx += 1
+            tokens.append(body[start:idx])
+    return tokens
+
+
+def extract_cmake_gpu_smoke_targets(cmake_text: str) -> list[str]:
+    """Extract target names registered via aila_add_gpu_test(...) with the gpu_smoke label."""
+    cleaned = _strip_cmake_comments(cmake_text)
+    targets: list[str] = []
+    for match in CMAKE_GPU_TEST_CALL_RE.finditer(cleaned):
+        target_name = match.group(1)
+        pos = match.end()
+        depth = 1
+        in_quotes = False
+        escaped = False
+        while pos < len(cleaned) and depth > 0:
+            ch = cleaned[pos]
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_quotes:
+                escaped = True
+            elif ch == '"':
+                in_quotes = not in_quotes
+            elif not in_quotes:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            pos += 1
+        if depth != 0:
+            continue
+
+        arg_body = cleaned[match.end() : pos - 1]
+        tokens = _tokenize_cmake_args(arg_body)
+        labels: set[str] = set()
+        idx = 0
+        while idx < len(tokens):
+            if tokens[idx] == "LABELS":
+                idx += 1
+                while idx < len(tokens) and tokens[idx] not in CMAKE_GPU_TEST_KEYWORDS:
+                    for item in tokens[idx].split(";"):
+                        item = item.strip()
+                        if item:
+                            labels.add(item)
+                    idx += 1
+            else:
+                idx += 1
+        if "gpu_smoke" in labels and target_name not in targets:
+            targets.append(target_name)
+    return targets
 
 
 class DocHygieneTests(unittest.TestCase):
@@ -587,6 +725,116 @@ class DocHygieneTests(unittest.TestCase):
                     "tools/bench/run_smoke.sh",
                 ],
             )
+
+    def test_no_stale_warmup_env_in_tracked_markdown(self) -> None:
+        markdown_files = list_tracked_markdown_files(REPO_ROOT)
+        self.assertGreater(len(markdown_files), 0, "Expected tracked markdown files")
+
+        violations: list[str] = []
+        for path in markdown_files:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            text = path.read_text(encoding="utf-8")
+            for lineno, line in find_stale_warmup_env_refs(text):
+                violations.append(f"{rel}:{lineno}: {line}")
+
+        self.assertEqual(
+            violations,
+            [],
+            "Found removed AILA_Q4E_SKIP_WARMUP references in tracked markdown files:\n"
+            + "\n".join(violations),
+        )
+
+    def test_no_removed_verify_tier_flags_in_tracked_markdown(self) -> None:
+        markdown_files = list_tracked_markdown_files(REPO_ROOT)
+        self.assertGreater(len(markdown_files), 0, "Expected tracked markdown files")
+
+        violations: list[str] = []
+        for path in markdown_files:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            text = path.read_text(encoding="utf-8")
+            for lineno, line in find_removed_verify_tier_flags(text):
+                violations.append(f"{rel}:{lineno}: {line}")
+
+        self.assertEqual(
+            violations,
+            [],
+            "Found removed -Tier fast|ctest|real flags in tracked markdown files:\n"
+            + "\n".join(violations),
+        )
+
+    def test_all_gpu_smoke_targets_documented_in_agents(self) -> None:
+        cmake_text = (REPO_ROOT / "tests" / "CMakeLists.txt").read_text(encoding="utf-8")
+        gpu_smoke_targets = extract_cmake_gpu_smoke_targets(cmake_text)
+        self.assertGreater(len(gpu_smoke_targets), 0, "Expected at least one gpu_smoke target")
+
+        agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        missing = [target for target in gpu_smoke_targets if f"`{target}`" not in agents_text]
+        self.assertEqual(
+            missing,
+            [],
+            f"AGENTS.md is missing gpu_smoke targets from tests/CMakeLists.txt: {missing}",
+        )
+
+    def test_stale_warmup_env_scanner_detects_stale_and_ignores_fences(self) -> None:
+        sample = "\n".join(
+            [
+                "Keep `AILA_INIT_WARMUP` enabled by default.",
+                "```powershell",
+                "$env:AILA_Q4E_SKIP_WARMUP = '1'",
+                "```",
+                "~~~",
+                "Legacy example: AILA_Q4E_SKIP_WARMUP",
+                "~~~",
+                "Leave `AILA_Q4E_SKIP_WARMUP` off.",
+            ]
+        )
+        findings = find_stale_warmup_env_refs(sample)
+        self.assertEqual([lineno for lineno, _ in findings], [8])
+
+    def test_removed_verify_tier_flag_scanner_detects_legacy_and_allows_cli_flags(self) -> None:
+        sample = "\n".join(
+            [
+                "python scripts/verify.py run --family qwen4_exp --tier fast",
+                "python scripts/verify.py run --family qwen4_exp --tier real --model m",
+                "```powershell",
+                "pwsh -File tools/verify-q4e.ps1 -Tier fast",
+                "pwsh -File tools/verify-q4e.ps1 -Tier ctest",
+                "```",
+                "Run `-Tier fast` during iteration.",
+                "Run `-Tier ctest` before commit.",
+                "Run `-tier real` before changing defaults.",
+            ]
+        )
+        findings = find_removed_verify_tier_flags(sample)
+        self.assertEqual([lineno for lineno, _ in findings], [7, 8, 9])
+
+    def test_cmake_gpu_smoke_extractor_handles_multiline_labels_and_comments(self) -> None:
+        sample = "\n".join(
+            [
+                "# aila_add_gpu_test(CommentedOutTest LABELS \"gpu;gpu_smoke\")",
+                "aila_add_gpu_test(AilaSingleLineSmoke",
+                '    SOURCES "a.cpp"',
+                '    LABELS "gpu;ops;gpu_smoke"',
+                "    TIMEOUT 60",
+                ")",
+                "aila_add_gpu_test(AilaMultiLineSmoke",
+                '    SOURCES "b.cpp"',
+                "    LABELS",
+                '        "gpu;core"',
+                "        gpu_smoke  # inline comment",
+                "    TIMEOUT 120",
+                ")",
+                "aila_add_gpu_test(AilaNonSmokeGpu",
+                '    SOURCES "c.cpp"',
+                '    LABELS "gpu;ops" # gpu_smoke in comment must be ignored',
+                "    TIMEOUT 90",
+                ")",
+            ]
+        )
+        self.assertEqual(
+            extract_cmake_gpu_smoke_targets(sample),
+            ["AilaSingleLineSmoke", "AilaMultiLineSmoke"],
+        )
 
 
 if __name__ == "__main__":

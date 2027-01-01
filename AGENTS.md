@@ -41,8 +41,8 @@ Artifacts produced in the build directory:
 
 Build configuration is factored into seven CMake modules under `cmake/`:
 - `cmake/AilaCompilerOptions.cmake` (SYCL/MSVC compiler flags, DG2 AOT, `-fno-sycl-rdc`)
-- `cmake/AilaHostTargets.cmake` (host proxy DLLs & fake worker targets)
-- `cmake/AilaLibraries.cmake` (layered core/ops/models/inference static sub-libraries)
+- `cmake/AilaHostTargets.cmake` (host proxy DLLs, fake worker targets, and `aila_define_portable_host_tests` portable CPU suites including `AilaChatTests`, `AilaKvQuantPolicyTests`, `AilaInferenceProtocolTests`, `AilaRuntimeFaultTests`, and `AilaResourceConfigTests`)
+- `cmake/AilaLibraries.cmake` (layered core/ops/models/inference static sub-libraries, decoupling shared `AilaCoreOps` and `AilaMoeCache` from family-private ops libraries such as `AilaOpsQwen4Exp`, `AilaModelDense`, `AilaModelMistral5`, `AilaModelDory2`, `AilaDFlash2Draft`, and `AilaModelAudio`)
 - `cmake/AilaRuntimeDllSelection.cmake` (Windows oneAPI/TBB/SYCL runtime DLL selection)
 - `cmake/AilaRuntimeStaging.cmake` (split-layout `aila_runtime/` staging)
 - `cmake/AilaSyclPch.cmake` (optional SYCL precompiled headers when RDC is enabled)
@@ -103,9 +103,11 @@ Artifacts produced in `build-refactor-server/`:
 | `Scheduler` | Round-robin token/chunk scheduler running on a dedicated worker thread. Handles dynamic continuous batching, admission limits, backpressure, and fault propagation. |
 
 ### Layered Module & Capability Boundaries
-- **`src/base/`**: Leaf utility layer (`EnvUtils.hpp`, `AllocationBudget.hpp`, `CpuCorePartition.hpp`, `DxgiMemory.hpp`, `LargePages.hpp`, `Profiling.hpp`, `ThinkingBudget.hpp`, `ToolCallGuard.hpp`) with zero outgoing internal module edges and zero SYCL/oneDNN includes (enforced by `scripts/check_include_graph.py`).
-- **`src/lifecycle/`**: Model loading lifecycle and KV cache quantization policy orchestration (`ModelLifecycle.hpp`, `KvQuantPolicy.hpp`).
-- **`src/models/BackendCapabilities.hpp`**: Opt-in polymorphic capability interfaces (`ISessionCapability`, `IBatchDecodeCapability`, `ISpeculativeCapability`, `IResidencyCapability`, `IVisionCapability`, `IAuxiliaryModelCapability`, `IDiffusionCapability`) decoupling `src/inference/` from concrete model backends.
+- **`src/base/`**: Leaf utility layer (`ConfigTier.hpp`, `ResourceConfig.hpp`, `GpuTopologyGuard.hpp`, `PipelineConfig.hpp`, `EnvUtils.hpp`, `AllocationBudget.hpp`, `CpuCorePartition.hpp`, `DxgiMemory.hpp`, `LargePages.hpp`, `Profiling.hpp`, `ThinkingBudget.hpp`, `ToolCallGuard.hpp`) with zero outgoing internal module edges and zero SYCL/oneDNN includes (enforced by `scripts/check_include_graph.py`).
+- **`src/lifecycle/`**: Warmup token-sequence helper (`BuildVariedWarmupTokenIds` in `ModelLifecycle.hpp`) and KV cache quantization policy (`KvQuantPolicy.hpp`).
+- **`src/models/BackendCapabilities.hpp` & `src/engine/BackendFactory.cpp`**: Opt-in polymorphic capability interfaces (`ISessionCapability`, `IBatchDecodeCapability`, `ISpeculativeCapability`, `IPipelineParallelCapability`, `IResidencyCapability`, `IVisionCapability`, `IAuxiliaryModelCapability`, `IDiffusionCapability`) decoupling `src/inference/` from concrete model backends, instantiated through `src/engine/BackendFactory.cpp`.
+- **P2/P3 Shared Substrates**: Declarative unified LoRA application via `LoraApplier` (`src/lora/LoraApplier.hpp` across `Linear`, `Bnb4BitLinear`, `MlxAffineLinear`, and `Projection`); unified MoE expert residency cache in `src/memory/moe_cache/` (`VramBudget`, `ResidencyTable`, `HostSlotArena`, `DeviceSlotPool`, `MoeCopyQueue`); continuous batch-decode slot management in `src/memory/KvSlotTable.hpp` and `src/memory/BatchSlotManager.hpp`; and multi-GPU pipeline-parallel execution in `src/core/pipeline/` (`PipelinePlan`, `StageWorker`, `StageChannel`).
+- **`src/ops/` Family Layout & Include-Graph DAG**: Shared SYCL/Aurex primitives live at `src/ops/` alongside topic/family subdirectories (`audio/`, `dory2/`, `gdn/`, `mistral_large5/`, `moe/`, `muse_glimmer/`, `qwen4_exp/`, `speculative/`). `scripts/check_include_graph.py` enforces zero SCC cycles at sub-module granularity (`src/{core,memory,ops,models}/*`), host-only `src/server/` isolation (no `src/core/` includes), and strict family-private ops isolation (`src/models/<A>/` and `src/ops/<A>/` may never include another family's private ops under `src/ops/{qwen4_exp,mistral_large5,muse_glimmer,audio}/`).
 
 ---
 
@@ -176,7 +178,7 @@ python scripts/verify.py run --family auto --model <path-to-model> --tier bench
 Matches `.github/workflows/ci.yml` and `.github/workflows/a770-stitch-verify.yml` across Windows and Linux (`--suite`: `python`, `cmake-scripts`, `webui`, `webui-browser`, `portable`, `cpu`, `server`, `socket-fake`, `server-all`, `gpu-smoke`, `qwen4exp`, `all`):
 - `portable` runs zero-build checks (`python` including the live include-graph check in `scripts/test_check_include_graph.py`, `cmake-scripts`, and `webui`) on a fresh checkout without any compiled build directory (`node` 22+ is required in `PATH`).
 - `server-all` runs `server` CTest + `socket-fake` against a compiled server build directory.
-- `gpu-smoke` runs CTest `-L gpu_smoke --output-on-failure --no-tests=error` (`AilaBnb4BitLinearKernelTests`, `AilaInterGpuTransportTests`, `AilaConvOpsKernelTests`, matching the `win-gpu-smoke` CMake test preset).
+- `gpu-smoke` runs CTest `-L gpu_smoke --output-on-failure --no-tests=error` (`AilaMoeCacheGpuTests`, `AilaBnb4BitLinearKernelTests`, `AilaInterGpuTransportTests`, `AilaStageChannelTests`, `AilaConvOpsKernelTests`, matching the `win-gpu-smoke` CMake test preset).
 - `webui-browser` is opt-in (excluded from `portable` and `all`) and requires Python `playwright` plus system Chrome/Chromium or `python -m playwright install chromium`.
 - On Linux, `python3 scripts/aila.py build --server-only --server-dir build-server --deps-dir <prefix>` builds host-only `AilaServer` via `tools/server/build-linux.sh --server-only` without requiring a SYCL worker build directory.
 ```powershell
@@ -248,9 +250,9 @@ Documented regressions to avoid:
 To keep the codebase lean, deterministic, and free of dead experimental baggage, all contributors and coding agents must follow these nine rules:
 
 1. **Mandatory Verification Tiers (`scripts/verify.py` & `scripts/aila.py`)**:
-   - Run `-Tier fast` during inner-loop operator/kernel iteration.
-   - Run `-Tier ctest` (`qwen4_exp` + `cpu|abi` 100% green) before every code commit.
-   - Run `-Tier real` (real-model E2E tolerance + `--preset-model` checkpoint parity + `tools/bench/prefill-bench.ps1` back-to-back A/B) before changing any production default.
+   - Run `python scripts/verify.py run --family <family> --tier fast` during inner-loop operator/kernel iteration.
+   - Run `python scripts/aila.py test --suite portable` and `ctest --test-dir <build-dir> -L 'cpu|abi' --output-on-failure` (plus the target family's `--tier fast` GPU suite when touching GPU code) before every code commit.
+   - Run `python scripts/verify.py run --family <family> --tier real --model <path>` (plus `--tier server` / `--tier bench` back-to-back A/B as applicable) before changing any production default.
 2. **Aurex-First Operator & ESIMD Boundary (`../Aurex`)**:
    - **Put reusable GPU kernels in Aurex**: Implement all new or upgraded ESIMD / XMX (`dpasw`) / general-purpose GPU operator kernels and their native Level Zero `GraphBuilder` nodes (GEMM/GEMV, quantized ops, fused activations/norms, attention/GDN scans, argmax) in the sibling `../Aurex` repo and consume them via `aurex::*` / `aurex::GraphBuilder` so every model backend benefits. Keep `src/` free of `*Esimd*` files and `SYCL_ESIMD_KERNEL` definitions.
    - **Keep runtime orchestration and memory management in Aila**: Graph-level scheduling (`GraphControl` single-submit command lists, Main Copy Engine host KV offload pipelines), host/mmap residency (`embed_tokens`, snapshots), and VRAM budget/compression policies (BF16 absmax compaction, Q8 `lm_head`, N-tiling, session budgets) stay in Aila.
@@ -269,7 +271,7 @@ To keep the codebase lean, deterministic, and free of dead experimental baggage,
    - Effective precedence is strictly: `Explicit Environment Variable > CLI / Server Flag > Code Default`.
    - Before modifying a code default, verify all call sites and update `docs/internals/Environment_Variables.md` in the same commit.
 7. **Hardware & Numeric Safety Invariants**:
-   - **VRAM Headroom**: Maintain 1.0–1.5 GB actual free VRAM headroom at peak 8K prefill on 16 GB Arc A770 (`AILA_Q4E_VRAM_RESERVE_MB=1050`, DFlash 2 auto `1320`/`1620` NF4 or `1800`/`2100` BF16, default `AILA_Q4E_MAX_GPU_SLOTS` cap = `3072` MTP / `3456` non-MTP Q8 head / `3360` non-Q8 head, further bounded by `expert_cache_bytes / slot_bytes - 2 * staging_slots`, with multi-phase `buf_.phase_scratch` aliasing); never pre-allocate full-context scratch buffers at model load (`AILA_Q4E_RUNTIME_MIN_CAP` causes severe WDDM eviction stalls).
+   - **VRAM Headroom**: Maintain 1.0–1.5 GB actual free VRAM headroom at peak 8K prefill on 16 GB Arc A770 (canonical `AILA_VRAM_RESERVE_MB` in `src/base/ResourceConfig.hpp`, legacy alias `AILA_Q4E_VRAM_RESERVE_MB=1050`, DFlash 2 auto `1320`/`1620` NF4 or `1800`/`2100` BF16, default `AILA_Q4E_MAX_GPU_SLOTS` cap = `3072` MTP / `3456` non-MTP Q8 head / `3360` non-Q8 head, further bounded by `expert_cache_bytes / slot_bytes - 2 * staging_slots`, with multi-phase `buf_.phase_scratch` aliasing); never pre-allocate full-context scratch buffers at model load (`AILA_Q4E_RUNTIME_MIN_CAP` causes severe WDDM eviction stalls).
    - **Two-Level SLM Reductions**: Any two-level reduction staged through SLM must include an explicit `item.barrier(sycl::access::fence_space::local_space)` between the per-subgroup write and the second-level read.
    - **SLM Barrier & Control-Flow Safety**: Keep any SLM slot read as a post-barrier branch predicate strictly read-only until the next `group_barrier`; never apply `atomic_ref::fetch_add` in-place to that slot inside the branch (divergent subgroups deadlock and trigger Windows 2s TDR / `0xC0000409`). Allocate a separate SLM slot for atomic write offsets.
    - **Multi-GPU & Multi-Session Level Zero Lifecycle**: (a) Drain every owning/auxiliary device queue (including tail-stage MTP/DFlash2 queues) at the end of `Reset()` and before `sycl::free` in destructors, tearing down follower stages in reverse order (`UR_RESULT_ERROR_DEVICE_LOST`); (b) key cached L0 command lists by monotonic `state_id + buffer_gen` (never raw USM pointers alone, preventing `0xC0000005` stale-BO reuse crashes) and propagate invalidation across all PP peers; (c) allocate mutable indirect device descriptors/page tables (e.g., `d_kv_maps`) per cached CL entry rather than sharing one buffer across sessions (`ZE_RESULT_ERROR_DEVICE_LOST`).
@@ -277,6 +279,6 @@ To keep the codebase lean, deterministic, and free of dead experimental baggage,
 8. **Commit on Every Completed Round**:
    - Unless the user explicitly asks to defer committing, create a git commit for all verified changes at the end of every completed round (staging only intentional project files, keeping local untracked directories such as `.pi/` unstaged) and include the resulting commit ID in the final reply.
 9. **Real-Model Warmup Discipline**:
-   - Keep warmup enabled across all real-model tests, acceptance probes, and benchmarks (leave `AILA_Q4E_SKIP_WARMUP` / `--no-warmup` / `skip_warmup` off); disable warmup only for isolated single-factor warmup troubleshooting.
+   - Keep warmup enabled across all real-model tests, acceptance probes, and benchmarks (leave `AILA_INIT_WARMUP` at its default enabled state—never set `AILA_INIT_WARMUP=0`, `--no-warmup`, or `skip_warmup`); disable warmup only for isolated single-factor warmup troubleshooting.
 
 
