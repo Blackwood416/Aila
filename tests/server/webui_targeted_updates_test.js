@@ -374,6 +374,7 @@ function buildHarness(apiFetchImpl) {
     cleanTextForTts: (txt) => String(txt || '').trim(),
     apiFetch: apiFetchImpl,
     updateBackdrop: () => {},
+    cancelChatMicRecording: () => {},
     updateHealthPillDisplay: () => {},
     scheduleHealthPoll: () => {},
     shouldPollHealth: () => false,

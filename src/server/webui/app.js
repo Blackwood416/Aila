@@ -101,6 +101,7 @@
     ttsRuntime: new Map(), // msgId -> { url, loading, open, error }
     micRecorder: null,
     micRecording: false,
+    micStarting: false,
     micBusy: false,
     initUi: {
       active: false,
@@ -1645,6 +1646,9 @@
   function setWorkspace(ws) {
     const prev = state.workspace;
     const next = ws === 'monitor' ? 'monitor' : 'chat';
+    if (next !== 'chat') {
+      cancelChatMicRecording();
+    }
     state.workspace = next;
     renderViewToggle();
     if (next === 'chat') {
@@ -2501,13 +2505,35 @@
     renderPendingImages();
   }
 
+  function cancelChatMicRecording() {
+    if (state.micBusy && !state.micRecording && !state.micStarting) return;
+    const hasActiveRecorder = Boolean(
+      state.micRecorder &&
+      typeof state.micRecorder.isRecording === 'function' &&
+      state.micRecorder.isRecording()
+    );
+    if (!state.micRecording && !state.micStarting && !hasActiveRecorder) return;
+    const recorder = state.micRecorder;
+    state.micRecorder = null;
+    state.micRecording = false;
+    state.micStarting = false;
+    if (recorder && typeof recorder.cancel === 'function') {
+      recorder.cancel();
+    }
+    updateComposerMicUi();
+  }
+
   function updateComposerMicUi() {
-    const btn = $('mic-btn');
-    if (!btn) return;
     const mediaOnly = isMediaOnlyMode();
     const show = Boolean(state.modalities && state.modalities.asr);
+    if ((!show || mediaOnly) && (state.micRecording || state.micStarting)) {
+      cancelChatMicRecording();
+      return;
+    }
+    const btn = $('mic-btn');
+    if (!btn) return;
     btn.classList.toggle('hidden', !show);
-    btn.disabled = Boolean(state.micBusy) || mediaOnly;
+    btn.disabled = Boolean(state.micBusy || state.micStarting) || mediaOnly;
     btn.classList.toggle('is-recording', Boolean(state.micRecording));
     btn.title = t(state.micRecording ? 'micStopTitle' : 'micBtnTitle');
     const lbl = $('mic-btn-label');
@@ -3850,7 +3876,7 @@
 
   async function toggleChatMic() {
     if (!window.AilaExtras || typeof window.AilaExtras.createAudioRecorder !== 'function') return;
-    if (state.micBusy) return;
+    if (state.micBusy || state.micStarting) return;
     if (state.micRecorder && state.micRecorder.isRecording()) {
       state.micRecording = false;
       state.micBusy = true;
@@ -3893,23 +3919,36 @@
       return;
     }
 
-    state.micRecorder = window.AilaExtras.createAudioRecorder({
+    const recorder = window.AilaExtras.createAudioRecorder({
       onTick(_ms, clockStr) {
         const lbl = $('mic-btn-label');
-        if (lbl && state.micRecording) {
+        if (lbl && state.micRecording && state.micRecorder === recorder) {
           lbl.textContent = clockStr;
           lbl.classList.remove('hidden');
         }
       },
     });
+    state.micRecorder = recorder;
+    state.micStarting = true;
+    updateComposerMicUi();
     try {
-      await state.micRecorder.start();
+      const started = await recorder.start();
+      if (state.micRecorder !== recorder || !started || !recorder.isRecording()) {
+        if (recorder.isRecording()) recorder.cancel();
+        return;
+      }
       state.micRecording = true;
-      updateComposerMicUi();
     } catch (err) {
-      state.micRecording = false;
+      if (state.micRecorder === recorder) {
+        state.micRecorder = null;
+        state.micRecording = false;
+        window.alert(t('micPermissionErr', { err: err.message || String(err) }));
+      }
+    } finally {
+      if (state.micRecorder === recorder || state.micStarting) {
+        state.micStarting = false;
+      }
       updateComposerMicUi();
-      window.alert(t('micPermissionErr', { err: err.message || String(err) }));
     }
   }
 
@@ -4269,7 +4308,10 @@
 
     $('view-mode-btn').addEventListener('click', () => {
       state.viewMode = state.viewMode === 'single' ? 'grid' : 'single';
-      if (state.viewMode === 'grid') ensurePaneSessions();
+      if (state.viewMode === 'grid') {
+        cancelChatMicRecording();
+        ensurePaneSessions();
+      }
       saveUiState();
       renderAll();
     });

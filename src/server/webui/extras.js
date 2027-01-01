@@ -1265,6 +1265,13 @@
     let timer = null;
     let startedAt = 0;
     let active = false;
+    let starting = false;
+    let startSeq = 0;
+
+    const stopTracks = (targetStream) => {
+      if (!targetStream) return;
+      targetStream.getTracks().forEach((tr) => { try { tr.stop(); } catch { /* ignore */ } });
+    };
 
     const cleanupStream = () => {
       if (timer) {
@@ -1272,7 +1279,7 @@
         timer = null;
       }
       if (stream) {
-        stream.getTracks().forEach((tr) => { try { tr.stop(); } catch { /* ignore */ } });
+        stopTracks(stream);
         stream = null;
       }
       active = false;
@@ -1281,29 +1288,51 @@
     return {
       isRecording: () => active,
       async start() {
-        if (active) return;
+        if (active || starting) return false;
         if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
           throw new Error(t('micUnavailableHint'));
         }
         if (typeof MediaRecorder !== 'function') {
           throw new Error('MediaRecorder is not supported in this browser');
         }
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        chunks = [];
-        recorder = new MediaRecorder(stream);
-        recorder.ondataavailable = (ev) => {
-          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-        };
-        startedAt = performance.now();
-        active = true;
-        recorder.start();
-        if (typeof opts.onTick === 'function') {
-          opts.onTick(0, '00:00');
-          timer = setInterval(() => {
-            if (!active) return;
-            const elapsed = performance.now() - startedAt;
-            opts.onTick(elapsed, formatClockSec(elapsed));
-          }, 250);
+        const token = ++startSeq;
+        starting = true;
+        try {
+          const acquiredStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          if (token !== startSeq) {
+            stopTracks(acquiredStream);
+            return false;
+          }
+          stream = acquiredStream;
+          chunks = [];
+          recorder = new MediaRecorder(stream);
+          recorder.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+          };
+          startedAt = performance.now();
+          recorder.start();
+          active = true;
+          if (typeof opts.onTick === 'function') {
+            opts.onTick(0, '00:00');
+            timer = setInterval(() => {
+              if (!active) return;
+              const elapsed = performance.now() - startedAt;
+              opts.onTick(elapsed, formatClockSec(elapsed));
+            }, 250);
+          }
+          return true;
+        } catch (err) {
+          if (token === startSeq) {
+            cleanupStream();
+            recorder = null;
+            chunks = [];
+            throw err;
+          }
+          return false;
+        } finally {
+          if (token === startSeq) {
+            starting = false;
+          }
         }
       },
       async stop() {
@@ -1330,8 +1359,13 @@
         return { blob: wavBlob, file, durationMs };
       },
       cancel() {
-        if (recorder && recorder.state !== 'inactive') {
-          try { recorder.stop(); } catch { /* ignore */ }
+        startSeq++;
+        starting = false;
+        if (recorder) {
+          recorder.ondataavailable = null;
+          if (recorder.state !== 'inactive') {
+            try { recorder.stop(); } catch { /* ignore */ }
+          }
         }
         cleanupStream();
         recorder = null;

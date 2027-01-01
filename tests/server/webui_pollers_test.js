@@ -1312,6 +1312,7 @@ async function testWorkspaceAwareHealthPolling() {
     fetch: () => { throw new Error('unexpected global fetch'); },
     renderViewToggle() {},
     updateBackdrop() {},
+    cancelChatMicRecording() {},
     syncReasoningEffortControl() {},
     syncDflash2TemperatureHint() {},
     updateAuthUi() {},
