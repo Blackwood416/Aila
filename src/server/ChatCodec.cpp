@@ -65,11 +65,21 @@ void Fields(const Json::Value& object, std::initializer_list<std::string_view> a
     }
 }
 
-std::string String(const Json::Value& value, const std::string& param, bool empty, size_t maxBytes) {
+std::string_view StringView(const Json::Value& value, const std::string& param, bool empty, size_t maxBytes) {
     if (!value.isString()) Invalid(param, "Expected a string");
-    auto text = value.asString();
-    if ((!empty && text.empty()) || text.size() > maxBytes) Invalid(param, "String is empty or exceeds its allowed length");
+    const char* begin = nullptr;
+    const char* end = nullptr;
+    if (!value.getString(&begin, &end)) Invalid(param, "Expected a string");
+    const size_t length = (begin != nullptr && end != nullptr) ? static_cast<size_t>(end - begin) : 0;
+    const std::string_view text = length > 0 ? std::string_view(begin, length) : std::string_view{};
+    if ((!empty && text.empty()) || text.size() > maxBytes) {
+        Invalid(param, "String is empty or exceeds its allowed length");
+    }
     return text;
+}
+
+std::string String(const Json::Value& value, const std::string& param, bool empty, size_t maxBytes) {
+    return std::string(StringView(value, param, empty, maxBytes));
 }
 
 std::string Identifier(const Json::Value& value, const std::string& param, size_t maximum) {

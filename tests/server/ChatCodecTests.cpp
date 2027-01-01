@@ -2201,6 +2201,99 @@ void VisionChatPrepareAndFinalize(const Fixture& fixture) {
     ExpectError([&] { PrepareChat(Serialize(badB64), fixture.hybrid, visionSettings); },
                 400, "invalid_parameter", "messages[0].content[0].image_url.url");
 
+    // Whitespace interleaving, single padding, double padding, and unpadded data URIs
+    {
+        auto wsUri = body;
+        wsUri["messages"][0]["content"][0]["image_url"]["url"] =
+            "data:image/png;base64, S G \t V s \r\n b G 8 h ";
+        auto res = PrepareChat(Serialize(wsUri), fixture.hybrid, visionSettings);
+        Expect(res.images.size() == 1 && res.images[0].bytes == "Hello!",
+               "Whitespace-interleaved image data URI decode mismatch");
+
+        auto singlePad = body;
+        singlePad["messages"][0]["content"][0]["image_url"]["url"] = "data:image/png;base64,Zm8=";
+        res = PrepareChat(Serialize(singlePad), fixture.hybrid, visionSettings);
+        Expect(res.images.size() == 1 && res.images[0].bytes == "fo",
+               "Single-padded image data URI decode mismatch");
+
+        auto doublePad = body;
+        doublePad["messages"][0]["content"][0]["image_url"]["url"] = "data:image/png;base64,Zg==";
+        res = PrepareChat(Serialize(doublePad), fixture.hybrid, visionSettings);
+        Expect(res.images.size() == 1 && res.images[0].bytes == "f",
+               "Double-padded image data URI decode mismatch");
+
+        auto unpadded = body;
+        unpadded["messages"][0]["content"][0]["image_url"]["url"] = "data:image/png;base64,SGVsbG8";
+        res = PrepareChat(Serialize(unpadded), fixture.hybrid, visionSettings);
+        Expect(res.images.size() == 1 && res.images[0].bytes == "Hello",
+               "Unpadded image data URI decode mismatch");
+
+        // String image_url form and "image" part form (zero-copy view paths)
+        auto stringForm = body;
+        stringForm["messages"][0]["content"][0]["image_url"] = "data:image/png;base64,SGVsbG8h";
+        res = PrepareChat(Serialize(stringForm), fixture.hybrid, visionSettings);
+        Expect(res.images.size() == 1 && res.images[0].bytes == "Hello!",
+               "String image_url form decode mismatch");
+
+        auto imagePartForm = body;
+        imagePartForm["messages"][0]["content"][0] = Json::Value(Json::objectValue);
+        imagePartForm["messages"][0]["content"][0]["type"] = "image";
+        imagePartForm["messages"][0]["content"][0]["image"] = "data:image/png;base64,Zm8=";
+        res = PrepareChat(Serialize(imagePartForm), fixture.hybrid, visionSettings);
+        Expect(res.images.size() == 1 && res.images[0].bytes == "fo",
+               "Image part form decode mismatch");
+    }
+
+    // Reject excess padding, trailing characters after padding, and empty decoded payloads
+    {
+        auto excessPad = body;
+        excessPad["messages"][0]["content"][0]["image_url"]["url"] = "data:image/png;base64,Zg===";
+        ExpectError([&] { PrepareChat(Serialize(excessPad), fixture.hybrid, visionSettings); },
+                    400, "invalid_parameter", "messages[0].content[0].image_url.url");
+
+        auto trailingAfterPad = body;
+        trailingAfterPad["messages"][0]["content"][0]["image_url"]["url"] = "data:image/png;base64,Zg==AAAA";
+        ExpectError([&] { PrepareChat(Serialize(trailingAfterPad), fixture.hybrid, visionSettings); },
+                    400, "invalid_parameter", "messages[0].content[0].image_url.url");
+
+        auto emptyPayload = body;
+        emptyPayload["messages"][0]["content"][0]["image_url"]["url"] = "data:image/png;base64, \t\r\n ";
+        ExpectError([&] { PrepareChat(Serialize(emptyPayload), fixture.hybrid, visionSettings); },
+                    400, "invalid_parameter", "messages[0].content[0].image_url.url");
+
+        auto padOnlyPayload = body;
+        padOnlyPayload["messages"][0]["content"][0]["image_url"]["url"] = "data:image/png;base64,==";
+        ExpectError([&] { PrepareChat(Serialize(padOnlyPayload), fixture.hybrid, visionSettings); },
+                    400, "invalid_parameter", "messages[0].content[0].image_url.url");
+    }
+
+    // 16 MiB exact boundary succeeds; 16 MiB + 1 byte rejects with HTTP 413 image_too_large
+    {
+        constexpr size_t k16MiB = 16 * 1024 * 1024;
+        // 16777216 = 5592405 * 3 + 1
+        constexpr size_t kFullQuartets = k16MiB / 3;
+        std::string exactUri;
+        exactUri.reserve(22 + kFullQuartets * 4 + 4);
+        exactUri.append("data:image/png;base64,");
+        exactUri.append(kFullQuartets * 4, 'A');
+        exactUri.append("AA==");
+        auto exactBody = body;
+        exactBody["messages"][0]["content"][0]["image_url"]["url"] = exactUri;
+        auto exactRes = PrepareChat(Serialize(exactBody), fixture.hybrid, visionSettings);
+        Expect(exactRes.images.size() == 1 && exactRes.images[0].bytes.size() == k16MiB,
+               "Exact 16 MiB image data URI should succeed");
+
+        std::string overUri;
+        overUri.reserve(22 + kFullQuartets * 4 + 4);
+        overUri.append("data:image/png;base64,");
+        overUri.append(kFullQuartets * 4, 'A');
+        overUri.append("AAA="); // 16 MiB + 1 byte
+        auto overBody = body;
+        overBody["messages"][0]["content"][0]["image_url"]["url"] = overUri;
+        ExpectError([&] { PrepareChat(Serialize(overBody), fixture.hybrid, visionSettings); },
+                    413, "image_too_large", "messages[0].content[0].image_url.url");
+    }
+
     // Reject images in system role
     auto sysImg = body;
     sysImg["messages"][0]["role"] = "system";

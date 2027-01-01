@@ -315,7 +315,38 @@ void TestMediaHelpers() {
     std::string decoded;
     Expect(DecodeBase64Strict("SGVsbG8h", decoded) && decoded == "Hello!", "Base64 decode mismatch");
     Expect(DecodeBase64Strict("YWJj\n", decoded) && decoded == "abc", "Base64 whitespace mismatch");
+    Expect(DecodeBase64Strict(" S G \t V s \r\n b G 8 h ", decoded) && decoded == "Hello!",
+           "Base64 interleaved whitespace mismatch");
+    Expect(DecodeBase64Strict("Zg==", decoded) && decoded == "f", "Base64 double-padding mismatch");
+    Expect(DecodeBase64Strict("Zm8=", decoded) && decoded == "fo", "Base64 single-padding mismatch");
+    Expect(DecodeBase64Strict("Zm8=\r\n \t", decoded) && decoded == "fo",
+           "Base64 trailing whitespace after padding mismatch");
+    Expect(DecodeBase64Strict("Z\ng=\t=", decoded) && decoded == "f",
+           "Base64 whitespace inside padded quartet mismatch");
+    Expect(!DecodeBase64Strict("", decoded), "Empty base64 must fail");
+    Expect(!DecodeBase64Strict(" \t\r\n ", decoded), "Whitespace-only base64 must fail");
     Expect(!DecodeBase64Strict("!!!", decoded), "Invalid base64 must fail");
+    Expect(!DecodeBase64Strict("SGVsbG8", decoded), "Unpadded non-quartet base64 must fail in strict mode");
+    Expect(!DecodeBase64Strict("Zg==AAAA", decoded), "Trailing characters after padding must fail");
+    Expect(!DecodeBase64Strict("Zm8= \n AAAA", decoded), "Trailing characters after padded whitespace must fail");
+    Expect(!DecodeBase64Strict("Zm=8", decoded), "Padding in third char without fourth pad must fail");
+    Expect(!DecodeBase64Strict("=AAA", decoded), "Leading padding must fail");
+    Expect(!DecodeBase64Strict("A=AA", decoded), "Second-char padding must fail");
+    Expect(!DecodeBase64Strict("====", decoded), "All-padding quartet must fail");
+    Expect(!DecodeBase64Strict("SGVsbG8!", decoded), "Invalid char in valid-length base64 must fail");
+    // Multi-chunk fast-path + slow-path transition test (> 768 output bytes)
+    {
+        std::string largeB64;
+        largeB64.reserve(4096);
+        for (int i = 0; i < 300; ++i) {
+            largeB64 += "SGVsbG8h"; // 6 bytes each
+            if (i == 150) largeB64 += "\r\n \t";
+        }
+        largeB64 += "Zm8="; // +2 bytes
+        Expect(DecodeBase64Strict(largeB64, decoded) && decoded.size() == 300 * 6 + 2 &&
+                   decoded.substr(0, 6) == "Hello!" && decoded.substr(decoded.size() - 2) == "fo",
+               "Multi-chunk strict base64 decode mismatch");
+    }
 
     const auto dets = ParseDetectionResultJson(
         R"({"detections":[{"x1":10.5,"y1":20.0,"x2":100.25,"y2":200.5,"confidence":0.9,"classId":0,"className":"person"}]})");
