@@ -540,12 +540,12 @@ int run(const Handles& handles) {
             } else {
                 throw std::runtime_error("stream dispatcher returned an invalid response kind");
             }
-            aila::ipc::Frame end = command;
+            aila::ipc::Frame end;
+            end.header = command.header;
             end.header.kind = "event";
             end.header.payload_json =
                 std::string("{\"event\":\"end\",\"eventCount\":") +
                 std::to_string(terminal_count) + "}";
-            end.attachment.clear();
             event_writer.send(end);
             if (!aila::ipc::write_frame(handles.response_write.get(), stream_response, error)) {
                 return 4;

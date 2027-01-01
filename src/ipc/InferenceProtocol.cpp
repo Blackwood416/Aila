@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#if (defined(__cplusplus) && __cplusplus >= 202002L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L)
+#include <bit>
+#endif
 #include <charconv>
 #include <cstring>
 #include <initializer_list>
@@ -1408,15 +1411,42 @@ bool decode_frame(const std::vector<std::byte>& bytes, Frame& frame,
     });
 }
 
+namespace {
+
+constexpr bool IsLittleEndianHost() noexcept {
+#if defined(__cpp_lib_endian) && __cpp_lib_endian >= 201907L
+    return std::endian::native == std::endian::little;
+#elif defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+    return __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__;
+#elif defined(_WIN32) || defined(_M_IX86) || defined(_M_X64) || defined(_M_ARM64)
+    return true;
+#else
+    return false;
+#endif
+}
+
+} // namespace
+
 bool encode_token_ids(const std::vector<int32_t>& tokens, std::vector<std::byte>& bytes,
                       ValidationError& error, const Limits& limits) {
     return Guard(error, [&] {
         if (tokens.size() > limits.maxPromptTokens || tokens.size() > limits.maxAttachmentBytes / 4) {
             return Fail(error, ErrorCode::ResourceLimit, "Token attachment exceeds its limit");
         }
-        for (const auto token : tokens) if (token < 0) return Fail(error, ErrorCode::InvalidArgument, "Token IDs cannot be negative");
-        std::vector<std::byte> encoded(tokens.size() * 4);
-        for (size_t index = 0; index < tokens.size(); ++index) write_u32_le(encoded.data() + index * 4, static_cast<uint32_t>(tokens[index]));
+        for (const auto token : tokens) {
+            if (token < 0) return Fail(error, ErrorCode::InvalidArgument, "Token IDs cannot be negative");
+        }
+        std::vector<std::byte> encoded(tokens.size() * sizeof(int32_t));
+        if constexpr (IsLittleEndianHost()) {
+            static_assert(sizeof(int32_t) == 4);
+            if (!tokens.empty()) {
+                std::memcpy(encoded.data(), tokens.data(), encoded.size());
+            }
+        } else {
+            for (size_t index = 0; index < tokens.size(); ++index) {
+                write_u32_le(encoded.data() + index * 4, static_cast<uint32_t>(tokens[index]));
+            }
+        }
         bytes = std::move(encoded);
         return true;
     });
@@ -1429,10 +1459,20 @@ bool decode_token_ids(const std::vector<std::byte>& bytes, uint64_t tokenCount,
         }
         if (bytes.size() != tokenCount * 4) return Fail(error, ErrorCode::InvalidArgument, "Token count does not match the exact i32le attachment size");
         std::vector<int32_t> decoded(static_cast<size_t>(tokenCount));
-        for (size_t index = 0; index < decoded.size(); ++index) {
-            const uint32_t value = read_u32_le(bytes.data() + index * 4);
-            if (value > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)())) return Fail(error, ErrorCode::InvalidArgument, "Token attachment contains a negative token ID");
-            decoded[index] = static_cast<int32_t>(value);
+        if constexpr (IsLittleEndianHost()) {
+            static_assert(sizeof(int32_t) == 4);
+            if (!decoded.empty()) {
+                std::memcpy(decoded.data(), bytes.data(), bytes.size());
+                for (const int32_t token : decoded) {
+                    if (token < 0) return Fail(error, ErrorCode::InvalidArgument, "Token attachment contains a negative token ID");
+                }
+            }
+        } else {
+            for (size_t index = 0; index < decoded.size(); ++index) {
+                const uint32_t value = read_u32_le(bytes.data() + index * 4);
+                if (value > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)())) return Fail(error, ErrorCode::InvalidArgument, "Token attachment contains a negative token ID");
+                decoded[index] = static_cast<int32_t>(value);
+            }
         }
         tokens = std::move(decoded);
         return true;

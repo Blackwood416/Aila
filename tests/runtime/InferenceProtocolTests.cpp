@@ -272,6 +272,102 @@ void TestLittleEndianTokens() {
     Expect(!wire::encode_token_ids(excessive, bytes, error), "Prompt token hard limit ignored");
 }
 
+void TestBulkTokenCodecWireParityAndNegativeRejection() {
+    wire::ValidationError error;
+
+    // Empty token sequence roundtrip
+    {
+        std::vector<std::byte> encoded{std::byte{0x42}};
+        Success(wire::encode_token_ids({}, encoded, error), error);
+        Expect(encoded.empty(), "Empty token sequence should encode to empty bytes");
+        std::vector<int32_t> decoded{99};
+        Success(wire::decode_token_ids({}, 0, decoded, error), error);
+        Expect(decoded.empty(), "Empty attachment should decode to empty token vector");
+    }
+
+    // Wire-byte parity against byte-wise write_u32_le reference on a larger buffer
+    {
+        constexpr size_t kCount = 2048;
+        std::vector<int32_t> tokens(kCount);
+        tokens[0] = 0;
+        tokens[1] = 1;
+        tokens[2] = 0x01020304;
+        tokens[3] = (std::numeric_limits<int32_t>::max)();
+        for (size_t i = 4; i < kCount; ++i) {
+            tokens[i] = static_cast<int32_t>((i * 2654435761u) & 0x7fffffffu);
+        }
+
+        std::vector<std::byte> reference(kCount * 4);
+        for (size_t i = 0; i < kCount; ++i) {
+            aila::ipc::write_u32_le(reference.data() + i * 4, static_cast<uint32_t>(tokens[i]));
+        }
+
+        std::vector<std::byte> encoded;
+        Success(wire::encode_token_ids(tokens, encoded, error), error);
+        Expect(encoded == reference, "Bulk encode_token_ids wire bytes differed from byte-wise reference");
+
+        std::vector<int32_t> decoded;
+        Success(wire::decode_token_ids(encoded, kCount, decoded, error), error);
+        Expect(decoded == tokens, "Bulk decode_token_ids failed to roundtrip reference bytes");
+    }
+
+    // Negative token rejection at start, middle, and end positions for both encode and decode
+    const std::array<size_t, 3> positions{0, 16, 31};
+    const std::array<int32_t, 2> negativeValues{-1, (std::numeric_limits<int32_t>::min)()};
+    for (const size_t pos : positions) {
+        for (const int32_t neg : negativeValues) {
+            std::vector<int32_t> badTokens(32, 7);
+            badTokens[pos] = neg;
+
+            std::vector<std::byte> sentinelBytes{std::byte{0xaa}, std::byte{0x55}};
+            Expect(!wire::encode_token_ids(badTokens, sentinelBytes, error),
+                   "encode_token_ids accepted negative token");
+            Expect(error.code == wire::ErrorCode::InvalidArgument &&
+                       error.message == "Token IDs cannot be negative",
+                   "encode_token_ids negative token error code/message changed");
+            Expect(sentinelBytes.size() == 2 && sentinelBytes[0] == std::byte{0xaa},
+                   "Failed encode_token_ids mutated output bytes");
+
+            std::vector<std::byte> rawBytes(32 * 4);
+            for (size_t i = 0; i < 32; ++i) {
+                const uint32_t word = (i == pos) ? static_cast<uint32_t>(neg) : 7u;
+                aila::ipc::write_u32_le(rawBytes.data() + i * 4, word);
+            }
+            std::vector<int32_t> sentinelTokens{123, 456};
+            Expect(!wire::decode_token_ids(rawBytes, 32, sentinelTokens, error),
+                   "decode_token_ids accepted negative token");
+            Expect(error.code == wire::ErrorCode::InvalidArgument &&
+                       error.message == "Token attachment contains a negative token ID",
+                   "decode_token_ids negative token error code/message changed");
+            Expect(sentinelTokens == std::vector<int32_t>({123, 456}),
+                   "Failed decode_token_ids mutated output tokens");
+        }
+    }
+
+    // Exact ResourceLimit error preservation
+    {
+        wire::Limits limits;
+        std::vector<int32_t> excessive(limits.maxPromptTokens + 1, 1);
+        std::vector<std::byte> sentinelBytes{std::byte{0x11}};
+        Expect(!wire::encode_token_ids(excessive, sentinelBytes, error, limits),
+               "encode_token_ids accepted token count above limit");
+        Expect(error.code == wire::ErrorCode::ResourceLimit &&
+                   error.message == "Token attachment exceeds its limit",
+               "encode_token_ids limit error code/message changed");
+        Expect(sentinelBytes.size() == 1 && sentinelBytes[0] == std::byte{0x11},
+               "Failed encode_token_ids mutated output bytes on limit error");
+
+        std::vector<int32_t> sentinelTokens{99};
+        Expect(!wire::decode_token_ids({}, limits.maxPromptTokens + 1, sentinelTokens, error, limits),
+               "decode_token_ids accepted token count above limit");
+        Expect(error.code == wire::ErrorCode::ResourceLimit &&
+                   error.message == "Token attachment count exceeds its limit",
+               "decode_token_ids limit error code/message changed");
+        Expect(sentinelTokens == std::vector<int32_t>({99}),
+               "Failed decode_token_ids mutated output tokens on limit error");
+    }
+}
+
 void TestAllCommands() {
     const wire::Method methods[]{wire::Method::WorkerConfigure, wire::Method::WorkerQuery, wire::Method::ModelLoad,
         wire::Method::SessionCreate, wire::Method::SessionQuery, wire::Method::RequestSubmit, wire::Method::RequestCancel,
@@ -2049,6 +2145,7 @@ int main() {
         {"decode batching opt-in, strict schema and exact bounds", TestDecodeBatchingConfiguration},
         {"prefix and strict envelope", TestPrefixAndEnvelope},
         {"little endian token attachment", TestLittleEndianTokens},
+        {"bulk token codec wire parity and negative rejection", TestBulkTokenCodecWireParityAndNegativeRejection},
         {"all supported commands", TestAllCommands},
         {"model backends and capability compatibility", TestModelCapabilities},
         {"optional prefill-only mode and strict schema", TestPrefillOnlyExtension},

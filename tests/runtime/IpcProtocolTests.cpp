@@ -440,12 +440,58 @@ void test_encoded_header_size_escaping_and_minification_parity() {
            name, "invalid payload JSON was accepted by encode_frame");
 }
 
+void test_encode_frame_wire_bytes_exact() {
+    constexpr const char* name = "encode_frame exact wire bytes";
+    const std::string expected_header =
+        R"({"protocol":1,"abi":1,"requestId":77,"kind":"request","method":"asr.stream.feed","payload":{"chunk":3,"final":false}})";
+
+    auto verify_wire_bytes = [&](const std::vector<std::byte>& attachment) {
+        Frame input;
+        input.header.protocol = aila::ipc::kProtocolVersion;
+        input.header.abi = aila::ipc::kPublicAbiVersion;
+        input.header.request_id = 77;
+        input.header.kind = "request";
+        input.header.method = "asr.stream.feed";
+        input.header.payload_json = R"({"chunk": 3, "final": false})";
+        input.attachment = attachment;
+
+        const std::vector<std::byte> encoded = aila::ipc::encode_frame(input);
+        std::vector<std::byte> expected(8 + expected_header.size() + attachment.size());
+        aila::ipc::write_u32_le(expected.data(), static_cast<uint32_t>(expected_header.size()));
+        aila::ipc::write_u32_le(expected.data() + 4, static_cast<uint32_t>(attachment.size()));
+        for (size_t i = 0; i < expected_header.size(); ++i) {
+            expected[8 + i] = static_cast<std::byte>(expected_header[i]);
+        }
+        for (size_t i = 0; i < attachment.size(); ++i) {
+            expected[8 + expected_header.size() + i] = attachment[i];
+        }
+        expect(encoded == expected, name, "encoded frame bytes differed from byte-wise reference");
+
+        Frame decoded;
+        std::string error;
+        expect(aila::ipc::decode_frame(encoded, decoded, error), name, error);
+        expect(decoded.header.request_id == input.header.request_id, name, "request_id changed");
+        expect(decoded.header.method == input.header.method, name, "method changed");
+        expect(decoded.header.payload_json == R"({"chunk":3,"final":false})", name, "payload_json changed");
+        expect(decoded.attachment == attachment, name, "attachment bytes changed");
+    };
+
+    verify_wire_bytes({});
+
+    std::vector<std::byte> pattern(257);
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        pattern[i] = static_cast<std::byte>((i * 37u + 13u) & 0xffu);
+    }
+    verify_wire_bytes(pattern);
+}
+
 } // namespace
 
 int main() {
     try {
         test_little_endian_helpers();
         test_round_trip();
+        test_encode_frame_wire_bytes_exact();
         test_header_preflight_exactly_matches_encoder_boundary();
         test_encoded_header_size_escaping_and_minification_parity();
         test_truncated_frame_is_rejected();
