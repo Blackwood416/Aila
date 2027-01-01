@@ -1849,12 +1849,16 @@ Qwen4ExpPleGraphView Qwen4ExpPle::create_graph_view(
     if (!state.conv_state.valid())
         throw std::invalid_argument("Qwen4ExpPle: graph view requires initialized conv_state");
     const bool key_graph_ok = (key_proj_.IsNf4() && key_proj_.AsNf4()->supports_decode_graph()) ||
-                              key_proj_.IsMlxAffine();
+                              key_proj_.IsMlxAffine() ||
+                              (key_proj_.IsBf16() && key_proj_.AsBf16() &&
+                               key_proj_.AsBf16()->supports_decode_graph());
     const bool val_graph_ok = (value_proj_.IsNf4() && value_proj_.AsNf4()->supports_decode_graph()) ||
-                              value_proj_.IsMlxAffine();
+                              value_proj_.IsMlxAffine() ||
+                              (value_proj_.IsBf16() && value_proj_.AsBf16() &&
+                               value_proj_.AsBf16()->supports_decode_graph());
     if (!key_graph_ok || !val_graph_ok) {
         throw std::invalid_argument(
-            "Qwen4ExpPle: graph view requires packed NF4 or MLX decode without LoRA");
+            "Qwen4ExpPle: graph view requires packed NF4, MLX, or BF16 decode without LoRA");
     }
 
     // Workspace growth and head initialization are host-side preparation and

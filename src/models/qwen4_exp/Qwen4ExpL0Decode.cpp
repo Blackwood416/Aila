@@ -49,6 +49,13 @@ bool bnb4_l0_eligible(const Bnb4BitLinear& lin) {
 }
 
 bool quant_l0_eligible(const Projection& proj) {
+    if (proj.IsBf16()) {
+        const auto* lin = proj.AsBf16();
+        return lin && lin->supports_decode_graph() &&
+               lin->weight() && lin->weight()->valid() &&
+               lin->weight()->dtype() == aila::DType::bf16 &&
+               lin->in_features() > 0 && lin->out_features() > 0;
+    }
     if (proj.IsNf4()) return bnb4_l0_eligible(*proj.AsNf4());
     if (proj.IsMlxAffine()) {
         const auto* lin = proj.AsMlxAffine();
@@ -114,6 +121,21 @@ void append_mlx_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
 
 void append_quant_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
                           const Projection& proj, void* x_ptr, void* y_ptr, int rows = 1) {
+    if (proj.IsBf16()) {
+        const Linear& lin = *proj.AsBf16();
+        const int N = lin.out_features();
+        const int K = lin.in_features();
+        const auto w_v = aurex::TensorView::make_2d(
+            const_cast<void*>(lin.weight()->data()), N, K, aurex::DType::BF16);
+        const auto x_v = (rows == 1)
+            ? aurex::TensorView::make_1d(x_ptr, K, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(x_ptr, rows, K, aurex::DType::BF16);
+        const auto y_v = (rows == 1)
+            ? aurex::TensorView::make_1d(y_ptr, N, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(y_ptr, rows, N, aurex::DType::BF16);
+        aurex::detail::append_gemv_bf16_l0(actx, cl, w_v, x_v, y_v);
+        return;
+    }
     if (proj.IsMlxAffine()) {
         append_mlx_gemv_l0(actx, cl, *proj.AsMlxAffine(), x_ptr, y_ptr, rows);
     } else {
@@ -150,6 +172,23 @@ void append_bnb4_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle_
 void append_quant_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle_t cl,
                                     const Projection& proj, void* x_ptr, void* y_ptr,
                                     int ff_dim, int rows = 1) {
+    if (proj.IsBf16()) {
+        const Linear& lin = *proj.AsBf16();
+        const int K = lin.in_features();
+        if (lin.out_features() != 2 * ff_dim) {
+            throw std::runtime_error("Qwen4Exp L0 BF16 gate_up shape mismatch");
+        }
+        const auto w_v = aurex::TensorView::make_2d(
+            const_cast<void*>(lin.weight()->data()), 2 * ff_dim, K, aurex::DType::BF16);
+        const auto x_v = (rows == 1)
+            ? aurex::TensorView::make_1d(x_ptr, K, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(x_ptr, rows, K, aurex::DType::BF16);
+        const auto y_v = (rows == 1)
+            ? aurex::TensorView::make_1d(y_ptr, ff_dim, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(y_ptr, rows, ff_dim, aurex::DType::BF16);
+        aurex::detail::append_gemv_bf16_gate_up_swiglu_l0(actx, cl, w_v, x_v, y_v);
+        return;
+    }
     if (proj.IsMlxAffine()) {
         const auto& lin = *proj.AsMlxAffine();
         const int N = lin.out_features();
@@ -307,9 +346,6 @@ void fill_kv_stream_write_desc(aurex::KvStreamWriteDesc& dst,
 } // namespace
 
 bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int rows, bool sparse_phase, int plan_way) {
-    // Compressed-tensors W4A16 checkpoints keep dense projections in BF16;
-    // the native L0 plan currently requires quantized dense projections.
-    if (is_ct_int4_) return false;
     if (rows < 1 || rows > 4) return false;
     const bool dims_ok =
         (hidden_size_ == 2560 && cfg_.hc_lowrank == 320 && cfg_.num_experts == 512) ||
@@ -374,8 +410,8 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             !layer.router_w || !layer.shared_expert_gate_w ||
             !quant_l0_eligible(layer.shared_gate_up_proj) ||
             !quant_l0_eligible(layer.shared_down_proj) ||
-            (!is_mlx_ && (!nested_meta.valid || !nested_meta.gu_nested_quant_map_dev ||
-                          !nested_meta.dn_nested_quant_map_dev))) {
+            (!expert_is_mlx4_ && (!nested_meta.valid || !nested_meta.gu_nested_quant_map_dev ||
+                                   !nested_meta.dn_nested_quant_map_dev))) {
             return false;
         }
         if (layer.is_linear) {
@@ -445,7 +481,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     plan->lm_head_q8 = lmHeadQ8Enabled_;
     plan->lm_head_nf4 = lmHeadNf4Enabled_;
     plan->lm_head_mlx = lmHeadMlxEnabled_;
-    plan->is_mlx4 = is_mlx_;
+    plan->is_mlx4 = expert_is_mlx4_;
     static const bool s_head_argmax = aila::env::read_flag("AILA_Q4E_L0_HEAD_ARGMAX", true);
     static const bool s_monolithic = aila::env::read_flag("AILA_Q4E_L0_MONOLITHIC", true);
     plan->head_argmax_enabled = s_head_argmax && is_last;
@@ -471,7 +507,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         rows * cfg_.num_experts_per_tok <= ops::cpu::kMaxExpertBatchTasks &&
         cold_split_num_ == 0 &&
         (rows == 1 || expert_executor_.CanExecuteArenaColdRows(rows));
-    if (is_mlx_ && !plan->monolithic_enabled) return false;
+    if (expert_is_mlx4_ && !plan->monolithic_enabled) return false;
     plan->ple_conv_state_ptr = ple_l0_ok ? session.ple_state_.conv_state.data() : nullptr;
     plan->ple_workspace_gen = ple_l0_ok ? ple_.workspace_generation() : 0;
     plan->sparse_phase = sparse_phase;
@@ -512,7 +548,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
 
     const size_t ctrl_bytes = static_cast<size_t>(rows) * sizeof(aurex::GraphControl);
     const size_t conv_bytes = static_cast<size_t>(rows) * 48u * sizeof(int);
-    const size_t resident_slots_bytes = is_mlx_
+    const size_t resident_slots_bytes = expert_is_mlx4_
         ? (static_cast<size_t>(plan->num_resident_slots) * sizeof(aurex::MoeMlx4SlotDesc))
         : (static_cast<size_t>(plan->num_resident_slots) * sizeof(aurex::MoeNf4NestedSlotDesc));
     ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
@@ -532,7 +568,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     plan->d_ctrl = static_cast<aurex::GraphControl*>(alloc_dev(ctrl_bytes, "zeMemAllocDevice(d_ctrl)"));
     plan->d_conv_heads = static_cast<int*>(alloc_dev(conv_bytes, "zeMemAllocDevice(d_conv_heads)"));
     plan->d_ple_conv_head = static_cast<int*>(alloc_dev(64, "zeMemAllocDevice(d_ple_conv_head)"));
-    if (is_mlx_) {
+    if (expert_is_mlx4_) {
         plan->d_resident_mlx4_slots = static_cast<aurex::MoeMlx4SlotDesc*>(
             alloc_dev(resident_slots_bytes, "zeMemAllocDevice(d_resident_mlx4_slots)"));
     } else {
@@ -550,7 +586,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     plan->h_ctrl = static_cast<aurex::GraphControl*>(alloc_host(ctrl_bytes, "zeMemAllocHost(h_ctrl)"));
     plan->h_conv_heads = static_cast<int*>(alloc_host(conv_bytes, "zeMemAllocHost(h_conv_heads)"));
     plan->h_ple_conv_head = static_cast<int*>(alloc_host(64, "zeMemAllocHost(h_ple_conv_head)"));
-    if (is_mlx_) {
+    if (expert_is_mlx4_) {
         plan->h_resident_mlx4_slots = static_cast<aurex::MoeMlx4SlotDesc*>(
             alloc_host(resident_slots_bytes, "zeMemAllocHost(h_resident_mlx4_slots)"));
     } else {
@@ -609,9 +645,9 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         plan->sync_slots_cl = cl;
         l0_check(zeCommandListAppendMemoryCopy(
                      cl,
-                     is_mlx_ ? static_cast<void*>(plan->d_resident_mlx4_slots)
+                     expert_is_mlx4_ ? static_cast<void*>(plan->d_resident_mlx4_slots)
                              : static_cast<void*>(plan->d_resident_slots),
-                     is_mlx_ ? static_cast<const void*>(plan->h_resident_mlx4_slots)
+                     expert_is_mlx4_ ? static_cast<const void*>(plan->h_resident_mlx4_slots)
                              : static_cast<const void*>(plan->h_resident_slots),
                      resident_slots_bytes,
                      nullptr, 0, nullptr),
@@ -740,7 +776,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
 
         append_hc_l0(actx, cl, layer.mlp_hc, buf_,
                      buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(),
-                     /*with_inject=*/true, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows, !is_mlx_);
+                     /*with_inject=*/true, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows, !raw_hf_norms_);
         l0_barrier(cl);
         aurex::l0::append_moe_front_fused_bf16_l0(
             actx, cl,
@@ -772,7 +808,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             actx, cl, layer.shared_gate_up_proj,
             buf_.x.data(), buf_.shared_inter_buf.data(),
             cfg_.shared_expert_intermediate_size, rows);
-        if (is_mlx_) {
+        if (expert_is_mlx4_) {
             aurex::l0::append_moe_mlx4_gate_up_swiglu_routed_bf16_l0(
                 actx, cl,
                 plan->d_resident_mlx4_slots, layer_slot_map, router_host_ids_,
@@ -791,7 +827,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         append_quant_gemv_l0(
             actx, cl, layer.shared_down_proj,
             buf_.shared_inter_buf.data(), buf_.shared_out_buf.data(), rows);
-        if (is_mlx_) {
+        if (expert_is_mlx4_) {
             aurex::l0::append_moe_mlx4_down_to_rank_routed_f32_l0(
                 actx, cl,
                 plan->d_resident_mlx4_slots, layer_slot_map, router_host_ids_,
@@ -827,7 +863,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         if (!plan->monolithic_enabled) plan->layer_cl[L] = cl;
         append_hc_l0(actx, cl, layer.attn_hc, buf_,
                      pending_y, pending_inj,
-                     /*with_inject=*/true, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows, !is_mlx_);
+                     /*with_inject=*/true, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows, !raw_hf_norms_);
         l0_barrier(cl);
         if (rows > 1 && dflash2_capture_.aux_hidden_concat_dev != nullptr &&
             dflash2_capture_.capture_layer_indices != nullptr &&
@@ -1153,7 +1189,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         } else {
         append_hc_l0(actx, cl, mixer_, buf_,
                      buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(),
-                     /*with_inject=*/false, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows, !is_mlx_);
+                     /*with_inject=*/false, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows, !raw_hf_norms_);
         l0_barrier(cl);
         if (lmHeadMlxEnabled_) {
             append_mlx_gemv_l0(actx, cl, lm_head_mlx_, buf_.x.data(), buf_.logits.data(), rows);
@@ -1322,7 +1358,7 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         plan_slot->lm_head_q8 == lmHeadQ8Enabled_ &&
         plan_slot->lm_head_nf4 == lmHeadNf4Enabled_ &&
         plan_slot->lm_head_mlx == lmHeadMlxEnabled_ &&
-        plan_slot->is_mlx4 == is_mlx_ &&
+        plan_slot->is_mlx4 == expert_is_mlx4_ &&
         (!plan_slot->ple_l0_enabled || (plan_slot->ple_conv_state_ptr == session.ple_state_.conv_state.data() &&
                                         plan_slot->ple_workspace_gen == ple_.workspace_generation() &&
                                         !session.ple_state_.conv_head_dev.valid())) &&
@@ -2753,7 +2789,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
         } else {
         append_hc_l0(actx, cl, mixer_, buf_,
                      buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(),
-                     /*with_inject=*/false, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows, !is_mlx_);
+                     /*with_inject=*/false, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows, !raw_hf_norms_);
         l0_barrier(cl);
         if (lmHeadMlxEnabled_) {
             append_mlx_gemv_l0(actx, cl, lm_head_mlx_, buf_.x.data(), buf_.logits.data(), rows);
