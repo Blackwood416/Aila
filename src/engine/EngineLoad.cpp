@@ -161,6 +161,15 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                     }
                     return true;
                 }
+                if (spec.family == ModelFamily::Dory2) {
+                    if (quant.group_size != 64) {
+                        if (error_message) {
+                            *error_message = "Dory2 MLX affine currently supports only group_size=64 weights";
+                        }
+                        return false;
+                    }
+                    return true;
+                }
                 if (error_message) {
                     *error_message = "MLX affine quantization is currently supported only for Qwen3 dense, Qwen3.5 hybrid, Qwen4Exp, and MuseGlimmer models";
                 }
@@ -390,6 +399,26 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                               impl_->config_.vocab_size, ml5_cfg.n_routed_experts,
                               ml5_cfg.num_experts_per_tok, ml5_cfg.moe_latent_size,
                               ml5_cfg.router_bias_space.c_str());
+            } else if (impl_->model_spec_.family == ModelFamily::Dory2) {
+                const auto& d2 = impl_->model_spec_.dory2;
+                impl_->config_.hidden_size = d2.hidden_size;
+                impl_->config_.num_hidden_layers = static_cast<int>(d2.layer_pattern.size());
+                impl_->config_.num_attention_heads = d2.num_attention_heads;
+                impl_->config_.num_key_value_heads = d2.num_key_value_heads;
+                impl_->config_.head_dim = d2.head_dim;
+                impl_->config_.intermediate_size = d2.intermediate_size;
+                impl_->config_.vocab_size = d2.vocab_size;
+                impl_->config_.max_position_embeddings = d2.max_position_embeddings;
+                impl_->config_.rms_norm_eps = d2.rms_norm_eps;
+                impl_->config_.tie_word_embeddings = d2.tie_word_embeddings;
+                impl_->config_.bos_token_id = d2.bos_token_id;
+                impl_->config_.eos_token_id = d2.eos_token_id;
+                impl_->tokenizer_.register_eos_token(d2.eos_token_id);
+                AILA_LOG_INFO("[ModelSpec] model_type=%s family=dory2 text_hidden=%d layers=%d vocab=%d loops=%d n_input=%d n_recurrent=%d n_output=%d",
+                              impl_->model_spec_.model_type.c_str(),
+                              impl_->config_.hidden_size, impl_->config_.num_hidden_layers,
+                              impl_->config_.vocab_size, d2.n_recurrent_loops,
+                              d2.n_input_layers, d2.n_recurrent_layers, d2.n_output_layers);
             } else {
                 impl_->config_ = impl_->model_spec_.qwen3;
                 AILA_LOG_INFO("[ModelSpec] model_type=%s family=qwen3_dense hidden=%d layers=%d vocab=%d",

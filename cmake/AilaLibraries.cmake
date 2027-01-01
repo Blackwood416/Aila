@@ -79,6 +79,13 @@ set(MODEL_MISTRAL5_SOURCES
     src/models/mistral_large5/MistralLarge5Backend.cpp
 )
 
+set(MODEL_DORY2_SOURCES
+    src/ops/dory2/Dory2Ops.cpp
+    src/ops/dory2/Dory2L0Ops.cpp
+    src/models/dory2/Dory2Backend.cpp
+    src/models/dory2/Dory2L0Decode.cpp
+)
+
 set(VISION_QWEN35_SOURCES
     src/vision/Qwen35VisionEncoder.cpp
 )
@@ -459,6 +466,15 @@ target_include_directories(AilaModelMistral5 PUBLIC
     "${PROJECT_SOURCE_DIR}/src"
 )
 
+add_library(AilaModelDory2 STATIC ${MODEL_DORY2_SOURCES})
+target_compile_definitions(AilaModelDory2 PRIVATE AILA_STATIC_LIB)
+target_link_libraries(AilaModelDory2 PRIVATE AilaSyclKernelOptions)
+target_link_libraries(AilaModelDory2 PUBLIC AilaCoreOps)
+target_include_directories(AilaModelDory2 PUBLIC
+    "${PROJECT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/src"
+)
+
 add_library(AilaDFlash2Draft STATIC
     src/ops/speculative/DFlash2L0Ops.cpp
     src/models/speculative/DFlash2DraftModel.cpp
@@ -511,6 +527,7 @@ target_link_libraries(AilaEngine PUBLIC
     AilaModelAudio
     AilaModelDiffusion
     AilaModelMistral5
+    AilaModelDory2
 )
 target_include_directories(AilaEngine PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
@@ -546,6 +563,7 @@ list(REMOVE_ITEM AILA_MODEL_MISTRAL5_SYCL_PCH_SOURCES
     src/ops/mistral_large5/MistralLarge5CpuExpertOps.cpp
 )
 aila_enable_sycl_pch(AilaModelMistral5 SOURCES ${AILA_MODEL_MISTRAL5_SYCL_PCH_SOURCES})
+aila_enable_sycl_pch(AilaModelDory2 SOURCES ${MODEL_DORY2_SOURCES})
 aila_enable_sycl_pch(AilaVisionQwen35 SOURCES ${VISION_QWEN35_SOURCES})
 aila_enable_sycl_pch(AilaModelQwen35 SOURCES ${MODEL_QWEN35_SOURCES})
 
@@ -629,6 +647,7 @@ else()
         AilaModelAudio
         AilaModelDiffusion
         AilaModelMistral5
+        AilaModelDory2
         AilaDFlash2Draft
         AilaDFlash2Runtime
         AilaEngine

@@ -1675,6 +1675,16 @@ std::shared_ptr<LoadedModel> LoadedModel::LoadMistralLarge5Mxfp4(
     return Load(std::move(runtime), modelDirectory, options, ModelFamily::MistralLarge5);
 }
 
+std::shared_ptr<LoadedModel> LoadedModel::LoadDory2Bf16(
+    std::shared_ptr<DeviceRuntime> runtime, const std::string& modelDirectory, ModelOptions options) {
+    return Load(std::move(runtime), modelDirectory, options, ModelFamily::Dory2, true);
+}
+
+std::shared_ptr<LoadedModel> LoadedModel::LoadDory2Mlx(
+    std::shared_ptr<DeviceRuntime> runtime, const std::string& modelDirectory, ModelOptions options) {
+    return Load(std::move(runtime), modelDirectory, options, ModelFamily::Dory2);
+}
+
 std::shared_ptr<LoadedModel> LoadedModel::Load(
     std::shared_ptr<DeviceRuntime> runtime,
     const std::string& modelDirectory,

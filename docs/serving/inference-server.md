@@ -34,7 +34,7 @@ Precedence: `CLI > Config JSON (--config) > Env` (exception: `restart_required.e
 |---|---|---|
 | `--config` | `<exe_dir>/aila-server.json` | Optional persistent JSON config (CLI flags always override) |
 | `--host` / `--port` | `127.0.0.1` / `8080` | Bind address and port |
-| `--model` / `--model-id` / `--backend` | — | Model directory, OpenAI model ID, and backend (`auto`, `qwen3_nf4`, `qwen3_bf16`, `qwen35_nf4`, `qwen35_bf16`, `qwen4exp_nf4`, `muse_glimmer_mlx4`, `mistral_large5_mxfp4`, `diffusion_gemma_nf4`, `qwen3_asr`, `qwen3_forced_aligner`, `qwen3_tts`, `voxcpm2`, `yolo26`) |
+| `--model` / `--model-id` / `--backend` | — | Model directory, OpenAI model ID, and backend (`auto`, `qwen3_nf4`, `qwen3_bf16`, `qwen35_nf4`, `qwen35_bf16`, `qwen4exp_nf4`, `muse_glimmer_mlx4`, `mistral_large5_mxfp4`, `dory2_bf16`, `dory2_mlx`, `diffusion_gemma_nf4`, `qwen3_asr`, `qwen3_forced_aligner`, `qwen3_tts`, `voxcpm2`, `yolo26`) |
 | `--worker` | `<exe_dir>/AilaWorker[.exe]` | Path to matching `AilaWorker` binary (verified by build identity) |
 | `--context` / `--max-new-tokens` | `4096` / default | Context window and default completion cap |
 | `--sessions` / `--decode-batch-size` | `4` / `4` | Per-worker concurrent slots (CLI and `POST /api/config` `restart_required.sessions` `1..8`) and decode batch width (`1..4`, `<= --sessions`) |

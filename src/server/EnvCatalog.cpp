@@ -379,6 +379,26 @@ const std::vector<EnvVarSpec>& GetEnvCatalog() {
          "Default Tekken v15 reasoning_effort for MistralLarge5/NemoChonk (low / high / max / none).", "",
          ConfigTier::Standard, ""},
 
+        // 6c. Dory 2.0 4B
+        {"AILA_DORY2_LOOPS", "Dory2 4B", "int", "auto",
+         "Recurrent loop count override for Dory2 4B (auto/0 uses config n_recurrent_loops; 1..loop_conditioning_max_loops overrides).", "",
+         ConfigTier::Experimental, ""},
+        {"AILA_DORY2_KV_CACHE", "Dory2 4B", "string", "auto",
+         "Recurrent attention KV cache mode for Dory2 4B: auto uses config recurrent_kv_cache_mode; per_loop or last_loop overrides.", "",
+         ConfigTier::Experimental, ""},
+        {"AILA_DORY2_PREFILL_CHUNK", "Dory2 4B", "int", "128",
+         "Prefill chunk size in tokens for Dory2 4B.", "",
+         ConfigTier::Experimental, ""},
+        {"AILA_DORY2_L0_GRAPH", "Dory2 4B", "bool", "1",
+         "Enable (1) or disable (0) the native Level Zero decode graph for Dory2 4B MLX affine.", "",
+         ConfigTier::Experimental, ""},
+        {"AILA_DORY2_DISABLE_FUSE", "Dory2 4B", "bool", "0",
+         "Disable horizontal projection fusion in Dory2 4B for A/B debugging.", "",
+         ConfigTier::Test, ""},
+        {"AILA_DORY2_CHECK_FUSE", "Dory2 4B", "bool", "0",
+         "Enable numerical cross-check between fused and unfused Dory2 4B projections.", "",
+         ConfigTier::Test, ""},
+
         // 7. ASR / TTS / YOLO / DiffusionGemma
         {"AILA_BF16_GEMV", "ASR / TTS / YOLO / DiffusionGemma", "int", "1",
          "Native BF16 GEMV kernel for BF16 linear decode & TTS (0=fallback).", "",

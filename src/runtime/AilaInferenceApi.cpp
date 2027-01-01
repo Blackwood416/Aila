@@ -603,7 +603,7 @@ int32_t AILA_INFERENCE_CALL aila_inference_model_load(
         CheckHandleOutput(output);
         const auto path = Utf8Path(directory);
         const auto settings = ModelOptions(options);
-        Require(backend >= AILA_INFERENCE_QWEN3_NF4 && backend <= AILA_INFERENCE_MISTRAL_LARGE5_MXFP4, "Unknown model backend");
+        Require(backend >= AILA_INFERENCE_QWEN3_NF4 && backend <= AILA_INFERENCE_DORY2_MLX, "Unknown model backend");
         const auto parent = Handles().Acquire<ClientEntry>(client, Kind::Client);
         auto entry = std::make_shared<ModelEntry>();
         entry->limits = parent->limits;
@@ -621,6 +621,10 @@ int32_t AILA_INFERENCE_CALL aila_inference_model_load(
             entry->value = parent->value->LoadMuseGlimmer(path, settings, Milliseconds(timeout));
         else if (backend == AILA_INFERENCE_MISTRAL_LARGE5_MXFP4)
             entry->value = parent->value->LoadMistralLarge5(path, settings, Milliseconds(timeout));
+        else if (backend == AILA_INFERENCE_DORY2_BF16)
+            entry->value = parent->value->LoadDory2Bf16(path, settings, Milliseconds(timeout));
+        else if (backend == AILA_INFERENCE_DORY2_MLX)
+            entry->value = parent->value->LoadDory2Mlx(path, settings, Milliseconds(timeout));
         else
             entry->value = parent->value->LoadQwen3Bf16(path, settings, Milliseconds(timeout));
         *output = reservation.Commit(std::move(entry));

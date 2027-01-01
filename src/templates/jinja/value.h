@@ -716,18 +716,17 @@ struct value_func_t : public value_t {
     virtual bool is_hashable() const override { return false; }
     virtual hasher unique_hash() const noexcept override {
         // Note: this is unused for now, we don't support function as object keys
-        // use function pointer as unique identifier
-        const auto target = val_func.target<func_hptr>();
-        return hasher(typeid(*this)).update(&target, sizeof(target));
+        // Use the callable type id and the function name. std::function::target<func_hptr>()
+        // is avoided: clang-cl (icx-cl) rejects the reinterpret_cast inside MSVC STL 14.37.
+        const std::type_info * ti = &val_func.target_type();
+        return hasher(typeid(*this)).update(&ti, sizeof(ti));
     }
 protected:
     virtual bool equivalent(const value_t & other) const override {
         // Note: this is unused for now, we don't support function as object keys
-        // compare function pointers
-        // (val_func == other.val_func does not work as std::function::operator== is only used for nullptr check)
-        const auto target_this  = this->val_func.target<func_hptr>();
-        const auto target_other = other.val_func.target<func_hptr>();
-        return typeid(*this) == typeid(other) && target_this == target_other;
+        return typeid(*this) == typeid(other) &&
+               name == static_cast<const value_func_t &>(other).name &&
+               this->val_func.target_type() == other.val_func.target_type();
     }
 };
 using value_func = std::shared_ptr<value_func_t>;

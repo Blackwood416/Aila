@@ -1320,6 +1320,16 @@ std::shared_ptr<InferenceModel> InferenceClient::LoadMistralLarge5(
     return LoadModel(std::string(kBackendMistralLarge5Mxfp4), directory, options, timeout);
 }
 
+std::shared_ptr<InferenceModel> InferenceClient::LoadDory2Bf16(
+    const std::string& directory, InferenceModelOptions options, std::chrono::milliseconds timeout) {
+    return LoadModel(std::string(kBackendDory2Bf16), directory, options, timeout);
+}
+
+std::shared_ptr<InferenceModel> InferenceClient::LoadDory2Mlx(
+    const std::string& directory, InferenceModelOptions options, std::chrono::milliseconds timeout) {
+    return LoadModel(std::string(kBackendDory2Mlx), directory, options, timeout);
+}
+
 std::shared_ptr<InferenceModel> InferenceClient::LoadModel(
     const std::string& backend, const std::string& directory, InferenceModelOptions options,
     std::chrono::milliseconds timeout) {

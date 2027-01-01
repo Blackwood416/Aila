@@ -457,4 +457,60 @@ inline SessionMemoryReservation mistral_large5_session_memory(
     return {total, 0};
 }
 
+inline SessionMemoryReservation dory2_session_memory(
+    const Dory2TextConfig& config, int capacity) {
+    const size_t cap = positive_memory_dimension(capacity);
+    const size_t loops = positive_memory_dimension(config.n_recurrent_loops);
+    const size_t n_in = positive_memory_dimension(config.n_input_layers);
+    const size_t n_rec = positive_memory_dimension(config.n_recurrent_layers);
+    const size_t n_out = positive_memory_dimension(config.n_output_layers);
+    const size_t pattern_len = config.layer_pattern.size();
+
+    const size_t hv = positive_memory_dimension(config.linear_num_value_heads);
+    const size_t hk = positive_memory_dimension(config.linear_num_key_heads);
+    const size_t dk = positive_memory_dimension(config.linear_key_head_dim);
+    const size_t dv = positive_memory_dimension(config.linear_value_head_dim);
+    const size_t m = positive_memory_dimension(config.linear_num_householder);
+    const size_t K = positive_memory_dimension(config.linear_conv_kernel_dim);
+    const size_t conv_rows = (K > 1) ? (K - 1) : 0;
+    const size_t conv_dim = checked_memory_sum(
+        checked_memory_product(checked_memory_product(m, hv), dv),
+        checked_memory_product(checked_memory_sum(m, 1),
+                               checked_memory_product(hk, dk)));
+    const size_t gdp_bytes = checked_memory_sum(
+        checked_memory_product(checked_memory_product(conv_rows, conv_dim), sizeof(uint16_t)),
+        checked_memory_product(checked_memory_product(hv, checked_memory_product(dk, dv)),
+                               sizeof(float)));
+    const size_t kv_bytes = checked_memory_product(
+        checked_memory_product(size_t{2} * sizeof(uint16_t),
+                               checked_memory_product(
+                                   positive_memory_dimension(config.num_key_value_heads),
+                                   positive_memory_dimension(config.head_dim))),
+        cap);
+    const bool last_loop = (config.recurrent_kv_cache_mode == "last_loop");
+
+    size_t total = 0;
+    const size_t virtual_layers = n_in + checked_memory_product(n_rec, loops) + n_out;
+    for (size_t il = 0; il < virtual_layers; ++il) {
+        size_t p = 0;
+        if (il < n_in) p = il;
+        else if (il < n_in + checked_memory_product(n_rec, loops)) p = n_in + (il - n_in) % n_rec;
+        else p = n_in + n_rec + (il - n_in - checked_memory_product(n_rec, loops));
+        const char kind = (p < pattern_len) ? config.layer_pattern[p] : '-';
+        if (kind == 'M') {
+            total = checked_memory_sum(total, gdp_bytes);
+        } else if (kind == '*') {
+            const bool recurrent_attn = (p >= n_in && p < n_in + n_rec);
+            if (recurrent_attn && last_loop) {
+                // Shared KV cache across loops: the first loop owns the bytes.
+                const bool first_loop = (il < n_in + n_rec);
+                if (first_loop) total = checked_memory_sum(total, kv_bytes);
+            } else {
+                total = checked_memory_sum(total, kv_bytes);
+            }
+        }
+    }
+    return {total, 0};
+}
+
 } // namespace aila::memory

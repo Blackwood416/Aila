@@ -245,6 +245,18 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
             }
             if (detail) *detail = "MistralLarge5 server backend requires MXFP4 weights";
             return std::nullopt;
+        case ModelFamily::Dory2:
+            if (!spec.is_quantized()) {
+                if (detail) *detail = "model_type=" + spec.model_type + ", bf16";
+                return std::string("dory2_bf16");
+            }
+            if (spec.is_mlx_affine() && spec.quantization.group_size == 64) {
+                if (detail) *detail = "model_type=" + spec.model_type + ", mlx_affine_" +
+                                                   std::to_string(spec.quantization.bits) + "bit";
+                return std::string("dory2_mlx");
+            }
+            if (detail) *detail = "Dory2 server backend requires BF16 or MLX affine (group_size=64) weights";
+            return std::nullopt;
         case ModelFamily::DiffusionGemma:
             if (spec.is_bitsandbytes_4bit()) {
                 if (detail) {
