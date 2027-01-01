@@ -294,7 +294,7 @@ value binary_expression::execute_impl(context & ctx) {
     throw std::runtime_error("Unknown operator \"" + op.value + "\" between " + left_val->type() + " and " + right_val->type());
 }
 
-static value try_builtin_func(context & ctx, const std::string & name, value & input, bool undef_on_missing = false) {
+static value try_builtin_func_opt(context & ctx, const std::string & name, value & input) {
     JJ_DEBUG("Trying built-in function '%s' for type %s", name.c_str(), input->type().c_str());
     if (ctx.is_get_stats) {
         value_t::stats_t::mark_used(input);
@@ -305,6 +305,13 @@ static value try_builtin_func(context & ctx, const std::string & name, value & i
     if (it != builtins.end()) {
         JJ_DEBUG("Binding built-in '%s'", name.c_str());
         return mk_val<value_func>(name, it->second, input);
+    }
+    return nullptr;
+}
+
+static value try_builtin_func(context & ctx, const std::string & name, value & input, bool undef_on_missing = false) {
+    if (value builtin = try_builtin_func_opt(ctx, name, input)) {
+        return builtin;
     }
     if (undef_on_missing) {
         return mk_val<value_undefined>(name);
@@ -520,8 +527,6 @@ value for_statement::execute_impl(context & ctx) {
 
     std::vector<value> filtered_items;
     for (size_t i = 0; i < items.size(); ++i) {
-        context loop_scope(scope);
-
         value current = items[i];
 
         std::function<void(context&)> scope_update_fn = [](context &) { /* no-op */};
@@ -567,6 +572,7 @@ value for_statement::execute_impl(context & ctx) {
         }
 
         if (select_expr && test_expr) {
+            context loop_scope(scope);
             scope_update_fn(loop_scope);
             value test_val = test_expr->execute(loop_scope);
             if (!test_val->as_bool()) {
@@ -746,50 +752,68 @@ value macro_statement::execute_impl(context & ctx) {
 value member_expression::execute_impl(context & ctx) {
     value object = this->object->execute(ctx);
 
-    value property;
-    if (this->computed) {
-        // syntax: obj[expr]
-        JJ_DEBUG("Member expression, computing property type %s", this->property->type().c_str());
-
-        if (is_stmt<slice_expression>(this->property)) {
-            auto s = cast_stmt<slice_expression>(this->property);
-            value start_val = s->start_expr ? s->start_expr->execute(ctx) : mk_val<value_none>();
-            value stop_val  = s->stop_expr  ? s->stop_expr->execute(ctx)  : mk_val<value_none>();
-            value step_val  = s->step_expr  ? s->step_expr->execute(ctx)  : mk_val<value_none>();
-
-            // translate to function call: obj.slice(start, stop, step)
-            JJ_DEBUG("Member expression is a slice: start %s, stop %s, step %s",
-                     start_val->as_repr().c_str(),
-                     stop_val->as_repr().c_str(),
-                     step_val->as_repr().c_str());
-            auto slice_func = try_builtin_func(ctx, "slice", object);
-            func_args args(ctx);
-            args.push_back(start_val);
-            args.push_back(stop_val);
-            args.push_back(step_val);
-            return slice_func->invoke(args);
-        } else {
-            property = this->property->execute(ctx);
-        }
-    } else {
+    if (!this->computed) {
         // syntax: obj.prop
         if (!is_stmt<identifier>(this->property)) {
             throw std::runtime_error("Static member property must be an identifier");
         }
-        property = mk_val<value_string>(cast_stmt<identifier>(this->property)->val);
-        std::string prop = property->as_string().str();
+        const std::string & prop = cast_stmt<identifier>(this->property)->val;
         JJ_DEBUG("Member expression, object type %s, static property '%s'", object->type().c_str(), prop.c_str());
 
         // behavior of jinja2: obj having prop as a built-in function AND 'prop', as an object key,
         // then obj.prop returns the built-in function, not the property value.
         // while obj['prop'] returns the property value.
         // example: {"obj": {"items": 123}} -> obj.items is the built-in function, obj['items'] is 123
-
-        value val = try_builtin_func(ctx, prop, object, true);
-        if (!is_val<value_undefined>(val)) {
-            return val;
+        if (value builtin = try_builtin_func_opt(ctx, prop, object)) {
+            return builtin;
         }
-        // else, fallthrough to normal property access below
+
+        value val;
+        if (is_val<value_undefined>(object)) {
+            JJ_DEBUG("%s", "Accessing property on undefined object, returning undefined");
+            val = mk_val<value_undefined>("object_property");
+        } else if (is_val<value_object>(object)) {
+            value missing;
+            val = object->at(prop, missing);
+            if (!val) {
+                val = mk_val<value_undefined>(prop);
+            }
+            JJ_DEBUG("Accessed property '%s' value, got type: %s", prop.c_str(), val->type().c_str());
+        } else {
+            val = mk_val<value_undefined>(prop);
+        }
+
+        if (ctx.is_get_stats && val && object) {
+            value_t::stats_t::mark_used(val);
+            value_t::stats_t::mark_used(object);
+            object->stats.ops.insert("object_access");
+        }
+        return val;
+    }
+
+    // syntax: obj[expr]
+    JJ_DEBUG("Member expression, computing property type %s", this->property->type().c_str());
+
+    value property;
+    if (is_stmt<slice_expression>(this->property)) {
+        auto s = cast_stmt<slice_expression>(this->property);
+        value start_val = s->start_expr ? s->start_expr->execute(ctx) : mk_val<value_none>();
+        value stop_val  = s->stop_expr  ? s->stop_expr->execute(ctx)  : mk_val<value_none>();
+        value step_val  = s->step_expr  ? s->step_expr->execute(ctx)  : mk_val<value_none>();
+
+        // translate to function call: obj.slice(start, stop, step)
+        JJ_DEBUG("Member expression is a slice: start %s, stop %s, step %s",
+                 start_val->as_repr().c_str(),
+                 stop_val->as_repr().c_str(),
+                 step_val->as_repr().c_str());
+        auto slice_func = try_builtin_func(ctx, "slice", object);
+        func_args args(ctx);
+        args.push_back(start_val);
+        args.push_back(stop_val);
+        args.push_back(step_val);
+        return slice_func->invoke(args);
+    } else {
+        property = this->property->execute(ctx);
     }
 
     JJ_DEBUG("Member expression on object type %s, property type %s", object->type().c_str(), property->type().c_str());
@@ -807,12 +831,11 @@ value member_expression::execute_impl(context & ctx) {
         return val;
 
     } else if (is_val<value_object>(object)) {
-        auto key = property->as_string().str();
         val = object->at(property, val);
         if (is_val<value_undefined>(val)) {
-            val = try_builtin_func(ctx, key, object, true);
+            val = try_builtin_func(ctx, property->as_string().str(), object, true);
         }
-        JJ_DEBUG("Accessed property '%s' value, got type: %s", key.c_str(), val->type().c_str());
+        JJ_DEBUG("Accessed property '%s' value, got type: %s", property->as_string().str().c_str(), val->type().c_str());
 
     } else if (is_val<value_array>(object) || is_val<value_string>(object)) {
         if (is_val<value_int>(property)) {

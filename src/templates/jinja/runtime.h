@@ -8,6 +8,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #define JJ_DEBUG(msg, ...)  do { if (g_jinja_debug) printf("%s:%-3d : " msg "\n", FILENAME, __LINE__, __VA_ARGS__); } while (0)
@@ -58,49 +59,60 @@ struct context {
         : context(std::make_shared<std::string>(std::move(src))) {}
 
     explicit context(std::shared_ptr<std::string> src_ptr)
-        : src(src_ptr ? std::move(src_ptr) : std::make_shared<std::string>()) {
-        env = mk_val<value_object>();
-        env->has_builtins = false; // context object has no builtins
-        env->insert("true",  mk_val<value_bool>(true));
-        env->insert("True",  mk_val<value_bool>(true));
-        env->insert("false", mk_val<value_bool>(false));
-        env->insert("False", mk_val<value_bool>(false));
-        env->insert("none",  mk_val<value_none>());
-        env->insert("None",  mk_val<value_none>());
-        current_time = std::time(nullptr);
+        : src(src_ptr ? std::move(src_ptr) : std::make_shared<std::string>())
+        , current_time(std::time(nullptr)) {
+        vars.reserve(16);
+        vars.emplace("true",  mk_val<value_bool>(true));
+        vars.emplace("True",  mk_val<value_bool>(true));
+        vars.emplace("false", mk_val<value_bool>(false));
+        vars.emplace("False", mk_val<value_bool>(false));
+        vars.emplace("none",  mk_val<value_none>());
+        vars.emplace("None",  mk_val<value_none>());
     }
     ~context() = default;
 
-    context(const context & parent) : context() {
-        // inherit variables (for example, when entering a new scope)
-        auto & pvar = parent.env->as_ordered_object();
-        for (const auto & pair : pvar) {
-            set_val(pair.first, pair.second);
-        }
-        current_time = parent.current_time;
-        is_get_stats = parent.is_get_stats;
-        src = parent.src;
-    }
+    context(const context & parent_ctx)
+        : src(parent_ctx.src)
+        , current_time(parent_ctx.current_time)
+        , is_get_stats(parent_ctx.is_get_stats)
+        , parent(&parent_ctx) {}
 
-    value get_val(const std::string & name) {
-        value default_val = mk_val<value_undefined>(name);
-        return env->at(name, default_val);
+    value get_val(const std::string & name) const {
+        for (const context * cur = this; cur != nullptr; cur = cur->parent) {
+            auto it = cur->vars.find(name);
+            if (it != cur->vars.end()) {
+                return it->second;
+            }
+        }
+        return mk_val<value_undefined>(name);
     }
 
     void set_val(const std::string & name, const value & val) {
-        env->insert(name, val);
+        vars[name] = val;
     }
 
     void set_val(const value & name, const value & val) {
-        env->insert(name, val);
+        vars[name->as_string().str()] = val;
     }
 
     void print_vars() const {
-        printf("Context Variables:\n%s\n", value_to_json(env, 2).c_str());
+        std::vector<const context *> chain;
+        for (const context * cur = this; cur != nullptr; cur = cur->parent) {
+            chain.push_back(cur);
+        }
+        auto merged = mk_val<value_object>();
+        merged->has_builtins = false;
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            for (const auto & pair : (*it)->vars) {
+                merged->insert(pair.first, pair.second);
+            }
+        }
+        printf("Context Variables:\n%s\n", value_to_json(merged, 2).c_str());
     }
 
 private:
-    value_object env;
+    const context * parent = nullptr;
+    std::unordered_map<std::string, value> vars;
 };
 
 /**
