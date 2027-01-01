@@ -48,6 +48,61 @@ void run_chat_template_engine_tests() {
     AILA_CHAT_EXPECT_TRUE(output.text.find("\"parameters\": {\"type\": \"object\"") != std::string::npos);
     AILA_CHAT_EXPECT_TRUE(output.text.find("\"parameters\":\"{") == std::string::npos);
     AILA_CHAT_EXPECT_TRUE(output.text.find("<think>") != std::string::npos);
+
+    // ChatTemplateOptions.reasoning_effort must reach the Jinja context, and
+    // an unset or empty option must stay undefined so template defaults apply.
+    {
+        ChatRequest effort_req;
+        effort_req.template_options.reasoning_effort = "low";
+        ChatTemplateRenderInput effort_input;
+        effort_input.template_source =
+            "{{- reasoning_effort | default('xhigh', true) -}}";
+        effort_input.request = &effort_req;
+        std::string effort_error;
+        ChatTemplateRenderOutput effort_output;
+        AILA_CHAT_EXPECT_TRUE(engine.render(effort_input, effort_output, &effort_error));
+        AILA_CHAT_EXPECT_EQ(effort_output.text, std::string("low"));
+
+        effort_req.template_options.reasoning_effort.reset();
+        effort_output = ChatTemplateRenderOutput{};
+        AILA_CHAT_EXPECT_TRUE(engine.render(effort_input, effort_output, &effort_error));
+        AILA_CHAT_EXPECT_EQ(effort_output.text, std::string("xhigh"));
+
+        ChatRequest empty_effort;
+        empty_effort.template_options.reasoning_effort = "";
+        effort_input.request = &empty_effort;
+        effort_output = ChatTemplateRenderOutput{};
+        AILA_CHAT_EXPECT_TRUE(engine.render(effort_input, effort_output, &effort_error));
+        AILA_CHAT_EXPECT_EQ(effort_output.text, std::string("xhigh"));
+    }
+
+    // Native `is [not] sameas false` and `unique(case_sensitive=true)` coverage.
+    {
+        ChatRequest compat_req;
+        ChatTemplateRenderInput compat_input;
+        compat_input.template_source =
+            "{%- set deferred = none -%}"
+            "{%- set flag = false -%}"
+            "{%- if deferred is not sameas false -%}A{%- endif -%}"
+            "{%- if deferred is sameas false -%}B{%- endif -%}"
+            "{%- if flag is sameas false -%}C{%- endif -%}"
+            "{%- if flag is not sameas false -%}D{%- endif -%}"
+            "{%- if nothing_here is not sameas false -%}E{%- endif -%}"
+            "{%- if nothing_here is sameas false -%}F{%- endif -%}"
+            "{%- if 1 is sameas true -%}G{%- endif -%}"
+            "{%- for name in ['search', 'read', 'search', 'Read'] | unique(case_sensitive=true) | sort(case_sensitive=true) -%}"
+            "{{- name -}},"
+            "{%- endfor -%}"
+            "|"
+            "{%- for name in ['Search', 'search', 'read'] | unique | sort -%}"
+            "{{- name -}},"
+            "{%- endfor -%}";
+        compat_input.request = &compat_req;
+        std::string compat_error;
+        ChatTemplateRenderOutput compat_output;
+        AILA_CHAT_EXPECT_TRUE(engine.render(compat_input, compat_output, &compat_error));
+        AILA_CHAT_EXPECT_EQ(compat_output.text, std::string("ACERead,read,search,|Search,read,"));
+    }
 }
 
 } // namespace aila::chat::test

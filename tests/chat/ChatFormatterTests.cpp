@@ -3,7 +3,36 @@
 #include "chat/BuiltinTemplates.hpp"
 #include "chat/ChatSessionState.hpp"
 
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+
 namespace aila::chat::test {
+
+namespace {
+
+std::string read_text_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return "";
+    }
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+}
+
+std::string load_muse_reference_template() {
+    const std::filesystem::path path =
+        std::filesystem::path(__FILE__).parent_path() / "fixtures" /
+        "muse_glimmer_chat_template.jinja";
+    std::string text = read_text_file(path);
+    if (text.empty()) {
+        std::cerr << "[SKIP] Muse Glimmer fixture not found: " << path.string()
+                  << " (Muse Glimmer chat formatter checks will fail)\n";
+    }
+    return text;
+}
+
+} // namespace
 
 void run_chat_formatter_tests() {
     ChatRequest req;
@@ -268,6 +297,100 @@ void run_chat_formatter_tests() {
         AILA_CHAT_EXPECT_EQ(caps.levels.size(), size_t{4});
         AILA_CHAT_EXPECT_TRUE(render_effort(mg_tpl, true, "minimal").find("STRENGTH=8") != std::string::npos);
         AILA_CHAT_EXPECT_TRUE(render_effort(mg_tpl, true, "medium").find("STRENGTH=32") != std::string::npos);
+    }
+
+    // Muse Glimmer full template rendering, missing-template rejection, and
+    // enable_thinking=false passthrough when no enable_thinking gate exists.
+    {
+        const std::string muse_template = load_muse_reference_template();
+        AILA_CHAT_EXPECT_TRUE(!muse_template.empty());
+
+        const auto caps = inspect_reasoning_effort_capabilities(muse_template);
+        AILA_CHAT_EXPECT_TRUE(caps.supported);
+        AILA_CHAT_EXPECT_TRUE(!caps.accepts_off_in_template);
+        AILA_CHAT_EXPECT_EQ(caps.default_level, std::string("xhigh"));
+        AILA_CHAT_EXPECT_EQ(caps.levels.size(), static_cast<size_t>(4));
+        if (caps.levels.size() == 4) {
+            AILA_CHAT_EXPECT_EQ(caps.levels[0], std::string("low"));
+            AILA_CHAT_EXPECT_EQ(caps.levels[1], std::string("medium"));
+            AILA_CHAT_EXPECT_EQ(caps.levels[2], std::string("high"));
+            AILA_CHAT_EXPECT_EQ(caps.levels[3], std::string("xhigh"));
+        }
+
+        ChatRequest base;
+        ChatMessage user;
+        user.role = ChatRole::User;
+        user.content.push_back(ChatContentPart::text_part("Hello"));
+        base.messages.push_back(user);
+
+        // Missing checkpoint template must be rejected instead of falling back to ChatML.
+        {
+            ChatFormatter fmt;
+            ChatFormatInput in;
+            in.request = &base;
+            in.family = ModelFamily::MuseGlimmer;
+            ChatFormatTextResult out;
+            std::string err;
+            AILA_CHAT_EXPECT_TRUE(!fmt.render_text(in, true, out, &err));
+            AILA_CHAT_EXPECT_TRUE(err.find("ATEM") != std::string::npos);
+        }
+
+        auto render_muse = [&](const std::optional<std::string>& effort,
+                               const ChatRequest& source,
+                               bool add_generation_prompt = true) {
+            ChatFormatter fmt;
+            ChatRequest request = source;
+            request.template_options.template_override_text = muse_template;
+            request.template_options.reasoning_effort = effort;
+            ChatFormatInput input;
+            input.request = &request;
+            input.family = ModelFamily::MuseGlimmer;
+            input.tokenizer_chat_template = muse_template;
+            input.bos_token = "<|begin_of_text|>";
+            input.eos_token = "<|eot|>";
+            ChatFormatTextResult out;
+            std::string error;
+            AILA_CHAT_EXPECT_TRUE(fmt.render_text(input, add_generation_prompt, out, &error));
+            return out.text;
+        };
+
+        AILA_CHAT_EXPECT_TRUE(render_muse("low", base).find("Reasoning strength: 8.") != std::string::npos);
+        AILA_CHAT_EXPECT_TRUE(render_muse("xhigh", base).find("Reasoning strength: 512.") != std::string::npos);
+        ChatRequest disabled = base;
+        disabled.template_options.enable_thinking = false;
+        AILA_CHAT_EXPECT_TRUE(render_muse("low", disabled).find("Reasoning strength: 8.") != std::string::npos);
+    }
+
+    // Dict-style effort detection: escaped quotes, reassignments, and trailing decoys.
+    {
+        const std::string escaped_tpl =
+            "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}"
+            "{%- set decoy = {'nope': 1} -%}"
+            "{%- set reasoning_effort_map = {'note': 'it\\'s {curly}', 'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+            "{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}"
+            "{{- raise_exception('bad') -}}{%- endif -%}";
+        const auto escaped_caps = inspect_reasoning_effort_capabilities(escaped_tpl);
+        AILA_CHAT_EXPECT_TRUE(escaped_caps.supported);
+        AILA_CHAT_EXPECT_EQ(escaped_caps.levels.size(), size_t{4});
+
+        const std::string reassigned_tpl =
+            "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}"
+            "{%- set reasoning_effort_map = {'legacy': 1} -%}"
+            "{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+            "{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}"
+            "{{- raise_exception('bad') -}}{%- endif -%}";
+        const auto reassigned_caps = inspect_reasoning_effort_capabilities(reassigned_tpl);
+        AILA_CHAT_EXPECT_TRUE(reassigned_caps.supported);
+        AILA_CHAT_EXPECT_EQ(reassigned_caps.levels.size(), size_t{4});
+
+        const std::string trailing_decoy_tpl =
+            "{%- set reasoning_effort = reasoning_effort | default('high') -%}"
+            "{%- set reasoning_effort_map = {'low': 8, 'high': 256} -%}"
+            "{%- if not (reasoning_effort in reasoning_effort_map) -%}{{- raise_exception('bad') -}}{%- endif -%}"
+            "{%- set other_map = {'minimal': 2, 'maximal': 1024} -%}";
+        const auto trailing_caps = inspect_reasoning_effort_capabilities(trailing_decoy_tpl);
+        AILA_CHAT_EXPECT_TRUE(trailing_caps.supported);
+        AILA_CHAT_EXPECT_EQ(trailing_caps.levels.size(), size_t{2});
     }
     // MistralLarge5 built-in Tekken v15 template with tools & reasoning_effort
     {
