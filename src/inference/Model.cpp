@@ -732,7 +732,7 @@ public:
             if (specCap && specState) {
                 // Muse Glimmer uses 1D sequential positions (no MRoPE) and DFlash-2
                 // captures the post-override target hidden states during vision prefill.
-                const bool isMuse1D = (model->family == ModelFamily::MuseGlimmer);
+                const bool isMuse1D = (model->spec.family == ModelFamily::MuseGlimmer);
                 if (!isMuse1D || curLen == 0) {
                     specCap->OnVisionApplied(*cache, *specState, curLen);
                 }
@@ -1355,7 +1355,7 @@ private:
                 // Muse Glimmer uses 1D sequential positions (no MRoPE), so DFlash-2
                 // captures target hidden states (with injected ViT embeddings) during
                 // vision prefill and continues speculative decode afterwards.
-                const bool isMuse1D = (model->family == ModelFamily::MuseGlimmer);
+                const bool isMuse1D = (model->spec.family == ModelFamily::MuseGlimmer);
                 const bool visionActive = !isMuse1D &&
                     (cache->HasVisionOrMrope() || !appliedVisionSpans.empty());
                 auxCaptured = specCap->BeginForwardHook(

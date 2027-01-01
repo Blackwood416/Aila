@@ -1736,33 +1736,6 @@ bool DFlash2DraftModel::Load(Context& ctx,
         return out;
     };
 
-    auto fp16_to_f32 = [](uint16_t h) -> float {
-        const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
-        uint32_t exp = (h >> 10) & 0x1Fu;
-        uint32_t mant = h & 0x03FFu;
-        uint32_t bits = 0;
-        if (exp == 0) {
-            if (mant == 0) {
-                bits = sign;
-            } else {
-                exp = 1;
-                while ((mant & 0x0400u) == 0) {
-                    mant <<= 1;
-                    --exp;
-                }
-                mant &= 0x03FFu;
-                bits = sign | ((exp + 112u) << 23) | (mant << 13);
-            }
-        } else if (exp == 31) {
-            bits = sign | 0x7F800000u | (mant << 13);
-        } else {
-            bits = sign | ((exp + 112u) << 23) | (mant << 13);
-        }
-        float f;
-        std::memcpy(&f, &bits, sizeof(float));
-        return f;
-    };
-
     const bool fracq4_bf16_scales = aila::env::read_flag("AILA_DFLASH2_FRACQ4_BF16_SCALES", true);
     const int fracq4_conv_bits = frac_q4 ? 4 : 0;
     auto build_fracq4_params = [&](const HostTensorView& sc_hv, const HostTensorView& off_hv,
@@ -2901,7 +2874,8 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
             run_onednn_proj(lw.attn_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, /*forced_mode=*/0);
         } else {
             RunLinear(ctx, lw.attn_conv.kernel_proj, lw.attn_conv.kernel_proj_w,
-                      lw.attn_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, M, conv_out, H);
+                      lw.attn_conv.kernel_proj_nf4, lw.attn_conv.kernel_proj_mlx,
+                      batch_normed_buf_, batch_conv_delta_buf_, M, conv_out, H);
         }
         dmark(1);
         ::ops::dflash2_grouped_conv_bf16(
@@ -3024,7 +2998,8 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
             run_onednn_proj(lw.mlp_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, /*forced_mode=*/0);
         } else {
             RunLinear(ctx, lw.mlp_conv.kernel_proj, lw.mlp_conv.kernel_proj_w,
-                      lw.mlp_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, M, conv_out, H);
+                      lw.mlp_conv.kernel_proj_nf4, lw.mlp_conv.kernel_proj_mlx,
+                      batch_normed_buf_, batch_conv_delta_buf_, M, conv_out, H);
         }
         dmark(1);
         ::ops::dflash2_grouped_conv_bf16(
@@ -3128,7 +3103,8 @@ void DFlash2DraftModel::BatchSelectTokensFromLogits(
         batch_topk_vals_dev_.data_as<float>());
     auto pred_view = Tensor::view(ctx, const_cast<bf16*>(pred_hidden_dev), {total_rows, cfg_.hidden_size}, aila::DType::bf16);
     RunLinear(ctx, selector_hidden_proj_, selector_hidden_proj_w_,
-              selector_hidden_proj_nf4_, pred_view, batch_sel_proj_h_, total_rows, R, cfg_.hidden_size);
+              selector_hidden_proj_nf4_, selector_hidden_proj_mlx_,
+              pred_view, batch_sel_proj_h_, total_rows, R, cfg_.hidden_size);
 
     out_tokens.resize(static_cast<size_t>(cd));
     const bool host_ready = (pred_codebook_host_ != nullptr);

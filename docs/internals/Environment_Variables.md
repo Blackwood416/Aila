@@ -826,3 +826,23 @@ The variables below are low-level kernel, scheduler, CPU-offload, and diagnostic
 | `AILA_QSA_K_ONLY_PROJ` | bool | `1` | Use K-only projection optimization in QSA prefill (`Qwen4ExpPrefill.cpp`). |
 | `AILA_QSA_SELECTOR` | int | `-1` (auto) | Override QSA block selector kernel implementation (`QsaIndexerOps.cpp`). |
 | `AILA_QSA_XMX_BLOCK_SCORES` | bool | `1` | Use XMX-accelerated QSA compressed-K block scoring (`QsaIndexerOps.cpp`). |
+| `AILA_DFLASH2_LOG_STATS` | bool | `0` | Log per-step DFlash2 acceptance and timing statistics (`DFlash2Runtime.cpp`). |
+| `AILA_MUSEGLIMMER_DFLASH2_PREFILL_CHUNK` | int | `256` | Maximum chunk size used when capturing MuseGlimmer DFlash2 prefill context (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_ADAPTIVE_MIN_ROWS` | int | `4` | Minimum verify rows when `AILA_MUSE_ADAPTIVE_VERIFY=1` (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_ADAPTIVE_VERIFY` | int | `0` | Enable confidence-based adaptive verify length cutoff for MuseGlimmer DFlash2 (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_DRAFT_TREES` | bool | `1` | Enable draft tree verification in MuseGlimmer batched DFlash2 rounds (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_DRAFT_TREE_CHILDREN` | int | `6` | Maximum branching factor per node in MuseGlimmer DFlash2 draft trees (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_LOG_MARGINS` | bool | `0` | Log per-slot DFlash2 draft margins/probabilities during MuseGlimmer decode (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_LOOKUP_MAX_NGRAM` | int | `8` | Maximum suffix n-gram length for zero-VRAM MuseGlimmer prompt lookup (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_LOOKUP_MIN_NGRAM` | int | `4` | Minimum suffix n-gram length for zero-VRAM MuseGlimmer prompt lookup (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_LOOKUP_SPEC_S0` | int | `1` | Enable speculative Stage 0 prefetch during confident MuseGlimmer prompt-lookup streaks (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_LOOKUP_WINDOW` | int | `4096` | Lookback token window for MuseGlimmer prompt lookup (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_PROMPT_LOOKUP` | int | `1` | Enable zero-VRAM prompt lookup inside MuseGlimmer DFlash2 greedy decode (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_SPECPP_DRAFT_TREES` | bool | `1` | Enable draft trees during MuseGlimmer PP speculative ping-pong (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_SPEC_PP_PROF` | bool | `0` | Log Stage 0/Stage 1 timing breakdowns during MuseGlimmer PP speculative ping-pong (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_VB_BATCH_GREEDY` | bool | `1` | Use batched greedy argmax across MuseGlimmer verify-batch rows (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_VB_PROF` | bool | `0` | Log per-round timing breakdowns for MuseGlimmer verify batches (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_VERIFY_BATCH_MIN_C` | int | `3` | Minimum concurrent sessions (`2..4`) required to enter MuseGlimmer verify batching (`Scheduler.cpp`). |
+| `AILA_MUSE_VERIFY_LOW_PATIENCE` | int | `1` | Consecutive low-confidence slots before adaptive verify cutoff (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_VERIFY_MARGIN_THR` | float | `1.5` | Greedy margin threshold for MuseGlimmer adaptive verify cutoff (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_VERIFY_PROB_THR` | float | `0.35` | Sampling probability threshold for MuseGlimmer adaptive verify cutoff (`DFlash2Runtime.cpp`). |

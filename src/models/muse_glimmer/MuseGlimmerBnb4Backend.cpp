@@ -706,15 +706,12 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     if (!stage_cfg_.is_pipeline() && weights.host_size() > 0) {
         std::string plan_error;
         const auto pp_cfg = aila::pipeline::PipelineConfig::FromEnv();
-        if (pp_cfg.Enabled()) {
+        if (pp_cfg.IsMultiStageRequested()) {
             const auto gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
             std::vector<aila::multigpu::GpuDeviceProfile> profiles;
             profiles.reserve(gpus.size());
             for (const auto& g : gpus) {
-                aila::multigpu::GpuDeviceProfile p{};
-                p.index = g.index;
-                p.name = g.name;
-                profiles.push_back(std::move(p));
+                profiles.push_back(g.to_profile());
             }
             const auto plan_res = aila::pipeline::BuildPipelinePlan(
                 pp_cfg, cfg.num_hidden_layers, /*layer_alignment=*/4,
@@ -4810,11 +4807,9 @@ MuseGlimmerBnb4Backend::BuildPrefixCacheViews(Session& session) const {
     auto push_stage = [&](const MuseGlimmerBnb4Backend* b, Session& s) {
         aila::muse::MusePrefixCache::StageKvView sv;
         sv.ctx = s.context_;
-        sv.kvqsa = b->kvqsa_.get();
         if (b->kvqsa_ && !s.kvqsa_state_ && s.context_) {
             s.kvqsa_state_ = b->kvqsa_->CreateSessionState(s.context_->queue(), s.capacity_);
         }
-        sv.kvqsa_state = s.kvqsa_state_.get();
         sv.layers.reserve(s.kvLayers_.size());
         for (auto& kv : s.kvLayers_) {
             aila::muse::MusePrefixCache::KvSlice sl;

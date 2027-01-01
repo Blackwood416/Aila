@@ -2,6 +2,7 @@
 #include "ops/muse_glimmer/MuseGlimmerBnb4L0Ops.hpp"
 #include "ops/muse_glimmer/MuseGlobalKvInt8.hpp"
 #include "base/EnvUtils.hpp"
+#include "base/Profiling.hpp"
 
 #include <aurex/aurex.hpp>
 #include <level_zero/ze_api.h>
