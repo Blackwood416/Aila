@@ -367,6 +367,115 @@ class WebUiDeleteA11yTests(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_concurrent_arena_preserves_slots_swaps_duplicates_and_syncs_clear(self) -> None:
+        sessions = [
+            self._make_session(
+                "s0",
+                "Alpha Chat",
+                messages=[
+                    {"id": "m0", "role": "user", "content": "Alpha prompt"},
+                    {"id": "m1", "role": "assistant", "content": "Alpha reply"},
+                ],
+            ),
+            self._make_session(
+                "s1",
+                "Beta Chat",
+                messages=[
+                    {"id": "m2", "role": "user", "content": "Beta prompt"},
+                    {"id": "m3", "role": "assistant", "content": "Beta reply"},
+                ],
+            ),
+            self._make_session(
+                "s2",
+                "Gamma Chat",
+                messages=[
+                    {"id": "m4", "role": "user", "content": "Gamma prompt"},
+                ],
+            ),
+        ]
+        ctx, page = self._open_seeded_page(sessions, "s0", view_mode="grid")
+        try:
+            page.wait_for_selector('.concurrent-pane[data-pane-idx="1"]')
+            page.on("dialog", lambda d: d.accept())
+
+            # Put pane 1 into edit mode and type a draft into pane 1
+            pane1_edit_btn = page.locator('.concurrent-pane[data-pane-idx="1"] .edit-msg-btn').first
+            pane1_edit_btn.click()
+            pane1_input = page.locator('.concurrent-pane[data-pane-idx="1"] .pane-input')
+            pane1_input.fill("unsent draft in beta")
+
+            # Delete pane 0's session (s0) from sidebar -> pane 0 gets s2, pane 1 keeps s1 + draft + edit banner
+            page.locator('.session-item[data-id="s0"] .delete-session-btn').click()
+            after_delete = page.evaluate(
+                """() => {
+                    const p0 = document.querySelector('.concurrent-pane[data-pane-idx="0"]');
+                    const p1 = document.querySelector('.concurrent-pane[data-pane-idx="1"]');
+                    return {
+                        p0Sid: p0.dataset.sessionId,
+                        p1Sid: p1.dataset.sessionId,
+                        p1Draft: p1.querySelector('.pane-input').value,
+                        p1EditVisible: !p1.querySelector('.pane-edit-banner').classList.contains('hidden'),
+                    };
+                }"""
+            )
+            self.assertEqual(after_delete["p0Sid"], "s2")
+            self.assertEqual(after_delete["p1Sid"], "s1")
+            self.assertEqual(after_delete["p1Draft"], "unsent draft in beta")
+            self.assertTrue(after_delete["p1EditVisible"])
+
+            # Select pane 1's session (s1) in pane 0's dropdown -> swaps panes 0 and 1, clears both inputs & edit state
+            page.locator('.concurrent-pane[data-pane-idx="0"] .pane-input').fill("draft in gamma")
+            page.locator('.concurrent-pane[data-pane-idx="0"] .pane-select').select_option("s1")
+            after_swap = page.evaluate(
+                """() => {
+                    const p0 = document.querySelector('.concurrent-pane[data-pane-idx="0"]');
+                    const p1 = document.querySelector('.concurrent-pane[data-pane-idx="1"]');
+                    return {
+                        p0Sid: p0.dataset.sessionId,
+                        p1Sid: p1.dataset.sessionId,
+                        p0Val: p0.querySelector('.pane-select').value,
+                        p1Val: p1.querySelector('.pane-select').value,
+                        p0Draft: p0.querySelector('.pane-input').value,
+                        p1Draft: p1.querySelector('.pane-input').value,
+                        p0EditHidden: p0.querySelector('.pane-edit-banner').classList.contains('hidden'),
+                        p1EditHidden: p1.querySelector('.pane-edit-banner').classList.contains('hidden'),
+                    };
+                }"""
+            )
+            self.assertEqual(after_swap["p0Sid"], "s1")
+            self.assertEqual(after_swap["p1Sid"], "s2")
+            self.assertEqual(after_swap["p0Val"], "s1")
+            self.assertEqual(after_swap["p1Val"], "s2")
+            self.assertEqual(after_swap["p0Draft"], "")
+            self.assertEqual(after_swap["p1Draft"], "")
+            self.assertTrue(after_swap["p0EditHidden"])
+            self.assertTrue(after_swap["p1EditHidden"])
+
+            # Enter edit mode on pane 0 (s1), then click pane 0 clear -> messages & edit banner clear cleanly
+            page.locator('.concurrent-pane[data-pane-idx="0"] .edit-msg-btn').first.click()
+            self.assertFalse(
+                page.evaluate(
+                    "() => document.querySelector('.concurrent-pane[data-pane-idx=\"0\"] .pane-edit-banner').classList.contains('hidden')"
+                )
+            )
+            page.locator('.concurrent-pane[data-pane-idx="0"] .pane-clear-btn').click()
+            after_clear = page.evaluate(
+                """() => {
+                    const p0 = document.querySelector('.concurrent-pane[data-pane-idx="0"]');
+                    const p1 = document.querySelector('.concurrent-pane[data-pane-idx="1"]');
+                    return {
+                        p0MsgCount: p0.querySelectorAll('.pane-messages .msg').length,
+                        p0EditHidden: p0.querySelector('.pane-edit-banner').classList.contains('hidden'),
+                        p1MsgCount: p1.querySelectorAll('.pane-messages .msg').length,
+                    };
+                }"""
+            )
+            self.assertEqual(after_clear["p0MsgCount"], 0)
+            self.assertTrue(after_clear["p0EditHidden"])
+            self.assertEqual(after_clear["p1MsgCount"], 1)
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
