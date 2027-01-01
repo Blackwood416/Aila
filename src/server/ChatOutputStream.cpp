@@ -180,6 +180,7 @@ class StopMatcher {
 public:
     explicit StopMatcher(std::vector<std::string> stops) : stops_(std::move(stops)) {}
 
+    bool Empty() const noexcept { return stops_.empty(); }
     bool Matched() const noexcept { return matched_; }
 
     std::string Push(std::string_view text) {
@@ -330,6 +331,7 @@ struct ChatOutput::State {
     IncrementalToolState activeTool;
     std::optional<ApiError> failure;
     chat::StructuredStreamParser parser;
+    std::vector<chat::StructuredStreamEvent> scratchEvents;
     StopMatcher stopMatcher;
     bool explicitTokenMode = false;
     uint64_t reasoningTokens = 0;
@@ -1065,6 +1067,15 @@ struct ChatOutput::State {
                 continue;
             }
             if (event.type == chat::StructuredStreamEventType::ToolCallDelta) toolBlockSeen = true;
+            if (stopMatcher.Empty()) {
+                if (!event.text.empty()) {
+                    if (!deltaText.empty() && deltaField != "content") FlushDelta(deltaText, deltaField, frames);
+                    deltaField = "content";
+                    deltaText += event.text;
+                    content += event.text;
+                }
+                continue;
+            }
             const std::string emitted = stopMatcher.Push(event.text);
             if (!emitted.empty()) {
                 if (!deltaText.empty() && deltaField != "content") FlushDelta(deltaText, deltaField, frames);
@@ -1086,29 +1097,39 @@ struct ChatOutput::State {
         if (stopMatcher.Matched()) return {};
         if (bytes.size() > normalLimit - rawText.size()) throw ApiError(502, "output_limit_exceeded", "Generated text exceeds the configured byte limit");
         if (!bytes.empty()) rawText.append(bytes.data(), bytes.size());
-        std::string input = std::move(pendingUtf8);
-        pendingUtf8.clear();
-        if (!bytes.empty()) input.append(bytes.data(), bytes.size());
+        std::string combinedInput;
+        std::string_view input = bytes;
+        if (!pendingUtf8.empty()) {
+            combinedInput = std::move(pendingUtf8);
+            pendingUtf8.clear();
+            if (!bytes.empty()) combinedInput.append(bytes.data(), bytes.size());
+            input = combinedInput;
+        }
         auto frames = Begin();
         if (isTextCompletion) {
-            std::string validChunk;
+            size_t validEnd = 0;
             for (size_t offset = 0; offset < input.size();) {
                 const int length = ScalarLength(input, offset);
                 if (length < 0) throw ApiError(502, "invalid_utf8_output", "Model output contains invalid UTF-8");
-                if (length == 0) { pendingUtf8.assign(input, offset, std::string::npos); break; }
-                validChunk.append(input, offset, static_cast<size_t>(length));
+                if (length == 0) { pendingUtf8.assign(input.substr(offset)); break; }
                 offset += static_cast<size_t>(length);
+                validEnd = offset;
             }
+            const std::string_view validChunk = input.substr(0, validEnd);
             if (!validChunk.empty()) {
-                const std::string emitted = stopMatcher.Push(validChunk);
-                if (!emitted.empty()) {
-                    content += emitted;
-                    if (stream) EmitCompletionText(emitted, frames);
+                if (stopMatcher.Empty()) {
+                    content.append(validChunk.data(), validChunk.size());
+                    if (stream) EmitCompletionText(validChunk, frames);
+                } else {
+                    const std::string emitted = stopMatcher.Push(validChunk);
+                    if (!emitted.empty()) {
+                        content += emitted;
+                        if (stream) EmitCompletionText(emitted, frames);
+                    }
                 }
             }
             return frames;
         }
-        std::vector<chat::StructuredStreamEvent> events;
         std::string deltaText;
         std::string deltaField;
         const bool wasInReasoning = parser.in_reasoning();
@@ -1123,7 +1144,7 @@ struct ChatOutput::State {
         for (size_t offset = 0; offset < input.size();) {
             const int length = ScalarLength(input, offset);
             if (length < 0) throw ApiError(502, "invalid_utf8_output", "Model output contains invalid UTF-8");
-            if (length == 0) { pendingUtf8.assign(input, offset, std::string::npos); break; }
+            if (length == 0) { pendingUtf8.assign(input.substr(offset)); break; }
             size_t end = offset + static_cast<size_t>(length);
             if (input[offset] != '<' && input[offset] != '>') {
                 while (end < input.size() && input[end] != '<' && input[end] != '>') {
@@ -1133,13 +1154,14 @@ struct ChatOutput::State {
                     end += static_cast<size_t>(nextLength);
                 }
             }
-            events.clear();
+            scratchEvents.clear();
+            const std::string_view slice = input.substr(offset, end - offset);
             if (useToolSink) {
-                parser.push_with_tool_sink(input.substr(offset, end - offset), events, toolSink);
+                parser.push_with_tool_sink(slice, scratchEvents, toolSink);
             } else {
-                parser.push(input.substr(offset, end - offset), events);
+                parser.push(slice, scratchEvents);
             }
-            const bool stopHit = AppendEvents(events, deltaText, deltaField, frames, sawReasoningDelta);
+            const bool stopHit = AppendEvents(scratchEvents, deltaText, deltaField, frames, sawReasoningDelta);
             if (stopHit) break;
             offset = end;
         }
