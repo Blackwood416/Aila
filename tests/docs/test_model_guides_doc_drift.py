@@ -215,33 +215,33 @@ def validate_yolo26_max_ap_loss_doc(guide_md: str, expected_default: float) -> l
 
 
 def validate_qwen4exp_vram_reserve_doc(guide_md: str, expected_mb: int) -> list[str]:
-    """Validate that docs/models/Qwen4Exp_A770.md consistently states the built-in AILA_Q4E_VRAM_RESERVE_MB default."""
+    """Validate that docs/models/Qwen4Exp_A770.md consistently states the built-in AILA_VRAM_RESERVE_MB default."""
     errors: list[str] = []
     expected_str = str(expected_mb)
 
-    inline_matches = re.findall(r"AILA_Q4E_VRAM_RESERVE_MB\s*=\s*([0-9]+)", guide_md)
-    # Ignore explicit 256K override examples (e.g. "setting `AILA_Q4E_VRAM_RESERVE_MB=1800`").
+    inline_matches = re.findall(r"AILA_VRAM_RESERVE_MB\s*=\s*([0-9]+)", guide_md)
+    # Ignore explicit 256K override examples (e.g. "setting `AILA_VRAM_RESERVE_MB=1800`").
     builtin_default_lines = [
         line
         for line in guide_md.splitlines()
-        if "AILA_Q4E_VRAM_RESERVE_MB" in line
+        if "AILA_VRAM_RESERVE_MB" in line
         and ("headroom reserve" in line.lower() or "built-in" in line.lower())
     ]
     if len(builtin_default_lines) < 2:
         errors.append(
-            "docs/models/Qwen4Exp_A770.md must document built-in AILA_Q4E_VRAM_RESERVE_MB default "
+            "docs/models/Qwen4Exp_A770.md must document built-in AILA_VRAM_RESERVE_MB default "
             "in both architecture and default configuration sections"
         )
     for line in builtin_default_lines:
-        vals = re.findall(r"AILA_Q4E_VRAM_RESERVE_MB\s*=\s*([0-9]+)", line)
+        vals = re.findall(r"AILA_VRAM_RESERVE_MB\s*=\s*([0-9]+)", line)
         if not vals or any(v != expected_str for v in vals):
             errors.append(
-                f"docs/models/Qwen4Exp_A770.md built-in AILA_Q4E_VRAM_RESERVE_MB line does not match "
+                f"docs/models/Qwen4Exp_A770.md built-in AILA_VRAM_RESERVE_MB line does not match "
                 f"C++ default {expected_mb}: {line!r}"
             )
 
     wddm_pat = re.compile(
-        r"WDDM VRAM Reserve \(`AILA_Q4E_VRAM_RESERVE_MB`\)[^\n]*\n\s*-\s*The built-in default \(`([0-9]+)\s*MB`",
+        r"WDDM VRAM Reserve \(`AILA_VRAM_RESERVE_MB`[^\n]*\n\s*-\s*The built-in default \(`([0-9]+)\s*MB`",
         re.IGNORECASE,
     )
     wddm_match = wddm_pat.search(guide_md)
@@ -256,7 +256,7 @@ def validate_qwen4exp_vram_reserve_doc(guide_md: str, expected_mb: int) -> list[
         )
 
     if not inline_matches:
-        errors.append("docs/models/Qwen4Exp_A770.md has no AILA_Q4E_VRAM_RESERVE_MB assignments")
+        errors.append("docs/models/Qwen4Exp_A770.md has no AILA_VRAM_RESERVE_MB assignments")
 
     return errors
 
@@ -266,67 +266,120 @@ def validate_muse_glimmer_defaults_doc(
     expected_reserve_mb: int,
     expected_cpu_threads_cap: int,
 ) -> list[str]:
-    """Validate AILA_MG_VRAM_RESERVE_MB and AILA_MG_CPU_THREADS defaults in MuseGlimmer_A770.md."""
+    """Validate canonical AILA_VRAM_RESERVE_MB and AILA_CPU_THREADS defaults in MuseGlimmer_A770.md."""
     errors: list[str] = []
 
     reserve_row = re.search(
-        r"^\|\s*`AILA_MG_VRAM_RESERVE_MB`\s*\|\s*`([0-9]+)`\s*\|",
+        r"^\|\s*`AILA_VRAM_RESERVE_MB`\s*\|\s*`([0-9]+)`\s*\|",
         guide_md,
         re.MULTILINE,
     )
     if not reserve_row:
-        errors.append("docs/models/MuseGlimmer_A770.md table is missing AILA_MG_VRAM_RESERVE_MB default")
+        errors.append("docs/models/MuseGlimmer_A770.md table is missing AILA_VRAM_RESERVE_MB default")
     elif int(reserve_row.group(1)) != expected_reserve_mb:
         errors.append(
-            f"docs/models/MuseGlimmer_A770.md table lists AILA_MG_VRAM_RESERVE_MB={reserve_row.group(1)}, "
+            f"docs/models/MuseGlimmer_A770.md table lists AILA_VRAM_RESERVE_MB={reserve_row.group(1)}, "
             f"expected {expected_reserve_mb}"
         )
 
     reserve_prose = re.search(
-        r"`AILA_MG_VRAM_RESERVE_MB`[^\n]*?Defaults to `([0-9]+)` MiB",
+        r"`AILA_VRAM_RESERVE_MB`[^\n]*?Defaults to `([0-9]+)` MiB",
         guide_md,
         re.IGNORECASE,
     )
     if not reserve_prose:
-        errors.append("docs/models/MuseGlimmer_A770.md prose is missing AILA_MG_VRAM_RESERVE_MB default")
+        errors.append("docs/models/MuseGlimmer_A770.md prose is missing AILA_VRAM_RESERVE_MB default")
     elif int(reserve_prose.group(1)) != expected_reserve_mb:
         errors.append(
-            f"docs/models/MuseGlimmer_A770.md prose states AILA_MG_VRAM_RESERVE_MB={reserve_prose.group(1)}, "
+            f"docs/models/MuseGlimmer_A770.md prose states AILA_VRAM_RESERVE_MB={reserve_prose.group(1)}, "
             f"expected {expected_reserve_mb}"
         )
 
     threads_row = re.search(
-        r"^\|\s*`AILA_MG_CPU_THREADS`\s*\|\s*`min\(\s*([0-9]+)\s*,\s*PhysicalCoreCount\s*\)`\s*\|",
+        r"^\|\s*`AILA_CPU_THREADS`\s*\|\s*`min\(\s*([0-9]+)\s*,\s*PhysicalCoreCount\s*\)`\s*\|",
         guide_md,
         re.MULTILINE,
     )
     if not threads_row:
         errors.append(
-            "docs/models/MuseGlimmer_A770.md table must list AILA_MG_CPU_THREADS as "
+            "docs/models/MuseGlimmer_A770.md table must list AILA_CPU_THREADS as "
             f"`min({expected_cpu_threads_cap}, PhysicalCoreCount)`"
         )
     elif int(threads_row.group(1)) != expected_cpu_threads_cap:
         errors.append(
-            f"docs/models/MuseGlimmer_A770.md table lists AILA_MG_CPU_THREADS cap {threads_row.group(1)}, "
+            f"docs/models/MuseGlimmer_A770.md table lists AILA_CPU_THREADS cap {threads_row.group(1)}, "
             f"expected {expected_cpu_threads_cap}"
         )
 
     threads_prose = re.search(
-        r"`AILA_MG_CPU_THREADS`[^\n]*?min\(\s*([0-9]+)\s*,\s*PhysicalCoreCount\s*\)",
+        r"`AILA_CPU_THREADS`[^\n]*?min\(\s*([0-9]+)\s*,\s*PhysicalCoreCount\s*\)",
         guide_md,
     )
     if not threads_prose:
         errors.append(
-            "docs/models/MuseGlimmer_A770.md prose must state AILA_MG_CPU_THREADS default "
+            "docs/models/MuseGlimmer_A770.md prose must state AILA_CPU_THREADS default "
             f"min({expected_cpu_threads_cap}, PhysicalCoreCount)"
         )
     elif int(threads_prose.group(1)) != expected_cpu_threads_cap:
         errors.append(
-            f"docs/models/MuseGlimmer_A770.md prose states AILA_MG_CPU_THREADS cap {threads_prose.group(1)}, "
+            f"docs/models/MuseGlimmer_A770.md prose states AILA_CPU_THREADS cap {threads_prose.group(1)}, "
             f"expected {expected_cpu_threads_cap}"
         )
 
     return errors
+
+
+def parse_deprecated_aliases(catalog_text: str) -> dict[str, str]:
+    """Extract {legacy_alias: canonical_key} mappings from src/server/EnvCatalog.cpp."""
+    match = re.search(r"kCatalog\s*=\s*\{(?P<body>[\s\S]*?)\n\s*\};", catalog_text)
+    body = match.group("body") if match else catalog_text
+    token_re = re.compile(
+        r"""
+        (?P<line_comment>//[^\n]*)
+        | (?P<block_comment>/\*[\s\S]*?\*/)
+        | (?P<str>(?:u8|u|U|L)?"(?P<str_body>(?:\\.|[^"\\\n])*)")
+        | (?P<brace>[{}])
+        """,
+        re.VERBOSE,
+    )
+    aliases: dict[str, str] = {}
+    depth = 0
+    current_strings: list[str] = []
+    for tok in token_re.finditer(body):
+        brace = tok.group("brace")
+        if brace == "{":
+            if depth == 0:
+                current_strings = []
+            depth += 1
+        elif brace == "}":
+            depth = max(0, depth - 1)
+            if depth == 0 and len(current_strings) >= 7 and current_strings[6]:
+                aliases[current_strings[0]] = current_strings[6]
+            current_strings = []
+        elif depth == 1:
+            str_body = tok.group("str_body")
+            if str_body is not None:
+                current_strings.append(str_body)
+    return aliases
+
+
+def find_deprecated_aliases_in_guide(
+    guide_md: str,
+    deprecated_aliases: dict[str, str],
+) -> list[str]:
+    """Return any deprecated legacy aliases referenced in a user-facing model guide."""
+    findings: list[str] = []
+    for alias in sorted(deprecated_aliases):
+        if re.search(rf"\b{re.escape(alias)}\b", guide_md):
+            findings.append(f"{alias} (prefer {deprecated_aliases[alias]})")
+    return findings
+
+
+def validate_readme_vram_reserve_flag(readme_md: str, filename: str) -> list[str]:
+    """Validate that a README documents the Standard --vram-reserve-mb CLI flag."""
+    if not re.search(r"--vram-reserve-mb\b", readme_md):
+        return [f"{filename} must document the --vram-reserve-mb CLI flag"]
+    return []
 
 
 class ModelGuidesDocDriftTests(unittest.TestCase):
@@ -431,6 +484,34 @@ class ModelGuidesDocDriftTests(unittest.TestCase):
             self.assertIn(f'arg == "{flag}"', tts_cpp)
             self.assertIn(f"`{flag}`", guide_md)
 
+    def test_model_guides_do_not_prescribe_deprecated_aliases(self) -> None:
+        catalog_text = (REPO_ROOT / "src/server/EnvCatalog.cpp").read_text(encoding="utf-8")
+        deprecated_aliases = parse_deprecated_aliases(catalog_text)
+        self.assertGreaterEqual(
+            len(deprecated_aliases),
+            22,
+            "Expected at least 22 deprecated legacy aliases in EnvCatalog.cpp",
+        )
+        violations: list[str] = []
+        for rel_guide in MODEL_GUIDES:
+            guide_md = (REPO_ROOT / rel_guide).read_text(encoding="utf-8")
+            hits = find_deprecated_aliases_in_guide(guide_md, deprecated_aliases)
+            if hits:
+                violations.append(f"{rel_guide}: {', '.join(hits)}")
+        self.assertEqual(
+            violations,
+            [],
+            "User-facing model guides must not prescribe deprecated legacy aliases:\n"
+            + "\n".join(violations),
+        )
+
+    def test_readmes_document_vram_reserve_mb_flag(self) -> None:
+        errors: list[str] = []
+        for filename in ("README.md", "README_zh.md"):
+            readme_md = (REPO_ROOT / filename).read_text(encoding="utf-8")
+            errors.extend(validate_readme_vram_reserve_flag(readme_md, filename))
+        self.assertEqual(errors, [], "\n".join(errors))
+
     def test_negative_missing_repo_paths_are_detected(self) -> None:
         stale_md = (
             "Run `tools/download_coco_val2017.py` and check "
@@ -458,22 +539,49 @@ class ModelGuidesDocDriftTests(unittest.TestCase):
         self.assertGreaterEqual(len(dg_errors), 2)
 
         bad_q4e_md = (
-            "- headroom reserve (`AILA_Q4E_VRAM_RESERVE_MB = 1050`)\n"
-            "- **Built-in `Qwen4Exp` Defaults**: `AILA_Q4E_VRAM_RESERVE_MB=1400`.\n"
-            "- **WDDM VRAM Reserve (`AILA_Q4E_VRAM_RESERVE_MB`)**:\n"
+            "- headroom reserve (`AILA_VRAM_RESERVE_MB = 1050`)\n"
+            "- **Built-in `Qwen4Exp` Defaults**: `AILA_VRAM_RESERVE_MB=1400`.\n"
+            "- **WDDM VRAM Reserve (`AILA_VRAM_RESERVE_MB`)**:\n"
             "  - The built-in default (`1400 MB`) is comfortable at `128K`.\n"
         )
         q4e_errors = validate_qwen4exp_vram_reserve_doc(bad_q4e_md, 1050)
         self.assertGreaterEqual(len(q4e_errors), 2)
 
         bad_mg_md = (
-            "- **VRAM Budgeting (`AILA_MG_VRAM_RESERVE_MB`):** Defaults to `1800` MiB.\n"
-            "- (`AILA_MG_CPU_THREADS`, defaulting to `min(8, PhysicalCoreCount)`).\n"
-            "| `AILA_MG_VRAM_RESERVE_MB` | `1800` | reserve |\n"
-            "| `AILA_MG_CPU_THREADS` | `min(8, PhysicalCoreCount)` | threads |\n"
+            "- **VRAM Budgeting (`AILA_VRAM_RESERVE_MB`):** Defaults to `1800` MiB.\n"
+            "- (`AILA_CPU_THREADS`, defaulting to `min(8, PhysicalCoreCount)`).\n"
+            "| `AILA_VRAM_RESERVE_MB` | `1800` | reserve |\n"
+            "| `AILA_CPU_THREADS` | `min(8, PhysicalCoreCount)` | threads |\n"
         )
         mg_errors = validate_muse_glimmer_defaults_doc(bad_mg_md, 1400, 16)
         self.assertEqual(len(mg_errors), 4)
+
+    def test_negative_deprecated_aliases_and_missing_readme_flag_are_detected(self) -> None:
+        deprecated = {
+            "AILA_Q4E_VRAM_RESERVE_MB": "AILA_VRAM_RESERVE_MB",
+            "AILA_DG_RELEASE_VISION": "AILA_SKIP_VISION",
+        }
+        stale_guide = "Set `AILA_Q4E_VRAM_RESERVE_MB=1050` and `AILA_DG_RELEASE_VISION=1`."
+        self.assertEqual(
+            find_deprecated_aliases_in_guide(stale_guide, deprecated),
+            [
+                "AILA_DG_RELEASE_VISION (prefer AILA_SKIP_VISION)",
+                "AILA_Q4E_VRAM_RESERVE_MB (prefer AILA_VRAM_RESERVE_MB)",
+            ],
+        )
+        self.assertEqual(
+            find_deprecated_aliases_in_guide("Set `AILA_VRAM_RESERVE_MB=1050`.", deprecated),
+            [],
+        )
+
+        self.assertEqual(
+            validate_readme_vram_reserve_flag("- `--cpu-threads <N>`\n", "README.md"),
+            ["README.md must document the --vram-reserve-mb CLI flag"],
+        )
+        self.assertEqual(
+            validate_readme_vram_reserve_flag("- `--vram-reserve-mb <N>`\n", "README.md"),
+            [],
+        )
 
 
 if __name__ == "__main__":

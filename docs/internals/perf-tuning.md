@@ -112,17 +112,14 @@ See [Environment_Variables.md](Environment_Variables.md) for the authoritative r
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `AILA_VRAM_RESERVE_MB` | `1050` (`Qwen4Exp`), `1400` (`MuseGlimmer`), `950` (`MistralLarge5`) | Global VRAM headroom reserve (MiB) before auto-sizing GPU expert cache slots or GPU vs CPU-split MLP layers (auto-raised on `Qwen4Exp`/`MuseGlimmer` when `--dflash2-model` is active) |
+| `AILA_CPU_THREADS` | `clamp(cores / 2, 1, 8)` (`Qwen4Exp`), `min(16, PhysicalCoreCount)` (`MuseGlimmer`), `clamp(cores - 2, 1, 16)` (`MistralLarge5`) | Global CPU worker thread count for cold-expert overlap and AVX2 Q8-g64 CPU MLP offload (`<= 0` falls back to each backend's default, e.g. `min(16, PhysicalCoreCount)` on `MuseGlimmer`) |
+| `AILA_PREFILL_CHUNK` | `8192` (`Qwen4Exp`), `512` (`MuseGlimmer`), `1024` (`MistralLarge5`) | Global prompt prefill chunk size in tokens (`<= 0` falls back to the backend default) |
 | `AILA_Q4E_L0_DECODE` | `1` | Single-queue native Level Zero decode replay on `Qwen4Exp` (dense & sparse QSA, BNB NF4 & MLX4) |
-| `AILA_Q4E_VRAM_RESERVE_MB` | `1050` | VRAM headroom (MiB) reserved before auto-sizing `Qwen4Exp` GPU expert slots (auto-raised when `--dflash2-model` is active) |
-| `AILA_Q4E_CPU_THREADS` | `clamp(cores / 2, 1, 8)` | `CpuTilePool` worker threads for `Qwen4Exp` cold-expert overlap |
 | `AILA_PROFILE_Q4E_DECODE` | `0` | Per-forward `[Q4E Adaptive Profile]` timing and cache/DMA summary (combine with `AILA_PROFILE_Q4E_STAGES=1` for synchronized per-stage timings) |
 | `AILA_MG_L0_GRAPH` | `1` | Segmented Level Zero decode graph on `MuseGlimmer` (`muse_glimmer_mlx4`) |
-| `AILA_MG_VRAM_RESERVE_MB` | `1400` | VRAM reserve (MiB) when sizing `MuseGlimmer` full-GPU vs CPU-split MLP layers |
-| `AILA_MG_CPU_THREADS` | `16` (clamped to cores) | Worker thread count for `MuseGlimmer` AVX2 Q8-g64 CPU MLP offload (`0` clamps to `1`) |
 | `AILA_MG_PROFILE` | `0` | Per-forward timing breakdown in `MuseGlimmerBackend::Forward` |
 | `AILA_ML5_L0_DECODE` | `1` | Native Level Zero decode graph on `MistralLarge5` / NemoChonk (`mistral_large5_mxfp4`) |
-| `AILA_ML5_VRAM_RESERVE_MB` | `950` | VRAM reserve (MiB) when auto-sizing `MistralLarge5` GPU W1 expert cache slots |
-| `AILA_ML5_PREFILL_CHUNK` | `1024` | Prefill chunk size in tokens for `MistralLarge5` |
 | `AILA_ML5_MAX_SWAPS` | `4` | Maximum adaptive expert cache swaps per adaptive swap interval (`0` disables) |
 | `AILA_ML5_PROFILE` | `0` | `MistralLarge5` profiling verbosity (`0` off, `1` summary, `2` detailed synchronized per-stage prefill breakdown) |
 

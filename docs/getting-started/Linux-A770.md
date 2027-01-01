@@ -32,7 +32,7 @@ ONEAPI_DEVICE_SELECTOR=level_zero:1 build-dg2/Aila \
 
 - **Expert arena**: Uses SYCL host allocations by default. Optional explicit 2 MiB huge pages use Linux `hugetlb` and require a pre-reserved pool.
 - **PLE N-gram table**: Keep file-backed on RAM-constrained hosts; Linux batches page prefetch via `process_madvise` / `madvise(MADV_WILLNEED)` (`AILA_Q4E_PLE_PREFETCH=1`). Cross-process `--ple-host-ram` SHM deduplication is currently Windows-only.
-- **Hybrid CPU pinning**: On P+E CPUs, `CpuTilePool` discovers physical cores, prioritizes P-cores, and pins host decode/PLE/worker/tile threads via `pthread_setaffinity_np` (`AILA_Q4E_CPU_POOL_PIN=1`).
+- **Hybrid CPU pinning**: On P+E CPUs, `CpuTilePool` discovers physical cores, prioritizes P-cores, and pins host decode/PLE/worker/tile threads via `pthread_setaffinity_np` (`AILA_CPU_POOL_PIN=1`).
 - **Live VRAM budget**: `AILA_Q4E_DXGI_BUDGET=1` and `AILA_Q4E_AUTO_DECODE_TRIM=1` use Level Zero Sysman (`zesMemoryGetState` via `libze_loader.so.1`). On legacy `i915`, unprivileged processes may have free-VRAM counters hidden (requiring `CAP_PERFMON`/`CAP_SYS_ADMIN` or switching to `xe`); Aila fails closed and falls back to static VRAM reservation.
 
 ### DFlash 2 Speculative Decoding (CLI)

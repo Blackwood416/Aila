@@ -67,13 +67,13 @@ flowchart LR
 
 Rather than offloading entire Transformer layers (which would force attention and KV operations onto the host), `MuseGlimmerBackend` keeps attention weights, embeddings, and the LM head on GPU and partitions the MLP intermediate dimension (`I=19968`) across GPU VRAM and host RAM:
 
-- **VRAM Budgeting (`AILA_MG_VRAM_RESERVE_MB`):** Defaults to `1400` MiB of reserved headroom when sizing the split between full-GPU layers and split GPU/CPU MLP layers. When `--dflash2-model` is active, an additional `~1320 MB` is automatically reserved for the drafter.
-- **Layer Placement Overrides:** `AILA_MG_GPU_LAYERS` (full-GPU layers) and `AILA_MG_CPU_SPLIT_LAYERS` (sub-layer GPU/CPU split MLP layers) default to `-1` (automatic sizing) and can be pinned manually if needed.
-- **LargePages Host Arena (`AILA_MG_LARGE_PAGES=1`):** Host-side MLP weight slices are allocated inside a `MEM_LARGE_PAGES` / hugepages host arena to minimize TLB misses during CPU matvec execution.
+- **VRAM Budgeting (`AILA_VRAM_RESERVE_MB`):** Defaults to `1400` MiB of reserved headroom when sizing the split between full-GPU layers and split GPU/CPU MLP layers. When `--dflash2-model` is active, an additional `~1320 MB` is automatically reserved for the drafter.
+- **Layer Placement Overrides:** `AILA_GPU_LAYERS` (full-GPU layers) and `AILA_MG_CPU_SPLIT_LAYERS` (sub-layer GPU/CPU split MLP layers) default to `-1` (automatic sizing) and can be pinned manually if needed.
+- **LargePages Host Arena (Experimental override: `AILA_HOST_ARENA_LARGE_PAGES`):** Host-side MLP weight slices are allocated inside a `MEM_LARGE_PAGES` / hugepages host arena by default (`1`) to minimize TLB misses during CPU matvec execution.
 
 ### 2. CPU Offload Microkernel & Copy Engine Overlap
 
-- **AVX2 Q8-g64 Group-Major Packed Microkernel (`MlxAffineCpuOps`):** Host-side MLP slices are repacked into a group-major `Q8-g64` representation and executed on worker threads (`AILA_MG_CPU_THREADS`, defaulting to `min(16, PhysicalCoreCount)`).
+- **AVX2 Q8-g64 Group-Major Packed Microkernel (`MlxAffineCpuOps`):** Host-side MLP slices are repacked into a group-major `Q8-g64` representation and executed on worker threads (`AILA_CPU_THREADS`, defaulting to `min(16, PhysicalCoreCount)`; values `<= 0` fall back to this default).
 - **Numerical Reference Mode (`AILA_MG_CPU_EXACT_F32`):** Setting `AILA_MG_CPU_EXACT_F32=1` switches the CPU MLP path to a reference FP32 dequantization path for numerical verification (slower than the default Q8-g64 microkernel).
 - **Interleaved Copy Engine Offload:** Transfers for offloaded MLP chunks overlap with GPU compute through dedicated Copy Engine staging slots (`AILA_MG_STAGING_SLOTS`, default `1`, clamped to `1..2`).
 
@@ -82,7 +82,7 @@ Rather than offloading entire Transformer layers (which would force attention an
 GPU-resident compute uses specialized Aurex ESIMD XMX kernels tailored to Muse-Glimmer's shapes (`D=128`, `32:2` GQA, `group_size=64`):
 
 - **Decode & Speculative Verify (`M <= 16`):** MLX4 burst and fused SwiGLU kernels accelerate both single-token decode (`M=1`) and multi-token speculative verification (`M <= 16`).
-- **Prefill SDPA (`D=128`):** Aurex ESIMD XMX `D=128` prefill Scaled Dot-Product Attention delivers a **13.4× speedup at 16K prefill** compared to the scalar fallback. When DFlash 2 is active, `DFlash2Runtime::PrefillMuseGlimmer` (`src/models/speculative/DFlash2Runtime.cpp`) chunks prompt prefill using `AILA_MG_PREFILL_CHUNK` (default `512`).
+- **Prefill SDPA (`D=128`):** Aurex ESIMD XMX `D=128` prefill Scaled Dot-Product Attention delivers a **13.4× speedup at 16K prefill** compared to the scalar fallback. When DFlash 2 is active, `DFlash2Runtime::PrefillMuseGlimmer` (`src/models/speculative/DFlash2Runtime.cpp`) chunks prompt prefill using `AILA_PREFILL_CHUNK` (backend default `512`).
 - **Long-Context Decode:** Aurex ESIMD XMX Split-K GQA FlashDecoding keeps decode latency flat across long contexts.
 
 ### 4. Segmented Level Zero Decode Graph & AVX2 `hpack` Reduction
@@ -170,17 +170,26 @@ For server endpoints and options, see [inference-server.md](../serving/inference
 
 All Muse-Glimmer and DFlash 2 runtime knobs below are verified against the Aila source code:
 
+### Primary (Standard Tier) Controls
+
 | Variable | Default | Description |
 | --- | --- | --- |
-| `AILA_MG_VRAM_RESERVE_MB` | `1400` | VRAM reserve (MiB) used when sizing full-GPU vs CPU-split MLP layers. An extra `~1320 MB` is auto-reserved when `--dflash2-model` is active. |
-| `AILA_MG_GPU_LAYERS` | `-1` | Override number of full-GPU layers (`-1` = automatic). |
+| `AILA_VRAM_RESERVE_MB` | `1400` | VRAM reserve (MiB) used when sizing full-GPU vs CPU-split MLP layers (also configurable via `--vram-reserve-mb`). An extra `~1320 MB` is auto-reserved when `--dflash2-model` is active. |
+| `AILA_GPU_LAYERS` | `-1` | Override number of full-GPU layers (`-1` = automatic; also configurable via `--gpu-layers`). |
+| `AILA_CPU_THREADS` | `min(16, PhysicalCoreCount)` | Worker thread count for the AVX2 Q8-g64 CPU MLP offload microkernel (also configurable via `--cpu-threads`; `<= 0` falls back to `min(16, PhysicalCoreCount)`). |
+| `AILA_PREFILL_CHUNK` | `512` | Maximum prompt tokens per chunk in `DFlash2Runtime::PrefillMuseGlimmer` (`src/models/speculative/DFlash2Runtime.cpp`; `<= 0` falls back to `512`). |
+
+### Advanced / Experimental & Diagnostic Controls
+
+Leave the backend-specific and experimental knobs below at their defaults unless troubleshooting or tuning split-layer/DFlash 2 behavior:
+
+| Variable | Default | Description |
+| --- | --- | --- |
 | `AILA_MG_CPU_SPLIT_LAYERS` | `-1` | Override number of sub-layer GPU/CPU split MLP layers (`-1` = automatic). |
 | `AILA_MG_STAGING_SLOTS` | `1` | Number of Copy Engine staging slots for offloaded MLP chunks (clamped to `1..2`). |
-| `AILA_MG_CPU_THREADS` | `min(16, PhysicalCoreCount)` | Worker thread count for the AVX2 Q8-g64 CPU MLP offload microkernel. |
 | `AILA_MG_CPU_EXACT_F32` | `0` | Enable (`1`) slower reference FP32 CPU dequantization path for numerical verification. |
 | `AILA_MG_L0_GRAPH` | `1` | Enable (`1`) or disable (`0`) the segmented Level Zero decode graph. |
-| `AILA_MG_LARGE_PAGES` | `1` | Enable (`1`) or disable (`0`) `MEM_LARGE_PAGES` / hugepages for the host Q8 MLP arena. |
-| `AILA_MG_PREFILL_CHUNK` | `512` | Maximum prompt tokens per chunk in `DFlash2Runtime::PrefillMuseGlimmer` (`src/models/speculative/DFlash2Runtime.cpp`). |
+| `AILA_HOST_ARENA_LARGE_PAGES` | `1` (backend default) | Experimental global override: enable (`1`) or disable (`0`) `MEM_LARGE_PAGES` / hugepages for the host Q8 MLP arena. |
 | `AILA_MG_DFLASH2_DYN_VLEN` | `1` | Enable (`1`) dynamic DFlash 2 verify length (`V_len`) tuning. |
 | `AILA_MG_DFLASH2_MARGIN_T` | `3.5` | Drafter logit margin threshold used by dynamic `V_len` tuning. |
 | `AILA_MG_DFLASH2_CONF_T` | `0.45` | Drafter confidence threshold used by dynamic `V_len` tuning. |
@@ -195,9 +204,9 @@ For the full catalog of Aila environment variables, see [Environment_Variables.m
 
 - **Stage-by-Stage Profiling:** Set `AILA_MG_PROFILE=1` to print a per-stage timing breakdown across GPU attention, split MLP Copy Engine transfers, CPU microkernel execution, and DFlash 2 verify steps.
 - **Numerical Verification:** Set `AILA_MG_CPU_EXACT_F32=1` to isolate whether an output discrepancy comes from the Q8-g64 host microkernel or elsewhere in the pipeline.
-- **LargePages Allocation Issues:** If Windows `MEM_LARGE_PAGES` privilege or contiguous physical memory is unavailable, set `AILA_MG_LARGE_PAGES=0` to fall back to standard host pages (at the cost of higher TLB pressure).
-- **VRAM Pressure at Large Contexts:** If increasing `--context` triggers VRAM pressure on 16 GB cards, raise `AILA_MG_VRAM_RESERVE_MB` (or reduce `AILA_MG_GPU_LAYERS`) so more MLP neurons are placed in the host Q8 arena.
-- **Copy Engine Overlap Tuning:** Try `AILA_MG_STAGING_SLOTS=2` when tuning host-device overlap on split layers, and verify thread scaling with `AILA_MG_CPU_THREADS`.
+- **LargePages Allocation Issues:** If Windows `MEM_LARGE_PAGES` privilege or contiguous physical memory is unavailable, set the experimental override `AILA_HOST_ARENA_LARGE_PAGES=0` to fall back to standard host pages (at the cost of higher TLB pressure).
+- **VRAM Pressure at Large Contexts:** If increasing `--context` triggers VRAM pressure on 16 GB cards, raise `AILA_VRAM_RESERVE_MB` (or `--vram-reserve-mb`) or reduce `AILA_GPU_LAYERS` so more MLP neurons are placed in the host Q8 arena.
+- **Copy Engine Overlap Tuning:** Try `AILA_MG_STAGING_SLOTS=2` when tuning host-device overlap on split layers, and verify thread scaling with `AILA_CPU_THREADS`.
 - **Graph Debugging:** Disable the segmented Level Zero decode graph with `AILA_MG_L0_GRAPH=0` if diagnosing command-list submission issues.
 
 ---

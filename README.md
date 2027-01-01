@@ -231,7 +231,8 @@ Key CLI & Server flags (see `--help` and [docs/internals/Environment_Variables.m
 - `--mtp` / `--no-mtp`, `--mtp-max-context N` (default `262144`) — Speculative MTP draft/verify decoding.
 - `--dflash2-model <path>`, `--dflash2-quant nf4|bf16|q1|q2|q3|mlx2..mlx8|mlx4-all` (default `nf4`), `--dflash2-gpu-codebooks` — Opt-in DFlash 2 block-parallel drafter (`Qwen4-35B-A3B` BNB/MLX4, `Muse-Glimmer-1.5-30B` INT4/BF16, `Qwen3.5-4B`; text-only greedy & lossless speculative rejection sampling for `temperature > 0` / `top_p` / `top_k <= 64`, with multi-turn snapshot/suspend parity; vision & penalties transparently fall back to single-token decode; strictly disables built-in MTP to free `545 MB` VRAM).
 - `--ple-host-ram` / `--no-ple-host-ram` — Offloads the 128 PLE N-gram shards (~11.9 GiB on 35B) into anonymous host RAM (requires `>= 4 GiB` free physical RAM headroom) and unmaps the PLE SafeTensors files.
-- `--cpu-threads N` (`1..18`, default `clamp(cores/2, 1, 8)`) — Bounds `CpuTilePool` threads for cold MoE experts.
+- `--cpu-threads <N>` (`1..18`, default `auto`) — Global CPU worker thread limit across heterogeneous backends (`Qwen4Exp`, `MuseGlimmer`, `MistralLarge5`, `Qwen3.5` Vision).
+- `--vram-reserve-mb <N>` (`0..65536`, default backend auto: `950`/`1050`/`1400` MiB) — Global VRAM headroom reserve in MiB across all backends (`AILA_VRAM_RESERVE_MB`).
 - `--tui`, `--tui-compact`, `--tui-plain`, `--tui-seam block|smooth|tri`, `--tui-refresh-ms N`, `top [URL]`, `--attach URL` — Built-in interactive monochrome terminal monitor (`AilaServer --model ... --tui` or `AilaServer top http://127.0.0.1:8080`; press `s` in TUI to toggle `block` `▟` vs Nerd Powerline `smooth` `` diagonal seam).
 
 ### Multi-GPU Serving (`PP` / `DP` / `PD`)

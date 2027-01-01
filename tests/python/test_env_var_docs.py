@@ -44,6 +44,7 @@ CPP_CATALOG_TOKEN_RE = re.compile(
     (?P<line_comment>//[^\n]*)
     | (?P<block_comment>/\*[\s\S]*?\*/)
     | (?P<str>(?:u8|u|U|L)?"(?P<str_body>(?:\\.|[^"\\\n])*)")
+    | (?P<tier>\bConfigTier::(?P<tier_name>Standard|Experimental|Test)\b)
     | (?P<brace>[{}])
     """,
     re.VERBOSE,
@@ -108,6 +109,40 @@ def parse_doc_table_defaults(doc_text: str) -> dict[str, str]:
     return defaults
 
 
+def parse_doc_table_descriptions(doc_text: str) -> dict[str, str]:
+    """Return {var_name: description_cell} for every 4-column AILA_* markdown table row."""
+    descriptions: dict[str, str] = {}
+    row_re = re.compile(
+        r"^\|\s*`(AILA_[A-Z0-9_]+)`\s*\|\s*[^|]+?\s*\|\s*[^|]+?\s*\|\s*(?P<desc>.*)\|\s*$"
+    )
+    for line in doc_text.splitlines():
+        match = row_re.match(line)
+        if match:
+            descriptions.setdefault(match.group(1), match.group("desc").strip())
+    return descriptions
+
+
+def parse_section_table_vars(doc_text: str, heading: str) -> list[str]:
+    """Return AILA_* variable names listed in markdown tables under a specific heading."""
+    in_section = False
+    section_vars: list[str] = []
+    heading_re = re.compile(rf"^#{{1,6}}\s+{re.escape(heading)}\s*$")
+    any_heading_re = re.compile(r"^#{1,6}\s+")
+    hr_re = re.compile(r"^---\s*$")
+
+    for line in doc_text.splitlines():
+        if not in_section:
+            if heading_re.match(line):
+                in_section = True
+            continue
+        if any_heading_re.match(line) or hr_re.match(line):
+            break
+        match = DOC_TABLE_ROW_RE.match(line)
+        if match:
+            section_vars.append(match.group(1))
+    return section_vars
+
+
 def _catalog_body(catalog_text: str) -> str:
     match = re.search(
         r"kCatalog\s*=\s*\{(?P<body>[\s\S]*?)\n\s*\};",
@@ -122,17 +157,19 @@ def parse_catalog_aila_vars(catalog_text: str) -> set[str]:
 
 
 def parse_catalog_entries(catalog_text: str) -> dict[str, dict[str, str]]:
-    """Return {key: {type, default, description}} for AILA_* entries in kCatalog."""
+    """Return {key: {type, default, description, tier, canonical_key}} for AILA_* entries in kCatalog."""
     body = _catalog_body(catalog_text)
     entries: dict[str, dict[str, str]] = {}
     depth = 0
     current_strings: list[str] = []
+    current_tier = ""
 
     for match in CPP_CATALOG_TOKEN_RE.finditer(body):
         brace = match.group("brace")
         if brace == "{":
             if depth == 0:
                 current_strings = []
+                current_tier = ""
             depth += 1
         elif brace == "}":
             depth = max(0, depth - 1)
@@ -143,12 +180,19 @@ def parse_catalog_entries(catalog_text: str) -> dict[str, dict[str, str]]:
                         "type": current_strings[2],
                         "default": current_strings[3],
                         "description": current_strings[4],
+                        "tier": current_tier,
+                        "canonical_key": current_strings[6] if len(current_strings) >= 7 else "",
                     }
             current_strings = []
+            current_tier = ""
         elif depth == 1:
             str_body = match.group("str_body")
             if str_body is not None:
                 current_strings.append(str_body)
+            else:
+                tier_name = match.group("tier_name")
+                if tier_name is not None:
+                    current_tier = tier_name
     return entries
 
 
@@ -250,6 +294,10 @@ def validate_env_var_docs(
 
     doc_rows = parse_doc_table_vars(doc_text)
     doc_defaults = parse_doc_table_defaults(doc_text)
+    doc_descriptions = parse_doc_table_descriptions(doc_text)
+    standard_tier_table_vars = parse_section_table_vars(
+        doc_text, "Global Resources (Standard Tier)"
+    )
     counts = Counter(var for var, _ in doc_rows)
     duplicates = {
         var: [line for name, line in doc_rows if name == var]
@@ -278,6 +326,27 @@ def validate_env_var_docs(
                 f"{var}: EnvCatalog.cpp={entry['default']!r} vs docs={doc_defaults[var]!r}"
             )
 
+    standard_tier_violations: list[str] = []
+    for var in standard_tier_table_vars:
+        entry = catalog_entries.get(var)
+        if entry is None:
+            standard_tier_violations.append(f"{var} (unregistered in EnvCatalog.cpp)")
+        elif entry["tier"] and entry["tier"] != "Standard":
+            standard_tier_violations.append(f"{var} (ConfigTier::{entry['tier']})")
+
+    alias_missing_canonical: list[str] = []
+    deprecated_aliases: dict[str, str] = {}
+    for var in sorted(catalog_entries):
+        canonical = catalog_entries[var]["canonical_key"]
+        if not canonical:
+            continue
+        deprecated_aliases[var] = canonical
+        desc = doc_descriptions.get(var, "")
+        if not re.search(rf"\b{re.escape(canonical)}\b", desc):
+            alias_missing_canonical.append(
+                f"{var}: docs row must reference canonical replacement {canonical}"
+            )
+
     return {
         "duplicates": duplicates,
         "catalog_undocumented": catalog_undocumented,
@@ -285,6 +354,10 @@ def validate_env_var_docs(
         "stale_doc_vars": stale_doc_vars,
         "undocumented_active": undocumented_active,
         "default_mismatches": default_mismatches,
+        "standard_tier_table_vars": standard_tier_table_vars,
+        "standard_tier_violations": standard_tier_violations,
+        "deprecated_aliases": deprecated_aliases,
+        "alias_missing_canonical": alias_missing_canonical,
         "active_all": active_all,
         "doc_vars": doc_vars,
         "catalog_vars": catalog_vars,
@@ -380,6 +453,35 @@ class EnvVarDocsSyncTests(unittest.TestCase):
             f"EnvCatalog.cpp deprecated aliases pointing to unregistered canonical keys: {broken_aliases}",
         )
 
+    def test_global_resources_standard_tier_table_contains_only_standard_vars(self) -> None:
+        table_vars = self.report["standard_tier_table_vars"]
+        self.assertTrue(
+            table_vars,
+            "Expected non-empty 'Global Resources (Standard Tier)' table in docs/internals/Environment_Variables.md",
+        )
+        violations = self.report["standard_tier_violations"]
+        self.assertEqual(
+            violations,
+            [],
+            "Non-Standard variables found in 'Global Resources (Standard Tier)' table:\n"
+            + "\n".join(violations),
+        )
+
+    def test_deprecated_alias_rows_reference_canonical_keys(self) -> None:
+        deprecated_aliases = self.report["deprecated_aliases"]
+        self.assertGreaterEqual(
+            len(deprecated_aliases),
+            22,
+            "Expected at least 22 deprecated legacy aliases in EnvCatalog.cpp",
+        )
+        missing = self.report["alias_missing_canonical"]
+        self.assertEqual(
+            missing,
+            [],
+            "Deprecated alias rows in docs/internals/Environment_Variables.md missing canonical replacement:\n"
+            + "\n".join(missing),
+        )
+
 
 class EnvVarScannerUnitTests(unittest.TestCase):
     def test_cpp_lexer_ignores_comments_digit_separators_and_raw_strings(self) -> None:
@@ -461,6 +563,78 @@ class EnvVarScannerUnitTests(unittest.TestCase):
                 ["AILA_DRIFT_DEFAULT: EnvCatalog.cpp='1800' vs docs='`1400`'"],
             )
             self.assertNotIn("AILA_TEST_ONLY_MOCK", report["active_all"])
+
+    def test_standard_tier_membership_and_alias_canonical_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "server").mkdir(parents=True)
+            (root / "docs" / "internals").mkdir(parents=True)
+
+            (root / "src" / "app.cpp").write_text(
+                'const char* a = "AILA_STD_GLOBAL";\n'
+                'const char* b = "AILA_EXP_GLOBAL";\n'
+                'const char* c = "AILA_TEST_FLAG";\n'
+                'const char* d = "AILA_LEGACY_ALIAS";\n',
+                encoding="utf-8",
+            )
+            (root / "src" / "server" / "EnvCatalog.cpp").write_text(
+                'const std::vector<Spec> kCatalog = {\n'
+                '    {"AILA_STD_GLOBAL", "Global Resources", "int", "0", "std", "", ConfigTier::Standard, ""},\n'
+                '    {"AILA_EXP_GLOBAL", "Global Resources", "int", "4", "exp", "", ConfigTier::Experimental, ""},\n'
+                '    {"AILA_TEST_FLAG", "Debug", "bool", "0", "test", "", ConfigTier::Test, ""},\n'
+                '    {"AILA_LEGACY_ALIAS", "Backend", "int", "0", "legacy", "", ConfigTier::Experimental, "AILA_STD_GLOBAL"},\n'
+                '};\n',
+                encoding="utf-8",
+            )
+
+            # Positive case: Standard table has only Standard vars, alias row names canonical key.
+            (root / "docs" / "internals" / "Environment_Variables.md").write_text(
+                "## Global Resources (Standard Tier)\n\n"
+                "| Variable | Type | Default | Description |\n"
+                "|----------|------|---------|-------------|\n"
+                "| `AILA_STD_GLOBAL` | int | `0` | Canonical global control. |\n\n"
+                "## Global Resources (Experimental Tier)\n\n"
+                "| Variable | Type | Default | Description |\n"
+                "|----------|------|---------|-------------|\n"
+                "| `AILA_EXP_GLOBAL` | int | `4` | Experimental global control. |\n\n"
+                "## Other\n\n"
+                "| Variable | Type | Default | Description |\n"
+                "|----------|------|---------|-------------|\n"
+                "| `AILA_TEST_FLAG` | bool | `0` | Test flag. |\n"
+                "| `AILA_LEGACY_ALIAS` | int | `0` | Deprecated alias (prefer `AILA_STD_GLOBAL`). |\n",
+                encoding="utf-8",
+            )
+            good_report = validate_env_var_docs(root)
+            self.assertEqual(good_report["standard_tier_table_vars"], ["AILA_STD_GLOBAL"])
+            self.assertEqual(good_report["standard_tier_violations"], [])
+            self.assertEqual(good_report["alias_missing_canonical"], [])
+
+            # Negative case: Experimental and Test vars leak into Standard table, alias omits canonical key.
+            (root / "docs" / "internals" / "Environment_Variables.md").write_text(
+                "## Global Resources (Standard Tier)\n\n"
+                "| Variable | Type | Default | Description |\n"
+                "|----------|------|---------|-------------|\n"
+                "| `AILA_STD_GLOBAL` | int | `0` | Canonical global control. |\n"
+                "| `AILA_EXP_GLOBAL` | int | `4` | Misclassified experimental control. |\n"
+                "| `AILA_TEST_FLAG` | bool | `0` | Misclassified test control. |\n\n"
+                "## Other\n\n"
+                "| Variable | Type | Default | Description |\n"
+                "|----------|------|---------|-------------|\n"
+                "| `AILA_LEGACY_ALIAS` | int | `0` | Legacy setting without replacement note. |\n",
+                encoding="utf-8",
+            )
+            bad_report = validate_env_var_docs(root)
+            self.assertEqual(
+                bad_report["standard_tier_violations"],
+                [
+                    "AILA_EXP_GLOBAL (ConfigTier::Experimental)",
+                    "AILA_TEST_FLAG (ConfigTier::Test)",
+                ],
+            )
+            self.assertEqual(
+                bad_report["alias_missing_canonical"],
+                ["AILA_LEGACY_ALIAS: docs row must reference canonical replacement AILA_STD_GLOBAL"],
+            )
 
 
 if __name__ == "__main__":
