@@ -8,14 +8,13 @@
 #include "../TestCommon.hpp"
 #include "vision/ImageDecode.hpp"
 
-#include "utils/Base64.hpp"
-
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -189,8 +188,36 @@ void expect_equal(
 #define AILA_EXPECT_EQ(results, actual, expected) \
     expect_equal((results), (actual), (expected), #actual, __FILE__, __LINE__)
 
+std::vector<uint8_t> decode_base64(std::string_view base64_text) {
+    std::vector<uint8_t> out;
+    out.reserve(base64_text.size() * 3 / 4);
+
+    int val = 0;
+    int valb = -8;
+    for (char c : base64_text) {
+        if (c == '=') break;
+
+        int d = -1;
+        if (c >= 'A' && c <= 'Z') d = c - 'A';
+        else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') d = c - '0' + 52;
+        else if (c == '+') d = 62;
+        else if (c == '/') d = 63;
+
+        if (d != -1) {
+            val = (val << 6) | d;
+            valb += 6;
+            if (valb >= 0) {
+                out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
+                valb -= 8;
+            }
+        }
+    }
+    return out;
+}
+
 std::vector<uint8_t> fixture_bytes(const char* base64_text) {
-    return aila::utils::decode_base64(base64_text);
+    return decode_base64(base64_text);
 }
 
 bool has_synthetic_pixels(int width, int height, const std::vector<uint8_t>& rgb) {
