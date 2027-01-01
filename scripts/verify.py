@@ -4,7 +4,7 @@
 Decoupled from `scripts/aila.py` (which owns builds, Portable CI, unit tests, and
 fake-worker server suites), `scripts/verify.py` is the unified entry point for
 real-model GPU verification across all Aila model families:
-  - qwen3, qwen35, qwen4_exp, muse_glimmer, mistral_large5, dflash2, voxcpm2, yolo26
+  - qwen3, qwen35, qwen4_exp, muse_glimmer, mistral_large5, dory2, dflash2, voxcpm2, yolo26
 
 Verification tiers (`--tier`):
   - fast   : zero-weight GPU operator / synthetic model tests for the selected family
@@ -138,6 +138,16 @@ FAMILY_SPECS: dict[str, FamilySpec] = {
         supports_server_batch=False,
         fast_targets=("AilaMistralLarge5Tests",),
         real_targets=("Aila", "AilaMistralLarge5Tests"),
+    ),
+    "dory2": FamilySpec(
+        name="dory2",
+        modality="llm",
+        env_vars=("AILA_DORY2_MODEL_DIR",),
+        default_context=2048,
+        default_batch=1,
+        supports_server_batch=False,
+        fast_targets=("AilaSessionMemoryTests",),
+        real_targets=("Aila",),
     ),
     "dflash2": FamilySpec(
         name="dflash2",
@@ -287,6 +297,8 @@ def infer_model_family(model_dir: Path) -> str | None:
                 return "muse_glimmer"
             if "mistral_large5" in mt or "mistral_large5" in tmt or "mistrallarge5" in arch_str:
                 return "mistral_large5"
+            if "dory2" in mt or "dory2" in tmt or "dory2" in arch_str:
+                return "dory2"
             if mt.startswith("qwen3_5") or tmt.startswith("qwen3_5") or "qwen3_5" in arch_str:
                 return "qwen35"
             if mt == "qwen3" or tmt == "qwen3" or "qwen3forcausallm" in arch_str:

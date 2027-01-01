@@ -195,7 +195,8 @@ def run_auto_and_config_case(args):
               f"GET /api/config missing backend_catalog array: {backend_catalog}")
         catalog_by_id = {entry.get("id"): entry for entry in backend_catalog if isinstance(entry, dict)}
         for expected_backend in ("qwen3_nf4", "qwen35_nf4", "qwen4exp_nf4", "muse_glimmer_mlx4",
-                                 "mistral_large5_mxfp4", "diffusion_gemma_nf4", "voxcpm2", "yolo26"):
+                                 "mistral_large5_mxfp4", "dory2_bf16", "dory2_mlx",
+                                 "diffusion_gemma_nf4", "voxcpm2", "yolo26"):
             check(expected_backend in catalog_by_id,
                   f"backend_catalog missing {expected_backend}: {sorted(catalog_by_id)}")
         check(catalog_by_id["voxcpm2"].get("modality") == "tts",
@@ -207,6 +208,10 @@ def run_auto_and_config_case(args):
               f"muse_glimmer_mlx4 backend_catalog capabilities invalid: {catalog_by_id['muse_glimmer_mlx4']}")
         check(catalog_by_id["mistral_large5_mxfp4"].get("supports_continuous_batching") is False,
               f"mistral_large5_mxfp4 backend_catalog capabilities invalid: {catalog_by_id['mistral_large5_mxfp4']}")
+        check(catalog_by_id["dory2_bf16"].get("supports_continuous_batching") is False,
+              f"dory2_bf16 backend_catalog capabilities invalid: {catalog_by_id['dory2_bf16']}")
+        check(catalog_by_id["dory2_mlx"].get("supports_continuous_batching") is False,
+              f"dory2_mlx backend_catalog capabilities invalid: {catalog_by_id['dory2_mlx']}")
         check(catalog_by_id["qwen3_nf4"].get("supports_continuous_batching") is True,
               f"qwen3_nf4 backend_catalog capabilities invalid: {catalog_by_id['qwen3_nf4']}")
 

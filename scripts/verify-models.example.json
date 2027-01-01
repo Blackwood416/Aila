@@ -5,6 +5,7 @@
     "qwen4_exp": "/path/to/Qwen4-35B-A3B-BNB-NF4",
     "muse_glimmer": "/path/to/Muse-Glimmer-1.5-30B-MLX-4bit",
     "mistral_large5": "/path/to/NemoChonk-Nano-95B-A7B-Preview-MLX-4bit",
+    "dory2": "/path/to/Dory2-4B-MLX-4bit",
     "dflash2": "/path/to/Qwen4-35B-A3B-Dflash2",
     "voxcpm2": "/path/to/VoxCPM2",
     "yolo26": "/path/to/yolo26n"

@@ -14,6 +14,7 @@
 #include "server/SystemTelemetry.hpp"
 #include "server/WorkerPool.hpp"
 #include "server/ServerJson.hpp"
+#include "utils/ModelSpec.hpp"
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -3508,6 +3509,207 @@ void TestMuseGlimmerAndMistralLarge5Inference() {
            "EnvCatalog must allow AILA_MG_* and AILA_ML5_* keys");
 }
 
+void TestDory2ModelSpecBackendCatalogAndEnv() {
+    using namespace aila::server;
+    using namespace aila::runtime;
+
+    aila::test::ScopedTempDir tempDirGuard("aila_dory2_server_test");
+    const auto& tempDir = tempDirGuard.path();
+    const auto bf16Dir = tempDir / "dory2_bf16";
+    const auto mlxDir = tempDir / "dory2_mlx";
+    const auto badQuantDir = tempDir / "dory2_bad_quant";
+    const auto badGroupDir = tempDir / "dory2_bad_group";
+    std::filesystem::create_directories(bf16Dir);
+    std::filesystem::create_directories(mlxDir);
+    std::filesystem::create_directories(badQuantDir);
+    std::filesystem::create_directories(badGroupDir);
+
+    // 1. parse_dory2 via load_from_dir with layer_types (BF16).
+    {
+        std::ofstream(bf16Dir / "config.json") << R"({
+            "model_type": "dory2",
+            "architectures": ["Dory2ForCausalLM"],
+            "hidden_size": 3072,
+            "intermediate_size": 12288,
+            "head_dim": 128,
+            "num_hidden_layers": 6,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 8,
+            "rms_norm_eps": 1e-5,
+            "vocab_size": 131072,
+            "tie_word_embeddings": true,
+            "max_position_embeddings": 65536,
+            "linear_num_value_heads": 96,
+            "linear_value_head_dim": 32,
+            "linear_num_key_heads": 8,
+            "linear_key_head_dim": 64,
+            "linear_conv_kernel_dim": 4,
+            "linear_num_householder": 3,
+            "n_input_layers": 2,
+            "n_recurrent_layers": 2,
+            "n_output_layers": 2,
+            "n_recurrent_loops": 4,
+            "loop_conditioning_hidden_size": 256,
+            "loop_conditioning_max_loops": 4,
+            "loop_adapter_rank": 128,
+            "loop_input_mixing": false,
+            "recurrent_kv_cache_mode": "last_loop",
+            "bos_token_id": 1,
+            "eos_token_id": 11,
+            "layer_types": ["linear_attention", "full_attention", "mlp", "linear_attention", "full_attention", "unknown_block"]
+        })";
+    }
+    {
+        ModelSpec spec;
+        std::string err;
+        Expect(aila::modelspec::load_from_dir(bf16Dir.string(), spec, &err),
+               "load_from_dir must parse Dory2 BF16 config.json (err: " + err + ")");
+        Expect(spec.family == ModelFamily::Dory2 && spec.model_type == "dory2",
+               "Dory2 config must resolve to ModelFamily::Dory2");
+        Expect(!spec.is_quantized(), "Unquantized Dory2 config must report !is_quantized()");
+        const auto& cfg = spec.dory2;
+        Expect(cfg.hidden_size == 3072 && cfg.intermediate_size == 12288 && cfg.head_dim == 128 &&
+               cfg.num_hidden_layers == 6 && cfg.num_attention_heads == 24 && cfg.num_key_value_heads == 8 &&
+               cfg.vocab_size == 131072 && cfg.tie_word_embeddings && cfg.max_position_embeddings == 65536,
+               "Dory2 core geometry fields mismatch");
+        Expect(cfg.linear_num_value_heads == 96 && cfg.linear_value_head_dim == 32 &&
+               cfg.linear_num_key_heads == 8 && cfg.linear_key_head_dim == 64 &&
+               cfg.linear_conv_kernel_dim == 4 && cfg.linear_num_householder == 3,
+               "Dory2 linear-attention fields mismatch");
+        Expect(cfg.n_input_layers == 2 && cfg.n_recurrent_layers == 2 && cfg.n_output_layers == 2 &&
+               cfg.n_recurrent_loops == 4 && cfg.loop_conditioning_hidden_size == 256 &&
+               cfg.loop_conditioning_max_loops == 4 && cfg.loop_adapter_rank == 128 &&
+               !cfg.loop_input_mixing && cfg.recurrent_kv_cache_mode == "last_loop" &&
+               cfg.bos_token_id == 1 && cfg.eos_token_id == 11,
+               "Dory2 recurrent loop fields mismatch");
+        Expect(cfg.layer_pattern == "M*-M*?",
+               "Dory2 layer_types mapping mismatch: got '" + cfg.layer_pattern + "'");
+    }
+
+    // 2. parse_dory2 via load_from_dir with block_types fallback (MLX affine group_size=64).
+    {
+        std::ofstream(mlxDir / "config.json") << R"({
+            "model_type": "dory2",
+            "architectures": ["Dory2ForCausalLM"],
+            "hidden_size": 3072,
+            "num_hidden_layers": 4,
+            "block_types": ["mlp", "linear_attention", "full_attention", "mlp"],
+            "quantization": {"group_size": 64, "bits": 4}
+        })";
+        ModelSpec spec;
+        std::string err;
+        Expect(aila::modelspec::load_from_dir(mlxDir.string(), spec, &err),
+               "load_from_dir must parse Dory2 MLX config.json (err: " + err + ")");
+        Expect(spec.family == ModelFamily::Dory2 && spec.is_mlx_affine() &&
+               spec.quantization.bits == 4 && spec.quantization.group_size == 64,
+               "Dory2 MLX affine quantization fields mismatch");
+        Expect(spec.dory2.layer_pattern == "-M*-",
+               "Dory2 block_types mapping mismatch: got '" + spec.dory2.layer_pattern + "'");
+    }
+
+    // 3. InferServerBackendFromModelDir for dory2_bf16, dory2_mlx, and invalid quantizations.
+    {
+        std::ofstream(badQuantDir / "config.json") << R"({
+            "model_type": "dory2",
+            "quantization_config": {"quant_method": "bitsandbytes", "bnb_4bit_quant_type": "nf4", "load_in_4bit": true}
+        })";
+        std::ofstream(badGroupDir / "config.json") << R"({
+            "model_type": "dory2",
+            "quantization": {"group_size": 32, "bits": 4}
+        })";
+
+        std::string detail;
+        const auto bf16Backend = InferServerBackendFromModelDir(bf16Dir, &detail);
+        Expect(bf16Backend.has_value() && *bf16Backend == "dory2_bf16",
+               "InferServerBackendFromModelDir must detect dory2_bf16 (got: " + detail + ")");
+
+        const auto mlxBackend = InferServerBackendFromModelDir(mlxDir, &detail);
+        Expect(mlxBackend.has_value() && *mlxBackend == "dory2_mlx",
+               "InferServerBackendFromModelDir must detect dory2_mlx (got: " + detail + ")");
+
+        detail.clear();
+        const auto nf4Backend = InferServerBackendFromModelDir(badQuantDir, &detail);
+        Expect(!nf4Backend.has_value() && detail.find("Dory2") != std::string::npos,
+               "InferServerBackendFromModelDir must reject Dory2 NF4 quantization");
+
+        detail.clear();
+        const auto badGsBackend = InferServerBackendFromModelDir(badGroupDir, &detail);
+        Expect(!badGsBackend.has_value() && detail.find("group_size=64") != std::string::npos,
+               "InferServerBackendFromModelDir must reject Dory2 MLX group_size!=64");
+    }
+
+    // 4. BackendCatalog descriptors & BuildApiConfigPayload JSON exposure for dory2_bf16 and dory2_mlx.
+    {
+        Expect(IsValidBackend(std::string(kBackendDory2Bf16)) && IsValidBackend(std::string(kBackendDory2Mlx)),
+               "IsValidBackend must accept dory2_bf16 and dory2_mlx");
+        for (const std::string_view id : {kBackendDory2Bf16, kBackendDory2Mlx}) {
+            const auto* desc = FindBackend(id);
+            Expect(desc != nullptr, "BackendCatalog missing " + std::string(id));
+            Expect(desc->modality == BackendModality::Llm &&
+                   desc->family == ModelFamily::Dory2 &&
+                   desc->modalityName == "llm" &&
+                   desc->fallbackModelId == "dory2" &&
+                   desc->defaultPrefillChunkSize == 128 &&
+                   desc->prefillChunkEnvVar == "AILA_DORY2_PREFILL_CHUNK" &&
+                   !desc->supportsInt8Kv && !desc->supportsTwoChatCache && !desc->isMoe &&
+                   !desc->supportsContinuousBatching && !desc->supportsDp && !desc->supportsPd &&
+                   desc->usesWorkerV2Load,
+                   "BackendCatalog descriptor mismatch for " + std::string(id));
+        }
+
+        PersistentServerConfig cfg;
+        const Json::Value payload = BuildApiConfigPayload(
+            "aila-server.json", false, false, cfg, cfg, 4095, 4096);
+        bool sawBf16 = false;
+        bool sawMlx = false;
+        for (const auto& entry : payload["backend_catalog"]) {
+            const std::string id = entry["id"].asString();
+            if (id == kBackendDory2Bf16) {
+                sawBf16 = true;
+                Expect(entry["modality"].asString() == "llm" &&
+                       !entry["supports_continuous_batching"].asBool() &&
+                       !entry["is_moe"].asBool(),
+                       "dory2_bf16 JSON backend_catalog entry mismatch");
+            } else if (id == kBackendDory2Mlx) {
+                sawMlx = true;
+                Expect(entry["modality"].asString() == "llm" &&
+                       !entry["supports_continuous_batching"].asBool() &&
+                       !entry["is_moe"].asBool(),
+                       "dory2_mlx JSON backend_catalog entry mismatch");
+            }
+        }
+        Expect(sawBf16 && sawMlx, "BuildApiConfigPayload must expose dory2_bf16 and dory2_mlx");
+    }
+
+    // 5. EnvCatalog AILA_DORY2_* keys and exact Experimental / Test tier classification.
+    {
+        const std::vector<std::pair<std::string, std::string>> expectedTiers = {
+            {"AILA_DORY2_LOOPS", "experimental"},
+            {"AILA_DORY2_KV_CACHE", "experimental"},
+            {"AILA_DORY2_PREFILL_CHUNK", "experimental"},
+            {"AILA_DORY2_L0_GRAPH", "experimental"},
+            {"AILA_DORY2_DISABLE_FUSE", "test"},
+            {"AILA_DORY2_CHECK_FUSE", "test"},
+        };
+        const auto catalogJson = EnvCatalogToJson();
+        std::map<std::string, std::string> actualTiers;
+        for (const auto& item : catalogJson) {
+            const std::string key = item["key"].asString();
+            if (key.rfind("AILA_DORY2_", 0) == 0) {
+                actualTiers[key] = item["tier"].asString();
+            }
+        }
+        Expect(actualTiers.size() == expectedTiers.size(),
+               "Unexpected number of AILA_DORY2_* keys in EnvCatalog");
+        for (const auto& [key, expectedTier] : expectedTiers) {
+            Expect(IsAllowedConfigEnvKey(key), "EnvCatalog must allow " + key);
+            const auto it = actualTiers.find(key);
+            Expect(it != actualTiers.end() && it->second == expectedTier,
+                   "EnvCatalog tier mismatch for " + key + " (expected " + expectedTier + ")");
+        }
+    }
+}
+
 void TestBackendCatalogAndApiConfigPayload() {
     using namespace aila::server;
     using namespace aila::runtime;
@@ -4034,6 +4236,7 @@ int main() {
         TestVoxCpm2BackendAndHttpParsing();
         TestGlobalResourceConfigAndTiers();
         TestMuseGlimmerAndMistralLarge5Inference();
+        TestDory2ModelSpecBackendCatalogAndEnv();
         TestBackendCatalogAndApiConfigPayload();
         TestBatch2BServerPerformanceContracts();
         TestRestartExitCodeAndWorkerPoolRollback();

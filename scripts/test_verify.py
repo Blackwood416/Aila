@@ -28,6 +28,8 @@ class VerifyModelInferenceTests(unittest.TestCase):
                 "q4": ({"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"]}, "qwen4_exp"),
                 "mg": ({"model_type": "muse_glimmer", "architectures": ["MuseGlimmerForConditionalGeneration"]}, "muse_glimmer"),
                 "ml5": ({"model_type": "mistral_large5", "architectures": ["MistralLarge5ForConditionalGeneration"]}, "mistral_large5"),
+                "d2_mt": ({"model_type": "dory2", "architectures": ["Dory2ForCausalLM"]}, "dory2"),
+                "d2_arch": ({"model_type": "custom", "architectures": ["Dory2ForCausalLM"]}, "dory2"),
                 # DFlash2 uses model_type="qwen3" but architecture="DFlash2DraftModel"
                 "df2": ({"model_type": "qwen3", "architectures": ["DFlash2DraftModel"]}, "dflash2"),
             }
@@ -107,6 +109,55 @@ class VerifyEnvAndPlanningTests(unittest.TestCase):
             data = json.loads(report.read_text(encoding="utf-8"))
             self.assertTrue(data["passed"])
             self.assertGreaterEqual(len(data["results"]), 4)
+            self.assertTrue(all(r["status"] == "DRY_RUN" for r in data["results"]))
+
+    def test_plan_steps_and_dry_run_for_dory2(self) -> None:
+        bdir = Path("/tmp/build-aot")
+        sdir = Path("/tmp/build-server")
+        mdir = Path("/tmp/fake-dory2")
+
+        spec = verify.FAMILY_SPECS["dory2"]
+        self.assertEqual(spec.modality, "llm")
+        self.assertEqual(spec.env_vars, ("AILA_DORY2_MODEL_DIR",))
+        self.assertEqual(spec.default_context, 2048)
+        self.assertEqual(spec.default_batch, 1)
+        self.assertFalse(spec.supports_server_batch)
+        self.assertEqual(spec.fast_targets, ("AilaSessionMemoryTests",))
+        self.assertEqual(spec.real_targets, ("Aila",))
+
+        fast_steps = verify.plan_steps("dory2", "fast", bdir, sdir, None, is_win=False)
+        self.assertEqual([s.name for s in fast_steps], ["dory2:fast:AilaSessionMemoryTests"])
+
+        all_steps = verify.plan_steps("dory2", "all", bdir, sdir, mdir, is_win=False)
+        self.assertEqual(
+            [s.kind for s in all_steps],
+            ["exec", "cli_smoke", "server_batch", "bench"],
+        )
+        server_step = [s for s in all_steps if s.kind == "server_batch"][0]
+        self.assertEqual(server_step.meta["context"], 2048)
+        self.assertEqual(server_step.meta["batch"], 1)
+        self.assertFalse(server_step.meta["supports_server_batch"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dory_dir = root / "Dory2-4B"
+            _write_json(dory_dir / "config.json", {"model_type": "dory2", "architectures": ["Dory2ForCausalLM"]})
+            manifest = root / "models.json"
+            _write_json(manifest, {"models": {"dory2": str(dory_dir)}})
+            report = root / "dory2-out.json"
+
+            rc = verify.main([
+                "run",
+                "--family", "dory2",
+                "--tier", "all",
+                "--models-file", str(manifest),
+                "--output", str(report),
+                "--dry-run",
+            ])
+            self.assertEqual(rc, 0)
+            data = json.loads(report.read_text(encoding="utf-8"))
+            self.assertTrue(data["passed"])
+            self.assertEqual(len(data["results"]), 4)
             self.assertTrue(all(r["status"] == "DRY_RUN" for r in data["results"]))
 
     def test_infer_model_quant_and_mlx_step_filtering(self) -> None:

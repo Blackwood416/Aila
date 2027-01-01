@@ -13,7 +13,7 @@ Enforces the layered acyclic module architecture across `include/` and `src/`:
    (including sub-modules under those roots) includes in `src/server/` (host-only server boundary).
 7. Zero `src/ipc/` includes in `src/inference/`.
 8. Strict family-private ops isolation: `src/models/<A>/` and `src/ops/<A>/` may never include
-   another family's private ops under `src/ops/{qwen4_exp,mistral_large5,muse_glimmer,audio}/`.
+   another family's private ops under `src/ops/{qwen4_exp,mistral_large5,muse_glimmer,dory2,audio}/`.
 """
 
 from __future__ import annotations
@@ -85,7 +85,7 @@ def _strip_comments_preserve_lines(text: str) -> str:
 
 
 _SUBMODULE_ROOTS = frozenset({"core", "memory", "ops", "models"})
-_PRIVATE_OP_FAMILIES = frozenset({"qwen4_exp", "mistral_large5", "muse_glimmer", "audio"})
+_PRIVATE_OP_FAMILIES = frozenset({"qwen4_exp", "mistral_large5", "muse_glimmer", "dory2", "audio"})
 _FORBIDDEN_SERVER_MODULE_ROOTS = (
     "src/core",
     "src/models",

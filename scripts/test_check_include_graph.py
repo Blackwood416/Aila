@@ -209,6 +209,21 @@ class CheckIncludeGraphTests(unittest.TestCase):
             self.assertEqual(len(report.violations), 1)
             self.assertTrue(any("src/inference/ must not depend on src/ipc/" in v for v in report.violations))
 
+    def test_detects_dory2_cross_family_private_ops_violation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, "src/ops/dory2/Dory2Ops.hpp", "#pragma once\n")
+            _write(root, "src/models/dory2/Dory2Backend.cpp", '#include "ops/dory2/Dory2Ops.hpp"\n')
+            _write(root, "src/models/qwen3/Qwen3Backend.cpp", '#include "ops/dory2/Dory2Ops.hpp"\n')
+            _write(root, "src/ops/Ops.hpp", '#pragma once\n#include "ops/dory2/Dory2Ops.hpp"\n')
+
+            report = cig.check_repo(root)
+            self.assertFalse(report.ok)
+            self.assertEqual(len(report.violations), 2)
+            self.assertTrue(all("Cross-family private ops violation" in v for v in report.violations))
+            self.assertTrue(any("src/models/qwen3/Qwen3Backend.cpp" in v for v in report.violations))
+            self.assertTrue(any("src/ops/Ops.hpp" in v for v in report.violations))
+
 
 if __name__ == "__main__":
     unittest.main()
