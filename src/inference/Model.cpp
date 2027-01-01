@@ -1897,10 +1897,12 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                     (void)session->ForwardLogits(mtpSeed);
                     (void)session->ExecuteWindow(warmupIds[2 % warmupIds.size()],
                                                  [](int) { return false; }, 2);
-                    for (int w = 2; w <= specCap->ConfiguredMtpWidth(); ++w) {
+                    for (int w = 2; w <= specCap->MaxMtpWidth(); ++w) {
+                        specCap->ForceMtpWidth(w);
                         (void)session->ExecuteWindow(warmupIds[(1 + w) % warmupIds.size()],
                                                      [](int) { return true; }, w);
                     }
+                    specCap->ForceMtpWidth(0);
                     specCap->ResetStats();
                 }
                 if (specCap && specCap->HasDFlash2() && warmupState->options.maxSequenceLength >= 16) {

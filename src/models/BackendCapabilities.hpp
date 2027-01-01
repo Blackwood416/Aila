@@ -228,7 +228,9 @@ public:
     virtual bool SupportsDecodeWindow() const noexcept = 0;
     virtual int MaxDecodeWindowWidth() const noexcept = 0;
     virtual int SpeculativeCapacity() const noexcept { return 0; }
-    virtual int ConfiguredMtpWidth() const noexcept { return 1; }
+    virtual int MaxMtpWidth() const noexcept { return 1; }
+    // Load-time warmup only: run the next MTP windows at exactly this width (0 = normal policy).
+    virtual void ForceMtpWidth(int width) noexcept { (void)width; }
     virtual int DFlash2BlockSize() const noexcept { return 1; }
 
     virtual std::unique_ptr<ISpeculativeSessionState> CreateSessionState(

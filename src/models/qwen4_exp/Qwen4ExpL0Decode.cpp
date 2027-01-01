@@ -402,7 +402,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                 return false;
             }
             // tail_only ring wrap inside prepare_q_compress_k is rollback-exact for rows <= 2,
-            // and for rows <= 4 when DFlash2 captures and restores the pre-chunk indexer_k[0..2] tail.
+            // and for rows <= 4 when DFlash2 or MTP captures and restores the pre-chunk indexer_k[0..2] tail.
             if (rows > 2 && cache.indexer_k_tail_only &&
                 !dflash2_capture_.indexer_tail_rollback_safe &&
                 dflash2_capture_.aux_hidden_concat_dev == nullptr) return false;

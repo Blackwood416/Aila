@@ -1,5 +1,6 @@
 #pragma once
 #include "Qwen4ExpMtpDraft.hpp"
+#include "Qwen4ExpPromptLookup.hpp"
 #include "models/DecodeWindowTypes.hpp"
 #include "ops/GreedyOps.hpp"
 #include <array>
@@ -29,6 +30,7 @@ public:
         bool syclQueueIdleAfterTail = false;
         std::vector<sycl::ext::oneapi::bfloat16> suspendedLastHidden;
         std::vector<Snapshot> snapshots;
+        Qwen4ExpPromptLookup history;   // committed tokens; only ever a source of draft guesses
     };
     struct SpecSessionCtx {
         Qwen4ExpBnb4Backend::Session* session = nullptr;
@@ -65,6 +67,10 @@ public:
     // so longer sessions silently take the plain T1 path.
     int Capacity() const noexcept { return capacity; }
     int ConfiguredWidth() const noexcept { return configuredWidth; }
+    // Widest window ForwardWindow may choose by itself (AILA_Q4E_MTP_PROMPT_LOOKUP).
+    int MaxWidth() const noexcept { return promptLookup_ ? 4 : configuredWidth; }
+    // Load-time warmup only: run the next windows at exactly this width.
+    void ForceWidth(int width) noexcept { forcedWidth_ = width; }
     void ResetStats() noexcept { windows = 0; accepted = 0; }
     std::array<ops::GreedyResult, 4> Select(int rows);
     std::unique_ptr<State> CreateState();
@@ -102,6 +108,8 @@ private:
     Qwen4ExpBnb4Backend* draftTarget_ = nullptr;
     int capacity;
     int configuredWidth = 2;
+    bool promptLookup_ = false;
+    int forcedWidth_ = 0;
     int numLayers_ = 48;
     int hcHidden_ = 10240;
     int linearAllDim_ = 16480;
@@ -121,6 +129,7 @@ private:
     int32_t* targetTopkIdsHost_ = nullptr;
     float* targetTopkProbsHost_ = nullptr;
     uint64_t windows = 0, accepted = 0;
+    uint64_t copyWindows_ = 0, copyProposed_ = 0, copyAccepted_ = 0;
 
     // Device pointers of one stage's recurrent checkpoint layout: stage DeltaNet
     // layers (state then conv ring, layer-major), followed on Stage 0 by the PLE conv ring.
@@ -138,7 +147,7 @@ private:
                                int keepPleRows = 1, bool skipLinearState = false);
     bool TrySubmitStageL0CopyCapture(StageState&, Qwen4ExpBnb4Backend::Session&,
                                      const RecurrentCheckpointPtrs&);
-    bool TrySubmitStageL0Rollback(StageState&, Qwen4ExpBnb4Backend::Session&, int emitted);
+    bool TrySubmitStageL0Rollback(StageState&, Qwen4ExpBnb4Backend::Session&, int emitted, int ringSlots);
     void WaitStageL0Capture(StageState&);
     void WaitStageL0Rollback(StageState&);
     void WaitPendingL0Capture();
@@ -148,8 +157,12 @@ private:
                     std::vector<bool>& stageUsedL0Copy);
     void RestoreStage(StageState&, Qwen4ExpBnb4Backend::Session&, int keepPleRows = 1,
                       bool skipLinearState = false, bool publishGdnHeads = true);
+    // width is the verified window; 0 when the check left the indexer-K ring uncompacted.
     bool RollbackStage(StageState&, Qwen4ExpBnb4Backend::Session&,
-                       const std::array<int, 4>& proposal, int start, int emitted, bool verifyOrder);
+                       const std::array<int, 4>& proposal, int start, int emitted, bool verifyOrder, int width = 0);
     bool RollbackAll(Qwen4ExpBnb4Backend::Session&, const std::array<int, 4>& proposal,
-                     int start, int emitted, bool verifyOrder);
+                     int start, int emitted, bool verifyOrder, int width = 0);
+    // {saved, live} pointers of the indexer-K ring tail of every streamed full-attention layer of the stage.
+    std::vector<std::pair<sycl::ext::oneapi::bfloat16*, sycl::ext::oneapi::bfloat16*>> IndexerTails(
+        StageState&, Qwen4ExpBnb4Backend::Session&);
 };
