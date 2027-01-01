@@ -2,6 +2,7 @@
 
 #include "simdjson.h"
 
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <string_view>
@@ -400,12 +401,17 @@ std::vector<std::byte> encode_frame(const Frame& frame) {
         write_u32_le(encoded.data(), static_cast<uint32_t>(header_json.size()));
         write_u32_le(encoded.data() + 4, static_cast<uint32_t>(frame.attachment.size()));
 
-        size_t offset = kFramePrefixBytes;
-        for (const char character : header_json) {
-            encoded[offset++] = static_cast<std::byte>(character);
+        if (!header_json.empty()) {
+            std::memcpy(
+                encoded.data() + kFramePrefixBytes,
+                header_json.data(),
+                header_json.size());
         }
-        for (const std::byte byte : frame.attachment) {
-            encoded[offset++] = byte;
+        if (!frame.attachment.empty()) {
+            std::memcpy(
+                encoded.data() + kFramePrefixBytes + header_json.size(),
+                frame.attachment.data(),
+                frame.attachment.size());
         }
         return encoded;
     } catch (...) {
