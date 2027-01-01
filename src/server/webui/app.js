@@ -84,6 +84,8 @@
     apiTab: 'curl',
     workspace: 'chat', // 'chat' | 'monitor'
     viewMode: 'single', // 'single' | 'grid'
+    hasRenderedSingle: false,
+    renderedSingleSessionId: null,
     gridCount: 2,
     sendKeyMode: 'enter', // 'enter' | 'ctrl-enter'
     paneSessionIds: [],
@@ -1308,18 +1310,25 @@
     showToast(t('toastImportedSessions', { count: imported.length }), 'ok');
   }
 
+  function updateSingleSessionHeader() {
+    const session = getActiveSession();
+    const title = session ? (isDefaultTitle(session.title) ? t('newChatSessionTitle') : session.title) : t('newChatSessionTitle');
+    $('session-title').textContent = title;
+  }
+
   function renderSingleMessages(preserveScroll = false) {
     const session = getActiveSession();
     const msgs = session ? session.messages : [];
-    const title = session ? (isDefaultTitle(session.title) ? t('newChatSessionTitle') : session.title) : t('newChatSessionTitle');
     const mediaOnly = isMediaOnlyMode();
-    $('session-title').textContent = title;
+    updateSingleSessionHeader();
     $('empty-state').classList.toggle('hidden', !mediaOnly && msgs.length > 0);
     $('chat-messages').classList.toggle('hidden', mediaOnly);
     const scrollEl = $('chat-scroll');
     const nearBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 120;
     const prevTop = scrollEl.scrollTop;
     renderSessionMessagesInto($('chat-messages'), session);
+    state.hasRenderedSingle = true;
+    state.renderedSingleSessionId = session ? session.id : null;
     if (preserveScroll && !nearBottom) {
       scrollEl.scrollTop = prevTop;
     } else {
@@ -1512,11 +1521,14 @@
     return Boolean(active && msgEl && msgEl.contains(active) && active.classList.contains('thinking-body'));
   }
 
-  function updateAssistantDomForSession(sessionId, isLive) {
+  function updateAssistantDomForSession(sessionId, isLive, targetIdx) {
     const session = getSessionById(sessionId);
     if (!session || !session.messages.length) return;
-    const idx = session.messages.length - 1;
+    const idx = Number.isInteger(targetIdx) ? targetIdx : (session.messages.length - 1);
     const msg = session.messages[idx];
+    if (!msg || msg.role !== 'assistant') return;
+    const isLast = idx === session.messages.length - 1;
+    const live = Boolean(isLive && isLast);
     const sessionStreaming = isSessionStreaming(sessionId);
 
     if (state.viewMode === 'single' && sessionId === state.activeId) {
@@ -1524,8 +1536,8 @@
       if (el) {
         const scrollEl = $('chat-scroll');
         const nearBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 120;
-        syncAssistantElement(el, msg, idx, true, isLive, sessionStreaming);
-        if (isLive && nearBottom && !isThinkingBodyFocused(el)) {
+        syncAssistantElement(el, msg, idx, isLast, live, sessionStreaming);
+        if (live && nearBottom && !isThinkingBodyFocused(el)) {
           scrollEl.scrollTop = scrollEl.scrollHeight;
         }
       }
@@ -1539,8 +1551,8 @@
         const el = msgBox && msgBox.querySelector('.msg[data-idx="' + idx + '"]');
         if (el) {
           const nearBottom = msgBox.scrollHeight - msgBox.scrollTop - msgBox.clientHeight < 80;
-          syncAssistantElement(el, msg, idx, true, isLive, sessionStreaming);
-          if (isLive && nearBottom && !isThinkingBodyFocused(el)) {
+          syncAssistantElement(el, msg, idx, isLast, live, sessionStreaming);
+          if (live && nearBottom && !isThinkingBodyFocused(el)) {
             msgBox.scrollTop = msgBox.scrollHeight;
           }
         }
@@ -1635,8 +1647,14 @@
     state.workspace = next;
     renderViewToggle();
     if (next === 'chat') {
-      if (state.viewMode === 'grid') renderConcurrentGrid();
-      else renderSingleMessages(true);
+      if (state.viewMode === 'grid') {
+        const grid = $('concurrent-grid');
+        if (!grid || !grid.querySelector('.concurrent-pane')) {
+          renderConcurrentGrid();
+        }
+      } else if (!state.hasRenderedSingle || state.renderedSingleSessionId !== state.activeId) {
+        renderSingleMessages(true);
+      }
     }
     updateBackdrop();
     if (window.AilaMonitor && typeof window.AilaMonitor.setActive === 'function') {
@@ -3885,20 +3903,29 @@
       existing.open = !existing.open;
       existing.error = '';
       if (!existing.open) {
-        const container = state.viewMode === 'single' ? $('chat-messages') : $('concurrent-grid');
-        const audio = container && container.querySelector('.msg[data-idx="' + idx + '"] .msg-tts-bar audio');
-        if (audio) audio.pause();
+        if (state.viewMode === 'single') {
+          if (session.id === state.activeId) {
+            const container = $('chat-messages');
+            const audio = container && container.querySelector('.msg[data-idx="' + idx + '"] .msg-tts-bar audio');
+            if (audio) audio.pause();
+          }
+        } else {
+          const grid = $('concurrent-grid');
+          const panes = grid ? grid.querySelectorAll('.concurrent-pane') : [];
+          for (const pane of panes) {
+            if (pane.dataset.sessionId !== session.id) continue;
+            const audio = pane.querySelector('.msg[data-idx="' + idx + '"] .msg-tts-bar audio');
+            if (audio) audio.pause();
+          }
+        }
       }
-      updateAssistantDomForSession(session.id, false);
-      if (state.viewMode === 'single') renderSingleMessages(true);
-      else renderConcurrentPaneBySession(session.id, { preserveScroll: true });
+      updateAssistantDomForSession(session.id, false, idx);
       return;
     }
     const text = cleanTextForTts(msg.content || '');
     if (!text) return;
     state.ttsRuntime.set(msg.id, { url: '', loading: true, open: true, error: '' });
-    if (state.viewMode === 'single') renderSingleMessages(true);
-    else renderConcurrentPaneBySession(session.id, { preserveScroll: true });
+    updateAssistantDomForSession(session.id, false, idx);
     try {
       const resp = await apiFetch('/v1/audio/speech', {
         method: 'POST',
@@ -3928,8 +3955,7 @@
         error: errText,
       });
     }
-    if (state.viewMode === 'single') renderSingleMessages(true);
-    else renderConcurrentPaneBySession(session.id, { preserveScroll: true });
+    updateAssistantDomForSession(session.id, false, idx);
   }
 
   async function handleMessageClick(e, session) {
@@ -4435,10 +4461,17 @@
         }
         refreshPaneSelectOptions();
         updateModelUi();
-      } else {
+      } else if (wasActive) {
         saveSessions();
         saveUiState();
         renderAll();
+      } else {
+        saveSessions();
+        saveUiState();
+        renderSessions();
+        updateSingleSessionHeader();
+        renderComposerState();
+        updateModelUi();
       }
       restoreFocusAfterDelete(source, deletedIndex);
       showToast(t('toastDeletedSession', { title }), 'info');
@@ -4499,7 +4532,8 @@
             renderSessions();
             refreshPaneSelectOptions();
           } else {
-            renderAll();
+            renderSessions();
+            updateSingleSessionHeader();
           }
           showToast(t('toastSessionRenamed'), 'ok');
         }

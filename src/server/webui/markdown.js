@@ -707,11 +707,36 @@
     return out.join('');
   }
 
+  const RENDER_CACHE_MAX = 256;
+  const renderCache = new Map();
+
+  function renderCached(text) {
+    if (!text) return '';
+    const raw = String(text);
+    const katexReady = (typeof window !== 'undefined' && window.katex && typeof window.katex.renderToString === 'function') ? '1' : '0';
+    const mathLabel = mathBlockLabel();
+    const copyLabel = copyButtonLabel();
+    const key = katexReady + ':' + mathLabel.length + ':' + mathLabel + ':' + copyLabel.length + ':' + copyLabel + ':' + raw;
+    const cached = renderCache.get(key);
+    if (cached !== undefined) {
+      renderCache.delete(key);
+      renderCache.set(key, cached);
+      return cached;
+    }
+    const html = '<div class="md-body">' + renderBlocks(raw) + '</div>';
+    if (renderCache.size >= RENDER_CACHE_MAX) {
+      const oldestKey = renderCache.keys().next().value;
+      if (oldestKey !== undefined) renderCache.delete(oldestKey);
+    }
+    renderCache.set(key, html);
+    return html;
+  }
+
   window.AilaMarkdown = {
     escapeHtml,
     highlightCode,
     splitStableBoundary,
     renderBlocksHtml: (text, opts) => (text ? renderBlocks(text, opts) : ''),
-    render: (text) => (text ? '<div class="md-body">' + renderBlocks(text) + '</div>' : ''),
+    render: renderCached,
   };
 })();
