@@ -8,6 +8,8 @@ Active benchmarking tools, shared PowerShell helpers, and microbenchmark sources
 | :--- | :--- |
 | [`tools/bench/prefill-bench.ps1`](../tools/bench/prefill-bench.ps1) | Measures CLI prefill throughput (`tok/s`) across prompt sizes using `Aila.exe` (`-Tokens`, `-Chunk`, `-MaxSeq`). |
 | [`tools/bench/decode-bench.ps1`](../tools/bench/decode-bench.ps1) | Measures `Qwen4Exp` decode throughput and per-token latency distributions (`P50`/`P90`, router wait, CPU compute/join, cache hit rate, interval throughput). |
+| [`tools/bench/ab_receipt.py`](../tools/bench/ab_receipt.py) | Builds A/B benchmark receipts (per-arm medians, `p10`/`p90`, pair win counts, and A/A noise floor) from JSON runner logs or result files. |
+| [`tools/bench/multigpu_stress_bench.py`](../tools/bench/multigpu_stress_bench.py) | Runs multi-GPU `PP`/`DP`/`PD` stress benchmarks for `AilaServer` (resource stability, long-context prefill/decode ladder, idle prefix cache retention, and 4-way concurrent mixed load). |
 | [`perf/shared-session-bench.ps1`](shared-session-bench.ps1) | Runs the `AilaQwen3SchedulerTests` shared-session benchmark on the active `oneapi-2026.2` stack and records source/model provenance. |
 | [`scripts/verify.py`](../scripts/verify.py) | Unified cross-platform real-model & GPU verification runner (`--tier fast|real|server|bench|all`) |
 | [`perf/qwen4exp/`](qwen4exp/) | C++ microbenchmark sources, prompt fixtures, and profiles for `Qwen4Exp` GDN, HC, MoE, and arena DMA kernels. |
