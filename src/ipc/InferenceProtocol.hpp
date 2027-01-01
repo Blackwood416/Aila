@@ -3,6 +3,7 @@
 #include "ipc/IpcProtocol.hpp"
 #include "base/ThinkingBudget.hpp"
 #include "base/ToolCallGuard.hpp"
+#include "base/VisionLimits.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -19,7 +20,7 @@ inline constexpr uint32_t kPublicAbiVersion = 1;
 inline constexpr size_t kFramePrefixBytes = 8;
 inline constexpr size_t kMaxErrorBytes = 1024;
 inline constexpr uint32_t kLegacyMaxVisionImages = 8;
-inline constexpr uint32_t kMaxVisionImages = 16;
+inline constexpr uint32_t kMaxVisionImages = aila::vision::kMaxVisionImages;
 
 enum class Method {
     WorkerConfigure, WorkerQuery, ModelLoad, SessionCreate, SessionQuery,
