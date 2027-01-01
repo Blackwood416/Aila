@@ -9,12 +9,9 @@ include_guard(GLOBAL)
 set(CORE_CPU_SOURCES
     src/engine/AsrText.cpp
     src/utils/Tokenizer.cpp
-    src/utils/ModelConfig.cpp
     src/utils/ModelSpec.cpp
     src/utils/MemoryMappedFile.cpp
     src/utils/ForceAlignerPostProcess.cpp
-    src/utils/Base64.cpp
-    src/utils/JsonParser.cpp
     src/utils/Sha256.cpp
     src/vision/DetectionRenderer.cpp
     src/audio/AudioPreprocessor.cpp
