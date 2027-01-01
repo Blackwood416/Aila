@@ -17,6 +17,7 @@ namespace aila::server {
 struct WebUiAssetView {
     std::string_view contentType;
     std::string_view body;
+    std::string_view etag;
 };
 
 struct WebUiAssetProvider {

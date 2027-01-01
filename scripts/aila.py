@@ -229,6 +229,7 @@ WEBUI_TEST_SUITES: tuple[str, ...] = (
 WEBUI_BROWSER_TEST_SUITES: tuple[str, ...] = (
     "tests/server/webui_delete_a11y_test.py",
     "tests/server/webui_env_tier_a11y_test.py",
+    "tests/server/webui_katex_lazy_test.py",
 )
 
 SOCKET_FAKE_SUITES: tuple[tuple[str, str, tuple[str, ...]], ...] = (

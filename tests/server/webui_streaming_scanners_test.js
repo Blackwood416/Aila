@@ -556,9 +556,133 @@ function runMathAccessibilityTests() {
   }
 }
 
+function runLazyKatexLoaderTests() {
+  const code = fs.readFileSync(markdownPath, 'utf8');
+
+  function makeDomSandbox() {
+    const appended = [];
+    const pendingNodes = [];
+    const makeEl = (tag) => {
+      const listeners = {};
+      return {
+        tagName: tag.toUpperCase(),
+        rel: '',
+        href: '',
+        src: '',
+        async: false,
+        addEventListener(evt, fn) {
+          listeners[evt] = listeners[evt] || [];
+          listeners[evt].push(fn);
+        },
+        emit(evt) {
+          for (const fn of (listeners[evt] || [])) fn();
+        },
+      };
+    };
+    const doc = {
+      head: {
+        appendChild(el) {
+          appended.push(el);
+          return el;
+        },
+      },
+      createElement(tag) {
+        return makeEl(tag);
+      },
+      querySelector(sel) {
+        if (sel.startsWith('link[href="')) {
+          const href = sel.slice('link[href="'.length, -2);
+          return appended.find((el) => el.tagName === 'LINK' && el.href === href) || null;
+        }
+        if (sel.startsWith('script[src="')) {
+          const src = sel.slice('script[src="'.length, -2);
+          return appended.find((el) => el.tagName === 'SCRIPT' && el.src === src) || null;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-katex-pending]') {
+          return pendingNodes.filter((n) => n.attrs['data-katex-pending'] !== undefined);
+        }
+        return [];
+      },
+    };
+    const sandbox = { window: {}, document: doc, Promise };
+    vm.runInNewContext(code, sandbox, { filename: markdownPath });
+    return { sandbox, md: sandbox.window.AilaMarkdown, appended, pendingNodes };
+  }
+
+  // 1. Plain text without math must not inject KaTeX CSS or JS
+  {
+    const { md, appended } = makeDomSandbox();
+    const html = md.render('Hello **world** with `code` and $5 price.');
+    assert.ok(html.includes('<strong>world</strong>'));
+    assert.equal(appended.length, 0, 'Non-math markdown must not trigger KaTeX loading');
+  }
+
+  // 2. First math expression triggers single CSS + JS injection and hydrates pending nodes on load
+  {
+    const { sandbox, md, appended, pendingNodes } = makeDomSandbox();
+    const inlineHtml = md.render('Inline $x^2$ and $y^2$');
+    const blockHtml = md.render('$$\na^2 + b^2 = c^2\n$$');
+
+    assert.ok(inlineHtml.includes('data-katex-pending="inline"'), `Expected pending inline attr: ${inlineHtml}`);
+    assert.ok(blockHtml.includes('data-katex-pending="block"'), `Expected pending block attr: ${blockHtml}`);
+
+    const links = appended.filter((el) => el.tagName === 'LINK');
+    const scripts = appended.filter((el) => el.tagName === 'SCRIPT');
+    assert.equal(links.length, 1, 'Expected exactly one KaTeX stylesheet injection');
+    assert.equal(links[0].href, '/vendor/katex/katex.min.css');
+    assert.equal(scripts.length, 1, 'Expected exactly one KaTeX script injection');
+    assert.equal(scripts[0].src, '/vendor/katex/katex.min.js');
+
+    // Simulate DOM nodes waiting for hydration
+    const makePendingNode = (mode, tex) => ({
+      attrs: { 'data-katex-pending': mode },
+      innerHTML: '<code class="md-math-fallback">' + tex + '</code>',
+      getAttribute(k) { return this.attrs[k]; },
+      removeAttribute(k) { delete this.attrs[k]; },
+      querySelector(sel) { return sel === 'code.md-math-fallback' ? { textContent: tex } : null; },
+    });
+    const inlineNode = makePendingNode('inline', 'x^2');
+    const blockNode = makePendingNode('block', 'a^2 + b^2 = c^2');
+    pendingNodes.push(inlineNode, blockNode);
+
+    const katexPath = path.join(repoRoot, 'src', 'server', 'webui', 'vendor', 'katex', 'katex.min.js');
+    sandbox.window.katex = require(katexPath);
+    scripts[0].emit('load');
+
+    assert.equal(inlineNode.attrs['data-katex-pending'], undefined, 'Inline pending attr must be cleared');
+    assert.ok(inlineNode.innerHTML.includes('class="katex"'), 'Inline node must be upgraded to KaTeX');
+    assert.equal(blockNode.attrs['data-katex-pending'], undefined, 'Block pending attr must be cleared');
+    assert.ok(blockNode.innerHTML.includes('class="katex-display"'), 'Block node must be upgraded to display KaTeX');
+
+    // Subsequent render must be synchronous and not inject any new tags
+    const syncHtml = md.render('Next $z^3$');
+    assert.ok(syncHtml.includes('class="katex"'));
+    assert.ok(!syncHtml.includes('data-katex-pending'));
+    assert.equal(appended.length, 2, 'No extra link/script tags should be appended after load');
+  }
+
+  // 3. Script load error resets loader state so a subsequent retry can succeed
+  {
+    const { md, appended } = makeDomSandbox();
+    md.render('Formula $e^{i\\pi}+1=0$');
+    const firstScript = appended.find((el) => el.tagName === 'SCRIPT');
+    assert.ok(firstScript);
+    firstScript.emit('error');
+    // Remove failed script from mocked DOM and retry
+    appended.splice(appended.indexOf(firstScript), 1);
+    md.render('Retry $x+1$');
+    const retryScripts = appended.filter((el) => el.tagName === 'SCRIPT');
+    assert.equal(retryScripts.length, 1, 'Loader must allow retry after script error');
+  }
+}
+
 runThinkStateEquivalenceTests();
 runBoundaryScannerEquivalenceTests();
 runLiveNormalizationAndReuseTests();
 runMathAccessibilityTests();
+runLazyKatexLoaderTests();
 runMicroBenchmark();
 console.log('All webui streaming scanner tests passed.');

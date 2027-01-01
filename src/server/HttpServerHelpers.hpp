@@ -265,6 +265,132 @@ inline std::string ContentTypeBase(std::string_view raw) {
     return base;
 }
 
+inline std::string_view TrimAsciiWhitespaceView(std::string_view text) noexcept {
+    while (!text.empty() &&
+           (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n')) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() &&
+           (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n')) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+inline bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool AcceptsGzipEncoding(std::string_view acceptEncoding) noexcept {
+    size_t pos = 0;
+    while (pos <= acceptEncoding.size()) {
+        const size_t comma = acceptEncoding.find(',', pos);
+        const std::string_view item = TrimAsciiWhitespaceView(
+            acceptEncoding.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos));
+        if (!item.empty()) {
+            const size_t semi = item.find(';');
+            const std::string_view coding = TrimAsciiWhitespaceView(item.substr(0, semi));
+            if (AsciiEqualsIgnoreCase(coding, "gzip")) {
+                bool rejectedByQ = false;
+                if (semi != std::string_view::npos) {
+                    std::string_view params = item.substr(semi + 1);
+                    while (!params.empty()) {
+                        const size_t nextSemi = params.find(';');
+                        const std::string_view param = TrimAsciiWhitespaceView(
+                            params.substr(0, nextSemi));
+                        const size_t eq = param.find('=');
+                        if (eq != std::string_view::npos) {
+                            const std::string_view key = TrimAsciiWhitespaceView(param.substr(0, eq));
+                            const std::string_view val = TrimAsciiWhitespaceView(param.substr(eq + 1));
+                            if (AsciiEqualsIgnoreCase(key, "q") && !val.empty()) {
+                                bool allZeroOrDot = true;
+                                bool hasDigit = false;
+                                for (char ch : val) {
+                                    if (ch == '0') {
+                                        hasDigit = true;
+                                    } else if (ch != '.') {
+                                        allZeroOrDot = false;
+                                        break;
+                                    }
+                                }
+                                if (hasDigit && allZeroOrDot) {
+                                    rejectedByQ = true;
+                                }
+                            }
+                        }
+                        if (nextSemi == std::string_view::npos) break;
+                        params.remove_prefix(nextSemi + 1);
+                    }
+                }
+                if (!rejectedByQ) return true;
+            }
+        }
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+    }
+    return false;
+}
+
+inline std::string_view StripWeakEtagPrefix(std::string_view tag) noexcept {
+    tag = TrimAsciiWhitespaceView(tag);
+    if (tag.size() >= 2 && (tag[0] == 'W' || tag[0] == 'w') && tag[1] == '/') {
+        tag.remove_prefix(2);
+    }
+    return tag;
+}
+
+inline bool IfNoneMatchMatches(std::string_view ifNoneMatch, std::string_view etag) noexcept {
+    etag = StripWeakEtagPrefix(etag);
+    if (etag.empty() || ifNoneMatch.empty()) return false;
+    const std::string_view trimmed = TrimAsciiWhitespaceView(ifNoneMatch);
+    if (trimmed == "*") return true;
+
+    size_t pos = 0;
+    while (pos < trimmed.size()) {
+        // Parse comma-separated entity-tags while respecting quoted strings.
+        size_t start = pos;
+        bool inQuotes = false;
+        while (pos < trimmed.size()) {
+            const char ch = trimmed[pos];
+            if (ch == '"' && (pos == start || trimmed[pos - 1] != '\\')) {
+                inQuotes = !inQuotes;
+            } else if (ch == ',' && !inQuotes) {
+                break;
+            }
+            ++pos;
+        }
+        const std::string_view candidate = StripWeakEtagPrefix(trimmed.substr(start, pos - start));
+        if (!candidate.empty() && (candidate == "*" || candidate == etag)) {
+            return true;
+        }
+        if (pos < trimmed.size() && trimmed[pos] == ',') {
+            ++pos;
+        }
+    }
+    return false;
+}
+
+inline bool ShouldGzipWebUiAsset(std::string_view contentType) noexcept {
+    return contentType != "font/woff2";
+}
+
+inline std::string_view WebUiAssetCacheControl(std::string_view path,
+                                               std::string_view contentType) noexcept {
+    constexpr std::string_view kKatexPrefix = "/vendor/katex/";
+    if (contentType == "font/woff2" ||
+        (path.size() >= kKatexPrefix.size() && path.substr(0, kKatexPrefix.size()) == kKatexPrefix)) {
+        return "public, max-age=86400, immutable";
+    }
+    return "no-cache";
+}
+
 // Continuous drain of IPC v2 worker logs into ServerLog (and optional diagnostic file).
 class WorkerLogCapture {
 public:
