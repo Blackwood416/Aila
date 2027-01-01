@@ -2548,12 +2548,34 @@ void attention_decode(Context &ctx, Tensor &q, Tensor &k_cache, Tensor &v_cache,
                       const int *active_blocks,
                       int num_active_blocks,
                       const Tensor *k_scale,
-                      const Tensor *v_scale) {
+                      const Tensor *v_scale,
+                      const DecodeAttnWindow *window) {
   const auto &attn_cfg = get_decode_attn_config();
   int decode_wg = attn_cfg.decode_wg;
   int decode_window = attn_cfg.decode_window;
   int decode_window_start = attn_cfg.decode_window_start;
   int decode_sink = attn_cfg.decode_sink;
+  if (window != nullptr) {
+    // Per-call override for models that mix sliding-window and full layers.
+    // It replaces the env settings outright: window == 0 disables the window
+    // even when AILA_ATTN_DECODE_WINDOW/SINK are set, and no env threshold is
+    // consulted (the window is part of the model, not a CLI/env knob).
+    // A negative window_start means "window right away", i.e. the visible tail
+    // is exactly [q - window + 1, q].
+    decode_window = std::max(0, window->window);
+    decode_sink = std::max(0, window->sink);
+    decode_window_start = (window->window_start < 0)
+                              ? decode_window
+                              : window->window_start;
+  }
+  const int64_t gate_elems = static_cast<int64_t>(num_heads) * head_dim;
+  if (gate_buf != nullptr &&
+      (!gate_buf->valid() || gate_buf->dtype() != aila::DType::bf16 ||
+       gate_buf->numel() < gate_elems)) {
+    throw std::invalid_argument(
+        "attention_decode: gate must be BF16 with at least "
+        "num_heads*head_dim elements");
+  }
 
   int effective_len = cached_len;
   int tail_start = 0;
@@ -2699,7 +2721,9 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
                            const DecodeRowGeometry *rows,
                            int row_count, int num_heads, int num_kv_heads,
                            int head_dim, int max_cached_len,
-                           Tensor *exact_partials_buf) {
+                           Tensor *exact_partials_buf,
+                           const Tensor *gate_buf,
+                           const DecodeAttnWindow *window) {
   if (row_count < 1 || row_count > 4 || rows == nullptr) {
     throw std::invalid_argument("attention_decode_rows: row_count must be 1..4");
   }
@@ -2721,6 +2745,17 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
           "multi-row decode path");
     }
   }
+  // The gate is one [row_count, num_heads * head_dim] BF16 row stack; the
+  // per-row path hands attention_decode a [1, num_heads * head_dim] view of
+  // it, so the size is checked here before any per-row view is built.
+  if (gate_buf != nullptr &&
+      (!gate_buf->valid() || gate_buf->dtype() != aila::DType::bf16 ||
+       gate_buf->numel() <
+           static_cast<int64_t>(row_count) * num_heads * head_dim)) {
+    throw std::invalid_argument(
+        "attention_decode_rows: gate must be BF16 with at least "
+        "row_count*num_heads*head_dim elements");
+  }
   // One multi-row kernel covers a row when it matches the single-row choice
   // exactly, so its body, rounding and reduction order are reused verbatim:
   // baseline below the exact-merge threshold, exact partial merge at or above
@@ -2728,14 +2763,23 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
   // head_dim 128 below 128 tokens prefers the joint matrix, an unusable
   // partials region has no merge kernel, and rows straddling a threshold need
   // two different bodies; all of those keep the original per-row calls.
-  const int window = read_env_int_local("AILA_ATTN_DECODE_WINDOW", 0);
-  const int sink = read_env_int_local("AILA_ATTN_DECODE_SINK", 0);
+  const auto &attn_cfg = get_decode_attn_config();
+  const int win_len = (window != nullptr) ? std::max(0, window->window)
+                                          : attn_cfg.decode_window;
+  const int sink = (window != nullptr) ? std::max(0, window->sink)
+                                       : attn_cfg.decode_sink;
+  // An output gate is applied per head to the attention output (before o_proj);
+  // only the per-row path carries it, so a gate keeps the per-row calls. That
+  // costs the multi-row speedup but keeps the result correct; the gated
+  // multi-row kernel is a later optimisation.
+  const bool rows_gate = gate_buf != nullptr;
   // AILA_ATTN_DECODE_ROWS=0 restores the per-row decode attention calls, which
   // lets an A/B comparison run both variants from one binary.
   static const bool multi_row_enabled =
       read_env_int_local("AILA_ATTN_DECODE_ROWS", 1) != 0;
   const bool rows_eligible =
-      multi_row_enabled && row_count > 1 && window <= 0 && sink <= 0;
+      multi_row_enabled && row_count > 1 && win_len <= 0 && sink <= 0 &&
+      !rows_gate;
   // The multi-row merge kernels address a private region per sequence, so the
   // partials buffer must be laid out [row, head, tile, stride]. Anything else
   // (a 3-D single-row region, or too few rows) keeps the per-row path.
@@ -2775,9 +2819,21 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
             exact_partials_buf->dtype());
       }
       Tensor* partialsArg = row_partials_ok ? &rowPartials : exact_partials_buf;
+      Tensor rowGate;
+      const Tensor* gateArg = nullptr;
+      if (rows_gate) {
+        // Tensor::view takes void*, and the gate tensor is const here: the view
+        // is read-only inside attention_decode, so the pointer stays untouched.
+        rowGate = Tensor::view(ctx,
+            const_cast<bf16*>(gate_buf->data_as<bf16>()) +
+                static_cast<size_t>(r) * static_cast<size_t>(num_heads) * head_dim,
+            {1, static_cast<int64_t>(num_heads) * head_dim}, gate_buf->dtype());
+        gateArg = &rowGate;
+      }
       attention_decode(ctx, qRow, *rows[r].k_cache, *rows[r].v_cache, oRow,
                        scores_buf, num_heads, num_kv_heads, head_dim,
-                       rows[r].cached_len, partialsArg);
+                       rows[r].cached_len, partialsArg, gateArg,
+                       nullptr, 0, nullptr, 0, nullptr, nullptr, window);
     }
   };
 
@@ -2811,7 +2867,7 @@ void attention_decode_rows(Context &ctx, Tensor &q, int q_row_stride,
 
   // Standard contiguous BF16 decode (except long-context head_dim==256 exact merge)
   // routes to Aurex sdpa_decode_bf16 per row for bitwise B=1 vs B=2..4 symmetry.
-  if (!quantized && window <= 0 && sink <= 0 &&
+  if (!quantized && win_len <= 0 && sink <= 0 &&
       !(head_dim == 256 && all_merge)) {
     per_row();
     return;
@@ -3523,7 +3579,9 @@ void attention_prefill_masked(Context& ctx,
                               Tensor& scores_buf,
                               int q_len, int kv_len,
                               int num_heads, int num_kv_heads,
-                              int head_dim) {
+                              int head_dim,
+                              float scale,
+                              const Tensor* gate_buf) {
     (void)scores_buf;
     if (num_heads <= 0 || num_kv_heads <= 0 || num_heads % num_kv_heads != 0) {
         throw std::runtime_error(
@@ -3532,10 +3590,20 @@ void attention_prefill_masked(Context& ctx,
     if (q_len <= 0 || kv_len <= 0 || head_dim <= 0) return;
     const int q_dim = num_heads * head_dim;
     const int kv_dim = num_kv_heads * head_dim;
+    const int64_t gate_elems = static_cast<int64_t>(q_len) * q_dim;
+    if (gate_buf != nullptr &&
+        (!gate_buf->valid() ||
+         gate_buf->dtype() != aila::DType::bf16 ||
+         gate_buf->numel() < gate_elems)) {
+        throw std::invalid_argument(
+            "attention_prefill_masked: gate must be BF16 with at least "
+            "q_len*num_heads*head_dim elements");
+    }
     const auto mask_v = aurex::TensorView::make_2d(
         mask.data(), q_len, kv_len, aurex::DType::F32);
-    // DiffusionGemma applies attention scaling to Q prior to attention_prefill_masked,
-    // so pass scale=1.0f to preserve exact unscaled QK + mask semantics.
+    // scale <= 0 selects the default 1/sqrt(head_dim), like every other prefill
+    // entry point. DiffusionGemma pre-scales Q and keeps the 1.0f default, so
+    // existing callers stay bitwise unchanged.
     aurex::sdpa_prefill_bshd_bf16(
         ctx.aurex(),
         aurex::TensorView::make_2d(q.data(), q_len, q_dim, aurex::DType::BF16),
@@ -3543,7 +3611,16 @@ void attention_prefill_masked(Context& ctx,
         aurex::TensorView::make_2d(v.data(), kv_len, kv_dim, aurex::DType::BF16),
         aurex::TensorView::make_2d(output.data(), q_len, q_dim, aurex::DType::BF16),
         num_heads, num_kv_heads, q_len, kv_len,
-        /*causal=*/false, /*start_pos=*/0, /*scale=*/1.0f, &mask_v);
+        /*causal=*/false, /*start_pos=*/0, /*scale=*/scale, &mask_v);
+    if (gate_buf != nullptr) {
+        // gate_buf was validated above to hold gate_elems BF16 values.
+        const auto out_v = aurex::TensorView::make_1d(
+            output.data(), gate_elems, aurex::DType::BF16);
+        const auto gate_v = aurex::TensorView::make_1d(
+            const_cast<void*>(gate_buf->data()), gate_elems,
+            aurex::DType::BF16);
+        aurex::sigmoid_mul_bf16(ctx.aurex(), out_v, gate_v, out_v);
+    }
 }
 template <int Fmt>
 void attention_prefill_qsa_batched_impl(
@@ -4338,4 +4415,457 @@ void attention_prefill_qsa_batched_host(
     }
   }
 }
+
+// Sliding-window ring variant of decode_prepare_qkv_partial: same fused
+// per-element QK-norm + partial RoPE + cache write arithmetic as
+// ElementwiseOps decode_prepare_qkv_partial_impl<false>, except that the
+// RoPE position is `rope_pos` and the K/V row is written at `cache_slot`
+// (ring index) of the BF16 ring tensor.
+void decode_prepare_qkv_partial_ring(
+    Context& ctx, Tensor& q, Tensor& k, Tensor& v,
+    Tensor& q_norm_weight, Tensor& k_norm_weight,
+    Tensor& k_cache, Tensor& v_cache,
+    int rope_pos, int cache_slot,
+    int num_heads_q, int num_kv_heads, int head_dim,
+    float eps, int rotary_dim, float theta) {
+  if (k_cache.dtype() != aila::DType::bf16 || v_cache.dtype() != aila::DType::bf16) {
+    throw std::invalid_argument(
+        "decode_prepare_qkv_partial_ring: only BF16 KV caches are supported");
+  }
+  bf16* q_ptr = static_cast<bf16*>(q.data());
+  bf16* k_ptr = static_cast<bf16*>(k.data());
+  bf16* v_ptr = static_cast<bf16*>(v.data());
+  bf16* qn_ptr = static_cast<bf16*>(q_norm_weight.data());
+  bf16* kn_ptr = static_cast<bf16*>(k_norm_weight.data());
+  void* k_cache_ptr = k_cache.data();
+  void* v_cache_ptr = v_cache.data();
+  const int max_seq_len = static_cast<int>(k_cache.shape(1));
+  int rot = (theta <= 0.0f || rotary_dim <= 0)
+                ? 0
+                : std::max(2, std::min(head_dim, rotary_dim));
+  if (rot & 1) --rot;
+  const int half_dim = rot / 2;
+  const float rot_f = (rot > 0) ? static_cast<float>(rot) : 1.0f;
+  const int wg_size = (head_dim > 128 ? 256 : 128);
+
+  if (head_dim == 128 && rot == 128) {
+    constexpr int head_dim_const = 128;
+    constexpr int half_dim_const = 64;
+    constexpr int wg_size_const = 16;
+    const float pos_val = static_cast<float>(rope_pos);
+
+    ctx.queue().submit([&](sycl::handler& cgh) {
+      cgh.parallel_for(sycl::nd_range<1>(num_heads_q * wg_size_const, wg_size_const),
+          [=](sycl::nd_item<1> item) {
+            using vec4 = sycl::vec<bf16, 4>;
+            int head = item.get_group(0);
+            int lid = item.get_local_id(0);
+            int q_base = head * head_dim_const;
+
+            vec4 q0_vec = reinterpret_cast<const vec4*>(q_ptr + q_base)[lid];
+            vec4 q1_vec = reinterpret_cast<const vec4*>(q_ptr + q_base + half_dim_const)[lid];
+
+            float sum_sq = 0.0f;
+            for (int kk = 0; kk < 4; ++kk) {
+              float x0 = static_cast<float>(q0_vec[kk]);
+              float x1 = static_cast<float>(q1_vec[kk]);
+              sum_sq += x0 * x0 + x1 * x1;
+            }
+
+            float group_sum = sycl::reduce_over_group(item.get_group(), sum_sq, sycl::plus<float>());
+            float q_inv_rms = sycl::rsqrt(group_sum / static_cast<float>(head_dim_const) + eps);
+
+            vec4 qn0_vec = reinterpret_cast<const vec4*>(qn_ptr)[lid];
+            vec4 qn1_vec = reinterpret_cast<const vec4*>(qn_ptr + half_dim_const)[lid];
+
+            for (int kk = 0; kk < 4; ++kk) {
+              q0_vec[kk] = bf16(static_cast<float>(q0_vec[kk]) * q_inv_rms * static_cast<float>(qn0_vec[kk]));
+              q1_vec[kk] = bf16(static_cast<float>(q1_vec[kk]) * q_inv_rms * static_cast<float>(qn1_vec[kk]));
+            }
+
+            for (int kk = 0; kk < 4; ++kk) {
+              int d = lid * 4 + kk;
+              float freq = 1.0f / sycl::pow(theta, (2.0f * d) / 128.0f);
+              float angle = pos_val * freq;
+              float c = sycl::native::cos(angle);
+              float s = sycl::native::sin(angle);
+
+              float v0 = static_cast<float>(q0_vec[kk]);
+              float v1 = static_cast<float>(q1_vec[kk]);
+              q0_vec[kk] = bf16(v0 * c - v1 * s);
+              q1_vec[kk] = bf16(v1 * c + v0 * s);
+            }
+
+            reinterpret_cast<vec4*>(q_ptr + q_base)[lid] = q0_vec;
+            reinterpret_cast<vec4*>(q_ptr + q_base + half_dim_const)[lid] = q1_vec;
+
+            if (head >= num_kv_heads) {
+              return;
+            }
+
+            int kv_base = head * head_dim_const;
+            vec4 k0_vec = reinterpret_cast<const vec4*>(k_ptr + kv_base)[lid];
+            vec4 k1_vec = reinterpret_cast<const vec4*>(k_ptr + kv_base + half_dim_const)[lid];
+
+            sum_sq = 0.0f;
+            for (int kk = 0; kk < 4; ++kk) {
+              float x0 = static_cast<float>(k0_vec[kk]);
+              float x1 = static_cast<float>(k1_vec[kk]);
+              sum_sq += x0 * x0 + x1 * x1;
+            }
+            group_sum = sycl::reduce_over_group(item.get_group(), sum_sq, sycl::plus<float>());
+            float k_inv_rms = sycl::rsqrt(group_sum / static_cast<float>(head_dim_const) + eps);
+
+            vec4 kn0_vec = reinterpret_cast<const vec4*>(kn_ptr)[lid];
+            vec4 kn1_vec = reinterpret_cast<const vec4*>(kn_ptr + half_dim_const)[lid];
+
+            for (int kk = 0; kk < 4; ++kk) {
+              k0_vec[kk] = bf16(static_cast<float>(k0_vec[kk]) * k_inv_rms * static_cast<float>(kn0_vec[kk]));
+              k1_vec[kk] = bf16(static_cast<float>(k1_vec[kk]) * k_inv_rms * static_cast<float>(kn1_vec[kk]));
+            }
+
+            for (int kk = 0; kk < 4; ++kk) {
+              int d = lid * 4 + kk;
+              float freq = 1.0f / sycl::pow(theta, (2.0f * d) / 128.0f);
+              float angle = pos_val * freq;
+              float c = sycl::native::cos(angle);
+              float s = sycl::native::sin(angle);
+
+              float v0 = static_cast<float>(k0_vec[kk]);
+              float v1 = static_cast<float>(k1_vec[kk]);
+              k0_vec[kk] = bf16(v0 * c - v1 * s);
+              k1_vec[kk] = bf16(v1 * c + v0 * s);
+            }
+
+            reinterpret_cast<vec4*>(k_ptr + kv_base)[lid] = k0_vec;
+            reinterpret_cast<vec4*>(k_ptr + kv_base + half_dim_const)[lid] = k1_vec;
+
+            vec4 v0_vec = reinterpret_cast<const vec4*>(v_ptr + kv_base)[lid];
+            vec4 v1_vec = reinterpret_cast<const vec4*>(v_ptr + kv_base + half_dim_const)[lid];
+
+            int cache_base = head * max_seq_len * head_dim_const + cache_slot * head_dim_const;
+            bf16* k_cache_bf16 = static_cast<bf16*>(k_cache_ptr);
+            bf16* v_cache_bf16 = static_cast<bf16*>(v_cache_ptr);
+            reinterpret_cast<vec4*>(k_cache_bf16 + cache_base)[lid] = k0_vec;
+            reinterpret_cast<vec4*>(k_cache_bf16 + cache_base + half_dim_const)[lid] = k1_vec;
+            reinterpret_cast<vec4*>(v_cache_bf16 + cache_base)[lid] = v0_vec;
+            reinterpret_cast<vec4*>(v_cache_bf16 + cache_base + half_dim_const)[lid] = v1_vec;
+          });
+    });
+    return;
+  }
+
+  ctx.queue().submit([&](sycl::handler& cgh) {
+    sycl::local_accessor<float, 1> local_sum(sycl::range<1>(wg_size), cgh);
+
+    cgh.parallel_for(sycl::nd_range<1>(num_heads_q * wg_size, wg_size),
+        [=](sycl::nd_item<1> item) {
+          int head = item.get_group(0);
+          int lid = item.get_local_id(0);
+          int q_base = head * head_dim;
+
+          auto rotary_position = [&](int) {
+            return static_cast<float>(rope_pos);
+          };
+
+          float sum_sq = 0.0f;
+          for (int d = lid; d < head_dim; d += wg_size) {
+            float x = static_cast<float>(q_ptr[q_base + d]);
+            sum_sq += x * x;
+          }
+          local_sum[lid] = sum_sq;
+          item.barrier(sycl::access::fence_space::local_space);
+          for (int stride = wg_size / 2; stride > 0; stride >>= 1) {
+            if (lid < stride) {
+              local_sum[lid] += local_sum[lid + stride];
+            }
+            item.barrier(sycl::access::fence_space::local_space);
+          }
+
+          float q_rms = sycl::sqrt(local_sum[0] / static_cast<float>(head_dim) + eps);
+          for (int d = lid; d < head_dim; d += wg_size) {
+            float x = static_cast<float>(q_ptr[q_base + d]);
+            float w = static_cast<float>(qn_ptr[d]);
+            q_ptr[q_base + d] = bf16((x / q_rms) * w);
+          }
+          item.barrier(sycl::access::fence_space::local_space);
+
+          for (int d = lid; d < half_dim; d += wg_size) {
+            float pos = rotary_position(d);
+            float freq = 1.0f / sycl::pow(theta, (2.0f * d) / rot_f);
+            float angle = pos * freq;
+            float c = sycl::native::cos(angle);
+            float s = sycl::native::sin(angle);
+            float q0 = static_cast<float>(q_ptr[q_base + d]);
+            float q1 = static_cast<float>(q_ptr[q_base + d + half_dim]);
+            q_ptr[q_base + d] = bf16(q0 * c - q1 * s);
+            q_ptr[q_base + d + half_dim] = bf16(q1 * c + q0 * s);
+          }
+
+          if (head >= num_kv_heads) {
+            return;
+          }
+
+          int k_base = head * head_dim;
+          item.barrier(sycl::access::fence_space::local_space);
+          sum_sq = 0.0f;
+          for (int d = lid; d < head_dim; d += wg_size) {
+            float x = static_cast<float>(k_ptr[k_base + d]);
+            sum_sq += x * x;
+          }
+          local_sum[lid] = sum_sq;
+          item.barrier(sycl::access::fence_space::local_space);
+          for (int stride = wg_size / 2; stride > 0; stride >>= 1) {
+            if (lid < stride) {
+              local_sum[lid] += local_sum[lid + stride];
+            }
+            item.barrier(sycl::access::fence_space::local_space);
+          }
+
+          float k_rms = sycl::sqrt(local_sum[0] / static_cast<float>(head_dim) + eps);
+          for (int d = lid; d < head_dim; d += wg_size) {
+            float x = static_cast<float>(k_ptr[k_base + d]);
+            float w = static_cast<float>(kn_ptr[d]);
+            k_ptr[k_base + d] = bf16((x / k_rms) * w);
+          }
+          item.barrier(sycl::access::fence_space::local_space);
+
+          for (int d = lid; d < half_dim; d += wg_size) {
+            float pos = rotary_position(d);
+            float freq = 1.0f / sycl::pow(theta, (2.0f * d) / rot_f);
+            float angle = pos * freq;
+            float c = sycl::native::cos(angle);
+            float s = sycl::native::sin(angle);
+            float k0 = static_cast<float>(k_ptr[k_base + d]);
+            float k1 = static_cast<float>(k_ptr[k_base + d + half_dim]);
+            k_ptr[k_base + d] = bf16(k0 * c - k1 * s);
+            k_ptr[k_base + d + half_dim] = bf16(k1 * c + k0 * s);
+          }
+          item.barrier(sycl::access::fence_space::local_space);
+
+          int cache_base = head * max_seq_len * head_dim + cache_slot * head_dim;
+          bf16* k_cache_bf16 = static_cast<bf16*>(k_cache_ptr);
+          bf16* v_cache_bf16 = static_cast<bf16*>(v_cache_ptr);
+          for (int d = lid; d < head_dim; d += wg_size) {
+            k_cache_bf16[cache_base + d] = k_ptr[k_base + d];
+            v_cache_bf16[cache_base + d] = v_ptr[k_base + d];
+          }
+        });
+  });
+}
+
+namespace {
+
+template <int DPerLane, bool Pow2Ring>
+void launch_attention_decode_ring_bf16(
+    Context& ctx, const bf16* q_ptr, const bf16* k_ptr, const bf16* v_ptr,
+    bf16* o_ptr, const bf16* gate_ptr,
+    int num_heads, int num_kv_heads, int first_pos, int vis, int ring_rows) {
+  constexpr int kSlices = 32;
+  constexpr int kLanes = 16;
+  constexpr int kWg = kSlices * kLanes;  // 512
+  constexpr int kHeadDim = kLanes * DPerLane;
+  constexpr float kLog2e = 1.4426950408889634f;
+  const int heads_per_kv = num_heads / num_kv_heads;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+
+  ctx.queue().submit([&](sycl::handler& cgh) {
+    sycl::local_accessor<float, 1> slice_m(sycl::range<1>(kSlices), cgh);
+    sycl::local_accessor<float, 1> slice_l(sycl::range<1>(kSlices), cgh);
+    sycl::local_accessor<float, 1> slice_acc(sycl::range<1>(kSlices * kHeadDim), cgh);
+
+    cgh.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(num_heads) * kWg, kWg),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+          const int head = static_cast<int>(item.get_group(0));
+          const int lid = static_cast<int>(item.get_local_id(0));
+          const auto sg = item.get_sub_group();
+          const int slice_id = lid / kLanes;
+          const int lane = lid % kLanes;
+          const int kv_head = head / heads_per_kv;
+          const int d_base = lane * DPerLane;
+
+          constexpr int kChunk = (DPerLane >= 8) ? 8 : DPerLane;
+          using vec_t = sycl::vec<bf16, kChunk>;
+          const bf16* q_head = q_ptr + static_cast<size_t>(head) * kHeadDim + d_base;
+          float q_reg[DPerLane];
+          #pragma unroll
+          for (int off = 0; off < DPerLane; off += kChunk) {
+            const vec_t qv = *reinterpret_cast<const vec_t*>(q_head + off);
+            #pragma unroll
+            for (int j = 0; j < kChunk; ++j) q_reg[off + j] = static_cast<float>(qv[j]);
+          }
+
+          const bf16* k_head = k_ptr + static_cast<size_t>(kv_head) * ring_rows * kHeadDim;
+          const bf16* v_head = v_ptr + static_cast<size_t>(kv_head) * ring_rows * kHeadDim;
+
+          float m_s = -1.0e30f;
+          float l_s = 0.0f;
+          float acc[DPerLane];
+          #pragma unroll
+          for (int j = 0; j < DPerLane; ++j) acc[j] = 0.0f;
+
+          // Zero inner-loop work-group barriers: each SG16 owns an interleaved
+          // stream of keys (16 lanes * DPerLane bf16 = 256 B burst at D=128)
+          // and reduces Q*K via pinned SG16 hardware shuffle.
+          if (slice_id < vis) {
+            const int mask = ring_rows - 1;
+            const int stride_mod = Pow2Ring ? (kSlices & mask) : (kSlices % ring_rows);
+            int slot = Pow2Ring ? ((first_pos + slice_id) & mask)
+                                : ((first_pos + slice_id) % ring_rows);
+            for (int t = slice_id; t < vis; t += kSlices) {
+              const bf16* k_row = k_head + static_cast<size_t>(slot) * kHeadDim + d_base;
+              float partial = 0.0f;
+              #pragma unroll
+              for (int off = 0; off < DPerLane; off += kChunk) {
+                const vec_t kv = *reinterpret_cast<const vec_t*>(k_row + off);
+                #pragma unroll
+                for (int j = 0; j < kChunk; ++j) {
+                  partial = sycl::fma(q_reg[off + j], static_cast<float>(kv[j]), partial);
+                }
+              }
+              const float dot = sycl::reduce_over_group(sg, partial, sycl::plus<float>());
+              const float score = dot * scale;
+              const float new_m = sycl::fmax(m_s, score);
+              const float alpha = (m_s <= -1.0e29f)
+                                      ? 0.0f
+                                      : sycl::native::exp2((m_s - new_m) * kLog2e);
+              const float p = sycl::native::exp2((score - new_m) * kLog2e);
+              l_s = sycl::fma(l_s, alpha, p);
+              m_s = new_m;
+
+              const bf16* v_row = v_head + static_cast<size_t>(slot) * kHeadDim + d_base;
+              #pragma unroll
+              for (int off = 0; off < DPerLane; off += kChunk) {
+                const vec_t vv = *reinterpret_cast<const vec_t*>(v_row + off);
+                #pragma unroll
+                for (int j = 0; j < kChunk; ++j) {
+                  acc[off + j] = sycl::fma(p, static_cast<float>(vv[j]), acc[off + j] * alpha);
+                }
+              }
+              if constexpr (Pow2Ring) {
+                slot = (slot + stride_mod) & mask;
+              } else {
+                const int ns = slot + stride_mod;
+                slot = (ns >= ring_rows) ? (ns - ring_rows) : ns;
+              }
+            }
+          }
+
+          if (lane == 0) {
+            slice_m[slice_id] = m_s;
+            slice_l[slice_id] = l_s;
+          }
+          float* my_acc = &slice_acc[slice_id * kHeadDim + d_base];
+          #pragma unroll
+          for (int j = 0; j < DPerLane; ++j) my_acc[j] = acc[j];
+          item.barrier(sycl::access::fence_space::local_space);
+
+          if (lid < kHeadDim) {
+            float m_max = -1.0e30f;
+            #pragma unroll
+            for (int s = 0; s < kSlices; ++s) {
+              if (slice_l[s] > 0.0f) m_max = sycl::fmax(m_max, slice_m[s]);
+            }
+            float l_tot = 0.0f;
+            float o_val = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < kSlices; ++s) {
+              const float ls = slice_l[s];
+              if (ls > 0.0f) {
+                const float w = sycl::native::exp2((slice_m[s] - m_max) * kLog2e);
+                l_tot = sycl::fma(ls, w, l_tot);
+                o_val = sycl::fma(slice_acc[s * kHeadDim + lid], w, o_val);
+              }
+            }
+            float val = (l_tot > 0.0f) ? (o_val / l_tot) : 0.0f;
+            const size_t out_idx = static_cast<size_t>(head) * kHeadDim + lid;
+            if (gate_ptr) {
+              const float g = static_cast<float>(gate_ptr[out_idx]);
+              val *= 1.0f / (1.0f + sycl::native::exp(-g));
+            }
+            o_ptr[out_idx] = bf16(val);
+          }
+        });
+  });
+}
+
+} // namespace
+
+void attention_decode_ring_bf16(
+    Context& ctx, const Tensor& q, const Tensor& k_ring, const Tensor& v_ring,
+    Tensor& output, const Tensor* gate_buf,
+    int num_heads, int num_kv_heads, int head_dim,
+    int first_pos, int vis, int ring_rows) {
+  if (vis <= 0 || num_heads <= 0 || num_kv_heads <= 0 || ring_rows <= 0) {
+    throw std::invalid_argument("attention_decode_ring_bf16: dimensions must be positive");
+  }
+  if (first_pos < 0 || (num_heads % num_kv_heads) != 0) {
+    throw std::invalid_argument("attention_decode_ring_bf16: invalid first_pos or GQA ratio");
+  }
+  if (q.dtype() != aila::DType::bf16 || k_ring.dtype() != aila::DType::bf16 ||
+      v_ring.dtype() != aila::DType::bf16 || output.dtype() != aila::DType::bf16) {
+    throw std::invalid_argument("attention_decode_ring_bf16: requires BF16 tensors");
+  }
+  const bf16* gate_ptr = (gate_buf && gate_buf->valid()) ? gate_buf->data_as<bf16>() : nullptr;
+  const bool pow2 = (ring_rows & (ring_rows - 1)) == 0;
+  switch (head_dim) {
+    case 32:
+      if (pow2) {
+        launch_attention_decode_ring_bf16<2, true>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      } else {
+        launch_attention_decode_ring_bf16<2, false>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      }
+      break;
+    case 64:
+      if (pow2) {
+        launch_attention_decode_ring_bf16<4, true>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      } else {
+        launch_attention_decode_ring_bf16<4, false>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      }
+      break;
+    case 128:
+      if (pow2) {
+        launch_attention_decode_ring_bf16<8, true>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      } else {
+        launch_attention_decode_ring_bf16<8, false>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      }
+      break;
+    case 256:
+      if (pow2) {
+        launch_attention_decode_ring_bf16<16, true>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      } else {
+        launch_attention_decode_ring_bf16<16, false>(
+            ctx, q.data_as<bf16>(), k_ring.data_as<bf16>(), v_ring.data_as<bf16>(),
+            output.data_as<bf16>(), gate_ptr, num_heads, num_kv_heads,
+            first_pos, vis, ring_rows);
+      }
+      break;
+    default:
+      throw std::invalid_argument(
+          "attention_decode_ring_bf16: unsupported head_dim (expected 32/64/128/256)");
+  }
+}
+
 } // namespace ops
