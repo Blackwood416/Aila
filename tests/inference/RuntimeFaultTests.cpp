@@ -351,6 +351,370 @@ void TestAsyncFailureDeliveryAndDrain() {
     Expect(domain.Faulted() && drains >= 2, "Async handler report did not fault the model lifecycle domain");
 }
 
+struct FakeResetSession {
+    explicit FakeResetSession(std::string sessionName) : name(std::move(sessionName)) {}
+
+    std::string name;
+    bool hasPendingVision = true;
+    bool hasAppliedVisionSpans = true;
+    bool hasAuxL0Pending = true;
+    bool hasKvCache = true;
+    bool hasSpecState = true;
+    bool hasEmbeddingOverrides = true;
+    bool hasMropePositions = true;
+    std::function<void()> onSyncAuxL0{};
+    std::function<void()> onResetCache{};
+    std::function<void()> onResetSpec{};
+
+    void ResetUnlocked(RuntimeFaultRecord& fault,
+                       std::vector<std::string>& trace,
+                       int& drainCount) {
+        detail::RunSessionResetSequence(
+            fault,
+            [&] {
+                trace.push_back(name + ":clear_pending_vision");
+                hasPendingVision = false;
+            },
+            [&] {
+                trace.push_back(name + ":clear_applied_vision_spans");
+                hasAppliedVisionSpans = false;
+            },
+            [&] {
+                trace.push_back(name + ":sync_aux_l0");
+                if (onSyncAuxL0) onSyncAuxL0();
+                hasAuxL0Pending = false;
+            },
+            [&] {
+                trace.push_back(name + ":reset_cache");
+                if (onResetCache) onResetCache();
+                hasKvCache = false;
+            },
+            [&] {
+                trace.push_back(name + ":reset_spec");
+                if (onResetSpec) onResetSpec();
+                hasSpecState = false;
+            },
+            [&](const char* msg) noexcept { fault.Record(msg); },
+            [&]() noexcept {
+                ++drainCount;
+                trace.push_back("drain");
+            });
+    }
+};
+
+void TestSingleSessionAllocationLimitRecovery() {
+    RuntimeFaultRecord fault;
+    FakeResetSession session{"s0"};
+    std::vector<std::string> trace;
+    int drains = 0;
+
+    ExpectError(ErrorCode::ResourceLimit, "Device allocation budget exceeded", [&] {
+        try {
+            throw aila::memory::AllocationLimitExceeded("Device");
+        } catch (const aila::memory::AllocationLimitExceeded& error) {
+            detail::RecoverAllocationLimit(
+                error,
+                [&]() noexcept {
+                    ++drains;
+                    trace.push_back("drain");
+                },
+                [&] { fault.CheckUsable(); },
+                [&] { session.ResetUnlocked(fault, trace, drains); });
+        }
+    });
+
+    const std::vector<std::string> expected{
+        "drain",
+        "s0:clear_pending_vision",
+        "s0:clear_applied_vision_spans",
+        "s0:sync_aux_l0",
+        "s0:reset_cache",
+        "s0:reset_spec",
+    };
+    Expect(trace == expected, "Single-session recovery ran steps out of canonical order");
+    Expect(!fault.Faulted() && drains == 1, "Single-session recovery unexpectedly faulted or over-drained");
+    Expect(!session.hasPendingVision && !session.hasAppliedVisionSpans &&
+               !session.hasAuxL0Pending && !session.hasKvCache && !session.hasSpecState,
+           "Single-session recovery left stale session state");
+}
+
+void TestBatchedDecodeAllocationLimitRecovery() {
+    RuntimeFaultRecord fault;
+    std::vector<FakeResetSession> members{
+        FakeResetSession{"m0"},
+        FakeResetSession{"m1"},
+        FakeResetSession{"m2"},
+    };
+    std::vector<std::string> trace;
+    int drains = 0;
+
+    ExpectError(ErrorCode::ResourceLimit, "Device allocation budget exceeded", [&] {
+        try {
+            throw aila::memory::AllocationLimitExceeded("Device");
+        } catch (const aila::memory::AllocationLimitExceeded& error) {
+            detail::RecoverAllocationLimit(
+                error,
+                [&]() noexcept {
+                    ++drains;
+                    trace.push_back("drain");
+                },
+                [&] { fault.CheckUsable(); },
+                [&] {
+                    for (auto& member : members) {
+                        member.ResetUnlocked(fault, trace, drains);
+                    }
+                });
+        }
+    });
+
+    Expect(!fault.Faulted() && drains == 1, "Batched recovery unexpectedly faulted or over-drained");
+    for (const auto& member : members) {
+        Expect(!member.hasPendingVision && !member.hasAppliedVisionSpans &&
+                   !member.hasAuxL0Pending && !member.hasKvCache && !member.hasSpecState,
+               "Batched recovery left stale state on member " + member.name);
+    }
+    Expect(trace.size() == 1 + members.size() * 5,
+           "Batched recovery did not execute the full 5-step reset for every member");
+
+    // If a mid-batch member fails during reset, escalate immediately to RuntimeFault.
+    RuntimeFaultRecord faultedBatch;
+    std::vector<FakeResetSession> failingMembers{
+        FakeResetSession{"b0"},
+        FakeResetSession{"b1"},
+        FakeResetSession{"b2"},
+    };
+    failingMembers[1].onResetSpec = [] { throw FakeSyclException("draft queue reset failed"); };
+    std::vector<std::string> failTrace;
+    int failDrains = 0;
+    ExpectError(ErrorCode::RuntimeFault, "draft queue reset failed", [&] {
+        try {
+            throw aila::memory::AllocationLimitExceeded("Device");
+        } catch (const aila::memory::AllocationLimitExceeded& error) {
+            detail::RecoverAllocationLimit(
+                error,
+                [&]() noexcept {
+                    ++failDrains;
+                    failTrace.push_back("drain");
+                },
+                [&] { faultedBatch.CheckUsable(); },
+                [&] {
+                    for (auto& member : failingMembers) {
+                        member.ResetUnlocked(faultedBatch, failTrace, failDrains);
+                    }
+                });
+        }
+    });
+    Expect(faultedBatch.Faulted() && failDrains == 2,
+           "Failed mid-batch reset did not record a device fault and drain");
+    Expect(failingMembers[2].hasKvCache && failingMembers[2].hasSpecState,
+           "Batched recovery continued resetting subsequent members after a RuntimeFault");
+}
+
+void TestVisionPromptAllocationLimitRecovery() {
+    // Case 1: curLen > 0 && !appliedVisionSpans.empty() -> drain first, then full reset.
+    {
+        RuntimeFaultRecord fault;
+        FakeResetSession session{"vis_full"};
+        std::vector<std::string> trace;
+        int drains = 0;
+        const int curLen = 16;
+
+        ExpectError(ErrorCode::ResourceLimit, "Device allocation budget exceeded", [&] {
+            try {
+                throw aila::memory::AllocationLimitExceeded("Device");
+            } catch (const aila::memory::AllocationLimitExceeded& error) {
+                detail::RecoverVisionAllocationLimit(
+                    error,
+                    curLen > 0 && session.hasAppliedVisionSpans,
+                    [&]() noexcept {
+                        ++drains;
+                        trace.push_back("drain");
+                    },
+                    [&] { fault.CheckUsable(); },
+                    [&] { session.ResetUnlocked(fault, trace, drains); },
+                    [&] { trace.push_back("partial_cleanup"); });
+            }
+        });
+
+        const std::vector<std::string> expected{
+            "drain",
+            "vis_full:clear_pending_vision",
+            "vis_full:clear_applied_vision_spans",
+            "vis_full:sync_aux_l0",
+            "vis_full:reset_cache",
+            "vis_full:reset_spec",
+        };
+        Expect(trace == expected, "Vision full recovery did not drain first and run canonical reset");
+        Expect(!fault.Faulted() && !session.hasPendingVision && !session.hasAppliedVisionSpans &&
+                   !session.hasKvCache && !session.hasSpecState,
+               "Vision full recovery left stale session or speculative state");
+    }
+
+    // Case 2: curLen == 0 after appliedVisionSpans was populated (e.g. OnVisionApplied threw).
+    // Must drain first, clear pending vision + appliedVisionSpans + vision overrides,
+    // and avoid resetting an otherwise empty/unaffected KV/spec state.
+    {
+        RuntimeFaultRecord fault;
+        FakeResetSession session{"vis_partial"};
+        std::vector<std::string> trace;
+        int drains = 0;
+        const int curLen = 0;
+
+        ExpectError(ErrorCode::ResourceLimit, "Device allocation budget exceeded", [&] {
+            try {
+                throw aila::memory::AllocationLimitExceeded("Device");
+            } catch (const aila::memory::AllocationLimitExceeded& error) {
+                detail::RecoverVisionAllocationLimit(
+                    error,
+                    curLen > 0 && session.hasAppliedVisionSpans,
+                    [&]() noexcept {
+                        ++drains;
+                        trace.push_back("drain");
+                    },
+                    [&] { fault.CheckUsable(); },
+                    [&] { session.ResetUnlocked(fault, trace, drains); },
+                    [&] {
+                        trace.push_back("vis_partial:clear_pending_vision");
+                        session.hasPendingVision = false;
+                        trace.push_back("vis_partial:clear_applied_vision_spans");
+                        session.hasAppliedVisionSpans = false;
+                        trace.push_back("vis_partial:clear_overrides");
+                        session.hasEmbeddingOverrides = false;
+                        session.hasMropePositions = false;
+                    });
+            }
+        });
+
+        const std::vector<std::string> expected{
+            "drain",
+            "vis_partial:clear_pending_vision",
+            "vis_partial:clear_applied_vision_spans",
+            "vis_partial:clear_overrides",
+        };
+        Expect(trace == expected, "Vision partial recovery did not drain first and clear vision buffers/spans");
+        Expect(!fault.Faulted() && !session.hasPendingVision && !session.hasAppliedVisionSpans &&
+                   !session.hasEmbeddingOverrides && !session.hasMropePositions,
+               "Vision partial recovery left stale pending vision, spans, or overrides");
+        Expect(session.hasKvCache && session.hasSpecState,
+               "Vision partial recovery unnecessarily ran full KV/speculative reset");
+    }
+}
+
+void TestSessionResetFailureEscalatesToRuntimeFault() {
+    // 1. SyncPendingAuxL0 throws during recovery -> RuntimeFault (not ResourceLimit).
+    {
+        RuntimeFaultRecord fault;
+        FakeResetSession session{"aux_fail"};
+        session.onSyncAuxL0 = [] { throw FakeSyclException("aux L0 sync lost device"); };
+        std::vector<std::string> trace;
+        int drains = 0;
+
+        ExpectError(ErrorCode::RuntimeFault, "aux L0 sync lost device", [&] {
+            try {
+                throw aila::memory::AllocationLimitExceeded("Device");
+            } catch (const aila::memory::AllocationLimitExceeded& error) {
+                detail::RecoverAllocationLimit(
+                    error,
+                    [&]() noexcept {
+                        ++drains;
+                        trace.push_back("drain");
+                    },
+                    [&] { fault.CheckUsable(); },
+                    [&] { session.ResetUnlocked(fault, trace, drains); });
+            }
+        });
+        Expect(fault.Faulted() && std::string(fault.Message()) == "aux L0 sync lost device",
+               "SyncPendingAuxL0 failure did not record RuntimeFault");
+        Expect(drains == 2, "SyncPendingAuxL0 failure did not drain after recording fault");
+        Expect(!session.hasPendingVision && !session.hasAppliedVisionSpans,
+               "Vision state was not cleared before SyncPendingAuxL0 failed");
+    }
+
+    // 2. OnSessionReset throws unknown non-standard exception -> RuntimeFault.
+    {
+        RuntimeFaultRecord fault;
+        FakeResetSession session{"spec_unknown"};
+        session.onResetSpec = [] { throw 42; };
+        std::vector<std::string> trace;
+        int drains = 0;
+
+        ExpectError(ErrorCode::RuntimeFault, "Unknown session reset failure", [&] {
+            try {
+                throw aila::memory::AllocationLimitExceeded("Device");
+            } catch (const aila::memory::AllocationLimitExceeded& error) {
+                detail::RecoverAllocationLimit(
+                    error,
+                    [&]() noexcept {
+                        ++drains;
+                        trace.push_back("drain");
+                    },
+                    [&] { fault.CheckUsable(); },
+                    [&] { session.ResetUnlocked(fault, trace, drains); });
+            }
+        });
+        Expect(fault.Faulted() && drains == 2,
+               "Unknown OnSessionReset failure did not escalate to RuntimeFault");
+    }
+
+    // 3. MutateCache already recorded a RuntimeFault and drained -> rethrown without double-drain.
+    {
+        RuntimeFaultRecord fault;
+        FakeResetSession session{"cache_fail"};
+        std::vector<std::string> trace;
+        int drains = 0;
+        session.onResetCache = [&] {
+            fault.Record("cache reset synchronization failed");
+            ++drains;
+            trace.push_back("mutate_cache_drain");
+            throw Error(ErrorCode::RuntimeFault, fault.Message());
+        };
+
+        ExpectError(ErrorCode::RuntimeFault, "cache reset synchronization failed", [&] {
+            try {
+                throw aila::memory::AllocationLimitExceeded("Device");
+            } catch (const aila::memory::AllocationLimitExceeded& error) {
+                detail::RecoverAllocationLimit(
+                    error,
+                    [&]() noexcept {
+                        ++drains;
+                        trace.push_back("drain");
+                    },
+                    [&] { fault.CheckUsable(); },
+                    [&] { session.ResetUnlocked(fault, trace, drains); });
+            }
+        });
+        Expect(fault.Faulted() && drains == 2,
+               "Already-faulted MutateCache RuntimeFault triggered a redundant drain");
+    }
+
+    // 4. Initial drain failure escalates to RuntimeFault before reset runs.
+    {
+        RuntimeFaultRecord fault;
+        FakeResetSession session{"drain_fail"};
+        std::vector<std::string> trace;
+        int drains = 0;
+
+        ExpectError(ErrorCode::RuntimeFault, "device lost during pre-reset drain", [&] {
+            try {
+                throw aila::memory::AllocationLimitExceeded("Device");
+            } catch (const aila::memory::AllocationLimitExceeded& error) {
+                detail::RecoverAllocationLimit(
+                    error,
+                    [&]() noexcept {
+                        ++drains;
+                        fault.DrainNoThrow([] {
+                            throw FakeSyclException("device lost during pre-reset drain");
+                        });
+                    },
+                    [&] { fault.CheckUsable(); },
+                    [&] { session.ResetUnlocked(fault, trace, drains); });
+            }
+        });
+        Expect(fault.Faulted() && drains == 1 && trace.empty(),
+               "Pre-reset drain failure still attempted session reset");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -364,6 +728,10 @@ int main() {
         {"weight loader preserves typed device failures", TestWeightUploadRecoveryPreservesDeviceException},
         {"allocation limits survive loader recovery and remain local", TestAllocationLimitsRemainLocal},
         {"async faults preserve first cause, drain and block new work", TestAsyncFailureDeliveryAndDrain},
+        {"single-session allocation limit recovery runs canonical reset", TestSingleSessionAllocationLimitRecovery},
+        {"batched decode allocation limit recovery resets every member", TestBatchedDecodeAllocationLimitRecovery},
+        {"vision prompt allocation limit recovery drains and clears vision state", TestVisionPromptAllocationLimitRecovery},
+        {"session reset failure escalates recovery to runtime fault", TestSessionResetFailureEscalatesToRuntimeFault},
     };
     size_t failures = 0;
     for (const auto& test : tests) {

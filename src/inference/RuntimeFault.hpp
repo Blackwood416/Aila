@@ -103,4 +103,92 @@ void RunDeviceLifecycle(RuntimeFaultRecord& fault, Work&& work, Drain&& drain) {
     fault.CheckUsable();
 }
 
+// Runs the canonical ordered session reset sequence (pending vision cleanup,
+// applied vision span cleanup, pending aux L0 sync, session cache reset, and
+// speculative draft state reset). Any failure from aux L0 sync, cache reset,
+// or speculative reset escalates to a recorded RuntimeFault so recovery never
+// reports a recoverable ResourceLimit with partially reset session state.
+template <typename ClearPendingVision,
+          typename ClearAppliedVisionSpans,
+          typename SyncPendingAuxL0,
+          typename ResetSessionCache,
+          typename ResetSpeculativeState,
+          typename RecordFault,
+          typename DrainNoThrowFn>
+void RunSessionResetSequence(const RuntimeFaultRecord& fault,
+                             ClearPendingVision&& clearPendingVision,
+                             ClearAppliedVisionSpans&& clearAppliedVisionSpans,
+                             SyncPendingAuxL0&& syncPendingAuxL0,
+                             ResetSessionCache&& resetSessionCache,
+                             ResetSpeculativeState&& resetSpeculativeState,
+                             RecordFault&& recordFault,
+                             DrainNoThrowFn&& drainNoThrow) {
+    clearPendingVision();
+    clearAppliedVisionSpans();
+    try {
+        syncPendingAuxL0();
+        resetSessionCache();
+        resetSpeculativeState();
+    } catch (const Error& error) {
+        if (error.Code() == ErrorCode::RuntimeFault && fault.Faulted()) {
+            throw;
+        }
+        recordFault(error.what());
+        drainNoThrow();
+        throw Error(ErrorCode::RuntimeFault, fault.Message());
+    } catch (const std::exception& error) {
+        recordFault(error.what());
+        drainNoThrow();
+        throw Error(ErrorCode::RuntimeFault, fault.Message());
+    } catch (...) {
+        recordFault("Unknown session reset failure");
+        drainNoThrow();
+        throw Error(ErrorCode::RuntimeFault, fault.Message());
+    }
+}
+
+// Shared recovery policy for recoverable AllocationLimitExceeded failures.
+// Drains submitted work first, verifies the device is still usable, runs the
+// caller's session reset callback, re-verifies usability, and reports
+// ErrorCode::ResourceLimit. Any fault raised during drain or reset propagates
+// as ErrorCode::RuntimeFault instead.
+template <typename DrainNoThrowFn, typename CheckUsableFn, typename RecoverFn>
+[[noreturn]] void RecoverAllocationLimit(const aila::memory::AllocationLimitExceeded& error,
+                                         DrainNoThrowFn&& drainNoThrow,
+                                         CheckUsableFn&& checkUsable,
+                                         RecoverFn&& recover) {
+    drainNoThrow();
+    checkUsable();
+    recover();
+    checkUsable();
+    throw Error(ErrorCode::ResourceLimit, error.what());
+}
+
+// Shared recovery policy for ApplyVisionPrompt AllocationLimitExceeded failures.
+// Drains first; if the session already holds active tokens with applied vision
+// spans, runs the full session reset, otherwise cleans up pending/partial
+// vision state without discarding an unaffected text-only KV cache.
+template <typename DrainNoThrowFn,
+          typename CheckUsableFn,
+          typename FullResetFn,
+          typename PartialCleanupFn>
+[[noreturn]] void RecoverVisionAllocationLimit(const aila::memory::AllocationLimitExceeded& error,
+                                               bool requiresFullReset,
+                                               DrainNoThrowFn&& drainNoThrow,
+                                               CheckUsableFn&& checkUsable,
+                                               FullResetFn&& fullReset,
+                                               PartialCleanupFn&& partialCleanup) {
+    RecoverAllocationLimit(
+        error,
+        std::forward<DrainNoThrowFn>(drainNoThrow),
+        std::forward<CheckUsableFn>(checkUsable),
+        [&] {
+            if (requiresFullReset) {
+                fullReset();
+            } else {
+                partialCleanup();
+            }
+        });
+}
+
 } // namespace aila::inference::detail
