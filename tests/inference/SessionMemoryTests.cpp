@@ -289,6 +289,103 @@ void TestQwen4ExpSessionResidencyPlan() {
            "tight VRAM must fall back to 1 resident session and minimum expert cache");
 }
 
+void TestDory2SessionMemory() {
+    Dory2TextConfig cfg;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 8;
+    cfg.linear_num_value_heads = 4;
+    cfg.linear_value_head_dim = 4;
+    cfg.linear_num_key_heads = 2;
+    cfg.linear_key_head_dim = 8;
+    cfg.linear_num_householder = 3;
+    cfg.linear_conv_kernel_dim = 4;
+    cfg.n_input_layers = 2;
+    cfg.n_recurrent_layers = 3;
+    cfg.n_output_layers = 2;
+    cfg.n_recurrent_loops = 4;
+    // Physical layers: 2 input ("M*"), 3 recurrent ("M*-"), 2 output ("-*").
+    // Virtual layers across 4 loops: 5 'M' (1 + 4*1), 6 '*' in per_loop (1 + 4*1 + 1),
+    // 3 '*' in last_loop (1 + 1 shared + 1), and 5 '-' (0 bytes).
+    cfg.layer_pattern = "M*M*--*";
+
+    // Per-layer sizes at capacity=16:
+    //   conv_rows = 3, conv_dim = 3*4*4 + (3+1)*(2*8) = 112
+    //   gdp_bytes = 3*112*2 + 4*8*4*4 = 672 + 512 = 1184
+    //   kv_bytes  = 2*2*2*8*16 = 1024
+    cfg.recurrent_kv_cache_mode = "per_loop";
+    const auto perLoop = aila::memory::dory2_session_memory(cfg, 16);
+    Expect(perLoop.deviceBytes == 12064 && perLoop.hostBytes == 0,
+           "Dory2 per_loop session memory must size all virtual M and * layers");
+
+    cfg.recurrent_kv_cache_mode = "last_loop";
+    const auto lastLoop = aila::memory::dory2_session_memory(cfg, 16);
+    Expect(lastLoop.deviceBytes == 8992 && lastLoop.hostBytes == 0,
+           "Dory2 last_loop must share recurrent * KV cache across loops while retaining input/output * and all M states");
+    Expect(perLoop.deviceBytes - lastLoop.deviceBytes == 3 * 1024,
+           "Dory2 last_loop savings must equal (loops - 1) copies of recurrent full-attention KV");
+
+    // Doubling capacity grows full-attention '*' KV only, not linear-attention 'M' states.
+    cfg.recurrent_kv_cache_mode = "per_loop";
+    const auto perLoopDouble = aila::memory::dory2_session_memory(cfg, 32);
+    Expect(perLoopDouble.deviceBytes == perLoop.deviceBytes + 6 * 1024 && perLoopDouble.hostBytes == 0,
+           "Doubling Dory2 capacity must grow only full-attention KV bytes in per_loop mode");
+    cfg.recurrent_kv_cache_mode = "last_loop";
+    const auto lastLoopDouble = aila::memory::dory2_session_memory(cfg, 32);
+    Expect(lastLoopDouble.deviceBytes == lastLoop.deviceBytes + 3 * 1024 && lastLoopDouble.hostBytes == 0,
+           "Doubling Dory2 capacity must grow only shared+non-recurrent KV bytes in last_loop mode");
+
+    // Kernel size 1 drops convolution history (conv_rows == 0), keeping recurrent state only.
+    cfg.recurrent_kv_cache_mode = "per_loop";
+    cfg.linear_conv_kernel_dim = 1;
+    const auto noConvHistory = aila::memory::dory2_session_memory(cfg, 16);
+    Expect(noConvHistory.deviceBytes == 5 * 512 + 6 * 1024 && noConvHistory.hostBytes == 0,
+           "Dory2 linear_conv_kernel_dim=1 must reserve zero convolution history");
+
+    // Pure MLP pattern reserves zero session KV/GDP bytes.
+    cfg.layer_pattern = "-------";
+    const auto mlpOnly = aila::memory::dory2_session_memory(cfg, 16);
+    Expect(mlpOnly.deviceBytes == 0 && mlpOnly.hostBytes == 0,
+           "Dory2 MLP-only pattern must reserve zero session bytes");
+
+    // Invalid dimensions and integer overflows must be rejected.
+    Dory2TextConfig bad = cfg;
+    bad.linear_conv_kernel_dim = 4;
+    bad.layer_pattern = "M*M*--*";
+    ExpectInvalid([&] { aila::memory::dory2_session_memory(bad, 0); });
+    ExpectInvalid([&] { aila::memory::dory2_session_memory(bad, -4); });
+
+    Dory2TextConfig zeroLoops = bad;
+    zeroLoops.n_recurrent_loops = 0;
+    ExpectInvalid([&] { aila::memory::dory2_session_memory(zeroLoops, 16); });
+
+    Dory2TextConfig zeroRec = bad;
+    zeroRec.n_recurrent_layers = 0;
+    ExpectInvalid([&] { aila::memory::dory2_session_memory(zeroRec, 16); });
+
+    Dory2TextConfig zeroConv = bad;
+    zeroConv.linear_conv_kernel_dim = 0;
+    ExpectInvalid([&] { aila::memory::dory2_session_memory(zeroConv, 16); });
+
+    Dory2TextConfig zeroHouseholder = bad;
+    zeroHouseholder.linear_num_householder = 0;
+    ExpectInvalid([&] { aila::memory::dory2_session_memory(zeroHouseholder, 16); });
+
+    Dory2TextConfig negHeadDim = bad;
+    negHeadDim.head_dim = -1;
+    ExpectInvalid([&] { aila::memory::dory2_session_memory(negHeadDim, 16); });
+
+    Dory2TextConfig overflowKv = bad;
+    overflowKv.num_key_value_heads = INT_MAX;
+    overflowKv.head_dim = INT_MAX;
+    ExpectInvalid([&] { aila::memory::dory2_session_memory(overflowKv, INT_MAX); });
+
+    Dory2TextConfig overflowGdp = bad;
+    overflowGdp.linear_num_value_heads = INT_MAX;
+    overflowGdp.linear_key_head_dim = INT_MAX;
+    overflowGdp.linear_value_head_dim = INT_MAX;
+    ExpectInvalid([&] { aila::memory::dory2_session_memory(overflowGdp, 16); });
+}
+
 } // namespace
 
 int main() {
@@ -299,6 +396,7 @@ int main() {
         TestAllocationBudget();
         TestQwen4ExpSessionMemory();
         TestQwen4ExpSessionResidencyPlan();
+        TestDory2SessionMemory();
         std::cout << "Session memory reservation tests passed (known models, layer plans, overflow, allocation budgets).\n";
         return 0;
     } catch (const std::exception& error) {

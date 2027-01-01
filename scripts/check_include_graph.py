@@ -11,7 +11,7 @@ Enforces the layered acyclic module architecture across `include/` and `src/`:
 5. Zero `src/inference/Session.hpp` include in `src/models/qwen4_exp/Qwen4ExpMtpRuntime.hpp`.
 6. Zero `src/core/` (including `src/core/*`) includes in `src/server/` (host-only server boundary).
 7. Strict family-private ops isolation: `src/models/<A>/` and `src/ops/<A>/` may never include
-   another family's private ops under `src/ops/{qwen4_exp,mistral_large5,muse_glimmer,audio}/`.
+   another family's private ops under `src/ops/{qwen4_exp,mistral_large5,muse_glimmer,dory2,audio}/`.
 """
 
 from __future__ import annotations
@@ -83,7 +83,7 @@ def _strip_comments_preserve_lines(text: str) -> str:
 
 
 _SUBMODULE_ROOTS = frozenset({"core", "memory", "ops", "models"})
-_PRIVATE_OP_FAMILIES = frozenset({"qwen4_exp", "mistral_large5", "muse_glimmer", "audio"})
+_PRIVATE_OP_FAMILIES = frozenset({"qwen4_exp", "mistral_large5", "muse_glimmer", "dory2", "audio"})
 
 
 def module_of(rel_posix: str) -> str:

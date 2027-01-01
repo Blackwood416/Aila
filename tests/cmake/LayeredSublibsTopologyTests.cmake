@@ -183,11 +183,14 @@ if(core_ops_block STREQUAL "")
 endif()
 aila_assert_not_matches("${core_ops_block}" "src/models/"
     "CORE_OPS_SOURCES must not contain any files under src/models/")
-aila_assert_not_matches("${core_ops_block}" "src/ops/(qwen4_exp|mistral_large5|muse_glimmer|audio)/"
-    "CORE_OPS_SOURCES must not contain family-private ops under src/ops/{qwen4_exp,mistral_large5,muse_glimmer,audio}/")
+aila_assert_not_matches("${core_ops_block}" "src/ops/(qwen4_exp|mistral_large5|muse_glimmer|dory2|audio)/"
+    "CORE_OPS_SOURCES must not contain family-private ops under src/ops/{qwen4_exp,mistral_large5,muse_glimmer,dory2,audio}/")
 aila_extract_target_sources(ops_q4e_def LIBRARY AilaOpsQwen4Exp)
 aila_assert_matches("${ops_q4e_def}" "OPS_QWEN4EXP_SOURCES"
     "AilaOpsQwen4Exp must own OPS_QWEN4EXP_SOURCES")
+aila_extract_target_sources(model_dory2_def LIBRARY AilaModelDory2)
+aila_assert_matches("${model_dory2_def}" "MODEL_DORY2_SOURCES"
+    "AilaModelDory2 must own MODEL_DORY2_SOURCES")
 
 # 3. Verify AilaDFlash2DraftTests links AilaDFlash2Draft and does not pull in Qwen35/Qwen4Exp.
 aila_extract_target_links(dflash_test_links AilaDFlash2DraftTests)
