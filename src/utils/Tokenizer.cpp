@@ -151,6 +151,120 @@ uint64_t pack_pair(uint32_t left, uint32_t right) noexcept {
     return (static_cast<uint64_t>(left) << 32) | static_cast<uint64_t>(right);
 }
 
+bool read_file_bytes(const std::string& path, std::string& out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) {
+        return false;
+    }
+    const std::streampos end_pos = f.tellg();
+    if (end_pos < 0) {
+        f.clear();
+        f.seekg(0, std::ios::beg);
+        out.assign((std::istreambuf_iterator<char>(f)),
+                   std::istreambuf_iterator<char>());
+        return !f.bad();
+    }
+    const size_t size = static_cast<size_t>(end_pos);
+    out.resize(size);
+    if (size == 0) {
+        return true;
+    }
+    f.seekg(0, std::ios::beg);
+    f.read(out.data(), static_cast<std::streamsize>(size));
+    if (f.bad()) {
+        return false;
+    }
+    out.resize(static_cast<size_t>(f.gcount()));
+    return true;
+}
+
+bool parse_sentencepiece_normalizer(simdjson::ondemand::value val) {
+    simdjson::ondemand::json_type jt;
+    if (val.type().get(jt) != simdjson::SUCCESS ||
+        jt != simdjson::ondemand::json_type::object) {
+        return false;
+    }
+
+    simdjson::ondemand::object norm_obj;
+    if (val.get_object().get(norm_obj) != simdjson::SUCCESS) {
+        return false;
+    }
+
+    bool is_replace = false;
+    bool has_sp_content = false;
+    bool has_space_pattern = false;
+    bool found_in_sequence = false;
+
+    for (auto field : norm_obj) {
+        std::string_view key;
+        if (field.unescaped_key().get(key) != simdjson::SUCCESS) {
+            continue;
+        }
+        if (key == "type") {
+            simdjson::ondemand::value v = field.value();
+            simdjson::ondemand::json_type vt;
+            std::string_view type_sv;
+            if (v.type().get(vt) == simdjson::SUCCESS &&
+                vt == simdjson::ondemand::json_type::string &&
+                v.get_string().get(type_sv) == simdjson::SUCCESS &&
+                type_sv == "Replace") {
+                is_replace = true;
+            }
+        } else if (key == "content") {
+            simdjson::ondemand::value v = field.value();
+            simdjson::ondemand::json_type vt;
+            std::string_view content_sv;
+            if (v.type().get(vt) == simdjson::SUCCESS &&
+                vt == simdjson::ondemand::json_type::string &&
+                v.get_string().get(content_sv) == simdjson::SUCCESS &&
+                content_sv == "▁") {
+                has_sp_content = true;
+            }
+        } else if (key == "pattern") {
+            simdjson::ondemand::value v = field.value();
+            simdjson::ondemand::json_type vt;
+            simdjson::ondemand::object pat_obj;
+            if (v.type().get(vt) == simdjson::SUCCESS &&
+                vt == simdjson::ondemand::json_type::object &&
+                v.get_object().get(pat_obj) == simdjson::SUCCESS) {
+                for (auto pf : pat_obj) {
+                    std::string_view pk;
+                    if (pf.unescaped_key().get(pk) == simdjson::SUCCESS && pk == "String") {
+                        simdjson::ondemand::value pv = pf.value();
+                        simdjson::ondemand::json_type pvt;
+                        std::string_view pat_str;
+                        if (pv.type().get(pvt) == simdjson::SUCCESS &&
+                            pvt == simdjson::ondemand::json_type::string &&
+                            pv.get_string().get(pat_str) == simdjson::SUCCESS &&
+                            pat_str == " ") {
+                            has_space_pattern = true;
+                        }
+                    }
+                }
+            }
+        } else if (key == "normalizers") {
+            // VoxCPM2/Llama-style tokenizer.json wraps the same
+            // replacement in a normalizer sequence.
+            simdjson::ondemand::value v = field.value();
+            simdjson::ondemand::json_type vt;
+            simdjson::ondemand::array parts;
+            if (v.type().get(vt) == simdjson::SUCCESS &&
+                vt == simdjson::ondemand::json_type::array &&
+                v.get_array().get(parts) == simdjson::SUCCESS) {
+                for (auto part_res : parts) {
+                    simdjson::ondemand::value part_val;
+                    if (std::move(part_res).get(part_val) == simdjson::SUCCESS &&
+                        parse_sentencepiece_normalizer(part_val)) {
+                        found_in_sequence = true;
+                    }
+                }
+            }
+        }
+    }
+
+    return (is_replace && has_sp_content && has_space_pattern) || found_in_sequence;
+}
+
 } // namespace
 
 std::unordered_map<uint8_t, std::string> Tokenizer::byte_to_unicode() {
@@ -251,118 +365,248 @@ bool Tokenizer::load(const std::string& model_dir) {
         return load_tekken_json(effective_dir + "/tekken.json");
     }
 
-    auto load_special_tokens_from_tokenizer_json = [&]() {
+    struct BufferedAddedToken {
+        std::string content;
+        int id = -1;
+        bool is_special = false;
+    };
+
+    auto intern_symbol = [&](const std::string& piece) -> uint32_t {
+        const auto next_id = static_cast<uint32_t>(piece_to_sym_.size());
+        auto [it, inserted] = piece_to_sym_.emplace(piece, next_id);
+        return it->second;
+    };
+
+    auto load_tokenizer_json = [&](bool load_model) -> bool {
+        if (!file_exists(tokenizer_json_path)) {
+            if (load_model) {
+                AILA_LOG_ERROR("[Tokenizer] Cannot open %s (legacy vocab.json/merges.txt also missing)",
+                               tokenizer_json_path.c_str());
+                return false;
+            }
+            return true;
+        }
+
         try {
-            std::ifstream tf(tokenizer_json_path, std::ios::binary);
-            if (!tf.is_open()) {
-                return;
+            simdjson::padded_string tj_padded;
+            const auto load_err = simdjson::padded_string::load(tokenizer_json_path).get(tj_padded);
+            if (load_err != simdjson::SUCCESS) {
+                if (load_model) {
+                    AILA_LOG_ERROR("[Tokenizer] Cannot load %s: %s",
+                                   tokenizer_json_path.c_str(), simdjson::error_message(load_err));
+                    return false;
+                }
+                AILA_LOG_WARN("[Tokenizer] Could not load tokenizer.json special tokens: %s",
+                              simdjson::error_message(load_err));
+                return true;
             }
 
-            std::string tj_str((std::istreambuf_iterator<char>(tf)),
-                                std::istreambuf_iterator<char>());
-            tf.close();
+            simdjson::ondemand::parser tj_parser;
+            simdjson::ondemand::document tj_doc = tj_parser.iterate(tj_padded);
+            simdjson::ondemand::object root_obj = tj_doc.get_object();
 
-            // Gemma's tokenizer.json declares a Replace(" " -> "▁")
-            // normalizer and ByteFallback decoder. It is a Unicode BPE, not
-            // GPT-2's byte-to-unicode BPE used by Qwen.
-            {
-                simdjson::dom::parser metadata_parser;
-                simdjson::dom::element metadata = metadata_parser.parse(tj_str);
-                simdjson::dom::element normalizer;
-                if (metadata.at_key("normalizer").get(normalizer) == simdjson::SUCCESS) {
-                    std::string_view type;
-                    std::string_view content;
-                    simdjson::dom::element pattern;
-                    std::string_view pattern_string;
-                    if (normalizer.at_key("type").get_string().get(type) == simdjson::SUCCESS &&
-                        normalizer.at_key("content").get_string().get(content) == simdjson::SUCCESS &&
-                        normalizer.at_key("pattern").get(pattern) == simdjson::SUCCESS &&
-                        pattern.at_key("String").get_string().get(pattern_string) == simdjson::SUCCESS &&
-                        type == "Replace" && pattern_string == " " && content == "▁") {
+            bool found_model = false;
+            bool has_vocab = false;
+            int vocab_max_id = 0;
+            std::vector<BufferedAddedToken> buffered_added_tokens;
+
+            for (auto top_field : root_obj) {
+                std::string_view top_key = top_field.unescaped_key();
+                if (top_key == "normalizer") {
+                    // Gemma's tokenizer.json declares a Replace(" " -> "▁")
+                    // normalizer and ByteFallback decoder. It is a Unicode BPE,
+                    // not GPT-2's byte-to-unicode BPE used by Qwen.
+                    if (parse_sentencepiece_normalizer(top_field.value())) {
                         sentencepiece_bpe_ = true;
                     }
-                    // VoxCPM2/Llama-style tokenizer.json wraps the same
-                    // replacement in a normalizer sequence.
-                    simdjson::dom::array parts;
-                    if (normalizer.at_key("normalizers").get_array().get(parts) == simdjson::SUCCESS) {
-                        for (simdjson::dom::element part : parts) {
-                            std::string_view part_type, part_content, part_pattern;
-                            simdjson::dom::element part_pattern_element;
-                            if (part.at_key("type").get_string().get(part_type) == simdjson::SUCCESS &&
-                                part.at_key("content").get_string().get(part_content) == simdjson::SUCCESS &&
-                                part.at_key("pattern").get(part_pattern_element) == simdjson::SUCCESS &&
-                                part_pattern_element.at_key("String").get_string().get(part_pattern) == simdjson::SUCCESS &&
-                                part_type == "Replace" && part_pattern == " " && part_content == "▁") {
-                                sentencepiece_bpe_ = true;
+                } else if (top_key == "added_tokens") {
+                    simdjson::ondemand::value at_val = top_field.value();
+                    simdjson::ondemand::json_type at_type;
+                    simdjson::ondemand::array added_tokens;
+                    if (at_val.type().get(at_type) == simdjson::SUCCESS &&
+                        at_type == simdjson::ondemand::json_type::array &&
+                        at_val.get_array().get(added_tokens) == simdjson::SUCCESS) {
+                        for (auto token_res : added_tokens) {
+                            simdjson::ondemand::value token_val;
+                            simdjson::ondemand::json_type token_type;
+                            simdjson::ondemand::object token_obj;
+                            if (std::move(token_res).get(token_val) != simdjson::SUCCESS ||
+                                token_val.type().get(token_type) != simdjson::SUCCESS ||
+                                token_type != simdjson::ondemand::json_type::object ||
+                                token_val.get_object().get(token_obj) != simdjson::SUCCESS) {
+                                continue;
+                            }
+                            std::string tok_str;
+                            bool has_content = false;
+                            int64_t id = -1;
+                            bool has_id = false;
+                            bool is_special = false;
+                            for (auto field : token_obj) {
+                                std::string_view key = field.unescaped_key();
+                                if (key == "content") {
+                                    std::string_view content;
+                                    if (field.value().get_string().get(content) == simdjson::SUCCESS) {
+                                        tok_str.assign(content.data(), content.size());
+                                        has_content = true;
+                                    }
+                                } else if (key == "id") {
+                                    has_id = field.value().get_int64().get(id) == simdjson::SUCCESS;
+                                } else if (key == "special") {
+                                    bool special_val = false;
+                                    if (field.value().get_bool().get(special_val) == simdjson::SUCCESS) {
+                                        is_special = special_val;
+                                    }
+                                }
+                            }
+                            if (!has_content || !has_id || id < 0) {
+                                continue;
+                            }
+                            buffered_added_tokens.push_back(
+                                BufferedAddedToken{std::move(tok_str), static_cast<int>(id), is_special});
+                        }
+                    }
+                } else if (load_model && top_key == "model") {
+                    found_model = true;
+                    simdjson::ondemand::object model = top_field.value().get_object();
+                    for (auto model_field : model) {
+                        std::string_view model_key = model_field.unescaped_key();
+                        if (model_key == "vocab") {
+                            has_vocab = true;
+                            std::vector<std::pair<std::string, int>> vocab_entries;
+                            vocab_entries.reserve(tj_padded.size() / 64);
+                            int max_id = 0;
+                            for (auto field : model_field.value().get_object()) {
+                                std::string_view key = field.unescaped_key();
+                                int64_t id = field.value().get_int64();
+                                vocab_entries.emplace_back(std::string(key), static_cast<int>(id));
+                                if (id > max_id) {
+                                    max_id = static_cast<int>(id);
+                                }
+                            }
+                            vocab_max_id = max_id;
+                            id_to_token_.resize(static_cast<size_t>(max_id) + 1);
+                            token_to_id_.reserve(vocab_entries.size());
+                            piece_to_sym_.reserve(piece_to_sym_.size() + vocab_entries.size() +
+                                                  vocab_entries.size() / 4);
+                            for (auto& [token, id] : vocab_entries) {
+                                token_to_id_[token] = id;
+                                intern_symbol(token);
+                                if (id >= 0 && id < static_cast<int>(id_to_token_.size())) {
+                                    id_to_token_[static_cast<size_t>(id)] = std::move(token);
+                                }
+                            }
+                        } else if (model_key == "merges") {
+                            const size_t merge_reserve =
+                                token_to_id_.empty() ? (tj_padded.size() / 64) : token_to_id_.size();
+                            if (merge_reserve > 0) {
+                                pair_merges_.reserve(merge_reserve);
+                            }
+                            int32_t rank = 0;
+                            std::string first;
+                            std::string second;
+                            std::string merged;
+                            for (auto merge_entry : model_field.value().get_array()) {
+                                first.clear();
+                                second.clear();
+                                int parts = 0;
+                                simdjson::ondemand::value entry_val;
+                                if (std::move(merge_entry).get(entry_val) != simdjson::SUCCESS) {
+                                    continue;
+                                }
+                                simdjson::ondemand::json_type merge_type;
+                                if (entry_val.type().get(merge_type) == simdjson::SUCCESS &&
+                                    merge_type == simdjson::ondemand::json_type::string) {
+                                    std::string_view merge_text;
+                                    if (entry_val.get_string().get(merge_text) == simdjson::SUCCESS) {
+                                        const size_t split = merge_text.find(' ');
+                                        if (split != std::string_view::npos) {
+                                            first.assign(merge_text.data(), split);
+                                            second.assign(merge_text.data() + split + 1,
+                                                          merge_text.size() - split - 1);
+                                            parts = 2;
+                                        }
+                                    }
+                                } else {
+                                    for (auto item : entry_val.get_array()) {
+                                        std::string_view piece = item.get_string();
+                                        if (parts == 0) {
+                                            first.assign(piece.data(), piece.size());
+                                        } else if (parts == 1) {
+                                            second.assign(piece.data(), piece.size());
+                                        }
+                                        parts++;
+                                    }
+                                }
+                                if (parts != 2) {
+                                    continue;
+                                }
+
+                                merged.clear();
+                                merged.reserve(first.size() + second.size());
+                                merged.append(first);
+                                merged.append(second);
+                                const uint32_t sym_a = intern_symbol(first);
+                                const uint32_t sym_b = intern_symbol(second);
+                                const uint32_t sym_merged = intern_symbol(merged);
+                                pair_merges_[pack_pair(sym_a, sym_b)] = PairMerge{rank, sym_merged};
+                                rank++;
                             }
                         }
                     }
                 }
             }
 
-            simdjson::padded_string tj_padded(tj_str);
-            simdjson::ondemand::parser tj_parser;
-            simdjson::ondemand::document tj_doc = tj_parser.iterate(tj_padded);
-
-            auto added_tokens = tj_doc["added_tokens"].get_array();
-            for (auto token_obj : added_tokens) {
-                std::string tok_str;
-                bool has_content = false;
-                int64_t id = -1;
-                bool has_id = false;
-                bool is_special = false;
-                for (auto field : token_obj.get_object()) {
-                    std::string_view key = field.unescaped_key();
-                    if (key == "content") {
-                        std::string_view content;
-                        if (field.value().get_string().get(content) == simdjson::SUCCESS) {
-                            tok_str.assign(content.data(), content.size());
-                            has_content = true;
-                        }
-                    } else if (key == "id") {
-                        has_id = field.value().get_int64().get(id) == simdjson::SUCCESS;
-                    } else if (key == "special") {
-                        bool special_val = false;
-                        if (field.value().get_bool().get(special_val) == simdjson::SUCCESS) {
-                            is_special = special_val;
-                        }
-                    }
-                }
-                if (!has_content || !has_id || id < 0) {
-                    continue;
-                }
-                const int tok_id = static_cast<int>(id);
-
-                token_to_id_[tok_str] = tok_id;
-                if (id >= static_cast<int64_t>(id_to_token_.size())) {
-                    id_to_token_.resize(static_cast<size_t>(id) + 1);
-                }
-                id_to_token_[tok_id] = tok_str;
-                special_tokens_[tok_str] = tok_id;
-                added_token_ids_.insert(tok_id);
-                if (is_special) {
-                    true_special_token_ids_.insert(tok_id);
-                }
+            if (load_model && (!found_model || !has_vocab)) {
+                AILA_LOG_ERROR("[Tokenizer] Failed to load tokenizer.json model: missing model/vocab");
+                return false;
             }
 
-            AILA_LOG_INFO("[Tokenizer] Loaded %zu added tokens from tokenizer.json (%zu special)",
-                          added_token_ids_.size(), true_special_token_ids_.size());
+            if (load_model) {
+                AILA_LOG_INFO("[Tokenizer] Loaded vocab from tokenizer.json: %zu tokens (max_id=%d)",
+                              token_to_id_.size(), vocab_max_id);
+                AILA_LOG_INFO("[Tokenizer] Loaded %zu merge rules from tokenizer.json", pair_merges_.size());
+            }
+
+            if (!buffered_added_tokens.empty()) {
+                int max_added_id = -1;
+                for (const auto& entry : buffered_added_tokens) {
+                    if (entry.id > max_added_id) {
+                        max_added_id = entry.id;
+                    }
+                }
+                if (max_added_id >= static_cast<int>(id_to_token_.size())) {
+                    id_to_token_.resize(static_cast<size_t>(max_added_id) + 1);
+                }
+                for (const auto& entry : buffered_added_tokens) {
+                    token_to_id_[entry.content] = entry.id;
+                    id_to_token_[static_cast<size_t>(entry.id)] = entry.content;
+                    special_tokens_[entry.content] = entry.id;
+                    added_token_ids_.insert(entry.id);
+                    if (entry.is_special) {
+                        true_special_token_ids_.insert(entry.id);
+                    }
+                }
+                AILA_LOG_INFO("[Tokenizer] Loaded %zu added tokens from tokenizer.json (%zu special)",
+                              added_token_ids_.size(), true_special_token_ids_.size());
+            }
+            return true;
         } catch (const std::exception& e) {
+            if (load_model) {
+                AILA_LOG_ERROR("[Tokenizer] Failed to load tokenizer.json model: %s", e.what());
+                return false;
+            }
             AILA_LOG_WARN("[Tokenizer] Could not load tokenizer.json special tokens: %s", e.what());
+            return true;
         }
     };
 
     auto load_added_tokens_from_tokenizer_config_json = [&]() {
         try {
             const std::string tokenizer_config_path = effective_dir + "/tokenizer_config.json";
-            std::ifstream tf(tokenizer_config_path, std::ios::binary);
-            if (!tf.is_open()) {
+            std::string tc_str;
+            if (!read_file_bytes(tokenizer_config_path, tc_str)) {
                 return;
             }
-
-            std::string tc_str((std::istreambuf_iterator<char>(tf)),
-                                std::istreambuf_iterator<char>());
-            tf.close();
 
             // Hugging Face uses an intentionally huge sentinel for
             // model_max_length in some tokenizers (for Gemma 4 it is larger
@@ -406,15 +650,10 @@ bool Tokenizer::load(const std::string& model_dir) {
             if (chat_template_.empty()) {
                 for (const std::string& jinja_path : {effective_dir + "/chat_template.jinja",
                                                       model_dir + "/chat_template.jinja"}) {
-                    std::ifstream jf(jinja_path, std::ios::binary);
-                    if (jf.is_open()) {
-                        chat_template_.assign((std::istreambuf_iterator<char>(jf)),
-                                              std::istreambuf_iterator<char>());
-                        if (!chat_template_.empty()) {
-                            AILA_LOG_INFO("[Tokenizer] Loaded chat_template from %s (length: %zu)",
-                                          jinja_path.c_str(), chat_template_.size());
-                            break;
-                        }
+                    if (read_file_bytes(jinja_path, chat_template_) && !chat_template_.empty()) {
+                        AILA_LOG_INFO("[Tokenizer] Loaded chat_template from %s (length: %zu)",
+                                      jinja_path.c_str(), chat_template_.size());
+                        break;
                     }
                 }
             }
@@ -520,50 +759,56 @@ bool Tokenizer::load(const std::string& model_dir) {
     };
 
     bool loaded_base_tokenizer = false;
-    auto intern_symbol = [&](const std::string& piece) -> uint32_t {
-        const auto next_id = static_cast<uint32_t>(piece_to_sym_.size());
-        auto [it, inserted] = piece_to_sym_.emplace(piece, next_id);
-        return it->second;
-    };
 
     try {
-        std::ifstream vf(vocab_path, std::ios::binary);
-        std::ifstream mf(merges_path);
-        if (vf.is_open() && mf.is_open()) {
-            std::string vocab_str((std::istreambuf_iterator<char>(vf)),
-                                   std::istreambuf_iterator<char>());
-            vf.close();
+        if (file_exists(vocab_path) && file_exists(merges_path)) {
+            simdjson::padded_string padded;
+            const auto vocab_err = simdjson::padded_string::load(vocab_path).get(padded);
+            if (vocab_err != simdjson::SUCCESS) {
+                AILA_LOG_ERROR("[Tokenizer] Failed to read %s: %s",
+                               vocab_path.c_str(), simdjson::error_message(vocab_err));
+                return false;
+            }
 
-            simdjson::padded_string padded(vocab_str);
             simdjson::ondemand::parser parser;
             simdjson::ondemand::document doc = parser.iterate(padded);
 
+            std::vector<std::pair<std::string, int>> vocab_entries;
+            vocab_entries.reserve(padded.size() / 16);
             int max_id = 0;
-            {
-                simdjson::padded_string padded2(vocab_str);
-                simdjson::ondemand::parser parser2;
-                simdjson::ondemand::document doc2 = parser2.iterate(padded2);
-                for (auto field : doc2.get_object()) {
-                    int64_t id = field.value().get_int64();
-                    if (id > max_id) max_id = static_cast<int>(id);
-                }
-            }
-
-            id_to_token_.resize(max_id + 1);
             for (auto field : doc.get_object()) {
                 std::string_view key = field.unescaped_key();
                 int64_t id = field.value().get_int64();
-                std::string token_str(key);
-                token_to_id_[token_str] = static_cast<int>(id);
+                vocab_entries.emplace_back(std::string(key), static_cast<int>(id));
+                if (id > max_id) {
+                    max_id = static_cast<int>(id);
+                }
+            }
+
+            id_to_token_.resize(static_cast<size_t>(max_id) + 1);
+            token_to_id_.reserve(vocab_entries.size());
+            piece_to_sym_.reserve(vocab_entries.size() + vocab_entries.size() / 4);
+            for (auto& [token_str, id] : vocab_entries) {
+                token_to_id_[token_str] = id;
                 intern_symbol(token_str);
-                if (id >= 0 && id < static_cast<int64_t>(id_to_token_.size())) {
-                    id_to_token_[static_cast<int>(id)] = token_str;
+                if (id >= 0 && id < static_cast<int>(id_to_token_.size())) {
+                    id_to_token_[static_cast<size_t>(id)] = std::move(token_str);
                 }
             }
             AILA_LOG_INFO("[Tokenizer] Loaded vocab: %zu tokens (max_id=%d)",
                           token_to_id_.size(), max_id);
 
+            std::ifstream mf(merges_path);
+            if (!mf.is_open()) {
+                AILA_LOG_ERROR("[Tokenizer] Failed to open %s", merges_path.c_str());
+                return false;
+            }
+            pair_merges_.reserve(vocab_entries.size());
+
             std::string line;
+            std::string a;
+            std::string b;
+            std::string merged;
             int32_t rank = 0;
             while (std::getline(mf, line)) {
                 if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -574,11 +819,15 @@ bool Tokenizer::load(const std::string& model_dir) {
                 auto space_pos = line.find(' ');
                 if (space_pos == std::string::npos) continue;
 
-                const std::string a = line.substr(0, space_pos);
-                const std::string b = line.substr(space_pos + 1);
+                a.assign(line.data(), space_pos);
+                b.assign(line.data() + space_pos + 1, line.size() - space_pos - 1);
+                merged.clear();
+                merged.reserve(a.size() + b.size());
+                merged.append(a);
+                merged.append(b);
                 const uint32_t sym_a = intern_symbol(a);
                 const uint32_t sym_b = intern_symbol(b);
-                const uint32_t sym_merged = intern_symbol(a + b);
+                const uint32_t sym_merged = intern_symbol(merged);
                 // Preserve last-write-wins precedence if a merge file repeats a pair.
                 pair_merges_[pack_pair(sym_a, sym_b)] = PairMerge{rank, sym_merged};
                 rank++;
@@ -593,93 +842,9 @@ bool Tokenizer::load(const std::string& model_dir) {
         return false;
     }
 
-    if (!loaded_base_tokenizer) {
-        try {
-            std::ifstream tf(tokenizer_json_path, std::ios::binary);
-            if (!tf.is_open()) {
-                AILA_LOG_ERROR("[Tokenizer] Cannot open %s (legacy vocab.json/merges.txt also missing)",
-                               tokenizer_json_path.c_str());
-                return false;
-            }
-
-            std::string tj_str((std::istreambuf_iterator<char>(tf)),
-                                std::istreambuf_iterator<char>());
-            tf.close();
-
-            simdjson::padded_string tj_padded(tj_str);
-            simdjson::ondemand::parser tj_parser;
-            simdjson::ondemand::document tj_doc = tj_parser.iterate(tj_padded);
-            auto model = tj_doc["model"].get_object();
-
-            std::vector<std::pair<std::string, int>> vocab_entries;
-            int max_id = 0;
-            for (auto field : model["vocab"].get_object()) {
-                std::string_view key = field.unescaped_key();
-                int64_t id = field.value().get_int64();
-                vocab_entries.emplace_back(std::string(key), static_cast<int>(id));
-                if (id > max_id) {
-                    max_id = static_cast<int>(id);
-                }
-            }
-
-            id_to_token_.resize(max_id + 1);
-            for (const auto& [token, id] : vocab_entries) {
-                token_to_id_[token] = id;
-                intern_symbol(token);
-                if (id >= 0 && id < static_cast<int>(id_to_token_.size())) {
-                    id_to_token_[id] = token;
-                }
-            }
-
-            int32_t rank = 0;
-            for (auto merge_entry : model["merges"].get_array()) {
-                std::string first;
-                std::string second;
-                int parts = 0;
-                auto merge_type = merge_entry.type();
-                if (merge_type.error() == simdjson::SUCCESS &&
-                    merge_type.value() == simdjson::ondemand::json_type::string) {
-                    std::string_view merge_text;
-                    if (merge_entry.get_string().get(merge_text) == simdjson::SUCCESS) {
-                        const size_t split = merge_text.find(' ');
-                        if (split != std::string_view::npos) {
-                            first = std::string(merge_text.substr(0, split));
-                            second = std::string(merge_text.substr(split + 1));
-                            parts = 2;
-                        }
-                    }
-                } else {
-                    for (auto item : merge_entry.get_array()) {
-                        std::string_view piece = item.get_string();
-                        if (parts == 0) {
-                            first = std::string(piece);
-                        } else if (parts == 1) {
-                            second = std::string(piece);
-                        }
-                        parts++;
-                    }
-                }
-                if (parts != 2) {
-                    continue;
-                }
-
-                const uint32_t sym_a = intern_symbol(first);
-                const uint32_t sym_b = intern_symbol(second);
-                const uint32_t sym_merged = intern_symbol(first + second);
-                pair_merges_[pack_pair(sym_a, sym_b)] = PairMerge{rank, sym_merged};
-                rank++;
-            }
-
-            AILA_LOG_INFO("[Tokenizer] Loaded vocab from tokenizer.json: %zu tokens (max_id=%d)",
-                          token_to_id_.size(), max_id);
-            AILA_LOG_INFO("[Tokenizer] Loaded %zu merge rules from tokenizer.json", pair_merges_.size());
-        } catch (const std::exception& e) {
-            AILA_LOG_ERROR("[Tokenizer] Failed to load tokenizer.json model: %s", e.what());
-            return false;
-        }
+    if (!load_tokenizer_json(!loaded_base_tokenizer)) {
+        return false;
     }
-
-    load_special_tokens_from_tokenizer_json();
     load_added_tokens_from_tokenizer_config_json();
 
     // Finalize symbol -> token ID mappings and fast byte/ASCII lookup tables
@@ -1447,28 +1612,44 @@ std::string Tokenizer::compute_decoded_token(int token_id) const {
         return result;
     }
 
-    static const auto u2b = unicode_to_byte();
+    static const std::array<int16_t, 512> kUnicodeToByte = [] {
+        std::array<int16_t, 512> table{};
+        table.fill(-1);
+        for (const auto& [byte_val, utf8] : byte_to_unicode()) {
+            const Utf8Char ch = decode_utf8_char(utf8, 0);
+            if (ch.bytes == utf8.size() && ch.cp < table.size()) {
+                table[ch.cp] = static_cast<int16_t>(byte_val);
+            }
+        }
+        return table;
+    }();
+
     std::string result;
+    result.reserve(token.size());
 
     size_t i = 0;
     while (i < token.size()) {
-        bool matched = false;
-        for (int len = 4; len >= 1; len--) {
-            if (i + len <= token.size()) {
-                std::string sub = token.substr(i, len);
-                auto it = u2b.find(sub);
-                if (it != u2b.end()) {
-                    result += static_cast<char>(it->second);
-                    i += len;
-                    matched = true;
-                    break;
+        const unsigned char c0 = static_cast<unsigned char>(token[i]);
+        if (c0 < 0x80) {
+            const int16_t mapped = kUnicodeToByte[c0];
+            result.push_back(mapped >= 0 ? static_cast<char>(mapped) : token[i]);
+            ++i;
+            continue;
+        }
+        if (c0 >= 0xC2 && (c0 & 0xE0) == 0xC0 && i + 1 < token.size()) {
+            const unsigned char c1 = static_cast<unsigned char>(token[i + 1]);
+            if ((c1 & 0xC0) == 0x80) {
+                const uint32_t cp =
+                    (static_cast<uint32_t>(c0 & 0x1Fu) << 6) | static_cast<uint32_t>(c1 & 0x3Fu);
+                if (cp < kUnicodeToByte.size() && kUnicodeToByte[cp] >= 0) {
+                    result.push_back(static_cast<char>(kUnicodeToByte[cp]));
+                    i += 2;
+                    continue;
                 }
             }
         }
-        if (!matched) {
-            result += token[i];
-            i++;
-        }
+        result.push_back(token[i]);
+        ++i;
     }
 
     return result;
@@ -1727,17 +1908,16 @@ size_t match_tekken_letters(std::string_view text, size_t start) {
 
 bool Tokenizer::load_tekken_json(const std::string& tekken_path) {
     try {
-        std::ifstream tf(tekken_path, std::ios::binary);
-        if (!tf.is_open()) {
-            AILA_LOG_ERROR("[Tokenizer] Cannot open tekken.json: %s", tekken_path.c_str());
+        simdjson::padded_string tj_padded;
+        const auto load_err = simdjson::padded_string::load(tekken_path).get(tj_padded);
+        if (load_err != simdjson::SUCCESS) {
+            AILA_LOG_ERROR("[Tokenizer] Cannot open tekken.json: %s (%s)",
+                           tekken_path.c_str(), simdjson::error_message(load_err));
             return false;
         }
-        std::string tj_str((std::istreambuf_iterator<char>(tf)),
-                           std::istreambuf_iterator<char>());
-        tf.close();
 
         simdjson::dom::parser parser;
-        simdjson::dom::element root = parser.parse(tj_str);
+        simdjson::dom::element root = parser.parse(tj_padded);
 
         int num_special = 1000;
         int vocab_size = 262144;
