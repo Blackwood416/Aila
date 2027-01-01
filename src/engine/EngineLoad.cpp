@@ -35,6 +35,14 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 return false;
             }
             if (detected && detected_spec.family == ModelFamily::Yolo26) {
+                aila::modelspec::ModelQuantValidationOptions quant_opts;
+                quant_opts.allowQwen35LinearDelta = aila::env::read_flag("AILA_Q35_LINEAR_DELTA", true);
+                std::string quant_error;
+                if (!aila::modelspec::ValidateModelSpecForLoad(detected_spec, quant_opts, &quant_error)) {
+                    set_error(EngineErrorCode::InvalidArgument, quant_error);
+                    AILA_LOG_ERROR("[ModelSpec] %s", quant_error.c_str());
+                    return false;
+                }
                 if (!lora_dir.empty()) {
                     set_error(EngineErrorCode::ModelCapability,
                               "YOLO26 detection models do not support LoRA adapters");
@@ -67,6 +75,14 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 return true;
             }
             if (detected && detected_spec.family == ModelFamily::VoxCPM2) {
+                aila::modelspec::ModelQuantValidationOptions quant_opts;
+                quant_opts.allowQwen35LinearDelta = aila::env::read_flag("AILA_Q35_LINEAR_DELTA", true);
+                std::string quant_error;
+                if (!aila::modelspec::ValidateModelSpecForLoad(detected_spec, quant_opts, &quant_error)) {
+                    set_error(EngineErrorCode::InvalidArgument, quant_error);
+                    AILA_LOG_ERROR("[ModelSpec] %s", quant_error.c_str());
+                    return false;
+                }
                 if (!lora_dir.empty()) {
                     set_error(EngineErrorCode::ModelCapability,
                               "VoxCPM2 does not support LoRA adapters in this engine");
@@ -99,157 +115,6 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             AILA_LOG_ERROR("Failed to load tokenizer");
             return false;
         }
-
-        auto validate_quantization = [&](const ModelSpec& spec, std::string* error_message) -> bool {
-            if (!spec.is_quantized()) {
-                return true;
-            }
-            const auto& quant = spec.quantization;
-            if (spec.is_mlx_affine()) {
-                if (quant.bits != 2 && quant.bits != 3 && quant.bits != 4 &&
-                    quant.bits != 5 && quant.bits != 6 && quant.bits != 8) {
-                    if (error_message) {
-                        *error_message = "MLX affine quantization supports only 2/3/4/5/6/8-bit weights";
-                    }
-                    return false;
-                }
-                if (quant.group_size != 32 && quant.group_size != 64 && quant.group_size != 128) {
-                    if (error_message) {
-                        *error_message = "MLX affine quantization supports only group_size 32, 64, or 128";
-                    }
-                    return false;
-                }
-                if (spec.family == ModelFamily::Qwen3Dense) {
-                    return true;
-                }
-                if (spec.family == ModelFamily::Qwen35Hybrid) {
-                    if (!is_supported_qwen35_hybrid_text_spec(spec.qwen35_text)) {
-                        if (error_message) {
-                            *error_message = "Qwen3.5 MLX affine currently supports only the exact supported hybrid specs";
-                        }
-                        return false;
-                    }
-                    if (!aila::env::read_flag("AILA_Q35_LINEAR_DELTA", true)) {
-                        if (error_message) {
-                            *error_message = "Qwen3.5 MLX affine requires AILA_Q35_LINEAR_DELTA=1";
-                        }
-                        return false;
-                    }
-                    return true;
-                }
-                if (spec.family == ModelFamily::Qwen4Exp) {
-                    if (quant.bits != 4 || quant.group_size != 64) {
-                        if (error_message) {
-                            *error_message = "Qwen4Exp MLX affine currently supports only 4-bit group_size=64 weights";
-                        }
-                        return false;
-                    }
-                    if (!is_exact_qwen4exp_text_spec(spec.qwen4exp_text)) {
-                        if (error_message) {
-                            *error_message = "Qwen4Exp MLX affine currently supports only the exact supported hybrid specs";
-                        }
-                        return false;
-                    }
-                    return true;
-                }
-                if (spec.family == ModelFamily::MuseGlimmer) {
-                    if (quant.bits != 4 || quant.group_size != 64) {
-                        if (error_message) {
-                            *error_message = "MuseGlimmer MLX affine currently supports only 4-bit group_size=64 weights";
-                        }
-                        return false;
-                    }
-                    return true;
-                }
-                if (spec.family == ModelFamily::Dory2) {
-                    if (quant.group_size != 64) {
-                        if (error_message) {
-                            *error_message = "Dory2 MLX affine currently supports only group_size=64 weights";
-                        }
-                        return false;
-                    }
-                    return true;
-                }
-                if (error_message) {
-                    *error_message = "MLX affine quantization is currently supported only for Qwen3 dense, Qwen3.5 hybrid, Qwen4Exp, and MuseGlimmer models";
-                }
-                return false;
-            }
-            if (spec.is_mlx_mxfp4()) {
-                if (spec.family == ModelFamily::MistralLarge5) {
-                    return true;
-                }
-                if (error_message) {
-                    *error_message = "MLX MXFP4 quantization is currently supported only for MistralLarge5 models";
-                }
-                return false;
-            }
-            if (!spec.is_bitsandbytes_4bit()) {
-                if (error_message) {
-                    *error_message = "Only bitsandbytes 4-bit and MLX affine 2/3/4/5/6/8-bit checkpoints are supported in the quantized path";
-                }
-                return false;
-            }
-            if (quant.bnb_4bit_quant_type != "nf4") {
-                if (error_message) {
-                    *error_message = "Only bitsandbytes NF4 checkpoints are supported";
-                }
-                return false;
-            }
-            if (!quant.bnb_4bit_quant_storage.empty() &&
-                quant.bnb_4bit_quant_storage != "uint8") {
-                if (error_message) {
-                    *error_message = "Only bitsandbytes uint8 packed storage is supported";
-                }
-                return false;
-            }
-            const bool allow_bf16_compute =
-                (spec.family == ModelFamily::DiffusionGemma || spec.family == ModelFamily::Qwen4Exp ||
-                 spec.family == ModelFamily::Qwen35Hybrid) &&
-                quant.bnb_4bit_compute_dtype == "bfloat16";
-            if (quant.bnb_4bit_compute_dtype != "float16" &&
-                !allow_bf16_compute) {
-                if (error_message) {
-                    *error_message = "On XPU, quantized bitsandbytes checkpoints must use bnb_4bit_compute_dtype=float16";
-                }
-                return false;
-            }
-            if (spec.family == ModelFamily::Qwen3Dense || spec.family == ModelFamily::Qwen3ASR ||
-                spec.family == ModelFamily::Qwen3ForceAligner) {
-                return true;
-            }
-            if (spec.family == ModelFamily::Qwen35Hybrid) {
-                if (!is_supported_qwen35_hybrid_text_spec(spec.qwen35_text)) {
-                    if (error_message) {
-                        *error_message = "Qwen3.5 bitsandbytes v1 currently supports only the exact supported hybrid specs";
-                    }
-                    return false;
-                }
-                if (!aila::env::read_flag("AILA_Q35_LINEAR_DELTA", true)) {
-                    if (error_message) {
-                        *error_message = "Qwen3.5 bitsandbytes v1 requires AILA_Q35_LINEAR_DELTA=1";
-                    }
-                    return false;
-                }
-                return true;
-            }
-            if (spec.family == ModelFamily::Qwen4Exp) {
-                if (!is_exact_qwen4exp_text_spec(spec.qwen4exp_text)) {
-                    if (error_message) {
-                        *error_message = "Qwen4Exp bitsandbytes v1 currently supports only the exact supported hybrid specs";
-                    }
-                    return false;
-                }
-                return true;
-            }
-            if (spec.family == ModelFamily::DiffusionGemma) {
-                return true;
-            }
-            if (error_message) {
-                *error_message = "bitsandbytes quantized inference is currently supported only for Qwen3 dense and Qwen3.5 hybrid text models";
-            }
-            return false;
-        };
 
         // 3. Load unified model spec
         AILA_LOG_INFO("[3/4] Loading model metadata...");
@@ -441,8 +306,13 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                                   impl_->model_spec_.quantization.bnb_4bit_quant_storage.c_str(),
                                   impl_->model_spec_.quantization.bnb_4bit_use_double_quant ? "true" : "false");
                 }
+            }
+            {
+                aila::modelspec::ModelQuantValidationOptions quant_opts;
+                quant_opts.allowQwen35LinearDelta = aila::env::read_flag("AILA_Q35_LINEAR_DELTA", true);
                 std::string quant_error;
-                if (!validate_quantization(impl_->model_spec_, &quant_error)) {
+                if (!aila::modelspec::ValidateModelSpecForLoad(impl_->model_spec_, quant_opts, &quant_error)) {
+                    set_error(EngineErrorCode::InvalidArgument, quant_error);
                     AILA_LOG_ERROR("[ModelSpec] %s", quant_error.c_str());
                     return false;
                 }

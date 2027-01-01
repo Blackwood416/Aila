@@ -120,7 +120,12 @@ def run_auto_and_config_case(args):
     # Ensure config.json contains BNB NF4 metadata so --backend auto resolves qwen35_nf4.
     write_json(model_dir / "config.json", {
         "model_type": "qwen3_5",
-        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": True},
+        "quantization_config": {
+            "quant_method": "bitsandbytes",
+            "load_in_4bit": True,
+            "bnb_4bit_quant_type": "nf4",
+            "bnb_4bit_compute_dtype": "float16",
+        },
         "text_config": {"hidden_size": 1024, "num_hidden_layers": 24, "vocab_size": 2048},
     })
 
@@ -318,7 +323,12 @@ def run_timeout_semantics_case(args):
     write_fake_tokenizer(model_dir, "qwen3_nf4")
     write_json(model_dir / "config.json", {
         "model_type": "qwen3",
-        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": True},
+        "quantization_config": {
+            "quant_method": "bitsandbytes",
+            "load_in_4bit": True,
+            "bnb_4bit_quant_type": "nf4",
+            "bnb_4bit_compute_dtype": "float16",
+        },
         "hidden_size": 1024, "num_hidden_layers": 16, "vocab_size": 2048,
     })
 

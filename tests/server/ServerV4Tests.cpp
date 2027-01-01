@@ -858,7 +858,7 @@ void TestModelSpecBackendInference() {
 
     const auto q35Nf4 = writeJson("q35_nf4", "config.json", R"({
         "model_type": "qwen3_5",
-        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true},
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16"},
         "text_config": {"hidden_size": 1024, "num_hidden_layers": 24, "vocab_size": 248320},
         "vision_config": {"depth": 12, "hidden_size": 768, "out_hidden_size": 1024}
     })");
@@ -867,14 +867,20 @@ void TestModelSpecBackendInference() {
 
     const auto q35Bf16 = writeJson("q35_bf16", "config.json", R"({
         "model_type": "qwen3_5",
-        "text_config": {"hidden_size": 2560, "num_hidden_layers": 32, "vocab_size": 248320}
+        "text_config": {
+            "hidden_size": 2560, "num_attention_heads": 16, "num_key_value_heads": 4,
+            "head_dim": 256, "num_hidden_layers": 32, "intermediate_size": 9216,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
+            "vocab_size": 248320
+        }
     })");
     Expect(InferServerBackendFromModelDir(q35Bf16) == std::optional<std::string>("qwen35_bf16"),
            "Qwen3.5 BF16 should infer qwen35_bf16");
 
     const auto q3Nf4 = writeJson("q3_nf4", "config.json", R"({
         "model_type": "qwen3",
-        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true},
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16"},
         "hidden_size": 1024, "num_hidden_layers": 28, "vocab_size": 151936
     })");
     Expect(InferServerBackendFromModelDir(q3Nf4) == std::optional<std::string>("qwen3_nf4"),
@@ -890,7 +896,7 @@ void TestModelSpecBackendInference() {
 
     const auto dgNf4 = writeJson("dg_nf4", "config.json", R"({
         "model_type": "diffusion_gemma",
-        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4"},
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "bfloat16"},
         "canvas_length": 256,
         "text_config": {"hidden_size": 2816, "num_hidden_layers": 30, "vocab_size": 262144},
         "vision_config": {"hidden_size": 1152}
@@ -928,13 +934,13 @@ void TestModelSpecBackendInference() {
 
     for (const char* q4Type : {"qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"}) {
         const auto q4Dir = writeJson(std::string("q4_") + q4Type, "config.json",
-            std::string(R"({"model_type":")") + q4Type + R"(","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})");
+            std::string(R"({"model_type":")") + q4Type + R"(","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true,"bnb_4bit_quant_type":"nf4","bnb_4bit_compute_dtype":"float16"},"hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})");
         Expect(InferServerBackendFromModelDir(q4Dir) == std::optional<std::string>("qwen4exp_nf4"),
                std::string("Qwen4 variant should infer qwen4exp_nf4: ") + q4Type);
     }
 
     const auto q4Bf16 = writeJson("q4_bf16", "config.json",
-        R"({"model_type":"qwen4_moe","hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})");
+        R"({"model_type":"qwen4_moe","hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})");
     Expect(!InferServerBackendFromModelDir(q4Bf16).has_value(),
            "Non-NF4 qwen4_moe must be rejected by server backend inference");
 
@@ -949,6 +955,59 @@ void TestModelSpecBackendInference() {
     const auto tts = writeJson("tts", "config.json", R"({"model_type": "qwen3_tts"})");
     Expect(InferServerBackendFromModelDir(tts) == std::optional<std::string>("qwen3_tts"),
            "Qwen3-TTS should infer qwen3_tts");
+
+    // Unified ModelSpec quantization policy enforcement in InferServerBackendFromModelDir:
+    const auto q3BadBnb = writeJson("q3_bad_bnb_bf16", "config.json", R"({
+        "model_type": "qwen3",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "bfloat16"},
+        "hidden_size": 1024, "num_hidden_layers": 28, "vocab_size": 151936
+    })");
+    Expect(!InferServerBackendFromModelDir(q3BadBnb).has_value(),
+           "Qwen3 BNB4 with bfloat16 compute must be rejected by server backend inference");
+
+    const auto q3BadMlxGs = writeJson("q3_bad_mlx_gs", "config.json", R"({
+        "model_type": "qwen3",
+        "quantization": {"bits": 4, "group_size": 16, "mode": "affine"},
+        "hidden_size": 1024, "num_hidden_layers": 28, "vocab_size": 151936
+    })");
+    Expect(!InferServerBackendFromModelDir(q3BadMlxGs).has_value(),
+           "Qwen3 MLX with invalid group_size=16 must be rejected by server backend inference");
+
+    const auto q35NonExact = writeJson("q35_non_exact", "config.json", R"({
+        "model_type": "qwen3_5",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16"},
+        "text_config": {"hidden_size": 2560, "num_hidden_layers": 32, "vocab_size": 248320}
+    })");
+    Expect(!InferServerBackendFromModelDir(q35NonExact).has_value(),
+           "Non-exact Qwen3.5 hybrid spec must be rejected by server backend inference");
+
+    const auto ttsQuant = writeJson("tts_quant", "config.json", R"({
+        "model_type": "qwen3_tts",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16"}
+    })");
+    Expect(!InferServerBackendFromModelDir(ttsQuant).has_value(),
+           "Quantized Qwen3-TTS must be rejected by server backend inference");
+
+    const auto voxQuant = writeJson("vox_quant", "config.json", R"({
+        "architecture": "voxcpm2",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16"}
+    })");
+    Expect(!InferServerBackendFromModelDir(voxQuant).has_value(),
+           "Quantized VoxCPM2 must be rejected by server backend inference");
+
+    const auto asrBnb = writeJson("asr_bnb", "config.json", R"({
+        "model_type": "qwen3_asr",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "float16"}
+    })");
+    Expect(InferServerBackendFromModelDir(asrBnb) == std::optional<std::string>("qwen3_asr"),
+           "Qwen3-ASR with valid BNB4 NF4 float16 must infer qwen3_asr");
+
+    const auto asrBnbBf16 = writeJson("asr_bnb_bf16", "config.json", R"({
+        "model_type": "qwen3_asr",
+        "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": "bfloat16"}
+    })");
+    Expect(!InferServerBackendFromModelDir(asrBnbBf16).has_value(),
+           "Qwen3-ASR with BNB4 bfloat16 compute must be rejected");
 }
 
 void TestCliUsageAlignmentModelIdAndResolution() {
@@ -1218,7 +1277,7 @@ void TestCliUsageAlignmentModelIdAndResolution() {
     std::filesystem::create_directories(q4Dir, ec);
     {
         std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
-        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true,"bnb_4bit_quant_type":"nf4","bnb_4bit_compute_dtype":"float16"},"hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})";
     }
     const auto cfgPath = base / "aila-server.json";
     {
@@ -1480,7 +1539,7 @@ void TestDFlash2RelativePathResolution() {
     std::filesystem::create_directories(q4Dir, ec);
     {
         std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
-        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true,"bnb_4bit_quant_type":"nf4","bnb_4bit_compute_dtype":"float16"},"hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})";
     }
     const auto dfDir = base / "models" / "Qwen4-35B-A3B-Dflash2";
     std::filesystem::create_directories(dfDir, ec);
@@ -1680,7 +1739,7 @@ void TestProcessPriorityConfigAndPrecedence() {
     std::filesystem::create_directories(q4Dir, ec);
     {
         std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
-        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true,"bnb_4bit_quant_type":"nf4","bnb_4bit_compute_dtype":"float16"},"hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})";
     }
     const auto cfgPath = base / "aila-server.json";
     {
@@ -1883,7 +1942,7 @@ void TestDpDevicesConfigAndPrecedence() {
     std::filesystem::create_directories(q4Dir, ec);
     {
         std::ofstream ofs(q4Dir / "config.json", std::ios::binary | std::ios::trunc);
-        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true,"bnb_4bit_quant_type":"nf4","bnb_4bit_compute_dtype":"float16"},"hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})";
     }
     const auto cfgPath = base / "aila-server.json";
     {
@@ -1959,7 +2018,7 @@ void TestPdDevicesConfigAndPrecedence() {
     fs::create_directories(modelDir, initEc);
     {
         std::ofstream ofs(modelDir / "config.json", std::ios::binary | std::ios::trunc);
-        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true},"hidden_size":2048,"num_hidden_layers":48,"vocab_size":151936})";
+        ofs << R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"bitsandbytes","load_in_4bit":true,"bnb_4bit_quant_type":"nf4","bnb_4bit_compute_dtype":"float16"},"hidden_size":2560,"num_hidden_layers":48,"vocab_size":151936})";
     }
     const auto fakeWorker = dir / "AilaFakeWorker.exe";
     { std::ofstream ofs(fakeWorker, std::ios::binary | std::ios::trunc); ofs << "stub"; }

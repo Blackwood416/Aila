@@ -121,6 +121,7 @@ file(READ "${REPO_ROOT}/tools/server/build.ps1" SERVER_BUILD_PS1_CONTENT)
 foreach(portable_host_test IN ITEMS
     AilaChatTests
     AilaKvQuantPolicyTests
+    AilaModelQuantPolicyTests
     AilaInferenceProtocolTests
     AilaRuntimeFaultTests
     AilaResourceConfigTests)

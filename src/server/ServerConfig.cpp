@@ -1,6 +1,7 @@
 #include "server/ServerConfig.hpp"
 #include "server/ServerConfigInternal.hpp"
 
+#include "base/EnvUtils.hpp"
 #include "runtime/BackendCatalog.hpp"
 #include "server/ChatCodec.hpp"
 #include "server/EnvCatalog.hpp"
@@ -170,122 +171,69 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
         if (detail) *detail = err;
         return std::nullopt;
     }
+
+    aila::modelspec::ModelQuantValidationOptions quantOpts;
+    quantOpts.allowQwen35LinearDelta = aila::env::read_flag("AILA_Q35_LINEAR_DELTA", true);
+
+    aila::modelspec::QuantizationTier tier = aila::modelspec::QuantizationTier::None;
+    std::string classifiedDetail;
+    if (!aila::modelspec::ClassifyValidatedModelSpec(spec, quantOpts, &tier, &classifiedDetail)) {
+        if (detail) *detail = classifiedDetail;
+        return std::nullopt;
+    }
+
+    using aila::modelspec::QuantizationTier;
+    std::string_view backendId;
     switch (spec.family) {
         case ModelFamily::Qwen3Dense:
-            if (spec.is_bitsandbytes_4bit()) {
-                if (detail) *detail = "model_type=" + spec.model_type + ", bnb_nf4";
-                return std::string("qwen3_nf4");
-            }
-            if (spec.is_mlx_affine()) {
-                if (detail) {
-                    *detail = "model_type=" + spec.model_type + ", mlx_affine_" +
-                              std::to_string(spec.quantization.bits) + "bit";
-                }
-                return std::string("qwen3_nf4");
-            }
-            if (!spec.is_quantized()) {
-                if (detail) *detail = "model_type=" + spec.model_type + ", bf16";
-                return std::string("qwen3_bf16");
-            }
-            if (detail) *detail = "unsupported quantized Qwen3 dense checkpoint";
-            return std::nullopt;
-        case ModelFamily::Qwen35Hybrid: {
-            if (spec.is_bitsandbytes_4bit()) {
-                if (detail) {
-                    *detail = "model_type=" + spec.model_type + ", bnb_nf4" +
-                              (spec.has_vision() ? ", vision" : "");
-                }
-                return std::string("qwen35_nf4");
-            }
-            if (spec.is_mlx_affine()) {
-                if (detail) {
-                    *detail = "model_type=" + spec.model_type + ", mlx_affine_" +
-                              std::to_string(spec.quantization.bits) + "bit" +
-                              (spec.has_vision() ? ", vision" : "");
-                }
-                return std::string("qwen35_nf4");
-            }
-            if (!spec.is_quantized()) {
-                if (detail) {
-                    *detail = "model_type=" + spec.model_type + ", bf16" +
-                              (spec.has_vision() ? ", vision" : "");
-                }
-                return std::string("qwen35_bf16");
-            }
-            if (detail) *detail = "unsupported quantized Qwen3.5 checkpoint";
-            return std::nullopt;
-        }
+            backendId = (tier == QuantizationTier::Unquantized)
+                ? aila::runtime::kBackendQwen3Bf16
+                : aila::runtime::kBackendQwen3Nf4;
+            break;
+        case ModelFamily::Qwen35Hybrid:
+            backendId = (tier == QuantizationTier::Unquantized)
+                ? aila::runtime::kBackendQwen35Bf16
+                : aila::runtime::kBackendQwen35Nf4;
+            break;
         case ModelFamily::Qwen4Exp:
-            if (spec.is_bitsandbytes_4bit()) {
-                if (detail) {
-                    *detail = "model_type=" + spec.model_type + ", bnb_nf4" +
-                              (spec.has_vision() ? ", vision" : "");
-                }
-                return std::string("qwen4exp_nf4");
-            }
-            if (spec.is_mlx_affine() && spec.quantization.bits == 4 && spec.quantization.group_size == 64) {
-                if (detail) {
-                    *detail = "model_type=" + spec.model_type + ", mlx_affine_4bit";
-                }
-                return std::string("qwen4exp_nf4");
-            }
-            if (detail) *detail = "Qwen4Exp server backend requires bitsandbytes 4-bit NF4 or MLX 4-bit weights";
-            return std::nullopt;
+            backendId = aila::runtime::kBackendQwen4ExpNf4;
+            break;
         case ModelFamily::MuseGlimmer:
-            if (spec.is_mlx_affine() && spec.quantization.bits == 4 && spec.quantization.group_size == 64) {
-                if (detail) *detail = "model_type=" + spec.model_type + ", mlx4_g64";
-                return std::string("muse_glimmer_mlx4");
-            }
-            if (detail) *detail = "MuseGlimmer server backend requires MLX affine 4-bit (group_size=64) weights";
-            return std::nullopt;
+            backendId = aila::runtime::kBackendMuseGlimmerMlx4;
+            break;
         case ModelFamily::MistralLarge5:
-            if (spec.is_mlx_mxfp4()) {
-                if (detail) *detail = "model_type=" + spec.model_type + ", mxfp4";
-                return std::string("mistral_large5_mxfp4");
-            }
-            if (detail) *detail = "MistralLarge5 server backend requires MXFP4 weights";
-            return std::nullopt;
+            backendId = aila::runtime::kBackendMistralLarge5Mxfp4;
+            break;
         case ModelFamily::Dory2:
-            if (!spec.is_quantized()) {
-                if (detail) *detail = "model_type=" + spec.model_type + ", bf16";
-                return std::string("dory2_bf16");
-            }
-            if (spec.is_mlx_affine() && spec.quantization.group_size == 64) {
-                if (detail) *detail = "model_type=" + spec.model_type + ", mlx_affine_" +
-                                                   std::to_string(spec.quantization.bits) + "bit";
-                return std::string("dory2_mlx");
-            }
-            if (detail) *detail = "Dory2 server backend requires BF16 or MLX affine (group_size=64) weights";
-            return std::nullopt;
+            backendId = (tier == QuantizationTier::Unquantized)
+                ? aila::runtime::kBackendDory2Bf16
+                : aila::runtime::kBackendDory2Mlx;
+            break;
         case ModelFamily::DiffusionGemma:
-            if (spec.is_bitsandbytes_4bit()) {
-                if (detail) {
-                    *detail = "model_type=" + spec.model_type + ", bnb_nf4" +
-                              (spec.has_vision() ? ", vision" : "");
-                }
-                return std::string("diffusion_gemma_nf4");
-            }
-            if (detail) *detail = "DiffusionGemma server backend requires bitsandbytes 4-bit NF4 weights";
-            return std::nullopt;
+            backendId = aila::runtime::kBackendDiffusionGemmaNf4;
+            break;
         case ModelFamily::Qwen3ASR:
-            if (detail) *detail = "model_type=" + spec.model_type;
-            return std::string("qwen3_asr");
+            backendId = aila::runtime::kBackendQwen3Asr;
+            break;
         case ModelFamily::Qwen3ForceAligner:
-            if (detail) *detail = "model_type=" + spec.model_type;
-            return std::string("qwen3_forced_aligner");
+            backendId = aila::runtime::kBackendQwen3ForcedAligner;
+            break;
         case ModelFamily::Qwen3TTS:
-            if (detail) *detail = "model_type=" + spec.model_type;
-            return std::string("qwen3_tts");
+            backendId = aila::runtime::kBackendQwen3Tts;
+            break;
         case ModelFamily::VoxCPM2:
-            if (detail) *detail = "model_type=" + spec.model_type;
-            return std::string("voxcpm2");
+            backendId = aila::runtime::kBackendVoxCpm2;
+            break;
         case ModelFamily::Yolo26:
-            if (detail) *detail = "yolo26";
-            return std::string("yolo26");
+            backendId = aila::runtime::kBackendYolo26;
+            break;
         default:
             if (detail) *detail = "unsupported model family: " + spec.model_type;
             return std::nullopt;
     }
+
+    if (detail) *detail = classifiedDetail;
+    return std::string(backendId);
 }
 
 

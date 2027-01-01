@@ -86,6 +86,11 @@ set(AILA_HOST_KV_QUANT_POLICY_TEST_SOURCES
     tests/lifecycle/KvQuantPolicyTests.cpp
 )
 
+set(AILA_HOST_MODEL_QUANT_POLICY_TEST_SOURCES
+    src/utils/ModelSpec.cpp
+    tests/utils/ModelQuantPolicyTests.cpp
+)
+
 set(AILA_HOST_INFERENCE_PROTOCOL_TEST_SOURCES
     tests/runtime/InferenceProtocolTests.cpp
 )
@@ -376,6 +381,19 @@ function(aila_define_portable_host_tests)
     target_link_libraries(AilaKvQuantPolicyTests PRIVATE "${ARG_OPTIONS_TARGET}")
     add_test(NAME AilaKvQuantPolicyTests COMMAND AilaKvQuantPolicyTests)
     set_tests_properties(AilaKvQuantPolicyTests PROPERTIES LABELS "cpu" TIMEOUT 30)
+
+    _aila_prefix_sources(model_quant_policy_test_sources "${ARG_REPO_ROOT}" ${AILA_HOST_MODEL_QUANT_POLICY_TEST_SOURCES})
+    add_executable(AilaModelQuantPolicyTests ${model_quant_policy_test_sources})
+    target_include_directories(AilaModelQuantPolicyTests PRIVATE
+        "${ARG_REPO_ROOT}/include"
+        "${ARG_REPO_ROOT}/src"
+    )
+    target_link_libraries(AilaModelQuantPolicyTests PRIVATE
+        "${ARG_OPTIONS_TARGET}"
+        "${ARG_PROTOCOL_TARGET}"
+    )
+    add_test(NAME AilaModelQuantPolicyTests COMMAND AilaModelQuantPolicyTests)
+    set_tests_properties(AilaModelQuantPolicyTests PROPERTIES LABELS "cpu" TIMEOUT 30)
 
     _aila_prefix_sources(inference_protocol_test_sources "${ARG_REPO_ROOT}" ${AILA_HOST_INFERENCE_PROTOCOL_TEST_SOURCES})
     add_executable(AilaInferenceProtocolTests ${inference_protocol_test_sources})
