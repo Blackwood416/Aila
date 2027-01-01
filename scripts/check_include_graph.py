@@ -4,13 +4,15 @@
 Enforces the layered acyclic module architecture across `include/` and `src/`:
 1. Zero non-trivial strongly connected components (Tarjan SCC size >= 2) at sub-module granularity
    (including `src/core/*`, `src/memory/*`, `src/ops/*`, and `src/models/*`).
-2. Zero `src/` (including `../src/`) includes in `include/engine/Engine.hpp`.
+2. Zero `src/` (including `../src/`) includes in any public header under `include/`.
 3. Zero outgoing internal module edges and zero SYCL/oneDNN includes in `src/base/`.
 4. Zero `src/ops/` or `src/generation/` includes in `src/ipc/` (only `src/base/`
    is permitted among internal modules).
 5. Zero `src/inference/Session.hpp` include in `src/models/qwen4_exp/Qwen4ExpMtpRuntime.hpp`.
-6. Zero `src/core/` (including `src/core/*`) includes in `src/server/` (host-only server boundary).
-7. Strict family-private ops isolation: `src/models/<A>/` and `src/ops/<A>/` may never include
+6. Zero `src/core/`, `src/models/`, `src/ops/`, `src/engine/`, `src/inference/`, or `src/memory/`
+   (including sub-modules under those roots) includes in `src/server/` (host-only server boundary).
+7. Zero `src/ipc/` includes in `src/inference/`.
+8. Strict family-private ops isolation: `src/models/<A>/` and `src/ops/<A>/` may never include
    another family's private ops under `src/ops/{qwen4_exp,mistral_large5,muse_glimmer,audio}/`.
 """
 
@@ -84,6 +86,21 @@ def _strip_comments_preserve_lines(text: str) -> str:
 
 _SUBMODULE_ROOTS = frozenset({"core", "memory", "ops", "models"})
 _PRIVATE_OP_FAMILIES = frozenset({"qwen4_exp", "mistral_large5", "muse_glimmer", "audio"})
+_FORBIDDEN_SERVER_MODULE_ROOTS = (
+    "src/core",
+    "src/models",
+    "src/ops",
+    "src/engine",
+    "src/inference",
+    "src/memory",
+)
+
+
+def _matching_module_root(mod: str, roots: tuple[str, ...]) -> str | None:
+    for root_mod in roots:
+        if mod == root_mod or mod.startswith(f"{root_mod}/"):
+            return root_mod
+    return None
 
 
 def module_of(rel_posix: str) -> str:
@@ -200,8 +217,8 @@ def check_repo(root: Path) -> CheckReport:
             inc = m.group(1)
             line_no = cleaned.count("\n", 0, m.start()) + 1
 
-            # Explicit syntax guard on include/engine/Engine.hpp for ../src/
-            if rel_from == "include/engine/Engine.hpp" and ("../src/" in inc or inc.startswith("src/")):
+            # Explicit syntax guard on public headers under include/ for src/ and ../src/
+            if rel_from.startswith("include/") and ("../src/" in inc or inc.startswith("src/")):
                 violations.append(
                     f"Public header leak: {rel_from}:{line_no} includes \"{inc}\""
                 )
@@ -216,7 +233,7 @@ def check_repo(root: Path) -> CheckReport:
             mod_to = module_of(rel_to)
             modules.add(mod_to)
 
-            if rel_from == "include/engine/Engine.hpp" and rel_to.startswith("src/"):
+            if rel_from.startswith("include/") and rel_to.startswith("src/"):
                 msg = f"Public header leak: {rel_from}:{line_no} includes \"{inc}\" -> {rel_to}"
                 if not any(f"{rel_from}:{line_no}" in v for v in violations):
                     violations.append(msg)
@@ -248,9 +265,16 @@ def check_repo(root: Path) -> CheckReport:
                         f"src/ipc/ may only depend on src/base/: "
                         f"{rel_from}:{line_no} includes \"{inc}\" -> {rel_to} ({mod_to})"
                     )
-                elif mod_from == "src/server" and (mod_to == "src/core" or mod_to.startswith("src/core/")):
+                elif mod_from == "src/server" and (
+                    forbidden_root := _matching_module_root(mod_to, _FORBIDDEN_SERVER_MODULE_ROOTS)
+                ):
                     violations.append(
-                        f"src/server/ must not depend on src/core/: "
+                        f"src/server/ must not depend on {forbidden_root}/: "
+                        f"{rel_from}:{line_no} includes \"{inc}\" -> {rel_to} ({mod_to})"
+                    )
+                elif mod_from == "src/inference" and (mod_to == "src/ipc" or mod_to.startswith("src/ipc/")):
+                    violations.append(
+                        f"src/inference/ must not depend on src/ipc/: "
                         f"{rel_from}:{line_no} includes \"{inc}\" -> {rel_to} ({mod_to})"
                     )
                 elif mod_to.startswith("src/ops/"):

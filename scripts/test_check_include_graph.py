@@ -3,9 +3,14 @@
 
 from __future__ import annotations
 
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
 import check_include_graph as cig
 
@@ -121,6 +126,88 @@ class CheckIncludeGraphTests(unittest.TestCase):
             self.assertFalse(report.ok)
             self.assertEqual(len(report.violations), 2)
             self.assertTrue(all("Cross-family private ops violation" in v for v in report.violations))
+
+    def test_detects_non_engine_public_header_src_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, "src/core/Context.hpp", "#pragma once\n")
+            _write(
+                root,
+                "include/types/Types.hpp",
+                '#pragma once\n#include "../src/core/Context.hpp"\n#include "core/Context.hpp"\n',
+            )
+
+            report = cig.check_repo(root)
+            self.assertFalse(report.ok)
+            self.assertEqual(len(report.violations), 2)
+            self.assertTrue(all("Public header leak: include/types/Types.hpp:" in v for v in report.violations))
+
+    def test_detects_server_forbidden_compute_and_inference_leaks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, "src/models/qwen3/Qwen3Backend.hpp", "#pragma once\n")
+            _write(root, "src/ops/Ops.hpp", "#pragma once\n")
+            _write(root, "src/ops/moe/MoeOps.hpp", "#pragma once\n")
+            _write(root, "src/engine/BackendFactory.hpp", "#pragma once\n")
+            _write(root, "src/inference/Session.hpp", "#pragma once\n")
+            _write(root, "src/memory/KvSlotTable.hpp", "#pragma once\n")
+            _write(root, "src/memory/moe_cache/VramBudget.hpp", "#pragma once\n")
+            _write(
+                root,
+                "src/server/HttpServer.cpp",
+                (
+                    '#include "models/qwen3/Qwen3Backend.hpp"\n'
+                    '#include "ops/Ops.hpp"\n'
+                    '#include "ops/moe/MoeOps.hpp"\n'
+                    '#include "engine/BackendFactory.hpp"\n'
+                    '#include "inference/Session.hpp"\n'
+                    '#include "memory/KvSlotTable.hpp"\n'
+                    '#include "memory/moe_cache/VramBudget.hpp"\n'
+                ),
+            )
+
+            report = cig.check_repo(root)
+            self.assertFalse(report.ok)
+            self.assertEqual(len(report.violations), 7)
+            for forbidden in ("src/models/", "src/ops/", "src/engine/", "src/inference/", "src/memory/"):
+                self.assertTrue(
+                    any(f"src/server/ must not depend on {forbidden}" in v for v in report.violations),
+                    f"Missing violation for {forbidden}: {report.violations}",
+                )
+
+    def test_allows_permitted_server_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, "src/base/VisionLimits.hpp", "#pragma once\n")
+            _write(root, "src/chat/ChatCodec.hpp", "#pragma once\n")
+            _write(root, "src/ipc/InferenceProtocol.hpp", "#pragma once\n")
+            _write(root, "src/runtime/InferenceClient.hpp", "#pragma once\n")
+            _write(root, "src/utils/Logger.hpp", "#pragma once\n")
+            _write(
+                root,
+                "src/server/HttpServer.cpp",
+                (
+                    '#include "base/VisionLimits.hpp"\n'
+                    '#include "chat/ChatCodec.hpp"\n'
+                    '#include "ipc/InferenceProtocol.hpp"\n'
+                    '#include "runtime/InferenceClient.hpp"\n'
+                    '#include "utils/Logger.hpp"\n'
+                ),
+            )
+
+            report = cig.check_repo(root)
+            self.assertTrue(report.ok, cig.format_report(report))
+
+    def test_detects_inference_ipc_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write(root, "src/ipc/InferenceProtocol.hpp", "#pragma once\n")
+            _write(root, "src/inference/Session.cpp", '#include "ipc/InferenceProtocol.hpp"\n')
+
+            report = cig.check_repo(root)
+            self.assertFalse(report.ok)
+            self.assertEqual(len(report.violations), 1)
+            self.assertTrue(any("src/inference/ must not depend on src/ipc/" in v for v in report.violations))
 
 
 if __name__ == "__main__":
