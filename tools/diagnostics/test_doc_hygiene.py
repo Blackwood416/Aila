@@ -66,6 +66,37 @@ CMAKE_GPU_TEST_KEYWORDS = frozenset(
     }
 )
 
+CPP_COMMENT_OR_STRING_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|//[^\n]*',
+    re.DOTALL,
+)
+BATCH_DECODE_CLASS_RE = re.compile(
+    r"\b(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:[^{]*\bIBatchDecodeCapability\b",
+    re.DOTALL,
+)
+BATCH_DECODE_DOC_MAP: dict[str, dict[str, object]] = {
+    "Qwen3Backend": {
+        "supported_models_family": "qwen3",
+        "readme_token": "qwen3*",
+        "agents_tokens": ("qwen3_nf4", "qwen3_bf16"),
+    },
+    "Qwen35HybridBackend": {
+        "supported_models_family": "qwen35",
+        "readme_token": "qwen35*",
+        "agents_tokens": ("qwen35_nf4", "qwen35_bf16"),
+    },
+    "Qwen4ExpBnb4Backend": {
+        "supported_models_family": "qwen4exp",
+        "readme_token": "qwen4exp_nf4",
+        "agents_tokens": ("qwen4exp_nf4",),
+    },
+    "MuseGlimmerBackend": {
+        "supported_models_family": "muse_glimmer",
+        "readme_token": "muse_glimmer_mlx4",
+        "agents_tokens": ("muse_glimmer_mlx4",),
+    },
+}
+
 
 def list_tracked_markdown_files(repo_root: Path = REPO_ROOT) -> list[Path]:
     """Return tracked Markdown files using git ls-files, with filesystem fallback."""
@@ -419,6 +450,140 @@ def extract_cmake_gpu_smoke_targets(cmake_text: str) -> list[str]:
         if "gpu_smoke" in labels and target_name not in targets:
             targets.append(target_name)
     return targets
+
+def strip_cpp_comments(source: str) -> str:
+    """Remove C/C++ comments while preserving string literals and newlines."""
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith(("/*", "//")):
+            return "\n" * token.count("\n")
+        return token
+
+    return CPP_COMMENT_OR_STRING_RE.sub(_replace, source)
+
+
+def discover_batch_decode_backends(repo_root: Path = REPO_ROOT) -> set[str]:
+    """Scan src/models/**/*.hpp for classes implementing IBatchDecodeCapability."""
+    models_dir = repo_root / "src" / "models"
+    if not models_dir.is_dir():
+        raise FileNotFoundError(f"Expected models directory at {models_dir}")
+
+    backends: set[str] = set()
+    for header_path in sorted(models_dir.rglob("*.hpp")):
+        if header_path.name in {"BackendCapabilities.hpp", "IModelBackend.hpp"}:
+            continue
+        cleaned = strip_cpp_comments(header_path.read_text(encoding="utf-8"))
+        matches = list(BATCH_DECODE_CLASS_RE.finditer(cleaned))
+        if not matches:
+            continue
+        override_match = SUPPORTS_DECODE_BATCH_IMPL_RE.search(cleaned)
+        if override_match and override_match.group(1) == "false":
+            continue
+        for match in matches:
+            backends.add(match.group(1))
+    return backends
+
+
+def find_supported_models_batch_mismatches(
+    supported_models_md: str,
+    batch_backends: set[str],
+) -> list[str]:
+    """Verify Supported_Models.md marks every batch-capable backend as supported (1..4)."""
+    family_rows: dict[str, list[str]] = {}
+    for _, line in iter_non_fenced_lines(supported_models_md):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if len(cells) < 7:
+            continue
+        family_match = re.search(r"`([a-z0-9_]+)`", cells[0])
+        if family_match:
+            family_rows[family_match.group(1)] = cells
+
+    errors: list[str] = []
+    for backend in sorted(batch_backends):
+        spec = BATCH_DECODE_DOC_MAP.get(backend)
+        if spec is None:
+            errors.append(
+                f"Unmapped IBatchDecodeCapability backend {backend}: register it in "
+                "BATCH_DECODE_DOC_MAP and docs/getting-started/Supported_Models.md"
+            )
+            continue
+        family = str(spec["supported_models_family"])
+        cells = family_rows.get(family)
+        if cells is None:
+            errors.append(
+                f"docs/getting-started/Supported_Models.md is missing feature matrix row for `{family}` ({backend})"
+            )
+            continue
+        batch_col = cells[6]
+        if "❌" in batch_col or "✅" not in batch_col or "--decode-batch-size 1..4" not in batch_col:
+            errors.append(
+                f"docs/getting-started/Supported_Models.md row `{family}` ({backend}) has stale "
+                f"Continuous Batching cell: {batch_col!r}"
+            )
+    return errors
+
+
+def find_readme_batch_mismatches(
+    docs_readme_md: str,
+    batch_backends: set[str],
+) -> list[str]:
+    """Verify docs/README.md Continuous Decode Batching row lists every batch-capable backend."""
+    batch_row = None
+    for _, line in iter_non_fenced_lines(docs_readme_md):
+        if line.strip().startswith("| Continuous Decode Batching"):
+            batch_row = line.strip()
+            break
+    if batch_row is None:
+        return ["docs/README.md is missing the Continuous Decode Batching capability row"]
+
+    errors: list[str] = []
+    for backend in sorted(batch_backends):
+        spec = BATCH_DECODE_DOC_MAP.get(backend)
+        if spec is None:
+            errors.append(
+                f"Unmapped IBatchDecodeCapability backend {backend}: register it in "
+                "BATCH_DECODE_DOC_MAP and docs/README.md"
+            )
+            continue
+        token = str(spec["readme_token"])
+        if f"`{token}`" not in batch_row:
+            errors.append(
+                f"docs/README.md Continuous Decode Batching row is missing `{token}` ({backend})"
+            )
+    return errors
+
+
+def find_agents_batch_mismatches(
+    agents_md: str,
+    batch_backends: set[str],
+) -> list[str]:
+    """Verify AGENTS.md --decode-batch-size 1..4 list includes every batch-capable backend."""
+    batch_line = None
+    for _, line in iter_non_fenced_lines(agents_md):
+        if "--decode-batch-size 1..4" in line and "**Batch Bounds**" in line:
+            batch_line = line.strip()
+            break
+    if batch_line is None:
+        return ["AGENTS.md is missing the **Batch Bounds** --decode-batch-size 1..4 line"]
+
+    errors: list[str] = []
+    for backend in sorted(batch_backends):
+        spec = BATCH_DECODE_DOC_MAP.get(backend)
+        if spec is None:
+            errors.append(
+                f"Unmapped IBatchDecodeCapability backend {backend}: register it in "
+                "BATCH_DECODE_DOC_MAP and AGENTS.md"
+            )
+            continue
+        for token in spec["agents_tokens"]:  # type: ignore[union-attr]
+            if f"`{token}`" not in batch_line:
+                errors.append(
+                    f"AGENTS.md --decode-batch-size 1..4 list is missing `{token}` ({backend})"
+                )
+    return errors
 
 
 class DocHygieneTests(unittest.TestCase):
@@ -835,6 +1000,84 @@ class DocHygieneTests(unittest.TestCase):
             extract_cmake_gpu_smoke_targets(sample),
             ["AilaSingleLineSmoke", "AilaMultiLineSmoke"],
         )
+
+    def test_batch_decode_backends_synchronized_across_docs(self) -> None:
+        backends = discover_batch_decode_backends(REPO_ROOT)
+        self.assertGreaterEqual(len(backends), 4, f"Expected >= 4 batch backends, got {backends}")
+        self.assertIn("MuseGlimmerBackend", backends)
+        self.assertIn("Qwen4ExpBnb4Backend", backends)
+
+        supported_md = (REPO_ROOT / "docs" / "getting-started" / "Supported_Models.md").read_text(encoding="utf-8")
+        readme_md = (REPO_ROOT / "docs" / "README.md").read_text(encoding="utf-8")
+        agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+
+        errors = (
+            find_supported_models_batch_mismatches(supported_md, backends)
+            + find_readme_batch_mismatches(readme_md, backends)
+            + find_agents_batch_mismatches(agents_md, backends)
+        )
+        self.assertEqual(
+            errors,
+            [],
+            "Continuous decode batching documentation drift detected:\n" + "\n".join(errors),
+        )
+
+    def test_batch_decode_discovery_ignores_comments_and_false_impl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            models = root / "src" / "models"
+            (models / "good").mkdir(parents=True)
+            (models / "disabled").mkdir(parents=True)
+            (models / "commented").mkdir(parents=True)
+
+            (models / "BackendCapabilities.hpp").write_text(
+                "class IBatchDecodeCapability {};\n", encoding="utf-8"
+            )
+            (models / "good" / "GoodBackend.hpp").write_text(
+                "class GoodBackend : public IModelBackend, public IBatchDecodeCapability {\n"
+                "    bool SupportsDecodeBatch() const noexcept override { return ready_; }\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            (models / "disabled" / "DisabledBackend.hpp").write_text(
+                "class DisabledBackend : public IBatchDecodeCapability {\n"
+                "    bool SupportsDecodeBatch() const noexcept override { return false; }\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            (models / "commented" / "CommentedBackend.hpp").write_text(
+                "// class CommentedLine : public IBatchDecodeCapability {};\n"
+                "/* class CommentedBlock : public IBatchDecodeCapability {}; */\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(discover_batch_decode_backends(root), {"GoodBackend"})
+
+    def test_batch_decode_doc_scanners_detect_regressions(self) -> None:
+        backends = {"MuseGlimmerBackend", "UnmappedFutureBackend"}
+
+        stale_supported = (
+            "| **`muse_glimmer`** | MLX affine | `muse_glimmer_mlx4` | ✅ | ✅ | ❌ | ❌ | `DP` |\n"
+        )
+        supported_errors = find_supported_models_batch_mismatches(stale_supported, backends)
+        self.assertEqual(len(supported_errors), 2)
+        self.assertTrue(any("muse_glimmer" in err for err in supported_errors))
+        self.assertTrue(any("UnmappedFutureBackend" in err for err in supported_errors))
+
+        stale_readme = (
+            "| Continuous Decode Batching (`qwen3*`, `qwen35*`, `qwen4exp_nf4`) | Supported | Supported | Notes |\n"
+        )
+        readme_errors = find_readme_batch_mismatches(stale_readme, backends)
+        self.assertEqual(len(readme_errors), 2)
+        self.assertTrue(any("muse_glimmer_mlx4" in err for err in readme_errors))
+        self.assertTrue(any("UnmappedFutureBackend" in err for err in readme_errors))
+
+        stale_agents = (
+            "- **Batch Bounds**: Configurable via `--decode-batch-size 1..4` for `qwen3_nf4`, `qwen4exp_nf4`.\n"
+        )
+        agents_errors = find_agents_batch_mismatches(stale_agents, backends)
+        self.assertEqual(len(agents_errors), 2)
+        self.assertTrue(any("muse_glimmer_mlx4" in err for err in agents_errors))
+        self.assertTrue(any("UnmappedFutureBackend" in err for err in agents_errors))
 
 
 if __name__ == "__main__":

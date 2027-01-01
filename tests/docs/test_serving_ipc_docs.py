@@ -8,6 +8,7 @@ ubuntu-latest and windows-latest in Portable CI without building C++ targets.
 from __future__ import annotations
 
 import re
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -21,12 +22,38 @@ SERVER_CONFIG_CPP = REPO_ROOT / "src" / "server" / "ServerConfig.cpp"
 SERVER_CONFIG_STORE_CPP = REPO_ROOT / "src" / "server" / "ServerConfigStore.cpp"
 SERVER_CLI_RESOLVER_CPP = REPO_ROOT / "src" / "server" / "ServerCliResolver.cpp"
 REQUEST_RUNNER_CPP = REPO_ROOT / "src" / "server" / "RequestRunner.cpp"
+ENV_CATALOG_CPP = REPO_ROOT / "src" / "server" / "EnvCatalog.cpp"
 THINKING_BUDGET_HPP = REPO_ROOT / "src" / "base" / "ThinkingBudget.hpp"
+MODELS_DIR = REPO_ROOT / "src" / "models"
+KV_SLOT_TABLE_HPP = REPO_ROOT / "src" / "memory" / "KvSlotTable.hpp"
+BATCH_SLOT_MANAGER_HPP = REPO_ROOT / "src" / "memory" / "BatchSlotManager.hpp"
+TESTS_CMAKE = REPO_ROOT / "tests" / "CMakeLists.txt"
 
 IPC_V2_MD = REPO_ROOT / "docs" / "serving" / "ipc-v2.md"
 INFERENCE_SERVER_MD = REPO_ROOT / "docs" / "serving" / "inference-server.md"
 MULTI_GPU_MD = REPO_ROOT / "docs" / "serving" / "multi-gpu.md"
 SESSIONS_SCHEDULING_MD = REPO_ROOT / "docs" / "internals" / "sessions-and-scheduling.md"
+
+BATCH_DECODE_CLASS_RE = re.compile(
+    r"\b(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:[^{]*\bIBatchDecodeCapability\b",
+    re.DOTALL,
+)
+SUPPORTS_DECODE_BATCH_IMPL_RE = re.compile(
+    r"bool\s+SupportsDecodeBatch\s*\(\s*\)\s*const(?:\s+noexcept)?\s+override\s*\{\s*return\s+(true|false)\s*;\s*\}"
+)
+P3B_BATCH_SUBSTRATE_SYMBOLS = {
+    "KvSlotTable",
+    "BatchSlotManager",
+    "BatchSlotHandle",
+    "PrepareBatch",
+    "CommitBatch",
+    "BatchPlanCache",
+    "BatchArgmaxBuffer",
+}
+P3B_BATCH_TEST_TARGETS = {
+    "AilaBatchSlotManagerTests",
+    "AilaMuseGlimmerTests",
+}
 
 
 def strip_cpp_comments(source: str) -> str:
@@ -231,6 +258,94 @@ def find_missing_tokens(tokens: set[str], doc_text: str) -> list[str]:
     return missing
 
 
+def discover_batch_decode_backends(models_dir: Path = MODELS_DIR) -> set[str]:
+    """Scan src/models/**/*.hpp for classes implementing IBatchDecodeCapability."""
+    if not models_dir.is_dir():
+        raise FileNotFoundError(f"Expected models directory at {models_dir}")
+    backends: set[str] = set()
+    for header_path in sorted(models_dir.rglob("*.hpp")):
+        if header_path.name in {"BackendCapabilities.hpp", "IModelBackend.hpp"}:
+            continue
+        cleaned = strip_cpp_comments(header_path.read_text(encoding="utf-8"))
+        matches = list(BATCH_DECODE_CLASS_RE.finditer(cleaned))
+        if not matches:
+            continue
+        override_match = SUPPORTS_DECODE_BATCH_IMPL_RE.search(cleaned)
+        if override_match and override_match.group(1) == "false":
+            continue
+        for match in matches:
+            backends.add(match.group(1))
+    return backends
+
+
+def extract_env_catalog_default(env_catalog_cpp: str, var_name: str) -> str:
+    """Extract the default value string for var_name from src/server/EnvCatalog.cpp."""
+    cleaned = strip_cpp_comments(env_catalog_cpp)
+    pattern = re.compile(
+        rf'\{{\s*"{re.escape(var_name)}"\s*,\s*"[^"]*"\s*,\s*"[^"]*"\s*,\s*"([^"]*)"',
+        re.DOTALL,
+    )
+    match = pattern.search(cleaned)
+    if not match:
+        raise ValueError(f"Could not find {var_name} entry in EnvCatalog.cpp")
+    return match.group(1)
+
+
+def validate_sessions_batch_docs(doc_text: str, batch_backends: set[str]) -> list[str]:
+    """Verify sessions-and-scheduling.md documents P3-B substrate, batch backends, and tests."""
+    errors: list[str] = []
+    missing_symbols = find_missing_tokens(P3B_BATCH_SUBSTRATE_SYMBOLS, doc_text)
+    if missing_symbols:
+        errors.append(f"Missing P3-B batching substrate symbols: {missing_symbols}")
+
+    missing_backends = find_missing_tokens(batch_backends, doc_text)
+    if missing_backends:
+        errors.append(f"Missing IBatchDecodeCapability backends: {missing_backends}")
+
+    missing_tests = find_missing_tokens(P3B_BATCH_TEST_TARGETS, doc_text)
+    if missing_tests:
+        errors.append(f"Missing batch verification CTest targets: {missing_tests}")
+
+    return errors
+
+
+def validate_q35_prefill_env_docs(doc_text: str, expected_step_default: str = "64") -> list[str]:
+    """Verify sessions-and-scheduling.md accurately distinguishes AILA_PREFILL_CHUNK and AILA_Q35_PREFILL_STEP."""
+    errors: list[str] = []
+    missing_vars = find_missing_tokens(
+        {"AILA_PREFILL_CHUNK", "AILA_Q35_PREFILL_CHUNK", "AILA_Q35_PREFILL_STEP"},
+        doc_text,
+    )
+    if missing_vars:
+        errors.append(f"Missing Qwen3.5 prefill environment variables: {missing_vars}")
+
+    if re.search(r"AILA_Q35_PREFILL_STEP[^.\n;]*prefill\s+chunk", doc_text, re.IGNORECASE):
+        errors.append(
+            "docs/internals/sessions-and-scheduling.md must not describe AILA_Q35_PREFILL_STEP as prefill chunking"
+        )
+
+    if not re.search(
+        r"AILA_PREFILL_CHUNK[^\n]*prefill\s+chunk",
+        doc_text,
+        re.IGNORECASE,
+    ):
+        errors.append(
+            "docs/internals/sessions-and-scheduling.md must document AILA_PREFILL_CHUNK as configuring prefill chunking"
+        )
+
+    if not re.search(
+        rf"AILA_Q35_PREFILL_STEP[^\n]*checkpoint\s+interval[^\n]*`?{re.escape(expected_step_default)}`?",
+        doc_text,
+        re.IGNORECASE,
+    ):
+        errors.append(
+            "docs/internals/sessions-and-scheduling.md must document AILA_Q35_PREFILL_STEP as "
+            f"the DeltaNet recurrent-state checkpoint interval (default {expected_step_default})"
+        )
+
+    return errors
+
+
 class ServingAndIpcDocsDriftTests(unittest.TestCase):
     def test_ipc_v2_capabilities_methods_and_telemetry_documented(self) -> None:
         hpp = IPC_PROTOCOL_HPP.read_text(encoding="utf-8")
@@ -345,6 +460,83 @@ class ServingAndIpcDocsDriftTests(unittest.TestCase):
             [],
             f"Undocumented ThinkingBudgetOptions fields in docs/internals/sessions-and-scheduling.md: {missing_fields}",
         )
+
+    def test_sessions_scheduling_p3b_batching_and_backends_documented(self) -> None:
+        self.assertTrue(KV_SLOT_TABLE_HPP.is_file(), "Expected src/memory/KvSlotTable.hpp to exist")
+        manager_hpp = strip_cpp_comments(BATCH_SLOT_MANAGER_HPP.read_text(encoding="utf-8"))
+        for symbol in P3B_BATCH_SUBSTRATE_SYMBOLS - {"KvSlotTable"}:
+            self.assertIn(symbol, manager_hpp, f"Expected {symbol} in src/memory/BatchSlotManager.hpp")
+
+        cmake_text = TESTS_CMAKE.read_text(encoding="utf-8")
+        for target in P3B_BATCH_TEST_TARGETS:
+            self.assertIn(target, cmake_text, f"Expected {target} in tests/CMakeLists.txt")
+
+        batch_backends = discover_batch_decode_backends(MODELS_DIR)
+        self.assertGreaterEqual(len(batch_backends), 4, f"Expected >= 4 batch backends, got {batch_backends}")
+        self.assertIn("MuseGlimmerBackend", batch_backends)
+
+        doc = SESSIONS_SCHEDULING_MD.read_text(encoding="utf-8")
+        errors = validate_sessions_batch_docs(doc, batch_backends)
+        self.assertEqual(
+            errors,
+            [],
+            "P3-B batching drift in docs/internals/sessions-and-scheduling.md:\n" + "\n".join(errors),
+        )
+
+    def test_sessions_scheduling_q35_prefill_env_vars_accurate(self) -> None:
+        env_catalog_cpp = ENV_CATALOG_CPP.read_text(encoding="utf-8")
+        expected_step_default = extract_env_catalog_default(env_catalog_cpp, "AILA_Q35_PREFILL_STEP")
+        self.assertEqual(expected_step_default, "64")
+
+        doc = SESSIONS_SCHEDULING_MD.read_text(encoding="utf-8")
+        errors = validate_q35_prefill_env_docs(doc, expected_step_default)
+        self.assertEqual(
+            errors,
+            [],
+            "Qwen3.5 prefill env drift in docs/internals/sessions-and-scheduling.md:\n" + "\n".join(errors),
+        )
+
+    def test_negative_p3b_batching_and_prefill_step_scanners(self) -> None:
+        stale_batch_doc = (
+            "Uses `BatchSlotManager` for `Qwen3Backend` and `Qwen35HybridBackend`.\n"
+            "Run `AilaBatchSlotManagerTests`.\n"
+        )
+        batch_errors = validate_sessions_batch_docs(
+            stale_batch_doc,
+            {"Qwen3Backend", "Qwen35HybridBackend", "MuseGlimmerBackend"},
+        )
+        self.assertEqual(len(batch_errors), 3)
+        self.assertTrue(any("PrepareBatch" in err for err in batch_errors))
+        self.assertTrue(any("MuseGlimmerBackend" in err for err in batch_errors))
+        self.assertTrue(any("AilaMuseGlimmerTests" in err for err in batch_errors))
+
+        stale_prefill_doc = (
+            "- Each session isolates KV cache (`AILA_Q35_PREFILL_STEP` configures prefill chunking).\n"
+        )
+        prefill_errors = validate_q35_prefill_env_docs(stale_prefill_doc, "64")
+        self.assertGreaterEqual(len(prefill_errors), 3)
+        self.assertTrue(any("must not describe AILA_Q35_PREFILL_STEP as prefill chunking" in err for err in prefill_errors))
+        self.assertTrue(any("AILA_PREFILL_CHUNK" in err for err in prefill_errors))
+        self.assertTrue(any("checkpoint interval" in err for err in prefill_errors))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            models = Path(tmpdir)
+            (models / "a").mkdir()
+            (models / "b").mkdir()
+            (models / "a" / "RealBackend.hpp").write_text(
+                "class RealBackend : public IBatchDecodeCapability {\n"
+                "    bool SupportsDecodeBatch() const noexcept override { return true; }\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            (models / "b" / "FalseBackend.hpp").write_text(
+                "// class CommentedBackend : public IBatchDecodeCapability {};\n"
+                "class FalseBackend : public IBatchDecodeCapability {\n"
+                "    bool SupportsDecodeBatch() const noexcept override { return false; }\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(discover_batch_decode_backends(models), {"RealBackend"})
 
     def test_negative_comment_stripping_and_missing_token_detection(self) -> None:
         sample_cpp = """

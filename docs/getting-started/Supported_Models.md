@@ -79,7 +79,7 @@ These models can be run standalone via CLI/`AilaServer` (`--model` or modality f
 | **`qwen3`** | BNB NF4, MLX affine (2/3/4/5/6/8-bit), BF16 | `qwen3_nf4`, `qwen3_bf16` | ✅ | ❌ / ❌ | ❌ | ✅ (`--decode-batch-size 1..4`) | `DP` |
 | **`qwen35`** | BNB NF4, MLX affine (2/3/4/5/6/8-bit), BF16 | `qwen35_nf4`, `qwen35_bf16` | ✅ | ✅ (4B, `B=16`) / ❌ | ✅ | ✅ (`--decode-batch-size 1..4`) | `DP` |
 | **`qwen4exp`** | BNB NF4, MLX affine (4-bit) | `qwen4exp_nf4` | ✅ | ✅ (`B=8`) / ✅ (MTP) | ✅ | ✅ (`--decode-batch-size 1..4`) | `PP`, `DP`, `PD` |
-| **`muse_glimmer`** | MLX affine (4-bit, `gs=64`) | `muse_glimmer_mlx4` | ✅ | ✅ (`B=16`) / ❌ | ❌ | ❌ | `DP` (`PP` is `qwen4exp_nf4` only; `PD` unsupported) |
+| **`muse_glimmer`** | MLX affine (4-bit, `gs=64`) | `muse_glimmer_mlx4` | ✅ | ✅ (`B=16`) / ❌ | ❌ | ✅ (`--decode-batch-size 1..4`) | `DP` (`PP` is `qwen4exp_nf4` only; `PD` unsupported) |
 | **`mistral_large5`** | MLX `mxfp4` (4-bit, `gs=32`) | `mistral_large5_mxfp4` | ✅ | ❌ / ❌ | ❌ | ❌ | `DP` (`PP` is `qwen4exp_nf4` only; `PD` unsupported) |
 | **`diffusion_gemma`** | BNB NF4 | `diffusion_gemma_nf4` | ❌ | ❌ / ❌ (block diffusion) | ✅ | ❌ | Single-GPU only |
 | **Audio / Detection** | BNB NF4 / BF16 / FP32 (`voxcpm2` VAE) / FP16 (`yolo26`) | `qwen3_asr`, `qwen3_forced_aligner`, `qwen3_tts`, `voxcpm2`, `yolo26` | — | — | Detection (`yolo26`) | — | Dedicated worker selector (`ONEAPI_DEVICE_SELECTOR`) |

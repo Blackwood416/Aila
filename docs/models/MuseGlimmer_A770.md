@@ -81,7 +81,7 @@ Rather than offloading entire Transformer layers (which would force attention an
 
 GPU-resident compute uses specialized Aurex ESIMD XMX kernels tailored to Muse-Glimmer's shapes (`D=128`, `32:2` GQA, `group_size=64`):
 
-- **Decode & Speculative Verify (`M <= 16`):** MLX4 burst and fused SwiGLU kernels accelerate both single-token decode (`M=1`) and multi-token speculative verification (`M <= 16`).
+- **Decode, Continuous Batching & Speculative Verify (`M <= 16`):** MLX4 burst and fused SwiGLU kernels accelerate single-token decode (`M=1`), P3-B continuous decode batching across 1–4 concurrent sessions (`ForwardDecodeBatch`), and multi-token speculative verification (`M <= 16`).
 - **Prefill SDPA (`D=128`):** Aurex ESIMD XMX `D=128` prefill Scaled Dot-Product Attention delivers a **13.4× speedup at 16K prefill** compared to the scalar fallback. When DFlash 2 is active, `DFlash2Runtime::PrefillMuseGlimmer` (`src/models/speculative/DFlash2Runtime.cpp`) chunks prompt prefill using `AILA_PREFILL_CHUNK` (backend default `512`).
 - **Long-Context Decode:** Aurex ESIMD XMX Split-K GQA FlashDecoding keeps decode latency flat across long contexts.
 
@@ -89,6 +89,14 @@ GPU-resident compute uses specialized Aurex ESIMD XMX kernels tailored to Muse-G
 
 - **Segmented Level Zero Decode Graph (`AILA_MG_L0_GRAPH=1`):** Enabled by default to minimize host command submission overhead across both full-GPU layers and split layers.
 - **AVX2 `hpack` Dot-Product Reduction:** Inside `MlxAffineCpuOps` (`hpack4_epi32` in `src/ops/MlxAffineCpuOps.cpp`), an internal CPU AVX2 horizontal-pack dot-product reduction (`_mm256_hadd_epi32`) packs four 8-lane `int32` partial dot vectors during Q8-g64 host MLP execution.
+
+### 5. P3-B Continuous Decode Batching (1–4 Sessions)
+
+`MuseGlimmerBackend` implements `IBatchDecodeCapability` (`src/models/muse_glimmer/MuseGlimmerBackend.hpp`) for cross-session continuous decode batching across **1 to 4 concurrent sessions** (`--decode-batch-size 1..4`, `MaxBatchSize() == 4`):
+
+- **Batched Execution (`ForwardDecodeBatch`):** Active decode rows are grouped into shared multi-row projections and batched decode steps through `ForwardDecodeBatch` (`ForwardDecodeBatchSessions`).
+- **Shared Slot Substrate (`BatchSlotManager`):** Session KV slots are managed by the P3-B `BatchSlotManager` (`src/memory/BatchSlotManager.hpp`), which assigns ABA-safe logical slots per session and reclaims/invalidates them on session teardown via `OnSessionDestroy`.
+- **Zero H2D Token-ID Copies (`NeedsDeviceTokenIdsH2D() == false`):** Because `MuseGlimmerBackend` looks up token embeddings from host memory (`PrefersHostTokenIds() == true`), `NeedsDeviceTokenIdsH2D()` returns `false`, skipping redundant device token-ID H2D staging during batched decode.
 
 ---
 
@@ -153,10 +161,14 @@ Download the 4-bit MLX base model and, for accelerated decoding on 16 GB VRAM, t
 
 ### 3. Inference Server (`AilaServer.exe`)
 
-`AilaServer.exe` automatically detects `muse_glimmer_mlx4` (or pass `--backend muse_glimmer_mlx4` explicitly). Launch the server with a target context window, DFlash 2 drafter, and browser UI (`--open`):
+`AilaServer.exe` automatically detects `muse_glimmer_mlx4` (or pass `--backend muse_glimmer_mlx4` explicitly). Launch the server with a target context window, optional DFlash 2 drafter, continuous decode batching (`--decode-batch-size 1..4`), and browser UI (`--open`):
 
 ```powershell
+# Single-session serving with DFlash 2 INT4 drafter
 .\AilaServer.exe --model <path-to-Muse-Glimmer-1.5-30B-MLX-4bit> --dflash2-model <path-to-Muse-Glimmer-1.5-30B-INT4-assistant> --context 16384 --open
+
+# Concurrent serving with P3-B continuous decode batching (1..4 sessions)
+.\AilaServer.exe --model <path-to-Muse-Glimmer-1.5-30B-MLX-4bit> --backend muse_glimmer_mlx4 --context 16384 --sessions 4 --decode-batch-size 4 --open
 ```
 
 > [!IMPORTANT]

@@ -11,7 +11,7 @@ Multiple concurrent text requests can share a single loaded model instance with 
 
 ### Qwen3.5 Hybrid Sessions
 
-- Each session isolates its linear-attention (GDN) recurrent state, conv buffer, and full-attention KV cache (`AILA_Q35_PREFILL_STEP` configures prefill chunking).
+- Each session isolates its linear-attention (GDN) recurrent state, conv buffer, and full-attention KV cache (`AILA_PREFILL_CHUNK`, with legacy alias `AILA_Q35_PREFILL_CHUNK`, configures prefill chunking; `AILA_Q35_PREFILL_STEP` configures the DeltaNet recurrent-state checkpoint interval, default `64`).
 - Per-session `DecodeGraphWorkspace` uses a fixed `decode_logits` address so long prefills reallocating shared buffers cannot invalidate idle session graphs.
 - Rollback, multi-turn truncation, and mid-stream cancellation restore exact state checkpoints without corrupting sibling sessions.
 
@@ -23,11 +23,15 @@ Multiple concurrent text requests can share a single loaded model instance with 
 
 ## 3. Continuous Decode Batching (`--decode-batch-size 1..4`)
 
-- Enabled via `--decode-batch-size N` (`1..4`) in `AilaServer` or `aila_inference_client_start_with_batching()` in the C ABI (advertised as `continuous_batching_v1`).
+- Enabled via `--decode-batch-size N` (`1..4`) in `AilaServer` or `aila_inference_client_start_with_batching()` in the C ABI (advertised as `continuous_batching_v1`) for `IBatchDecodeCapability` backends: `Qwen3Backend` (`qwen3_nf4`, `qwen3_bf16`), `Qwen35HybridBackend` (`qwen35_nf4`, `qwen35_bf16`), `Qwen4ExpBnb4Backend` (`qwen4exp_nf4`), and `MuseGlimmerBackend` (`muse_glimmer_mlx4`).
+- **P3-B Shared Batching Substrate (`src/memory/KvSlotTable.hpp`, `src/memory/BatchSlotManager.hpp`):**
+  - `KvSlotTable` (`src/memory/KvSlotTable.hpp`, `KvSlotLayout`) defines model-agnostic KV layer geometry and per-layer access windows (`FullAttention`, `SlidingWindow`, `RecurrentLinear`, `SparseFull`).
+  - `BatchSlotManager` (`src/memory/BatchSlotManager.hpp`) owns ABA-safe logical session slot handles (`BatchSlotHandle`), packs active decode rows via `PrepareBatch`, advances slot positions transactionally via `CommitBatch`, caches compiled batch L0 plans with session/slot invalidation via `BatchPlanCache`, and provides consume-once greedy token transfer via `BatchArgmaxBuffer`.
 - Groups compatible active decode rows into shared multi-row projections and batched attention (`AILA_ATTN_DECODE_ROWS=1` enables multi-row exact partial-merge for eligible `head_dim=256` rows; `0` forces per-row dispatch).
 - When `in_dim` is not a multiple of 8 or `rows == 1`, execution falls back to the single-row kernel for alignment and zero overhead.
 - Cancellation, backpressure, and failure remain strictly per-request; removing a cancelled row preserves state for remaining rows in the batch.
 - For `qwen4exp_nf4`, `--sessions > 1` reserves extra KV VRAM per slot (reducing GPU expert cache capacity) and serializes per-row QSA block selection in batch L0 decode to prevent scratch races.
+- For `MuseGlimmerBackend` (`muse_glimmer_mlx4`), 1–4 concurrent sessions share `BatchSlotManager` slots (reclaimed via `OnSessionDestroy`) and skip redundant device token-ID H2D copies (`NeedsDeviceTokenIdsH2D() == false`).
 
 ## 4. Per-Request Thinking Budget
 
@@ -46,10 +50,12 @@ Shared across `RequestState`, IPC v2 (`thinking_budget_v1` / `thinking_budget_cl
 ## 5. Verification
 
 ```powershell
-# CPU state, scheduler, and fault semantics
+# CPU state, scheduler, P3-B batch slot substrate, and fault semantics
 ctest --test-dir build-dg2 -C Release -R '^Aila(RequestState|Scheduler|RuntimeFault|DeferredLogging|SessionMemory)Tests$' --output-on-failure
+ctest --test-dir build-dg2 -C Release -R '^AilaBatchSlotManagerTests$' --output-on-failure
 
 # GPU session & continuous batching tests (run serially)
 ctest --test-dir build-dg2 -C Release -R '^AilaQwen3(Session|Scheduler|Batch)Tests$' --output-on-failure
 ctest --test-dir build-dg2 -C Release -R '^Aila(Qwen35Session|HybridBatch)Tests$' --output-on-failure
+ctest --test-dir build-dg2 -C Release -R '^AilaMuseGlimmerTests$' --output-on-failure
 ```
