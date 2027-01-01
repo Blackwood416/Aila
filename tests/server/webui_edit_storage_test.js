@@ -182,19 +182,29 @@ function createAppHarness(opts = {}) {
   getEl('param-top-k').value = '40';
   getEl('param-rep-penalty').value = '1.05';
 
-  // Concurrent pane 0
-  const pane0 = createFakeElement('pane-0');
-  const pane0Banner = createFakeElement('pane-0-banner', ['hidden']);
-  const pane0Label = createFakeElement('pane-0-label');
-  const pane0Cancel = createFakeElement('pane-0-cancel');
-  pane0Banner.setChild('.pane-edit-label', pane0Label);
-  pane0Banner.setChild('.pane-cancel-edit-btn', pane0Cancel);
-  const pane0Input = createFakeElement('pane-0-input');
-  pane0.setChild('.pane-edit-banner', pane0Banner);
-  pane0.setChild('.pane-input', pane0Input);
-  pane0.dataset.paneIdx = '0';
-  getEl('concurrent-grid').setChild('.concurrent-pane[data-pane-idx="0"]', pane0);
-  getEl('concurrent-grid').setChild('.concurrent-pane', [pane0]);
+  // Concurrent panes 0..3
+  const gridCount = opts.gridCount || 2;
+  const panes = [];
+  const syncedPanes = [];
+  const gridEl = getEl('concurrent-grid');
+  for (let i = 0; i < gridCount; i++) {
+    const pane = createFakeElement('pane-' + i);
+    const banner = createFakeElement('pane-' + i + '-banner', ['hidden']);
+    const label = createFakeElement('pane-' + i + '-label');
+    const cancel = createFakeElement('pane-' + i + '-cancel');
+    banner.setChild('.pane-edit-label', label);
+    banner.setChild('.pane-cancel-edit-btn', cancel);
+    const input = createFakeElement('pane-' + i + '-input');
+    pane.setChild('.pane-edit-banner', banner);
+    pane.setChild('.pane-input', input);
+    pane.dataset.paneIdx = String(i);
+    gridEl.setChild('.concurrent-pane[data-pane-idx="' + i + '"]', pane);
+    panes.push({ pane, banner, input });
+  }
+  gridEl.setChild('.concurrent-pane', panes.map((p) => p.pane));
+  const pane0 = panes[0].pane;
+  const pane0Banner = panes[0].banner;
+  const pane0Input = panes[0].input;
 
   const maxBytes = opts.maxStorageBytes ?? Infinity;
   const localStorage = {
@@ -232,8 +242,8 @@ function createAppHarness(opts = {}) {
     paneEditImages: new Map(),
     lastStorageWarnKey: '',
     lastStorageWarnAt: 0,
-    viewMode: 'single',
-    gridCount: 2,
+    viewMode: opts.viewMode || 'single',
+    gridCount,
     paneSessionIds: [],
     modalities: { llm: true, vision: Boolean(opts.vision) },
     pendingImages: [],
@@ -248,6 +258,10 @@ function createAppHarness(opts = {}) {
     'saveState',
     'isDefaultTitle',
     'createSession',
+    'ensurePaneSessions',
+    'renderConcurrentPaneBySession',
+    'assignPaneSession',
+    'clearConcurrentPaneSession',
     'readSettingsFromInputs',
     'resetSingleEditState',
     'clearPaneEditState',
@@ -299,8 +313,15 @@ function createAppHarness(opts = {}) {
     renderSessions: () => {},
     renderSingleMessages: () => {},
     refreshPaneSelectOptions: () => {},
-    ensurePaneSessions: () => {},
-    syncConcurrentPane: () => {},
+    renderConcurrentGrid: () => {},
+    syncConcurrentPane: (paneIdx, syncOpts = {}) => {
+      syncedPanes.push({ paneIdx, opts: { ...syncOpts } });
+      const entry = panes[paneIdx];
+      if (!entry) return;
+      entry.pane.dataset.sessionId = state.paneSessionIds[paneIdx];
+      if (syncOpts.clearInput) entry.input.value = '';
+      entry.banner.classList.toggle('hidden', !state.paneEditIndex.has(paneIdx));
+    },
     restoreFocusAfterDelete: () => {},
     revokeTtsForSession: () => {},
     autoResizePaneInput: () => {},
@@ -334,6 +355,8 @@ function createAppHarness(opts = {}) {
     pane0,
     pane0Banner,
     pane0Input,
+    panes,
+    syncedPanes,
     setNow: sandbox.setNow,
     source,
   };
@@ -599,6 +622,154 @@ async function testForkAndImportPreserveValidatedUserImages() {
   assert.equal(imported.messages[1].images, undefined);
 }
 
+function testConcurrentDeletePreservesUnaffectedPaneSlotsAndDrafts() {
+  for (const gridCount of [2, 3, 4]) {
+    // 1. Extra session available: deleting slot 0 fills slot 0 with next unused session; other panes stay put
+    const h = createAppHarness({ viewMode: 'grid', gridCount });
+    const sessions = [];
+    for (let i = 0; i < gridCount + 1; i++) {
+      sessions.push({
+        id: 'S' + i,
+        title: 'Session ' + i,
+        updatedAt: 100 + i,
+        messages: [{ id: 'm' + i, role: 'user', content: 'msg ' + i }],
+      });
+    }
+    h.state.sessions = sessions;
+    h.state.activeId = 'S0';
+    h.state.paneSessionIds = sessions.slice(0, gridCount).map((s) => s.id);
+    for (let i = 0; i < gridCount; i++) {
+      h.panes[i].pane.dataset.sessionId = h.state.paneSessionIds[i];
+      h.panes[i].input.value = 'draft-' + i;
+      h.api.setPaneEditMode(i, sessions[i], 0);
+      h.panes[i].input.value = 'draft-' + i;
+    }
+
+    h.api.deleteSessionById('S0', { source: 'sidebar' });
+
+    assert.equal(h.state.paneSessionIds.length, gridCount);
+    assert.equal(h.state.paneSessionIds[0], 'S' + gridCount, `grid=${gridCount}: slot 0 should receive unused session`);
+    for (let i = 1; i < gridCount; i++) {
+      assert.equal(h.state.paneSessionIds[i], 'S' + i, `grid=${gridCount}: slot ${i} must keep its session`);
+      assert.equal(h.panes[i].input.value, 'draft-' + i, `grid=${gridCount}: slot ${i} must preserve draft`);
+      assert.equal(h.state.paneEditIndex.get(i), 0, `grid=${gridCount}: slot ${i} must preserve edit state`);
+    }
+    assert.equal(h.state.paneEditIndex.has(0), false, 'Deleted slot 0 edit state must clear');
+    assert.equal(h.panes[0].input.value, '', 'Deleted slot 0 input must clear');
+    assert.deepEqual(
+      h.syncedPanes.map((c) => c.paneIdx),
+      [0],
+      `grid=${gridCount}: only deleted slot 0 should be resynced`
+    );
+
+    // 2. Fewer than gridCount sessions remain: deleting slot 1 creates a replacement session for slot 1 only
+    const hSparse = createAppHarness({ viewMode: 'grid', gridCount });
+    const sparseSessions = [];
+    for (let i = 0; i < gridCount; i++) {
+      sparseSessions.push({
+        id: 'P' + i,
+        title: 'Sparse ' + i,
+        updatedAt: 200 + i,
+        messages: [],
+      });
+    }
+    hSparse.state.sessions = sparseSessions;
+    hSparse.state.activeId = 'P0';
+    hSparse.state.paneSessionIds = sparseSessions.map((s) => s.id);
+    for (let i = 0; i < gridCount; i++) {
+      hSparse.panes[i].pane.dataset.sessionId = hSparse.state.paneSessionIds[i];
+      hSparse.panes[i].input.value = 'keep-' + i;
+    }
+
+    hSparse.api.deleteSessionById('P1', { source: 'sidebar' });
+
+    assert.equal(hSparse.state.paneSessionIds.length, gridCount);
+    assert.equal(new Set(hSparse.state.paneSessionIds).size, gridCount, 'All slots must hold unique sessions');
+    assert.notEqual(hSparse.state.paneSessionIds[1], 'P1');
+    for (let i = 0; i < gridCount; i++) {
+      if (i === 1) continue;
+      assert.equal(hSparse.state.paneSessionIds[i], 'P' + i, `grid=${gridCount}: unaffected slot ${i} must not shift`);
+      assert.equal(hSparse.panes[i].input.value, 'keep-' + i, `grid=${gridCount}: unaffected slot ${i} must keep draft`);
+    }
+  }
+}
+
+function testPaneSelectSwapsDuplicateSessionAndClearsBothPanes() {
+  const h = createAppHarness({ viewMode: 'grid', gridCount: 3 });
+  const sA = { id: 'A', title: 'A', messages: [{ id: 'a1', role: 'user', content: 'ua' }] };
+  const sB = { id: 'B', title: 'B', messages: [{ id: 'b1', role: 'user', content: 'ub' }] };
+  const sC = { id: 'C', title: 'C', messages: [{ id: 'c1', role: 'user', content: 'uc' }] };
+  const sD = { id: 'D', title: 'D', messages: [] };
+  h.state.sessions = [sA, sB, sC, sD];
+  h.state.activeId = 'A';
+  h.state.paneSessionIds = ['A', 'B', 'C'];
+  for (let i = 0; i < 3; i++) {
+    h.panes[i].pane.dataset.sessionId = h.state.paneSessionIds[i];
+    h.api.setPaneEditMode(i, h.state.sessions[i], 0);
+    h.panes[i].input.value = 'draft-' + i;
+  }
+
+  // Selecting B (already in pane 1) on pane 0 swaps panes 0 and 1
+  h.api.assignPaneSession(0, 'B');
+  assert.deepEqual(h.state.paneSessionIds, ['B', 'A', 'C']);
+  assert.equal(h.state.paneEditIndex.has(0), false, 'Pane 0 edit state must clear on swap');
+  assert.equal(h.state.paneEditIndex.has(1), false, 'Pane 1 edit state must clear on swap');
+  assert.equal(h.state.paneEditIndex.get(2), 0, 'Unrelated pane 2 edit state must stay intact');
+  assert.equal(h.panes[0].input.value, '', 'Pane 0 input must clear on swap');
+  assert.equal(h.panes[1].input.value, '', 'Pane 1 input must clear on swap');
+  assert.equal(h.panes[2].input.value, 'draft-2', 'Unrelated pane 2 draft must stay intact');
+  assert.deepEqual(
+    h.syncedPanes,
+    [
+      { paneIdx: 0, opts: { clearInput: true } },
+      { paneIdx: 1, opts: { clearInput: true } },
+    ]
+  );
+
+  // Selecting unassigned D on pane 0 updates only pane 0
+  h.syncedPanes.length = 0;
+  h.panes[1].input.value = 'draft-1-new';
+  h.api.assignPaneSession(0, 'D');
+  assert.deepEqual(h.state.paneSessionIds, ['D', 'A', 'C']);
+  assert.equal(h.panes[1].input.value, 'draft-1-new');
+  assert.deepEqual(h.syncedPanes, [{ paneIdx: 0, opts: { clearInput: true } }]);
+}
+
+function testPaneClearSyncsAllMatchingPanesAndDeduplicates() {
+  const h = createAppHarness({ viewMode: 'grid', gridCount: 2 });
+  const sA = {
+    id: 'A',
+    title: 'A',
+    messages: [
+      { id: 'a1', role: 'user', content: 'hello' },
+      { id: 'a2', role: 'assistant', content: 'world' },
+    ],
+  };
+  const sB = { id: 'B', title: 'B', messages: [{ id: 'b1', role: 'user', content: 'other' }] };
+  h.state.sessions = [sA, sB];
+  h.state.activeId = 'A';
+  // Simulate pre-existing duplicate pane assignment
+  h.state.paneSessionIds = ['A', 'A'];
+  h.panes[0].pane.dataset.sessionId = 'A';
+  h.panes[1].pane.dataset.sessionId = 'A';
+  h.api.setPaneEditMode(0, sA, 0);
+  h.api.setPaneEditMode(1, sA, 0);
+
+  const cleared = h.api.clearConcurrentPaneSession('A');
+  assert.equal(cleared, true);
+  assert.equal(sA.messages.length, 0, 'Session A messages must be cleared');
+  assert.equal(h.state.paneEditIndex.has(0), false, 'Pane 0 edit state must clear');
+  assert.equal(h.state.paneEditIndex.has(1), false, 'Pane 1 edit state must clear');
+  assert.deepEqual(Array.from(h.state.paneSessionIds), ['A', 'B'], 'Duplicate pane assignment must be deduplicated');
+  assert.deepEqual(
+    h.syncedPanes.map((c) => c.paneIdx),
+    [0, 1],
+    'Both panes displaying A must be refreshed together'
+  );
+  assert.equal(h.panes[0].pane.dataset.sessionId, 'A');
+  assert.equal(h.panes[1].pane.dataset.sessionId, 'B');
+}
+
 (async () => {
   await testDeleteActiveSessionResetsEditState();
   testClearSessionsResetsEditDraftAndSourceCheck();
@@ -607,5 +778,8 @@ async function testForkAndImportPreserveValidatedUserImages() {
   testQuotaPruningPreservesNewestImagesAndNotifiesUser();
   testQuotaTotalFailureNotifiesUser();
   await testForkAndImportPreserveValidatedUserImages();
-  console.log('webui_edit_storage_test.js: all 7 tests passed');
+  testConcurrentDeletePreservesUnaffectedPaneSlotsAndDrafts();
+  testPaneSelectSwapsDuplicateSessionAndClearsBothPanes();
+  testPaneClearSyncsAllMatchingPanesAndDeduplicates();
+  console.log('webui_edit_storage_test.js: all 10 tests passed');
 })();

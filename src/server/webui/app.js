@@ -573,19 +573,24 @@
 
   function ensurePaneSessions() {
     const target = state.gridCount;
-    const valid = [];
-    for (const id of state.paneSessionIds) {
-      if (getSessionById(id) && !valid.includes(id)) valid.push(id);
+    const slots = new Array(target).fill(null);
+    const used = new Set();
+    const current = Array.isArray(state.paneSessionIds) ? state.paneSessionIds : [];
+    for (let i = 0; i < target; i++) {
+      const id = current[i];
+      if (id && getSessionById(id) && !used.has(id)) {
+        slots[i] = id;
+        used.add(id);
+      }
     }
-    for (const s of state.sessions) {
-      if (valid.length >= target) break;
-      if (!valid.includes(s.id)) valid.push(s.id);
+    for (let i = 0; i < target; i++) {
+      if (slots[i]) continue;
+      const next = state.sessions.find((s) => !used.has(s.id));
+      const sid = next ? next.id : createSession(false).id;
+      slots[i] = sid;
+      used.add(sid);
     }
-    while (valid.length < target) {
-      const created = createSession(false);
-      valid.push(created.id);
-    }
-    state.paneSessionIds = valid.slice(0, target);
+    state.paneSessionIds = slots;
   }
 
   function clampSettings() {
@@ -1478,7 +1483,8 @@
       return;
     }
     for (let i = 0; i < state.gridCount; i++) {
-      if (state.paneSessionIds[i] === sessionId) {
+      const pane = grid.querySelector('.concurrent-pane[data-pane-idx="' + i + '"]');
+      if (state.paneSessionIds[i] === sessionId || (pane && pane.dataset.sessionId === sessionId)) {
         syncConcurrentPane(i, opts);
       }
     }
@@ -4426,14 +4432,51 @@
       sendToSession(session, val, editImages);
     };
 
+    function assignPaneSession(paneIdx, nextSid) {
+      if (!Number.isInteger(paneIdx) || paneIdx < 0 || paneIdx >= state.gridCount) return;
+      if (!nextSid || !getSessionById(nextSid)) return;
+      const prevSid = state.paneSessionIds[paneIdx];
+      if (nextSid === prevSid) return;
+      let otherIdx = -1;
+      for (let i = 0; i < state.gridCount; i++) {
+        if (i !== paneIdx && state.paneSessionIds[i] === nextSid) {
+          otherIdx = i;
+          break;
+        }
+      }
+      clearPaneEditState(paneIdx);
+      state.paneSessionIds[paneIdx] = nextSid;
+      if (otherIdx !== -1) {
+        clearPaneEditState(otherIdx);
+        state.paneSessionIds[otherIdx] = prevSid || null;
+        if (!prevSid || !getSessionById(prevSid)) ensurePaneSessions();
+      }
+      saveUiState();
+      syncConcurrentPane(paneIdx, { clearInput: true });
+      if (otherIdx !== -1) {
+        syncConcurrentPane(otherIdx, { clearInput: true });
+      }
+    }
+
+    function clearConcurrentPaneSession(sid) {
+      const session = getSessionById(sid);
+      if (!session || isSessionStreaming(sid)) return false;
+      revokeTtsForSession(session);
+      for (const [pIdx, pSid] of state.paneSessionIds.entries()) {
+        if (pSid === sid) clearPaneEditState(pIdx);
+      }
+      session.messages = [];
+      saveSessions();
+      renderConcurrentPaneBySession(sid);
+      renderSessions();
+      updateModelUi();
+      return true;
+    }
+
     $('concurrent-grid').addEventListener('change', (e) => {
       const sel = e.target.closest('.pane-select');
       if (!sel) return;
-      const paneIdx = Number(sel.dataset.paneIdx);
-      clearPaneEditState(paneIdx);
-      state.paneSessionIds[paneIdx] = sel.value;
-      saveUiState();
-      syncConcurrentPane(paneIdx, { clearInput: true });
+      assignPaneSession(Number(sel.dataset.paneIdx), sel.value);
     });
 
     $('concurrent-grid').addEventListener('input', (e) => {
@@ -4458,15 +4501,7 @@
         return;
       }
       if (e.target.closest('.pane-clear-btn')) {
-        if (session && !isSessionStreaming(sid)) {
-          revokeTtsForSession(session);
-          clearPaneEditState(paneIdx);
-          session.messages = [];
-          saveSessions();
-          syncConcurrentPane(paneIdx);
-          renderSessions();
-          updateModelUi();
-        }
+        clearConcurrentPaneSession(sid);
         return;
       }
       if (e.target.closest('.pane-send-btn')) {
@@ -4572,7 +4607,7 @@
       revokeTtsForSession(targetSession);
       const wasActive = state.activeId === id;
       state.sessions = state.sessions.filter((s) => s.id !== id);
-      state.paneSessionIds = state.paneSessionIds.filter((pid) => pid !== id);
+      state.paneSessionIds = state.paneSessionIds.map((pid) => (pid === id ? null : pid));
       if (wasActive) {
         resetSingleEditState();
         state.activeId = state.sessions[0] ? state.sessions[0].id : null;
