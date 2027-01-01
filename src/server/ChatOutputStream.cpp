@@ -27,6 +27,73 @@ namespace {
 namespace wire = ipc::v2;
 using namespace chat_detail;
 
+struct ToolEnvelope {
+    std::string_view open;
+    std::string_view close;
+};
+
+constexpr ToolEnvelope kToolCallEnvelope{"<tool_call>", "</tool_call>"};
+constexpr ToolEnvelope kAtemFunctionCallsEnvelope{"<atem:function_calls>", "</atem:function_calls>"};
+constexpr ToolEnvelope kSupportedToolEnvelopes[] = {
+    kToolCallEnvelope,
+    kAtemFunctionCallsEnvelope,
+};
+
+std::optional<ToolEnvelope> MatchToolEnvelopeOpen(std::string_view text) noexcept {
+    for (const auto& envelope : kSupportedToolEnvelopes) {
+        if (text.size() >= envelope.open.size() &&
+            text.compare(0, envelope.open.size(), envelope.open) == 0) {
+            return envelope;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<ToolEnvelope> MatchCompleteToolEnvelope(std::string_view text) noexcept {
+    const auto envelope = MatchToolEnvelopeOpen(text);
+    if (!envelope) return std::nullopt;
+    if (text.size() < envelope->open.size() + envelope->close.size() ||
+        text.compare(text.size() - envelope->close.size(), envelope->close.size(), envelope->close) != 0) {
+        return std::nullopt;
+    }
+    return envelope;
+}
+
+std::optional<std::string_view> UnwrapToolEnvelope(std::string_view text, ToolEnvelope* matched = nullptr) noexcept {
+    const auto envelope = MatchCompleteToolEnvelope(text);
+    if (!envelope) return std::nullopt;
+    if (matched) *matched = *envelope;
+    return text.substr(envelope->open.size(), text.size() - envelope->open.size() - envelope->close.size());
+}
+
+ToolEnvelope EnvelopeFromTags(std::string_view open, std::string_view close) noexcept {
+    for (const auto& envelope : kSupportedToolEnvelopes) {
+        if (envelope.open == open && envelope.close == close) {
+            return envelope;
+        }
+    }
+    return kToolCallEnvelope;
+}
+
+bool IsStrictAtemInvokeBlock(std::string_view inner) noexcept {
+    constexpr std::string_view kOpen = "<atem:invoke";
+    constexpr std::string_view kClose = "</atem:invoke>";
+    if (inner.size() <= kOpen.size() + kClose.size() ||
+        inner.compare(0, kOpen.size(), kOpen) != 0) {
+        return false;
+    }
+    const char afterOpen = inner[kOpen.size()];
+    if (afterOpen != ' ' && afterOpen != '\t' && afterOpen != '\r' && afterOpen != '\n' && afterOpen != '>') {
+        return false;
+    }
+    const size_t openTagEnd = inner.find('>', kOpen.size());
+    if (openTagEnd == std::string_view::npos) {
+        return false;
+    }
+    const size_t closePos = inner.find(kClose, openTagEnd + 1);
+    return closePos != std::string_view::npos && closePos + kClose.size() == inner.size();
+}
+
 chat::ChatToolCall ParseToolEvent(
     const chat::StructuredStreamEvent& event,
     const std::string& requestId,
@@ -34,13 +101,13 @@ chat::ChatToolCall ParseToolEvent(
     try {
         // The legacy parser deliberately recovers missing outer tags. HTTP
         // requires a complete block before publishing a callable object.
-        constexpr std::string_view open = "<tool_call>", close = "</tool_call>";
-        const auto& text = event.text;
-        if (text.size() < open.size() + close.size() || text.compare(0, open.size(), open) != 0 ||
-            text.compare(text.size() - close.size(), close.size(), close) != 0) Invalid("", "Incomplete tool block");
-        const auto inner = Trim(std::string_view(text).substr(open.size(), text.size() - open.size() - close.size()));
+        ToolEnvelope envelope{};
+        const auto unwrapped = UnwrapToolEnvelope(event.text, &envelope);
+        if (!unwrapped) Invalid("", "Incomplete tool block");
+        const auto inner = Trim(*unwrapped);
+        const bool isAtemEnvelope = (envelope.open == kAtemFunctionCallsEnvelope.open);
         chat::ChatToolCall call;
-        if (!inner.empty() && inner.front() == '{') {
+        if (!isAtemEnvelope && !inner.empty() && inner.front() == '{') {
             const auto json = ParseBody(inner, kProtocolMaxBodyBytes);
             Fields(json, {"id", "name", "arguments"});
             if (json.isMember("id")) ToolCallId(json["id"], "id", kMaxToolCallIdBytes);
@@ -65,7 +132,9 @@ chat::ChatToolCall ParseToolEvent(
             if (event.tool_calls.size() != 1) Invalid("", "Malformed XML tool block");
             call = event.tool_calls.front();
             Identifier(Json::Value(call.function.name), "name");
-            if (inner.rfind("<function=", 0) == 0) {
+            if (isAtemEnvelope || inner.rfind("<atem:invoke", 0) == 0) {
+                if (!IsStrictAtemInvokeBlock(inner)) Invalid("", "Extra content in XML tool block");
+            } else if (inner.rfind("<function=", 0) == 0) {
                 const auto end = inner.find("</function>");
                 if (end == std::string::npos || end + 11 != inner.size()) Invalid("", "Extra content in XML tool block");
             } else {
@@ -194,6 +263,7 @@ struct ChatOutput::State {
 
         Mode mode = Mode::Inactive;
         XmlState xmlState = XmlState::BetweenParams;
+        ToolEnvelope envelope = kToolCallEnvelope;
         std::string rawBlock;
         std::string buf;
         size_t paramScanOffset = 0;
@@ -214,6 +284,7 @@ struct ChatOutput::State {
         void Reset() {
             mode = Mode::Inactive;
             xmlState = XmlState::BetweenParams;
+            envelope = kToolCallEnvelope;
             rawBlock.clear();
             buf.clear();
             paramScanOffset = 0;
@@ -590,14 +661,12 @@ struct ChatOutput::State {
         chat::StructuredStreamEvent syntheticEvent;
         syntheticEvent.type = chat::StructuredStreamEventType::ToolCallDelta;
         syntheticEvent.text = std::move(rawBlock);
-        constexpr std::string_view kOpen = "<tool_call>", kClose = "</tool_call>";
-        if (syntheticEvent.text.size() >= kOpen.size() + kClose.size() &&
-            syntheticEvent.text.compare(0, kOpen.size(), kOpen) == 0 &&
-            syntheticEvent.text.compare(syntheticEvent.text.size() - kClose.size(), kClose.size(), kClose) == 0) {
-            const auto inner = Trim(std::string_view(syntheticEvent.text).substr(
-                kOpen.size(), syntheticEvent.text.size() - kOpen.size() - kClose.size()));
+        ToolEnvelope envelope{};
+        if (const auto unwrapped = UnwrapToolEnvelope(syntheticEvent.text, &envelope)) {
+            const auto inner = Trim(*unwrapped);
+            const bool isAtemEnvelope = (envelope.open == kAtemFunctionCallsEnvelope.open);
             chat::ChatToolCall parsedCall;
-            if (!inner.empty() && inner.front() != '{' &&
+            if (!inner.empty() && (isAtemEnvelope || inner.front() != '{') &&
                 chat::parse_tool_call_content(std::string(inner), parsedCall)) {
                 syntheticEvent.tool_calls.push_back(std::move(parsedCall));
             }
@@ -820,14 +889,17 @@ struct ChatOutput::State {
                              std::string& deltaField,
                              std::vector<std::string>& frames) {
         if (!activeTool.Active()) {
-            activeTool.mode = IncrementalToolState::Mode::Undecided;
-            activeTool.rawBlock = "<tool_call>";
+            activeTool.envelope = EnvelopeFromTags(parser.active_tool_open(), parser.active_tool_close());
+            activeTool.rawBlock = std::string(activeTool.envelope.open);
+            activeTool.mode = (activeTool.envelope.open == kToolCallEnvelope.open)
+                ? IncrementalToolState::Mode::Undecided
+                : IncrementalToolState::Mode::BufferedFallback;
         }
 
         if (activeTool.mode == IncrementalToolState::Mode::BufferedFallback) {
             if (!chunk.empty()) activeTool.rawBlock.append(chunk.data(), chunk.size());
             if (closed) {
-                activeTool.rawBlock += "</tool_call>";
+                activeTool.rawBlock.append(activeTool.envelope.close.data(), activeTool.envelope.close.size());
                 std::string block = std::move(activeTool.rawBlock);
                 activeTool.Reset();
                 EmitBufferedToolBlock(std::move(block), deltaText, deltaField, frames);
@@ -857,7 +929,7 @@ struct ChatOutput::State {
         }
         if (activeTool.buf.empty()) {
             if (closed) {
-                activeTool.rawBlock += "</tool_call>";
+                activeTool.rawBlock.append(activeTool.envelope.close.data(), activeTool.envelope.close.size());
                 std::string block = std::move(activeTool.rawBlock);
                 activeTool.Reset();
                 EmitBufferedToolBlock(std::move(block), deltaText, deltaField, frames);
@@ -873,7 +945,7 @@ struct ChatOutput::State {
             activeTool.buf.clear();
             activeTool.mode = IncrementalToolState::Mode::BufferedFallback;
             if (closed) {
-                activeTool.rawBlock += "</tool_call>";
+                activeTool.rawBlock.append(activeTool.envelope.close.data(), activeTool.envelope.close.size());
                 std::string block = std::move(activeTool.rawBlock);
                 activeTool.Reset();
                 EmitBufferedToolBlock(std::move(block), deltaText, deltaField, frames);
@@ -885,7 +957,7 @@ struct ChatOutput::State {
             activeTool.buf.clear();
             activeTool.mode = IncrementalToolState::Mode::BufferedFallback;
             if (closed) {
-                activeTool.rawBlock += "</tool_call>";
+                activeTool.rawBlock.append(activeTool.envelope.close.data(), activeTool.envelope.close.size());
                 std::string block = std::move(activeTool.rawBlock);
                 activeTool.Reset();
                 EmitBufferedToolBlock(std::move(block), deltaText, deltaField, frames);
@@ -897,7 +969,7 @@ struct ChatOutput::State {
         if (gt == std::string::npos) {
             if (closed) {
                 activeTool.buf.clear();
-                activeTool.rawBlock += "</tool_call>";
+                activeTool.rawBlock.append(activeTool.envelope.close.data(), activeTool.envelope.close.size());
                 std::string block = std::move(activeTool.rawBlock);
                 activeTool.Reset();
                 EmitBufferedToolBlock(std::move(block), deltaText, deltaField, frames);
@@ -1227,17 +1299,20 @@ struct ChatOutput::State {
                     } else {
                         if (stream && extractTools) {
                             auto finishSink = [&](std::string_view chunk, bool closed) {
-                                // StructuredStreamParser only holds a partial prefix of "</tool_call>"
-                                // in State::ToolCall. When StopToken arrives mid-closing-tag after
-                                // a parameter or </function>, retain the fragment for the incomplete-block
-                                // handler below instead of throwing a mid-stream malformed XML error.
-                                constexpr std::string_view kToolCloseTag = "</tool_call>";
+                                // StructuredStreamParser only holds a partial prefix of the active
+                                // closing tag in State::ToolCall. When StopToken arrives mid-closing-tag
+                                // after a parameter or </function>, retain the fragment for the
+                                // incomplete-block handler below instead of throwing a mid-stream
+                                // malformed XML error.
+                                const std::string_view closeTag = activeTool.Active()
+                                    ? activeTool.envelope.close
+                                    : parser.active_tool_close();
                                 if (!closed &&
                                     activeTool.mode == IncrementalToolState::Mode::XmlStreaming &&
                                     (activeTool.xmlState == IncrementalToolState::XmlState::BetweenParams ||
                                      activeTool.xmlState == IncrementalToolState::XmlState::AfterFunction) &&
-                                    !chunk.empty() && chunk.size() < kToolCloseTag.size() &&
-                                    kToolCloseTag.compare(0, chunk.size(), chunk) == 0) {
+                                    !chunk.empty() && chunk.size() < closeTag.size() &&
+                                    closeTag.compare(0, chunk.size(), chunk) == 0) {
                                     activeTool.buf.append(chunk.data(), chunk.size());
                                     return;
                                 }
@@ -1248,24 +1323,31 @@ struct ChatOutput::State {
                             parser.finish(events);
                         }
                         if (extractTools && summary.endReason == wire::EndReason::StopToken) {
-                            constexpr std::string_view kOpenTag = "<tool_call>", kCloseTag = "</tool_call>";
                             constexpr std::string_view kFuncOpen = "<function=", kFuncClose = "</function>";
                             constexpr std::string_view kParamClose = "</parameter>";
                             for (auto& event : events) {
                                 if (event.type != chat::StructuredStreamEventType::ToolCallDelta) continue;
-                                if (event.text.size() < kOpenTag.size() ||
-                                    event.text.compare(0, kOpenTag.size(), kOpenTag) != 0) continue;
-                                if (event.text.size() >= kOpenTag.size() + kCloseTag.size() &&
-                                    event.text.compare(event.text.size() - kCloseTag.size(), kCloseTag.size(), kCloseTag) == 0) {
-                                    continue;
-                                }
-                                const std::string inner = Trim(std::string_view(event.text).substr(kOpenTag.size()));
-                                if (inner.rfind(kFuncOpen, 0) == 0 &&
+                                const auto envelope = MatchToolEnvelopeOpen(event.text);
+                                if (!envelope || MatchCompleteToolEnvelope(event.text).has_value()) continue;
+                                const std::string inner = Trim(std::string_view(event.text).substr(envelope->open.size()));
+                                if (envelope->open == kAtemFunctionCallsEnvelope.open) {
+                                    if (IsStrictAtemInvokeBlock(inner)) {
+                                        chat::ChatToolCall parsedCall;
+                                        if (chat::parse_tool_call_content(inner, parsedCall)) {
+                                            event.text = std::string(envelope->open) + inner + std::string(envelope->close);
+                                            event.tool_calls.clear();
+                                            event.tool_calls.push_back(std::move(parsedCall));
+                                            if (warnings.size() < 4) {
+                                                warnings.emplace_back("Recovered complete XML tool_call block missing closing </atem:function_calls> at stop_token");
+                                            }
+                                        }
+                                    }
+                                } else if (inner.rfind(kFuncOpen, 0) == 0 &&
                                     inner.size() >= kFuncClose.size() &&
                                     inner.compare(inner.size() - kFuncClose.size(), kFuncClose.size(), kFuncClose) == 0) {
                                     chat::ChatToolCall parsedCall;
                                     if (chat::parse_tool_call_content(inner, parsedCall)) {
-                                        event.text = std::string(kOpenTag) + inner + std::string(kCloseTag);
+                                        event.text = std::string(envelope->open) + inner + std::string(envelope->close);
                                         event.tool_calls.clear();
                                         event.tool_calls.push_back(std::move(parsedCall));
                                         if (warnings.size() < 4) {
@@ -1278,7 +1360,7 @@ struct ChatOutput::State {
                                     const std::string closedInner = inner + std::string(kFuncClose);
                                     chat::ChatToolCall parsedCall;
                                     if (chat::parse_tool_call_content(closedInner, parsedCall)) {
-                                        event.text = std::string(kOpenTag) + closedInner + std::string(kCloseTag);
+                                        event.text = std::string(envelope->open) + closedInner + std::string(envelope->close);
                                         event.tool_calls.clear();
                                         event.tool_calls.push_back(std::move(parsedCall));
                                         if (warnings.size() < 4) {
@@ -1288,7 +1370,7 @@ struct ChatOutput::State {
                                 } else if (inner.size() >= 2 && inner.front() == '{' && inner.back() == '}') {
                                     try {
                                         (void)ParseBody(inner, kProtocolMaxBodyBytes);
-                                        event.text = std::string(kOpenTag) + inner + std::string(kCloseTag);
+                                        event.text = std::string(envelope->open) + inner + std::string(envelope->close);
                                         if (warnings.size() < 4) {
                                             warnings.emplace_back("Recovered complete JSON tool_call block missing closing </tool_call> at stop_token");
                                         }
@@ -1301,11 +1383,9 @@ struct ChatOutput::State {
                         if ((summary.endReason == wire::EndReason::Length ||
                              (summary.endReason == wire::EndReason::StopToken && !requireTool)) &&
                             extractTools) {
-                            constexpr std::string_view kCloseTag = "</tool_call>";
                             for (auto& event : events) {
                                 if (event.type == chat::StructuredStreamEventType::ToolCallDelta &&
-                                    (event.text.size() < kCloseTag.size() ||
-                                     event.text.compare(event.text.size() - kCloseTag.size(), kCloseTag.size(), kCloseTag) != 0)) {
+                                    !MatchCompleteToolEnvelope(event.text).has_value()) {
                                     if (summary.endReason == wire::EndReason::StopToken) {
                                         const std::string tailRaw = event.text.size() > 256
                                             ? event.text.substr(event.text.size() - 256)
@@ -1384,18 +1464,31 @@ struct ChatOutput::State {
                                     }
                                 } else if (summary.endReason == wire::EndReason::StopToken &&
                                            activeTool.mode == IncrementalToolState::Mode::BufferedFallback) {
-                                    constexpr std::string_view kOpenTag = "<tool_call>";
-                                    if (activeTool.rawBlock.size() > kOpenTag.size() &&
-                                        activeTool.rawBlock.compare(0, kOpenTag.size(), kOpenTag) == 0) {
-                                        const std::string inner = Trim(std::string_view(activeTool.rawBlock).substr(kOpenTag.size()));
-                                        if (inner.size() >= 2 && inner.front() == '{' && inner.back() == '}') {
+                                    const auto envelope = activeTool.envelope;
+                                    if (activeTool.rawBlock.size() > envelope.open.size() &&
+                                        activeTool.rawBlock.compare(0, envelope.open.size(), envelope.open) == 0) {
+                                        const std::string inner = Trim(std::string_view(activeTool.rawBlock).substr(envelope.open.size()));
+                                        if (envelope.open == kAtemFunctionCallsEnvelope.open) {
+                                            if (IsStrictAtemInvokeBlock(inner)) {
+                                                chat::ChatToolCall parsedCall;
+                                                if (chat::parse_tool_call_content(inner, parsedCall)) {
+                                                    std::string block = std::string(envelope.open) + inner + std::string(envelope.close);
+                                                    activeTool.Reset();
+                                                    EmitBufferedToolBlock(std::move(block), tailText, tailField, frames);
+                                                    if (warnings.size() < 4) {
+                                                        warnings.emplace_back("Recovered complete XML tool_call block missing closing </atem:function_calls> at stop_token");
+                                                    }
+                                                    recovered = true;
+                                                }
+                                            }
+                                        } else if (inner.size() >= 2 && inner.front() == '{' && inner.back() == '}') {
                                             bool validJson = false;
                                             try {
                                                 (void)ParseBody(inner, kProtocolMaxBodyBytes);
                                                 validJson = true;
                                             } catch (...) {}
                                             if (validJson) {
-                                                std::string block = std::string(kOpenTag) + inner + "</tool_call>";
+                                                std::string block = std::string(envelope.open) + inner + std::string(envelope.close);
                                                 activeTool.Reset();
                                                 EmitBufferedToolBlock(std::move(block), tailText, tailField, frames);
                                                 if (warnings.size() < 4) {

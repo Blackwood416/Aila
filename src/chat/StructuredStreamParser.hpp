@@ -41,6 +41,8 @@ public:
                                const ToolChunkSink& tool_sink);
     bool in_reasoning() const noexcept { return state_ == State::Reasoning; }
     bool in_tool_call() const noexcept { return state_ == State::ToolCall; }
+    std::string_view active_tool_open() const noexcept { return active_tool_open_; }
+    std::string_view active_tool_close() const noexcept { return active_tool_close_; }
 
 private:
     enum class State {
@@ -86,6 +88,7 @@ private:
     size_t scan_offset_ = 0;
     size_t next_tool_call_index_ = 0;
     std::string active_think_close_ = "</think>";
+    std::string_view active_tool_open_ = "<tool_call>";
     std::string active_tool_close_ = "</tool_call>";
     bool at_turn_boundary_ = true;
 
