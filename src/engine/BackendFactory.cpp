@@ -490,13 +490,16 @@ public:
     }
     int MaxDecodeWindowWidth() const noexcept override {
         if (dflash2_) return dflash2_->Config().block_size;
-        return mtp_ ? mtp_->ConfiguredWidth() : 1;
+        return mtp_ ? mtp_->MaxWidth() : 1;
     }
     int SpeculativeCapacity() const noexcept override {
         return mtp_ ? mtp_->Capacity() : maxSeqLen_;
     }
-    int ConfiguredMtpWidth() const noexcept override {
-        return mtp_ ? mtp_->ConfiguredWidth() : 1;
+    int MaxMtpWidth() const noexcept override {
+        return mtp_ ? mtp_->MaxWidth() : 1;
+    }
+    void ForceMtpWidth(int width) noexcept override {
+        if (mtp_) mtp_->ForceWidth(width);
     }
     int DFlash2BlockSize() const noexcept override {
         return dflash2_ ? dflash2_->Config().block_size : 1;
@@ -710,8 +713,8 @@ public:
                 return std::nullopt;
             }
             const int effWidth = maxWidth > 0
-                ? std::min(maxWidth, mtp_->ConfiguredWidth())
-                : mtp_->ConfiguredWidth();
+                ? std::min(maxWidth, mtp_->MaxWidth())
+                : mtp_->MaxWidth();
             backend_.LogSessionBoundary(ctx, session, &state, "win-pre", effWidth, -1, pendingToken);
             auto window = mtp_->ForwardWindow(q4eSession, *qs.mtpState, pendingToken, selector, effWidth, sampling);
             backend_.LogSessionBoundary(ctx, session, &state, "win-post", effWidth, -1, window.tokenId);
@@ -1186,7 +1189,7 @@ public:
         if (curLen < 1 || curLen + 2 > cap) return false;
         auto& sess = backend_.DefaultSessionForSpeculative(ctx);
         if (!sess.CanReplayTextSuffix()) return false;
-        outAvailWidth = std::min({mtp_->ConfiguredWidth(), remainingTokens, cap - curLen});
+        outAvailWidth = std::min({mtp_->MaxWidth(), remainingTokens, cap - curLen});
         return outAvailWidth >= 2;
     }
 
@@ -1215,12 +1218,14 @@ public:
         auto& sess = backend_.DefaultSessionForSpeculative(ctx);
         (void)mtp_->ForwardWindow(sess, *legacyMtpState_, warmupIdsHost[0],
                                   [](int) { return false; }, 2, nullptr);
-        for (int w = 2; w <= mtp_->ConfiguredWidth(); ++w) {
+        for (int w = 2; w <= mtp_->MaxWidth(); ++w) {
             if (sess.CurrentLength() + w <= mtp_->Capacity()) {
+                mtp_->ForceWidth(w);
                 (void)mtp_->ForwardWindow(sess, *legacyMtpState_, warmupIdsHost[0],
                                           [](int) { return true; }, w, nullptr);
             }
         }
+        mtp_->ForceWidth(0);
         mtp_->ResetStats();
         backend_.reset();
         mtp_->RestoreSnapshot(*legacyMtpState_, 0);

@@ -38,6 +38,7 @@ struct Qwen4ExpMtpRuntime::L0CopyCapture {
         const void* ckpt_ptr = nullptr;
         const void* state_ptr0 = nullptr;
         const void* ple_ptr = nullptr;
+        const void* ring_ptr = nullptr;
     };
     aurex::Context* actx = nullptr;
     ze_command_queue_handle_t copy_q = nullptr;
@@ -110,6 +111,8 @@ struct Qwen4ExpMtpRuntime::L0RollbackCache {
         const void* dummy_out_ptr = nullptr;
         std::array<ze_command_list_handle_t, 3> gdn_cl{}; // emitted = 1, 2, 3
         std::array<ze_command_list_handle_t, 9> ple_row_cl{}; // rows 0..8 (Stage 0 only)
+        std::array<ze_command_list_handle_t, 3> ring_cl{};    // indexer-K ring slots to restore = 1, 2, 3
+        const void* ring_ptr = nullptr;
         bool valid = false;
     };
     aurex::Context* actx = nullptr;
@@ -136,6 +139,7 @@ struct Qwen4ExpMtpRuntime::L0RollbackCache {
         bool any = false;
         for (auto c : e.gdn_cl) if (c) any = true;
         for (auto c : e.ple_row_cl) if (c) any = true;
+        for (auto c : e.ring_cl) if (c) any = true;
         if (any && actx) {
             try { actx->sync_compute(); } catch (...) {}
             pending = false;
@@ -144,6 +148,9 @@ struct Qwen4ExpMtpRuntime::L0RollbackCache {
             if (c) { (void)zeCommandListDestroy(c); c = nullptr; }
         }
         for (auto& c : e.ple_row_cl) {
+            if (c) { (void)zeCommandListDestroy(c); c = nullptr; }
+        }
+        for (auto& c : e.ring_cl) {
             if (c) { (void)zeCommandListDestroy(c); c = nullptr; }
         }
         e.valid = false;
@@ -161,6 +168,9 @@ struct Qwen4ExpMtpRuntime::L0RollbackCache {
                 if (c) { (void)zeCommandListDestroy(c); c = nullptr; }
             }
             for (auto& c : e.ple_row_cl) {
+                if (c) { (void)zeCommandListDestroy(c); c = nullptr; }
+            }
+            for (auto& c : e.ring_cl) {
                 if (c) { (void)zeCommandListDestroy(c); c = nullptr; }
             }
             e.valid = false;
@@ -197,6 +207,10 @@ struct Qwen4ExpMtpRuntime::StageState {
     Tensor checkpoint;
     Tensor linearInputs;
     Tensor rollbackDummy;
+    // First three indexer-K ring slots of each full-attention layer, taken before the window. Checking three or
+    // four rows may wrap the ring and overwrite them, although the accepted prefix still ends in the old block.
+    Tensor indexerTail;
+    bool verifiedOnL0 = false;
     std::array<int, 48> convHeads{};
     std::array<int, 48> blocks{};
     std::array<int, 2> pleTokens{};
@@ -269,6 +283,10 @@ Qwen4ExpMtpRuntime::Qwen4ExpMtpRuntime(Context& context, Qwen4ExpBnb4Backend& ba
             st->linearInputs = Tensor::allocate(sctx, {st->num_stage_layers, 4, linearAllDim_});
             const int64_t dummyElems = static_cast<int64_t>(std::max(1, nlin)) * 3LL * static_cast<int64_t>(maxGdnVDim_);
             st->rollbackDummy = Tensor::allocate(sctx, {dummyElems}, aila::DType::bf16);
+            if (st->num_stage_layers > nlin && sb.cfg_.indexer_head_dim > 0) {
+                st->indexerTail = Tensor::allocate(
+                    sctx, {st->num_stage_layers - nlin, 3, sb.cfg_.indexer_head_dim}, aila::DType::bf16);
+            }
             stages_.push_back(std::move(st));
         };
 
@@ -287,6 +305,8 @@ Qwen4ExpMtpRuntime::Qwen4ExpMtpRuntime(Context& context, Qwen4ExpBnb4Backend& ba
             : weights;
 
         configuredWidth = std::clamp(aila::env::read_int_raw("AILA_Q4E_MTP_WIDTH", 2), 2, 4);
+
+        promptLookup_ = aila::env::read_flag("AILA_Q4E_MTP_PROMPT_LOOKUP", false);
 
         draft = std::make_unique<Qwen4ExpMtpDraft>(*draftCtx_, *draftTarget_, draftWeights);
         const int hiddenRowsCap = std::min(cap, Qwen4ExpMtpDraft::kMtpBatchEmbedTile);
@@ -347,6 +367,9 @@ Qwen4ExpMtpRuntime::~Qwen4ExpMtpRuntime() {
     if (windows)
         AILA_LOG_INFO("[Q4E MTP] windows=%llu accepted=%llu rate=%.3f",
             (unsigned long long)windows, (unsigned long long)accepted, double(accepted) / double(windows));
+    if (windows && promptLookup_)
+        AILA_LOG_INFO("[Q4E MTP] prompt lookup windows=%llu proposed=%llu accepted=%llu",
+            (unsigned long long)copyWindows_, (unsigned long long)copyProposed_, (unsigned long long)copyAccepted_);
 }
 
 void Qwen4ExpMtpRuntime::SyncPendingL0() {
@@ -471,6 +494,7 @@ void Qwen4ExpMtpRuntime::SaveSnapshot(State& state) {
 }
 
 bool Qwen4ExpMtpRuntime::RestoreSnapshot(State& state, int targetLen) {
+    state.history.Truncate(targetLen);
     WaitPendingL0Capture();
     WaitPendingL0Rollback();
     if (draft) draft->FlushAsyncL0Kv();
@@ -612,6 +636,9 @@ void Qwen4ExpMtpRuntime::ConsumePipelinedPrefillChunk(
 
 void Qwen4ExpMtpRuntime::AfterForward(State& state, int start, const std::vector<int>& tokens) {
     const size_t count = tokens.size();
+    if (promptLookup_ && state.history.Size() == start) {
+        for (const int token : tokens) state.history.Append(token);
+    }
     // If ForwardPrefillPipelined already streamed every micro-chunk into the draft KV via
     // ConsumePipelinedPrefillChunk, state.length has already advanced to start + count.
     if (count > 0 && state.valid && state.length == start + static_cast<int>(count)) {
@@ -724,6 +751,21 @@ void Qwen4ExpMtpRuntime::BindStageCheckpoint(StageState& st, Qwen4ExpBnb4Backend
     }
 }
 
+std::vector<std::pair<bf16*, bf16*>> Qwen4ExpMtpRuntime::IndexerTails(StageState& st, Qwen4ExpBnb4Backend::Session& s) {
+    std::vector<std::pair<bf16*, bf16*>> tails;
+    if (!st.indexerTail.valid()) return tails;
+    const size_t stride = 3u * static_cast<size_t>(st.backend->cfg_.indexer_head_dim);
+    size_t full = 0;
+    for (int l = st.layer_begin; l < st.layer_end; ++l) {
+        if (st.backend->layers_[static_cast<size_t>(l)].is_linear) continue;
+        auto& c = s.layerCaches_[static_cast<size_t>(l)];
+        if (c.indexer_k_tail_only && c.indexer_k.valid())
+            tails.emplace_back(st.indexerTail.data_as<bf16>() + full * stride, c.indexer_k.data_as<bf16>());
+        ++full;
+    }
+    return tails;
+}
+
 void Qwen4ExpMtpRuntime::SubmitStageCheckpoint(StageState& st, const RecurrentCheckpointPtrs& ptrs,
                                                bool capture, int keepPleRows, bool skipLinearState) {
     using vec4 = sycl::vec<float, 4>;
@@ -827,6 +869,8 @@ bool Qwen4ExpMtpRuntime::TrySubmitStageL0CopyCapture(StageState& st, Qwen4ExpBnb
     cap.wait_pending();
     float* ckpt = st.checkpoint.data_as<float>();
     const void* state_ptr0 = (st.num_stage_linear > 0) ? ptrs.linear_state[0] : nullptr;
+    const auto tails = IndexerTails(st, s);
+    const void* ring_ptr = tails.empty() ? nullptr : tails.front().second;
     int slot = -1;
     int empty_slot = -1;
     int lru_slot = 0;
@@ -838,6 +882,7 @@ bool Qwen4ExpMtpRuntime::TrySubmitStageL0CopyCapture(StageState& st, Qwen4ExpBnb
             e.session_gen == s.buffer_generation() &&
             e.ckpt_ptr == ckpt &&
             e.state_ptr0 == state_ptr0 &&
+            e.ring_ptr == ring_ptr &&
             e.ple_ptr == ptrs.ple_conv) {
             slot = i;
             break;
@@ -874,6 +919,15 @@ bool Qwen4ExpMtpRuntime::TrySubmitStageL0CopyCapture(StageState& st, Qwen4ExpBnb
                 return false;
             }
         }
+        for (const auto& [saved, live] : tails) {
+            if (zeCommandListAppendMemoryCopy(e.cl, saved, live,
+                    3u * static_cast<size_t>(st.backend->cfg_.indexer_head_dim) * sizeof(bf16),
+                    nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+                (void)zeCommandListDestroy(e.cl);
+                e.cl = nullptr;
+                return false;
+            }
+        }
         if (zeCommandListAppendBarrier(e.cl, cap.events->event(0), 0, nullptr) != ZE_RESULT_SUCCESS ||
             zeCommandListClose(e.cl) != ZE_RESULT_SUCCESS) {
             (void)zeCommandListDestroy(e.cl);
@@ -884,6 +938,7 @@ bool Qwen4ExpMtpRuntime::TrySubmitStageL0CopyCapture(StageState& st, Qwen4ExpBnb
         e.session_gen = s.buffer_generation();
         e.ckpt_ptr = ckpt;
         e.state_ptr0 = state_ptr0;
+        e.ring_ptr = ring_ptr;
         e.ple_ptr = ptrs.ple_conv;
     }
     auto& active_entry = cap.entries[static_cast<size_t>(slot)];
@@ -914,7 +969,8 @@ void Qwen4ExpMtpRuntime::WaitPendingL0Rollback() {
     if (stage0_slot1_) WaitStageL0Rollback(*stage0_slot1_);
 }
 
-bool Qwen4ExpMtpRuntime::TrySubmitStageL0Rollback(StageState& st, Qwen4ExpBnb4Backend::Session& s, int emitted) {
+bool Qwen4ExpMtpRuntime::TrySubmitStageL0Rollback(StageState& st, Qwen4ExpBnb4Backend::Session& s, int emitted,
+                                                  int ringSlots) {
     static const bool s_l0_rollback = aila::env::read_flag("AILA_Q4E_MTP_L0_ROLLBACK", true);
     if (!s_l0_rollback || emitted < 1 || emitted > 3) return false;
     if ((st.is_first_stage && s.ple_state_.conv_head_dev.valid()) || s.graph_gdn_state_enabled_) return false;
@@ -956,6 +1012,8 @@ bool Qwen4ExpMtpRuntime::TrySubmitStageL0Rollback(StageState& st, Qwen4ExpBnb4Ba
     auto& rb = *st.l0Rollback;
     float* ckpt = st.checkpoint.data_as<float>();
     bf16* dummy_base = st.rollbackDummy.data_as<bf16>();
+    const auto tails = IndexerTails(st, s);
+    const void* ring_ptr = tails.empty() ? nullptr : tails.front().second;
     const void* state_ptr0 = (st.num_stage_linear > 0) ? ptrs.linear_state[0] : nullptr;
     if (!rb.signal_cl) {
         ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
@@ -980,6 +1038,7 @@ bool Qwen4ExpMtpRuntime::TrySubmitStageL0Rollback(StageState& st, Qwen4ExpBnb4Ba
             e.state_ptr0 == state_ptr0 &&
             e.ple_ptr == ptrs.ple_conv &&
             e.dummy_out_ptr == dummy_base &&
+            e.ring_ptr == ring_ptr &&
             (!st.is_first_stage || e.ple_row_cl[0] != nullptr)) {
             slot = i;
             break;
@@ -1015,6 +1074,7 @@ bool Qwen4ExpMtpRuntime::TrySubmitStageL0Rollback(StageState& st, Qwen4ExpBnb4Ba
         e.state_ptr0 = state_ptr0;
         e.ple_ptr = ptrs.ple_conv;
         e.dummy_out_ptr = dummy_base;
+        e.ring_ptr = ring_ptr;
         e.valid = true;
     }
     auto& entry = rb.entries[static_cast<size_t>(slot)];
@@ -1101,6 +1161,24 @@ bool Qwen4ExpMtpRuntime::TrySubmitStageL0Rollback(StageState& st, Qwen4ExpBnb4Ba
         }
     }
 
+    if (tails.empty()) ringSlots = 0;
+    if (ringSlots > 0 && !entry.ring_cl[static_cast<size_t>(ringSlots - 1)]) {
+        ze_command_list_handle_t rcl = nullptr;
+        ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, actx.compute_ordinal(), 0};
+        bool ok = zeCommandListCreate(actx.ze_context(), actx.ze_device(), &cld, &rcl) == ZE_RESULT_SUCCESS;
+        const size_t bytes = static_cast<size_t>(ringSlots) *
+            static_cast<size_t>(st.backend->cfg_.indexer_head_dim) * sizeof(bf16);
+        for (const auto& [saved, live] : tails) {
+            ok = ok && zeCommandListAppendMemoryCopy(rcl, live, saved, bytes, nullptr, 0, nullptr) == ZE_RESULT_SUCCESS;
+        }
+        ok = ok && zeCommandListClose(rcl) == ZE_RESULT_SUCCESS;
+        if (!ok) {
+            if (rcl) (void)zeCommandListDestroy(rcl);
+            return false;
+        }
+        entry.ring_cl[static_cast<size_t>(ringSlots - 1)] = rcl;
+    }
+
     s.InvalidateMtpRestoreState();
     int li = 0;
     for (int l = st.layer_begin; l < st.layer_end; ++l) {
@@ -1126,7 +1204,7 @@ bool Qwen4ExpMtpRuntime::TrySubmitStageL0Rollback(StageState& st, Qwen4ExpBnb4Ba
         s.ple_state_.conv_head = (st.pleHead + emitted) % 9;
     }
 
-    ze_command_list_handle_t batch[11]{};
+    ze_command_list_handle_t batch[12]{};
     uint32_t batch_n = 0;
     batch[batch_n++] = gcl;
     if (st.is_first_stage) {
@@ -1134,6 +1212,7 @@ bool Qwen4ExpMtpRuntime::TrySubmitStageL0Rollback(StageState& st, Qwen4ExpBnb4Ba
             batch[batch_n++] = entry.ple_row_cl[(st.pleHead + k) % 9];
         }
     }
+    if (ringSlots > 0) batch[batch_n++] = entry.ring_cl[static_cast<size_t>(ringSlots - 1)];
     batch[batch_n++] = rb.signal_cl;
     rb.events->reset(0);
     if (zeCommandQueueExecuteCommandLists(actx.ze_compute_queue(), batch_n, batch, nullptr) != ZE_RESULT_SUCCESS) {
@@ -1170,6 +1249,10 @@ bool Qwen4ExpMtpRuntime::CaptureStage(StageState& st, Qwen4ExpBnb4Backend::Sessi
         return true;
     }
     SubmitStageCheckpoint(st, ptrs, true);
+    for (const auto& [saved, live] : IndexerTails(st, s)) {
+        st.ctx->queue().memcpy(saved, live,
+            3u * static_cast<size_t>(st.backend->cfg_.indexer_head_dim) * sizeof(bf16));
+    }
     return false;
 }
 
@@ -1239,10 +1322,21 @@ void Qwen4ExpMtpRuntime::RestoreStage(StageState& st, Qwen4ExpBnb4Backend::Sessi
 
 bool Qwen4ExpMtpRuntime::RollbackStage(StageState& st, Qwen4ExpBnb4Backend::Session& s,
                                        const std::array<int, 4>& proposal, int start, int emitted,
-                                       bool verifyOrder) {
-    const bool l0RollbackOk = !verifyOrder && TrySubmitStageL0Rollback(st, s, emitted);
+                                       bool verifyOrder, int width) {
+    // The L0 check compacts the ring as soon as the window crosses a block. If the accepted prefix does not
+    // cross it, the slots in front of the window hold rejected tokens and must come back from the checkpoint.
+    const int ratio = st.backend->cfg_.indexer_compress_ratio > 0 ? st.backend->cfg_.indexer_compress_ratio : 4;
+    const int used = start % ratio;
+    const int ringSlots = (st.verifiedOnL0 && used + width > ratio && used + emitted < ratio) ? used : 0;
+    const bool l0RollbackOk = !verifyOrder && TrySubmitStageL0Rollback(st, s, emitted, ringSlots);
     if (!l0RollbackOk) {
         RestoreStage(st, s, emitted, !verifyOrder, /*publishGdnHeads=*/false);
+        if (ringSlots > 0) {
+            for (const auto& [saved, live] : IndexerTails(st, s)) {
+                st.ctx->queue().memcpy(live, saved, static_cast<size_t>(ringSlots) *
+                    static_cast<size_t>(st.backend->cfg_.indexer_head_dim) * sizeof(bf16));
+            }
+        }
         const float* ckpt_base = st.checkpoint.data_as<float>();
         int linear_idx = 0;
         for (int l = st.layer_begin; l < st.layer_end; ++l) {
@@ -1347,22 +1441,22 @@ bool Qwen4ExpMtpRuntime::RollbackStage(StageState& st, Qwen4ExpBnb4Backend::Sess
 
 bool Qwen4ExpMtpRuntime::RollbackAll(Qwen4ExpBnb4Backend::Session& headSess,
                                      const std::array<int, 4>& proposal, int start, int emitted,
-                                     bool verifyOrder) {
+                                     bool verifyOrder, int width) {
     const size_t n = stages_.size();
     if (n == 1) {
-        return RollbackStage(*stages_[0], headSess, proposal, start, emitted, verifyOrder);
+        return RollbackStage(*stages_[0], headSess, proposal, start, emitted, verifyOrder, width);
     }
     std::vector<bool> ok(n, false);
     for (size_t s = 1; s < n; ++s) {
         auto& peer = headTarget.pp_peers_[s - 1];
         auto& peer_sess = StageSession(headSess, s);
         peer.worker->Submit([&, s]() {
-            ok[s] = RollbackStage(*stages_[s], peer_sess, proposal, start, emitted, verifyOrder);
+            ok[s] = RollbackStage(*stages_[s], peer_sess, proposal, start, emitted, verifyOrder, width);
         });
     }
     std::exception_ptr first_err;
     try {
-        ok[0] = RollbackStage(*stages_[0], headSess, proposal, start, emitted, verifyOrder);
+        ok[0] = RollbackStage(*stages_[0], headSess, proposal, start, emitted, verifyOrder, width);
     } catch (...) {
         first_err = std::current_exception();
     }
@@ -1387,6 +1481,11 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     static const float s_margin_th2 = read_margin_threshold("AILA_Q4E_MTP_MARGIN_TH2");
     static const float s_verify_margin_th2 = read_margin_threshold("AILA_Q4E_MTP_VERIFY_MARGIN_TH2");
     static const float s_verify_margin_th3 = read_margin_threshold("AILA_Q4E_MTP_VERIFY_MARGIN_TH3");
+    // AILA_Q4E_MTP_PROMPT_LOOKUP: when the current ending has occurred before in this session, the window grows with the
+    // tokens that followed it there. The decision looks only at earlier tokens, never at the tokens it adds, so the
+    // sampled distribution stays exact.
+    constexpr int kLookupMin = 5;      // matching tokens before copied tokens may follow the model's own draft
+    constexpr int kLookupSure = 12;    // matching tokens that also replace the model's draft
     const bool do_sample = sampling != nullptr && sampling->config.do_sample &&
         !sampling->config.has_penalties() &&
         ops::can_use_device_sampling(draftTarget_->vocab_size(), sampling->config);
@@ -1394,10 +1493,12 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     using Clock = std::chrono::steady_clock;
     const auto t0 = s_work_summary ? Clock::now() : Clock::time_point{};
     const int start = s.CurrentLength();
-    const int reqWidth = maxWidth > 0 ? maxWidth : configuredWidth;
-    int width = std::clamp(reqWidth, 2, std::min(4, capacity - start));
+    const int reqWidth = maxWidth > 0 ? maxWidth : MaxWidth();
+    const int limit = std::clamp(reqWidth, 2, std::min(4, capacity - start));
+    const bool lookup = promptLookup_ && forcedWidth_ == 0;
+    int width = forcedWidth_ > 0 ? std::min(forcedWidth_, limit) : lookup ? std::min(configuredWidth, limit) : limit;
     if (state.draft && state.draft->cache.kv_stream_enabled) {
-        draft->EnsureKvHostCapacity(*state.draft, start + width);
+        draft->EnsureKvHostCapacity(*state.draft, start + limit);
     }
     const auto headAllocations = headCtx.device_allocation_count();
     const auto draftAllocations = draftCtx_->device_allocation_count();
@@ -1436,21 +1537,49 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     const bool useL0DraftArgmax = (!do_sample && !banned);
     const bool entrySyclIdle = state.syclQueueIdleAfterTail;
     state.syclQueueIdleAfterTail = false;
-    draft->Step(*state.draft, state.lastHidden.data_as<bf16>(), proposal[0], start - 1, false,
-                &CaptureHook::Run, &captureHook,
-                useL0DraftArgmax ? &l0DraftArgmax : nullptr,
-                useL0DraftArgmax ? &l0DraftMargin : nullptr,
-                entrySyclIdle);
-    bool allDraftL0 = draft->LastStepUsedL0();
+    int copiedFrom = 0;
+    int copyLength = 0;
+    const auto appendCopy = [&](int from, int least) {
+        if (!lookup || from >= limit || state.history.Size() != start) return false;
+        const auto match = state.history.Find(proposal.data(), from);
+        if (match.length < least) return false;
+        const int taken = state.history.Take(match, proposal.data(), from, limit - from);
+        if (taken <= 0) return false;
+        for (int d = from; do_sample && d < from + taken; ++d) {     // a copied token is a certain draft
+            const size_t at = static_cast<size_t>(d - 1) * 64u;
+            std::fill_n(draftTopkIdsHost_ + at, 64, -1);
+            std::fill_n(draftTopkProbsHost_ + at, 64, 0.0f);
+            draftTopkIdsHost_[at] = proposal[static_cast<size_t>(d)];
+            draftTopkProbsHost_[at] = 1.0f;
+        }
+        copiedFrom = from;
+        copyLength = match.length;
+        width = from + taken;
+        return true;
+    };
+    // After a long match even the first token is copied; the draft model then only records its key and value.
+    const bool sureCopy = limit > 2 && appendCopy(1, kLookupSure);
+    if (sureCopy) {
+        draft->Step(*state.draft, state.lastHidden.data_as<bf16>(), proposal[0], start - 1, true);
+    } else {
+        draft->Step(*state.draft, state.lastHidden.data_as<bf16>(), proposal[0], start - 1, false,
+                    &CaptureHook::Run, &captureHook,
+                    useL0DraftArgmax ? &l0DraftArgmax : nullptr,
+                    useL0DraftArgmax ? &l0DraftMargin : nullptr,
+                    entrySyclIdle);
+    }
+    bool allDraftL0 = !sureCopy && draft->LastStepUsedL0();
     // Only the tail stage's compute queue was synchronized by draft->Step L0 execution.
     if (allDraftL0 && stages_.back()->l0Rollback) stages_.back()->l0Rollback->pending = false;
     float margin1 = -1.0f;
     float margin2 = -1.0f;
     float margin3 = -1.0f;
-    if (banned) {
+    if (banned && !sureCopy) {
         ops::mask_banned_logits_bf16(*draftCtx_, draftTarget_->buf_.logits, 1, vocab, *banned);
     }
-    if (do_sample) {
+    if (sureCopy) {
+        // proposal[1..] is already filled in
+    } else if (do_sample) {
         const float u1 = uniform(sampling->rng);
         aurex::sample_topk_topp_bf16(
             draftCtx_->aurex(), draftTarget_->buf_.logits.data_as<bf16>(), vocab,
@@ -1469,7 +1598,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     }
     const int savedDraftBlocksAfterStep1 = state.draft->cache.num_compressed_blocks;
     if (apply_margin_gates && width >= 3 && s_margin_th1 > 0.0f && margin1 < s_margin_th1) width = 2;
-    for (int d = 2; d < width; ++d) {
+    for (int d = 2; !sureCopy && d < width; ++d) {
         int l0ArgD = -1;
         float l0MarginD = -1.0f;
         draft->Step(*state.draft, draftTarget_->buf_.hidden4.data_as<bf16>(), proposal[d - 1], start + d - 2, false,
@@ -1510,6 +1639,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     }
     if (apply_margin_gates && width == 3 && s_verify_margin_th2 > 0.0f && margin2 >= 0.0f && margin2 < s_verify_margin_th2) width = 2;
     if (apply_margin_gates && width == 4 && s_verify_margin_th3 > 0.0f && margin3 >= 0.0f && margin3 < s_verify_margin_th3) width = 3;
+    if (!sureCopy) (void)appendCopy(width, kLookupMin);
     if (!captureHook.captured) {
         captureHook.used_l0_copy = CaptureAll(s, /*tailSyclAlreadyIdle=*/false, captureHook.stage_used_l0);
     }
@@ -1542,6 +1672,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
                 for (auto& st : stages) {
                     st->backend->verification_linear_inputs_for_test_ = nullptr;
                     st->backend->mtp_sycl_idle_for_l0_ = false;
+                    st->backend->dflash2_capture_.indexer_tail_rollback_safe = false;
                 }
             }
         } captureInputs{stages_};
@@ -1549,6 +1680,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
         for (size_t si = 0; si < stages_.size(); ++si) {
             auto& st = *stages_[si];
             st.backend->verification_linear_inputs_for_test_ = st.linearInputs.data_as<bf16>();
+            st.backend->dflash2_capture_.indexer_tail_rollback_safe = st.indexerTail.valid();
             const bool st_cap_l0 = si < captureHook.stage_used_l0.size() && captureHook.stage_used_l0[si];
             const bool st_sycl_idle = (si == stages_.size() - 1) ? allDraftL0 : st.syclQueueIdle;
             st.backend->mtp_sycl_idle_for_l0_ = (st_cap_l0 && st_sycl_idle && !do_sample && !banned);
@@ -1559,6 +1691,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
         options.keep_logits_on_tail_stage = headTarget.is_pipeline_head();
         headTarget.ForwardImpl(headCtx, s, ids.data_as<int>(), width, false, options);
     }
+    for (auto& st : stages_) st->verifiedOnL0 = st->backend->last_forward_was_l0_;
 
     // Track whether non-tail stages stayed off SYCL during verification (for next step's L0 Copy Capture).
     for (size_t si = 0; si + 1 < stages_.size(); ++si) {
@@ -1735,7 +1868,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     }
     if (emitted < width) {
         static const bool verifyOrder = aila::env::read_flag("AILA_Q4E_VERIFY_GDN_ORDER", false);
-        const bool tailL0RollbackOk = RollbackAll(s, proposal, start, emitted, verifyOrder);
+        const bool tailL0RollbackOk = RollbackAll(s, proposal, start, emitted, verifyOrder, width);
         if (!tailL0RollbackOk) {
             zeroSyclTailUsed = false;
         }
@@ -1748,6 +1881,7 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
         for (size_t si = 0; si < stages_.size(); ++si) {
             auto& st = *stages_[si];
             auto& st_sess = StageSession(s, si);
+            if (st.verifiedOnL0) continue;   // the L0 check has already compacted the ring
             st.backend->CommitStreamedIndexerTail(*st.ctx, st_sess, start, committedLen);
             if (crossedBlock) {
                 for (int l = st.layer_begin; l < st.layer_end; ++l) {
@@ -1784,7 +1918,13 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
     }
     state.length = s.currentLength_;
     state.maxValidDraftLength = state.length;
+    if (promptLookup_ && state.history.Size() == start) {
+        for (int d = 0; d < emitted; ++d) state.history.Append(proposal[static_cast<size_t>(d)]);
+    }
     ++windows; accepted += (emitted > 1 ? 1 : 0);
+    if (copiedFrom > 0) {
+        ++copyWindows_; copyProposed_ += width - copiedFrom; copyAccepted_ += std::max(0, emitted - copiedFrom);
+    }
     if (!state.syclQueueIdleAfterTail) {
         try {
             (void)draftCtx_->queue().ext_oneapi_submit_barrier()
@@ -1796,10 +1936,10 @@ aila::inference::DecodeWindowResult Qwen4ExpMtpRuntime::ForwardWindow(
         auto ms = [](Clock::time_point a, Clock::time_point b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
         };
-        AILA_LOG_INFO("[Q4E MtpWindow] pos=%d count=%d emitted=%d accepted=%d window_ms=%.3f draft_ms=%.3f verify_ms=%.3f tail_ms=%.3f m1=%.2f m2=%.2f m3=%.2f",
+        AILA_LOG_INFO("[Q4E MtpWindow] pos=%d count=%d emitted=%d accepted=%d window_ms=%.3f draft_ms=%.3f verify_ms=%.3f tail_ms=%.3f m1=%.2f m2=%.2f m3=%.2f copy_from=%d copy_len=%d l0=%d",
             start, width, emitted, emitted - 1,
             ms(t0, t_end), ms(t0, t_draft), ms(t_draft, t_verify), ms(t_verify, t_end),
-            margin1, margin2, margin3);
+            margin1, margin2, margin3, copiedFrom, copyLength, stages_.back()->verifiedOnL0 ? 1 : 0);
     }
     if (headCtx.device_allocation_count() != headAllocations ||
         draftCtx_->device_allocation_count() != draftAllocations) {
@@ -2409,6 +2549,7 @@ bool Qwen4ExpMtpRuntime::ImportPdDraftState(
         return false;
     }
     const auto t0 = std::chrono::steady_clock::now();
+    state.history.Clear();   // the transfer carries no token ids
     WaitPendingL0Capture();
     WaitPendingL0Rollback();
     draft->FlushAsyncL0Kv();

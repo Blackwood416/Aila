@@ -101,6 +101,13 @@ aila_add_host_test(AilaQwen4ExpModelSpecTests
     TIMEOUT 60
 )
 
+aila_add_host_test(AilaQwen4ExpPromptLookupTests
+    SOURCES "${AILA_REPO_ROOT}/tests/models/Qwen4ExpPromptLookupTests.cpp"
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LABELS "cpu;models"
+    TIMEOUT 30
+)
+
 aila_add_host_test(AilaYolo26ModelSpecTests
     SOURCES "${AILA_REPO_ROOT}/tests/vision/Yolo26ModelSpecTests.cpp"
     DEFINES AILA_STATIC_LIB
