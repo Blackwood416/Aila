@@ -67,8 +67,11 @@ set(MOE_CACHE_SOURCES
 set(MODEL_DENSE_SOURCES
     src/ops/muse_glimmer/MuseGlimmerOps.cpp
     src/ops/muse_glimmer/MuseGlimmerL0Ops.cpp
+    src/ops/muse_glimmer/MuseGlimmerBnb4L0Ops.cpp
     src/models/qwen3/Qwen3Backend.cpp
     src/models/muse_glimmer/MuseGlimmerBackend.cpp
+    src/models/muse_glimmer/MuseGlimmerBnb4Backend.cpp
+    src/models/muse_glimmer/MuseGlimmerL0Decode.cpp
     src/models/muse_glimmer/MuseGlimmerOneDnnPrefill.cpp
     src/models/muse_glimmer/MusePrefixCache.cpp
 )

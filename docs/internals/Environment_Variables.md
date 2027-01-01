@@ -673,6 +673,45 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_DF2_PACK_KERNEL` | bool | `1` | Use fused GPU pack kernel for DFlash2 batch Q/K/V buffer assembly. |
 | `AILA_DF2_LPROF` | bool | `0` | Log per-stage timing breakdown inside `DFlash2DraftModel::ForwardBlockBatch`. |
 | `AILA_DFLASH2_L0_BF16_GEMM` | bool | `1` | Use BF16 GEMM path inside DFlash2 Level Zero draft command lists when available. |
+| `AILA_L0_PROPS` | bool | `0` | Print Level Zero device properties on MuseGlimmer L0 ops initialization. |
+| `AILA_MUSE_ATTN_GQA_SPLIT` | bool | `1` | Enable Split-K GQA decode attention inside MuseGlimmer L0 decode graph. |
+| `AILA_MUSE_BATCH_GRAPH` | bool | `1` | Enable Level Zero batched decode command-list graph on MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_BF16_ABSMAX` | bool | `1` | Store INT4Sym/NF4 LM head group scales as BF16 in MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_DECODE_GRAPH` | bool | `1` | Enable Level Zero single-token decode graph on MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_DIRECT_RING_SDPA` | bool | `1` | Read sliding-window ring KV directly in MuseGlimmer SDPA kernels. |
+| `AILA_MUSE_FAST_PREFILL_ATTN` | bool | `1` | Use fused GQA16 prefill attention kernel on MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_FAST_VERIFY_ATTN` | bool | `1` | Use fused GQA16 verify attention kernel on MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_FUSED_NORM` | bool | `1` | Fuse post-norm and residual add in MuseGlimmerBnb4Backend verify batch. |
+| `AILA_MUSE_FUSED_PREFILL_NORM` | bool | `1` | Fuse post-norm and residual add in MuseGlimmerBnb4Backend prefill. |
+| `AILA_MUSE_FUSED_PREFILL_PREP` | bool | `1` | Fuse QK-norm, RoPE, and KV write during MuseGlimmerBnb4Backend prefill. |
+| `AILA_MUSE_HOST_EMBED` | bool | `auto` | Keep MuseGlimmer embedding table in host RAM for large models. |
+| `AILA_MUSE_L0_HEAD_ARGMAX` | bool | `1` | Fuse greedy argmax-margin epilogue inside MuseGlimmer L0 decode head. |
+| `AILA_MUSE_LM_HEAD_INT4SYM` | bool | `1` | Quantize MuseGlimmer untied LM head to INT4Sym (gs=64) in VRAM. |
+| `AILA_MUSE_LM_HEAD_NF4` | bool | `0` | Fallback opt-in NF4 LM head when AILA_MUSE_LM_HEAD_INT4SYM=0. |
+| `AILA_MUSE_LM_HEAD_ONEDNN` | bool | `1` | Use oneDNN s4_ba path for MuseGlimmer LM head at large M. |
+| `AILA_MUSE_LM_HEAD_Q8` | bool | `auto` | Use W8A16 Q8 LM head when INT4Sym/NF4 LM head is disabled. |
+| `AILA_MUSE_LM_HEAD_S4_BA` | bool | `1` | Repack INT4Sym LM head in-place to oneDNN s4 format_tag::ba. |
+| `AILA_MUSE_PARALLEL_LOAD` | bool | `1` | Load MuseGlimmer PP follower stages concurrently across GPUs. |
+| `AILA_MUSE_PP_EVEN_CHUNK` | bool | `1` | Balance MuseGlimmer PP prefill micro-chunks evenly across stages. |
+| `AILA_MUSE_PP_L0_RELAY` | bool | `1` | Use L0-backed relay path for MuseGlimmer PP stage activation transfer. |
+| `AILA_MUSE_PP_PINGPONG` | bool | `1` | Enable 2-stage decode/verify ping-pong on MuseGlimmer PP=2. |
+| `AILA_MUSE_PP_TAIL_CHUNK` | bool | `0` | Opt-in short tail micro-chunk for MuseGlimmer PP prefill. |
+| `AILA_MUSE_PREFILL_CHUNK` | int | `-1` | Override MuseGlimmerBnb4Backend prefill chunk size (-1=auto). |
+| `AILA_MUSE_PREFIX_CACHE` | bool | `0` | Enable opt-in host-RAM 64-token radix prefix cache for MuseGlimmer. |
+| `AILA_MUSE_PREFIX_CACHE_MB` | int | `4096` | Host-RAM budget in MiB for MuseGlimmer radix prefix cache. |
+| `AILA_MUSE_PROFILE_PP_RELAY` | bool | `0` | Log MuseGlimmer PP=2 relay timing diagnostics for decode. |
+| `AILA_MUSE_PROFILE_VERIFY` | bool | `0` | Log per-stage timing breakdown inside MuseGlimmer verify path. |
+| `AILA_MUSE_RING_MULT` | int | `2` | Sliding-window KV ring multiplier (window * mult; clamped to 2..16). |
+| `AILA_MUSE_SPLITK_EPILOGUE` | bool | `1` | Fuse Split-K epilogue in MuseGlimmer L0 verify graph. |
+| `AILA_MUSE_VB_BATCH_ATTN` | bool | `1` | Use batched attention kernel in MuseGlimmer verify batch. |
+| `AILA_MUSE_VB_FUSED_SWIGLU` | bool | `1` | Use fused SwiGLU down-proj in MuseGlimmer verify batch. |
+| `AILA_MUSE_VB_LAYER_PROF` | bool | `0` | Log per-layer timing breakdown in MuseGlimmer verify batch. |
+| `AILA_MUSE_VERIFY_BATCH` | bool | `1` | Enable batched DFlash2 verify execution in MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_VERIFY_GRAPH` | bool | `1` | Enable Level Zero M=2..16 verify command-list graph on MuseGlimmerBnb4Backend. |
+| `AILA_MUSE_VERIFY_L0_PROF` | bool | `0` | Log per-layer L0 timestamp breakdown in MuseGlimmer verify graph. |
+| `AILA_MUSE_WIRE_I8` | bool | `0` | Opt-in symmetric INT8 activation relay for MuseGlimmer PP prefill. |
+| `AILA_PP_COPY_ENGINE` | bool | `0` | Use ordinal-1 L0 Copy Engine for InterGpuTransport pinned-host transfers (default 0). |
+| `AILA_PP_TEST_FAIL_CHUNK` | int | `-1` | Fault-injection hook: fail MuseGlimmer PP prefill at this micro-chunk index (-1=off). |
 
 ---
 

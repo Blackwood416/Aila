@@ -836,8 +836,12 @@ void parse_muse_glimmer(simdjson::dom::element root, ModelSpec& spec) {
     read_float(tc, "post_norm_eps", cfg.post_norm_eps);
     read_float(tc, "output_multiplier", cfg.output_multiplier);
     read_float(tc, "final_logit_softcapping", cfg.final_logit_softcapping);
+    read_bool(tc, "attention_bias", cfg.attention_bias);
     read_bool(tc, "tie_word_embeddings", cfg.tie_word_embeddings);
+    read_bool(tc, "gated_attention", cfg.gated_attention);
     read_int64(tc, "bos_token_id", cfg.bos_token_id);
+    read_int64(tc, "eos_token_id", cfg.eos_token_id);
+    read_int64(tc, "pad_token_id", cfg.pad_token_id);
 
     // Normalize qk_scale_factor across raw native (~43.78) vs pre-folded HF (~3.87)
     float explicit_scale_q = 0.0f;

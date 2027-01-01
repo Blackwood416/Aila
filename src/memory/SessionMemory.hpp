@@ -390,6 +390,22 @@ inline Qwen4ExpSessionResidencyPlan qwen4exp_plan_session_residency(
 }
 
 
+inline int muse_glimmer_layer_kv_rows(
+    const MuseGlimmerTextConfig& config, int capacity, int layer_idx) {
+    if (capacity <= 0) return 0;
+    if (config.sliding_window > 0 && config.is_sliding_layer(layer_idx)) {
+        // Default ring multiplier is 2 (live window + one rewind window for Truncate replay).
+        int mult = 2;
+        if (const char* raw = std::getenv("AILA_MUSE_RING_MULT")) {
+            const int parsed = std::atoi(raw);
+            if (parsed >= 2 && parsed <= 16) mult = parsed;
+        }
+        const int64_t ring_rows = static_cast<int64_t>(config.sliding_window) * mult;
+        return static_cast<int>(std::min<int64_t>(capacity, ring_rows));
+    }
+    return capacity;
+}
+
 inline SessionMemoryReservation muse_glimmer_session_memory(
     const MuseGlimmerTextConfig& config, int capacity) {
     const size_t layers = positive_memory_dimension(config.num_hidden_layers);

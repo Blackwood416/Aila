@@ -44,6 +44,13 @@ public:
 
     virtual void EnsureSlotCapacity(int boundary_idx, size_t min_bytes) = 0;
 
+    // Release a Ready (or leave Empty) boundary slot that was speculatively sent
+    // but will not be consumed by Recv. Safe to call when already Empty.
+    virtual void DiscardSlot(int boundary_idx, uint32_t slot_id) noexcept {
+        (void)boundary_idx;
+        (void)slot_id;
+    }
+
     virtual void Abort(const std::string& reason) noexcept = 0;
     virtual void ResetAbort() noexcept = 0;
 
