@@ -712,7 +712,7 @@ bool Bnb4BitLinear::init_fused_rows_impl(Context& ctx,
 
 bool Bnb4BitLinear::compact_absmax_to_bf16(Context& ctx) {
     if (absmax_bf16_.valid()) return true;
-    if (!absmax_f32_.valid() || in_features_ <= 0 || out_features_ <= 0 ||
+    if (!absmax_f32_.valid() || !is_standard_nf4_qmap_ || in_features_ <= 0 || out_features_ <= 0 ||
         (in_features_ & 255) != 0 || weight_.quant_state.blocksize != 64) {
         return false;
     }
