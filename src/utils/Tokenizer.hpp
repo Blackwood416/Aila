@@ -132,9 +132,14 @@ private:
     // encode/lookup; true_special_token_ids_ tracks tokens with "special": true
     // that decode() should skip, while added_token_ids_ preserves non-special added
     // tokens verbatim).
+    struct SpecialTokenEntry {
+        std::string text;
+        int id = -1;
+    };
     std::unordered_map<std::string, int> special_tokens_;
     std::vector<std::string> special_token_order_;
     std::array<bool, 256> special_first_byte_{};
+    std::array<std::vector<SpecialTokenEntry>, 256> special_token_buckets_{};
     std::unordered_set<int> added_token_ids_;
     std::unordered_set<int> true_special_token_ids_;
 
@@ -142,30 +147,45 @@ private:
         special_token_order_.clear();
         special_token_order_.reserve(special_tokens_.size());
         special_first_byte_.fill(false);
-        for (const auto& [token, _] : special_tokens_) {
+        for (auto& bucket : special_token_buckets_) {
+            bucket.clear();
+        }
+        for (const auto& [token, id] : special_tokens_) {
             if (token.empty()) continue;
             special_token_order_.push_back(token);
-            special_first_byte_[static_cast<unsigned char>(token[0])] = true;
+            const unsigned char first = static_cast<unsigned char>(token[0]);
+            special_first_byte_[first] = true;
+            special_token_buckets_[first].push_back(SpecialTokenEntry{token, id});
         }
         std::sort(special_token_order_.begin(), special_token_order_.end(),
                   [](const std::string& a, const std::string& b) {
                       if (a.size() != b.size()) return a.size() > b.size();
                       return a < b;
                   });
+        for (auto& bucket : special_token_buckets_) {
+            if (bucket.size() > 1) {
+                std::sort(bucket.begin(), bucket.end(),
+                          [](const SpecialTokenEntry& a, const SpecialTokenEntry& b) {
+                              if (a.text.size() != b.text.size()) return a.text.size() > b.text.size();
+                              return a.text < b.text;
+                          });
+            }
+        }
     }
 
     std::string compute_decoded_token(int token_id) const;
     void rebuild_decoded_table();
     void update_decoded_token(int token_id);
 
+    // Reusable per-call BPE scratch buffers (defined in Tokenizer.cpp).
+    struct BpeScratch;
+
     // BPE 编码核心: 将单个 word 进行 O(L log L) 整数索引 BPE 合并并输出 token IDs
-    void bpe_encode(std::string_view word, std::vector<int>& out_ids) const;
+    void bpe_encode(std::string_view word, std::vector<int>& out_ids, BpeScratch& scratch) const;
 
-    // 将 UTF-8 文本拆分为初始 token (byte-level BPE 的初始化)
-    std::vector<std::string> pretokenize(const std::string& text) const;
-    void pretokenize_plain_segment(std::string_view text, std::vector<std::string>& result) const;
-
-    std::vector<std::string> pretokenize_sentencepiece(const std::string& text) const;
+    // 流式预分词 + BPE 编码 (零 per-word string 拷贝)
+    void encode_gpt2_bpe(std::string_view text, std::vector<int>& out_ids) const;
+    void encode_sentencepiece_bpe(std::string_view text, std::vector<int>& out_ids) const;
     void pretokenize_tekken(std::string_view text, std::vector<int>& out_ids) const;
     void tekken_bpe_encode(std::string_view piece, std::vector<int>& out_ids) const;
     bool load_tekken_json(const std::string& tekken_path);

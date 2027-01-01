@@ -1400,6 +1400,335 @@ int main() {
             std::filesystem::remove_all(dir);
             dir.clear();
         }
+
+        // 8. Streaming GPT-2 BPE, first-byte special-token buckets, reusable BpeScratch,
+        //    bounded per-call word cache, SentencePiece span reuse, reload, and 8-thread
+        //    GPT-2 BPE concurrency parity tests.
+        {
+            dir = std::filesystem::temp_directory_path() /
+                  ("aila-tokenizer-stream-bpe-" + std::to_string(current_pid()));
+            std::filesystem::create_directories(dir);
+
+            const std::string g_space = "\xC4\xA0"; // U+0120 (' ')
+            const std::string g_nl = "\xC4\x8A";    // U+010A ('\n')
+            auto byte_to_gpt2 = [&](char c) -> std::string {
+                if (c == ' ') return g_space;
+                if (c == '\n') return g_nl;
+                return std::string(1, c);
+            };
+
+            std::unordered_map<std::string, int> vocab;
+            int next_id = 0;
+            auto add_vocab = [&](const std::string& tok) {
+                if (vocab.find(tok) == vocab.end()) {
+                    vocab[tok] = next_id++;
+                }
+            };
+            add_vocab(g_space);
+            add_vocab(g_nl);
+            for (char c = 'a'; c <= 'z'; ++c) add_vocab(std::string(1, c));
+            for (char c = '0'; c <= '9'; ++c) add_vocab(std::string(1, c));
+            for (char c : std::string("<>/=\"_-!@[]|")) add_vocab(std::string(1, c));
+
+            const std::vector<std::pair<std::string, std::string>> merges = {
+                {"a", "l"}, {"al", "p"}, {"alp", "h"}, {"alph", "a"},
+                {"b", "e"}, {"be", "t"}, {"bet", "a"},
+                {"r", "o"}, {"ro", "o"}, {"roo", "t"},
+                {"i", "t"}, {"it", "e"}, {"ite", "m"},
+                {"n", "a"}, {"na", "m"}, {"nam", "e"},
+                {"v", "a"}, {"va", "l"}, {"val", "u"}, {"valu", "e"},
+                {g_space, "alpha"}, {g_space, "beta"}, {g_space, "item"},
+                {g_space, "i"}, {g_space + "i", "d"},
+                {"<", "/"}, {"=", "\""}, {"\"", ">"}, {"!", "!"},
+                {"a", "a"}, {"aa", "a"}, {"aaa", "a"},
+                {"t", "o"}, {"to", "k"}, {"tok", "e"}, {"toke", "n"},
+            };
+            for (const auto& m : merges) {
+                add_vocab(m.first + m.second);
+            }
+
+            std::unordered_map<std::string, int> ref_ranks;
+            std::string merges_txt = "#version: 0.2\n";
+            for (size_t r = 0; r < merges.size(); ++r) {
+                ref_ranks[merges[r].first + " " + merges[r].second] = static_cast<int>(r);
+                merges_txt += merges[r].first + " " + merges[r].second + "\n";
+            }
+
+            std::string vocab_json = "{";
+            bool first = true;
+            for (const auto& [k, v] : vocab) {
+                if (!first) vocab_json += ",";
+                first = false;
+                vocab_json += "\"" + json_escape(k) + "\":" + std::to_string(v);
+            }
+            vocab_json += "}";
+
+            const int id_im_start = next_id++;
+            const int id_im_end = next_id++;
+            const int id_tool_call = next_id++;
+            const int id_tool_call_v2 = next_id++;
+            const int id_bos = next_id++;
+            const int id_eos = next_id++;
+
+            write_file(dir / "vocab.json", vocab_json);
+            write_file(dir / "merges.txt", merges_txt);
+            write_file(dir / "tokenizer.json",
+                       "{\"added_tokens\":["
+                       "{\"id\":" + std::to_string(id_im_start) + ",\"content\":\"<|im_start|>\",\"special\":true},"
+                       "{\"id\":" + std::to_string(id_im_end) + ",\"content\":\"<|im_end|>\",\"special\":true},"
+                       "{\"id\":" + std::to_string(id_tool_call) + ",\"content\":\"<tool_call>\",\"special\":false},"
+                       "{\"id\":" + std::to_string(id_tool_call_v2) + ",\"content\":\"<tool_call_v2>\",\"special\":false},"
+                       "{\"id\":" + std::to_string(id_bos) + ",\"content\":\"[BOS]\",\"special\":true},"
+                       "{\"id\":" + std::to_string(id_eos) + ",\"content\":\"[EOS]\",\"special\":true}"
+                       "]}");
+
+            Tokenizer stream_tok;
+            check("Streaming GPT-2 BPE fixture loads", stream_tok.load(dir.string()), "stream-bpe");
+
+            auto ref_encode_word = [&](std::string_view w) -> std::vector<int> {
+                std::vector<std::string> pieces;
+                pieces.reserve(w.size());
+                for (char ch : w) pieces.push_back(byte_to_gpt2(ch));
+                return reference_encode_chunk(pieces, vocab, ref_ranks, false);
+            };
+            auto append_vec = [](std::vector<int>& dst, const std::vector<int>& src) {
+                dst.insert(dst.end(), src.begin(), src.end());
+            };
+
+            // 8a. Repeated words (1-byte, cached 2..64B, uncached >64B) vs O(L^2) reference.
+            const std::string exact_64(64, 'a');
+            const std::string over_64(80, 'a');
+            std::string repeated_prompt;
+            std::vector<int> expected_repeated;
+            for (int rep = 0; rep < 12; ++rep) {
+                repeated_prompt += "alpha beta item ! " + exact_64 + " " + over_64 + "\n";
+                append_vec(expected_repeated, ref_encode_word("alpha"));
+                append_vec(expected_repeated, ref_encode_word(" beta"));
+                append_vec(expected_repeated, ref_encode_word(" item"));
+                append_vec(expected_repeated, ref_encode_word(" !"));
+                append_vec(expected_repeated, ref_encode_word(" " + exact_64));
+                append_vec(expected_repeated, ref_encode_word(" " + over_64));
+                append_vec(expected_repeated, ref_encode_word("\n"));
+            }
+            const auto actual_repeated = stream_tok.encode(repeated_prompt);
+            check("Streaming GPT-2 BPE matches O(L^2) reference on repeated/64B/>64B words",
+                  actual_repeated == expected_repeated,
+                  "got=" + std::to_string(actual_repeated.size()) +
+                      " expected=" + std::to_string(expected_repeated.size()));
+
+            // 8b. Cache-cap stress (>4,096 unique words + post-cap repeats) vs O(L^2) reference.
+            std::string many_unique_prompt;
+            std::vector<int> expected_many_unique;
+            many_unique_prompt.reserve(4500 * 10);
+            for (int w = 0; w < 4300; ++w) {
+                std::string word = "w";
+                int x = w;
+                for (int d = 0; d < 4; ++d) {
+                    word.push_back(static_cast<char>('a' + (x % 26)));
+                    x /= 26;
+                }
+                if (w > 0) {
+                    many_unique_prompt.push_back(' ');
+                    append_vec(expected_many_unique, ref_encode_word(" " + word));
+                } else {
+                    append_vec(expected_many_unique, ref_encode_word(word));
+                }
+                many_unique_prompt += word;
+            }
+            // Repeat both an early (cached) word and a late (uncached) word after hitting cap.
+            many_unique_prompt += " waaaa wjjag alpha alpha";
+            append_vec(expected_many_unique, ref_encode_word(" waaaa"));
+            append_vec(expected_many_unique, ref_encode_word(" wjjag"));
+            append_vec(expected_many_unique, ref_encode_word(" alpha"));
+            append_vec(expected_many_unique, ref_encode_word(" alpha"));
+            const auto actual_many_unique = stream_tok.encode(many_unique_prompt);
+            check("Streaming GPT-2 BPE matches O(L^2) reference beyond 4,096-word cache cap",
+                  actual_many_unique == expected_many_unique,
+                  "got=" + std::to_string(actual_many_unique.size()) +
+                      " expected=" + std::to_string(expected_many_unique.size()));
+
+            // 8c. '<'-heavy XML prompt with overlapping '<'-prefixed special tokens.
+            const std::string xml_prompt =
+                "[BOS]<|im_start|><root><item id=\"1\"><name>alpha</name><value>beta</value></item>"
+                "<tool_call_v2><tool_call><item id=\"2\"><name>alpha</name></item></root><|im_end|>[EOS]";
+            std::vector<int> expected_xml;
+            expected_xml.push_back(id_bos);
+            expected_xml.push_back(id_im_start);
+            for (const std::string& piece : std::vector<std::string>{
+                     "<root", "><", "item", " id", "=\"", "1", "\"><", "name", ">", "alpha",
+                     "</", "name", "><", "value", ">", "beta", "</", "value", "></", "item", ">"}) {
+                append_vec(expected_xml, ref_encode_word(piece));
+            }
+            expected_xml.push_back(id_tool_call_v2);
+            expected_xml.push_back(id_tool_call);
+            for (const std::string& piece : std::vector<std::string>{
+                     "<item", " id", "=\"", "2", "\"><", "name", ">", "alpha",
+                     "</", "name", "></", "item", "></", "root", ">"}) {
+                append_vec(expected_xml, ref_encode_word(piece));
+            }
+            expected_xml.push_back(id_im_end);
+            expected_xml.push_back(id_eos);
+            const auto actual_xml = stream_tok.encode(xml_prompt);
+            check("Streaming GPT-2 BPE matches O(L^2) reference on '<'-heavy XML and overlapping specials",
+                  actual_xml == expected_xml,
+                  "got=" + ids_to_string(actual_xml) + " expected=" + ids_to_string(expected_xml));
+
+            // 8d. Dynamic register_special_token updates existing '<' bucket and new '@' bucket.
+            const int id_tool_v2_ext = next_id++;
+            const int id_at_custom = next_id++;
+            stream_tok.register_special_token("<tool_call_v2_ext>", id_tool_v2_ext);
+            stream_tok.register_special_token("@custom", id_at_custom);
+            const auto dyn_ids = stream_tok.encode("<tool_call_v2_ext><tool_call_v2>@custom alpha");
+            std::vector<int> expected_dyn = {id_tool_v2_ext, id_tool_call_v2, id_at_custom};
+            append_vec(expected_dyn, ref_encode_word(" alpha"));
+            check("register_special_token updates first-byte special buckets dynamically",
+                  dyn_ids == expected_dyn,
+                  ids_to_string(dyn_ids));
+
+            // 8e. 8-thread concurrent GPT-2 BPE encode with special tokens, XML, and repeated words.
+            const Tokenizer& shared_gpt2 = stream_tok;
+            const std::vector<std::string> gpt2_thread_inputs = {
+                repeated_prompt,
+                xml_prompt,
+                "<|im_start|>alpha beta item alpha beta item <tool_call_v2_ext> @custom <|im_end|>",
+                many_unique_prompt,
+            };
+            std::vector<std::vector<int>> gpt2_expected;
+            gpt2_expected.reserve(gpt2_thread_inputs.size());
+            for (const auto& inp : gpt2_thread_inputs) {
+                gpt2_expected.push_back(shared_gpt2.encode(inp));
+            }
+            std::atomic<bool> gpt2_race{false};
+            std::vector<std::thread> gpt2_workers;
+            constexpr int kGpt2Threads = 8;
+            constexpr int kGpt2Iters = 20;
+            for (int t = 0; t < kGpt2Threads; ++t) {
+                gpt2_workers.emplace_back([&, t]() {
+                    for (int iter = 0; iter < kGpt2Iters; ++iter) {
+                        const size_t idx =
+                            static_cast<size_t>(t + iter) % gpt2_thread_inputs.size();
+                        if (shared_gpt2.encode(gpt2_thread_inputs[idx]) != gpt2_expected[idx]) {
+                            gpt2_race.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                });
+            }
+            for (auto& w : gpt2_workers) {
+                w.join();
+            }
+            check("Concurrent GPT-2 BPE encode across 8 threads on shared const Tokenizer",
+                  !gpt2_race.load(),
+                  std::to_string(kGpt2Threads) + " threads x " + std::to_string(kGpt2Iters) + " iters");
+
+            // 8f. Reload onto the SAME Tokenizer clears stale special_token_buckets_.
+            auto dir_reload = std::filesystem::temp_directory_path() /
+                              ("aila-tokenizer-stream-reload-" + std::to_string(current_pid()));
+            std::filesystem::create_directories(dir_reload);
+            write_file(dir_reload / "vocab.json", vocab_json);
+            write_file(dir_reload / "merges.txt", merges_txt);
+            // Reload with NO added_tokens at all.
+            check("Reloading GPT-2 BPE tokenizer clears stale special_token_buckets_",
+                  stream_tok.load(dir_reload.string()), "reload");
+            const auto after_reload = stream_tok.encode("<tool_call_v2_ext>@custom");
+            bool contains_stale_special = false;
+            for (int tid : after_reload) {
+                if (tid == id_tool_v2_ext || tid == id_at_custom || tid == id_tool_call_v2) {
+                    contains_stale_special = true;
+                    break;
+                }
+            }
+            check("Reloaded tokenizer no longer matches previously registered special tokens",
+                  !after_reload.empty() && !contains_stale_special,
+                  ids_to_string(after_reload));
+
+            std::filesystem::remove_all(dir_reload);
+            std::filesystem::remove_all(dir);
+            dir.clear();
+
+            // 8g. SentencePiece multi-span normalization buffer reuse with byte fallback.
+            dir = std::filesystem::temp_directory_path() /
+                  ("aila-tokenizer-sp-multispan-" + std::to_string(current_pid()));
+            std::filesystem::create_directories(dir);
+            const std::string sp = "\xe2\x96\x81";
+            std::unordered_map<std::string, int> sp_vocab;
+            int sp_next = 0;
+            auto add_sp = [&](const std::string& tok) {
+                if (sp_vocab.find(tok) == sp_vocab.end()) sp_vocab[tok] = sp_next++;
+            };
+            add_sp(sp);
+            for (char c = 'a'; c <= 'z'; ++c) add_sp(std::string(1, c));
+            const std::vector<std::pair<std::string, std::string>> sp_merges = {
+                {"t", "h"}, {"th", "e"}, {sp, "the"},
+                {"a", "b"}, {"ab", "c"}, {sp, "abc"},
+            };
+            for (const auto& m : sp_merges) add_sp(m.first + m.second);
+            static constexpr char hex[] = "0123456789ABCDEF";
+            for (int b = 0; b < 256; ++b) {
+                std::string fb = "<0x00>";
+                fb[3] = hex[(b >> 4) & 0xF];
+                fb[4] = hex[b & 0xF];
+                add_sp(fb);
+            }
+            const int sp_tag = sp_next++;
+            const int sp_tag_long = sp_next++;
+            std::string sp_vj = "{";
+            bool sp_first = true;
+            for (const auto& [k, v] : sp_vocab) {
+                if (!sp_first) sp_vj += ",";
+                sp_first = false;
+                sp_vj += "\"" + json_escape(k) + "\":" + std::to_string(v);
+            }
+            sp_vj += "}";
+            std::string sp_mj = "[";
+            for (size_t i = 0; i < sp_merges.size(); ++i) {
+                if (i > 0) sp_mj += ",";
+                sp_mj += "[\"" + json_escape(sp_merges[i].first) + "\",\"" +
+                         json_escape(sp_merges[i].second) + "\"]";
+            }
+            sp_mj += "]";
+            write_file(dir / "tokenizer.json",
+                       "{\"normalizer\":{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"" + sp + "\"},"
+                       "\"model\":{\"type\":\"BPE\",\"vocab\":" + sp_vj + ",\"merges\":" + sp_mj + "},"
+                       "\"added_tokens\":["
+                       "{\"id\":" + std::to_string(sp_tag) + ",\"content\":\"<tag>\",\"special\":true},"
+                       "{\"id\":" + std::to_string(sp_tag_long) + ",\"content\":\"<tag_long>\",\"special\":true}"
+                       "]}");
+            Tokenizer sp_multi;
+            check("SentencePiece multi-span fixture loads", sp_multi.load(dir.string()), "sp-multi");
+
+            std::unordered_map<std::string, int> sp_ranks;
+            for (size_t r = 0; r < sp_merges.size(); ++r) {
+                sp_ranks[sp_merges[r].first + " " + sp_merges[r].second] = static_cast<int>(r);
+            }
+            auto ref_sp_span = [&](const std::string& raw) {
+                std::string norm;
+                for (char ch : raw) {
+                    if (ch == ' ') norm += sp;
+                    else norm.push_back(ch);
+                }
+                return reference_encode_chunk(split_utf8_chars(norm), sp_vocab, sp_ranks, true);
+            };
+            const std::string span1 = "the abc the abc \xf0\x9f\x98\x80 the abc";
+            const std::string span2 = "a";
+            const std::string span3 = " \xe9\xbe\x8d the";
+            const std::string multi_prompt = span1 + "<tag_long>" + span2 + "<tag>" + span3;
+            std::vector<int> expected_sp_multi;
+            append_vec(expected_sp_multi, ref_sp_span(span1));
+            expected_sp_multi.push_back(sp_tag_long);
+            append_vec(expected_sp_multi, ref_sp_span(span2));
+            expected_sp_multi.push_back(sp_tag);
+            append_vec(expected_sp_multi, ref_sp_span(span3));
+            const auto actual_sp_multi = sp_multi.encode(multi_prompt);
+            check("SentencePiece reused normalization buffer matches O(L^2) across multi-spans + fallback",
+                  actual_sp_multi == expected_sp_multi &&
+                      sp_multi.decode(actual_sp_multi) == (span1 + span2 + span3),
+                  "got=" + std::to_string(actual_sp_multi.size()) +
+                      " expected=" + std::to_string(expected_sp_multi.size()));
+
+            std::filesystem::remove_all(dir);
+            dir.clear();
+        }
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());
         if (!dir.empty()) {
