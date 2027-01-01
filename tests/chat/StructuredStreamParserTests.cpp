@@ -347,6 +347,125 @@ void run_structured_stream_parser_tests() {
         AILA_CHAT_EXPECT_EQ(collect_text(events, StructuredStreamEventType::ReasoningDelta), std::string("thinking hard"));
         AILA_CHAT_EXPECT_EQ(collect_text(events, StructuredStreamEventType::ContentDelta), std::string("Hello world!"));
     }
+
+    // MuseGlimmer <atem:function_calls> in push/finish mode (with chunk splits)
+    {
+        const std::string raw =
+            " to=self<|message|>Need weather.<|eom|>"
+            "<|start|>assistant to=get_weather<|message|>"
+            "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+            "<atem:parameter name=\"city\">Shanghai</atem:parameter>\n"
+            "<atem:parameter name=\"days\">3</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls><|eom|>";
+        for (size_t step : {size_t(1), size_t(5), size_t(17), raw.size()}) {
+            StructuredStreamParser parser;
+            std::vector<StructuredStreamEvent> events;
+            bool sawAtemEnvelope = false;
+            for (size_t off = 0; off < raw.size(); off += step) {
+                parser.push(raw.substr(off, step), events);
+                if (parser.in_tool_call()) {
+                    AILA_CHAT_EXPECT_EQ(std::string(parser.active_tool_open()), std::string("<atem:function_calls>"));
+                    AILA_CHAT_EXPECT_EQ(std::string(parser.active_tool_close()), std::string("</atem:function_calls>"));
+                    sawAtemEnvelope = true;
+                }
+            }
+            parser.finish(events);
+            if (step < raw.size()) {
+                AILA_CHAT_EXPECT_TRUE(sawAtemEnvelope);
+            }
+            AILA_CHAT_EXPECT_EQ(collect_text(events, StructuredStreamEventType::ReasoningDelta), std::string("Need weather."));
+            std::vector<StructuredStreamEvent> toolEvents;
+            for (const auto& ev : events) {
+                if (ev.type == StructuredStreamEventType::ToolCallDelta) {
+                    toolEvents.push_back(ev);
+                }
+            }
+            AILA_CHAT_EXPECT_EQ(toolEvents.size(), static_cast<size_t>(1));
+            AILA_CHAT_EXPECT_EQ(toolEvents[0].tool_name, std::string("get_weather"));
+            AILA_CHAT_EXPECT_EQ(toolEvents[0].arguments_delta, std::string(R"({"city":"Shanghai","days":3})"));
+            AILA_CHAT_EXPECT_EQ(toolEvents[0].tool_calls.size(), static_cast<size_t>(1));
+            AILA_CHAT_EXPECT_TRUE(toolEvents[0].text.rfind("<atem:function_calls>", 0) == 0);
+            AILA_CHAT_EXPECT_TRUE(toolEvents[0].text.size() >= 22 &&
+                                  toolEvents[0].text.substr(toolEvents[0].text.size() - 22) == "</atem:function_calls>");
+        }
+    }
+
+    // MuseGlimmer <atem:function_calls> in push_with_tool_sink/finish_with_tool_sink mode
+    {
+        const std::string body =
+            "\n<atem:invoke name=\"get_weather\">\n"
+            "<atem:parameter name=\"city\">Beijing</atem:parameter>\n"
+            "</atem:invoke>\n";
+        const std::string raw =
+            "Prefix <atem:function_calls>" + body + "</atem:function_calls>"
+            " mid <tool_call><function=ping></function></tool_call> suffix";
+        for (size_t step : {size_t(1), size_t(4), size_t(13), raw.size()}) {
+            StructuredStreamParser parser;
+            std::vector<StructuredStreamEvent> events;
+            struct SinkBlock {
+                std::string open;
+                std::string close;
+                std::string body;
+                bool closed = false;
+            };
+            std::vector<SinkBlock> blocks;
+            bool inBlock = false;
+            auto sink = [&](std::string_view chunk, bool closed) {
+                if (!inBlock) {
+                    blocks.push_back(SinkBlock{
+                        std::string(parser.active_tool_open()),
+                        std::string(parser.active_tool_close()),
+                        {},
+                        false
+                    });
+                    inBlock = true;
+                }
+                blocks.back().body.append(chunk.data(), chunk.size());
+                if (closed) {
+                    blocks.back().closed = true;
+                    inBlock = false;
+                }
+            };
+            for (size_t off = 0; off < raw.size(); off += step) {
+                parser.push_with_tool_sink(raw.substr(off, step), events, sink);
+            }
+            parser.finish_with_tool_sink(events, sink);
+            AILA_CHAT_EXPECT_EQ(collect_text(events, StructuredStreamEventType::ContentDelta), std::string("Prefix  mid  suffix"));
+            AILA_CHAT_EXPECT_EQ(blocks.size(), static_cast<size_t>(2));
+            AILA_CHAT_EXPECT_EQ(blocks[0].open, std::string("<atem:function_calls>"));
+            AILA_CHAT_EXPECT_EQ(blocks[0].close, std::string("</atem:function_calls>"));
+            AILA_CHAT_EXPECT_EQ(blocks[0].body, body);
+            AILA_CHAT_EXPECT_TRUE(blocks[0].closed);
+            AILA_CHAT_EXPECT_EQ(blocks[1].open, std::string("<tool_call>"));
+            AILA_CHAT_EXPECT_EQ(blocks[1].close, std::string("</tool_call>"));
+            AILA_CHAT_EXPECT_EQ(blocks[1].body, std::string("<function=ping></function>"));
+            AILA_CHAT_EXPECT_TRUE(blocks[1].closed);
+        }
+
+        // Unclosed <atem:function_calls> flushes remaining body with closed=false on finish_with_tool_sink
+        {
+            StructuredStreamParser parser;
+            std::vector<StructuredStreamEvent> events;
+            std::string capturedOpen;
+            std::string capturedClose;
+            std::string capturedBody;
+            bool sawClosed = false;
+            auto sink = [&](std::string_view chunk, bool closed) {
+                if (capturedOpen.empty()) {
+                    capturedOpen = std::string(parser.active_tool_open());
+                    capturedClose = std::string(parser.active_tool_close());
+                }
+                capturedBody.append(chunk.data(), chunk.size());
+                if (closed) sawClosed = true;
+            };
+            parser.push_with_tool_sink("<atem:function_calls><atem:invoke name=\"get_weather\"></atem:invoke></atem:func", events, sink);
+            parser.finish_with_tool_sink(events, sink);
+            AILA_CHAT_EXPECT_EQ(capturedOpen, std::string("<atem:function_calls>"));
+            AILA_CHAT_EXPECT_EQ(capturedClose, std::string("</atem:function_calls>"));
+            AILA_CHAT_EXPECT_EQ(capturedBody, std::string("<atem:invoke name=\"get_weather\"></atem:invoke></atem:func"));
+            AILA_CHAT_EXPECT_TRUE(!sawClosed);
+        }
+    }
 }
 
 } // namespace aila::chat::test

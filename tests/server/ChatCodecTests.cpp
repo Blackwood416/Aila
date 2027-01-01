@@ -3291,6 +3291,219 @@ void Batch3AutoThinkingBudgetReserve(const Fixture& fixture) {
     }
 }
 
+void MuseGlimmerAtemToolEnvelope() {
+    auto makeAtemRequest = [](bool stream, aila::chat::ToolChoice choice = aila::chat::ToolChoice::Auto) {
+        auto prepared = OutputRequest(stream, true, false);
+        prepared.chatRequest.tool_choice = choice;
+        if (choice == aila::chat::ToolChoice::Function) {
+            prepared.chatRequest.tool_choice_function_name = "get_weather";
+        }
+        aila::chat::ChatTool weatherTool;
+        weatherTool.name = "get_weather";
+        weatherTool.parameters_json = R"({
+            "type": "object",
+            "properties": {
+                "city": {"type": "string"},
+                "zip": {"type": "string"},
+                "flag_text": {"type": "string"},
+                "days": {"type": "integer"}
+            }
+        })";
+        prepared.chatRequest.tools.push_back(std::move(weatherTool));
+        aila::chat::ChatTool calcTool;
+        calcTool.name = "calc";
+        calcTool.parameters_json = R"({"type":"object","properties":{"x":{"type":"integer"}}})";
+        prepared.chatRequest.tools.push_back(std::move(calcTool));
+        return prepared;
+    };
+
+    // 1. Non-streaming and streaming <atem:function_calls> with toolStringParams coercion and MuseGlimmer segments.
+    {
+        const std::string block =
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"get_weather\">\n"
+            "<atem:parameter name=\"city\">Shanghai</atem:parameter>\n"
+            "<atem:parameter name=\"zip\">42</atem:parameter>\n"
+            "<atem:parameter name=\"flag_text\">true</atem:parameter>\n"
+            "<atem:parameter name=\"days\">3</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls>";
+        const std::string rawWithReasoning =
+            " to=self<|message|>Need weather.<|eom|>"
+            "<|start|>assistant to=user<|message|>Checking... " + block + "<|eom|>";
+
+        const auto plain = RunOutput(makeAtemRequest(false), rawWithReasoning, rawWithReasoning.size());
+        const auto plainJson = Parse(plain.completion.json);
+        const auto& plainChoice = plainJson["choices"][0];
+        const auto& plainMsg = plainChoice["message"];
+        Expect(plainChoice["finish_reason"].asString() == "tool_calls", "Non-streaming MuseGlimmer finish_reason mismatch");
+        Expect(plainMsg["reasoning_content"].asString() == "Need weather.", "Non-streaming MuseGlimmer reasoning mismatch");
+        Expect(plainMsg["content"].asString() == "Checking... ", "Non-streaming MuseGlimmer content mismatch");
+        Expect(plainMsg["tool_calls"].size() == 1, "Non-streaming MuseGlimmer tool_calls count mismatch");
+        Expect(plainMsg["tool_calls"][0]["function"]["name"].asString() == "get_weather", "Non-streaming MuseGlimmer tool name mismatch");
+        const auto args = Parse(plainMsg["tool_calls"][0]["function"]["arguments"].asString());
+        Expect(args["city"].isString() && args["city"].asString() == "Shanghai" &&
+               args["zip"].isString() && args["zip"].asString() == "42" &&
+               args["flag_text"].isString() && args["flag_text"].asString() == "true" &&
+               args["days"].isInt() && args["days"].asInt() == 3,
+               "MuseGlimmer toolStringParams coercion mismatch");
+        Expect(plain.completion.warnings.empty(), "Valid MuseGlimmer tool output emitted unexpected warnings");
+
+        for (size_t chunk : {size_t(1), size_t(7), rawWithReasoning.size()}) {
+            const auto streamed = RunOutput(makeAtemRequest(true), rawWithReasoning, chunk);
+            const auto view = Inspect(streamed.frames, true, true);
+            Expect(view.finishReason == "tool_calls" && view.errors == 0 &&
+                   view.done == 1 && view.finishes == 1 && view.usageChunks == 1 &&
+                   view.reasoning == "Need weather." && view.content == "Checking... " &&
+                   view.toolCalls == plainMsg["tool_calls"],
+                   "Streaming MuseGlimmer SSE differs from non-streaming baseline for chunk=" + std::to_string(chunk));
+            Expect(streamed.completion.json == plain.completion.json,
+                   "Streaming MuseGlimmer final JSON differs from non-streaming baseline");
+        }
+    }
+
+    // 2. tool_choice enforcement (required, function, none, parallel_tool_calls=false, undeclared).
+    {
+        const std::string weatherCall =
+            "<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Beijing</atem:parameter></atem:invoke></atem:function_calls>";
+        const std::string calcCall =
+            "<atem:function_calls><atem:invoke name=\"calc\"><atem:parameter name=\"x\">7</atem:parameter></atem:invoke></atem:function_calls>";
+
+        for (bool streaming : {false, true}) {
+            auto req = makeAtemRequest(streaming, aila::chat::ToolChoice::Required);
+            const auto okReq = RunOutput(req, weatherCall, 5);
+            Expect(Parse(okReq.completion.json)["choices"][0]["finish_reason"].asString() == "tool_calls",
+                   "MuseGlimmer tool_choice=required did not accept valid call");
+
+            auto fnMatch = makeAtemRequest(streaming, aila::chat::ToolChoice::Function);
+            const auto okFn = RunOutput(fnMatch, weatherCall, 5);
+            Expect(Parse(okFn.completion.json)["choices"][0]["finish_reason"].asString() == "tool_calls",
+                   "MuseGlimmer tool_choice=function did not accept matching tool");
+
+            auto nonePrep = makeAtemRequest(streaming, aila::chat::ToolChoice::None);
+            const auto noneRun = RunOutput(nonePrep, weatherCall, 5);
+            const auto noneJson = Parse(noneRun.completion.json);
+            Expect(noneJson["choices"][0]["message"]["content"].asString() == weatherCall &&
+                   !noneJson["choices"][0]["message"].isMember("tool_calls") &&
+                   !noneRun.completion.warnings.empty(),
+                   "MuseGlimmer tool_choice=none did not retain raw text");
+        }
+
+        auto fnMismatch = makeAtemRequest(true, aila::chat::ToolChoice::Function);
+        ExpectToolFailure(fnMismatch, calcCall, "tool_choice_violation");
+
+        auto noParallel = makeAtemRequest(true, aila::chat::ToolChoice::Auto);
+        noParallel.parallelToolCalls = false;
+        ExpectToolFailure(noParallel, weatherCall + calcCall, "tool_choice_violation");
+
+        const std::string undeclaredCall =
+            "<atem:function_calls><atem:invoke name=\"unknown_tool\"><atem:parameter name=\"x\">1</atem:parameter></atem:invoke></atem:function_calls>";
+        ExpectToolFailure(makeAtemRequest(true), undeclaredCall, "invalid_tool_call");
+    }
+
+    // 3. StopToken recovery for complete <atem:invoke>...</atem:invoke> missing only </atem:function_calls>.
+    {
+        const std::string missingClose =
+            "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+            "<atem:parameter name=\"city\">Tokyo</atem:parameter>\n"
+            "<atem:parameter name=\"zip\">100</atem:parameter>\n"
+            "</atem:invoke>";
+        for (bool streaming : {false, true}) {
+            const auto run = RunOutput(makeAtemRequest(streaming), missingClose, 7, wire::EndReason::StopToken);
+            const auto parsed = Parse(run.completion.json);
+            Expect(!run.completion.failed && run.completion.httpStatus == 200 &&
+                   parsed["choices"][0]["finish_reason"].asString() == "tool_calls" &&
+                   parsed["choices"][0]["message"]["tool_calls"].size() == 1 &&
+                   parsed["choices"][0]["message"]["tool_calls"][0]["function"]["name"].asString() == "get_weather" &&
+                   !run.completion.warnings.empty(),
+                   "Complete <atem:invoke> missing </atem:function_calls> at StopToken did not recover");
+            const auto args = Parse(parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].asString());
+            Expect(args["city"].asString() == "Tokyo" && args["zip"].isString() && args["zip"].asString() == "100",
+                   "Recovered <atem:invoke> arguments or toolStringParams mismatch");
+            if (streaming) {
+                const auto view = Inspect(run.frames, true, true);
+                Expect(view.finishReason == "tool_calls" && view.errors == 0 &&
+                       view.toolCalls.size() == 1 &&
+                       view.toolCalls[0]["function"]["name"].asString() == "get_weather",
+                       "Streamed StopToken recovery for <atem:function_calls> broke SSE");
+            }
+        }
+    }
+
+    // 4. Truncation degradation on EndReason::Length and StopToken (!requireTool) preserves original <atem:function_calls>.
+    {
+        const std::vector<std::string> unclosedBlocks = {
+            "<atem:function_calls><atem:invoke name=\"get_wea",
+            "<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Shang",
+        };
+        for (const auto& text : unclosedBlocks) {
+            ExpectToolFailure(makeAtemRequest(true, aila::chat::ToolChoice::Required), text, "invalid_tool_call", wire::EndReason::StopToken);
+            {
+                const auto reqPrep = makeAtemRequest(false, aila::chat::ToolChoice::Required);
+                ChatOutput out(Identity(), reqPrep);
+                for (const char byte : text) (void)out.PushText(std::string_view(&byte, 1));
+                const auto done = out.Finish(Summary(reqPrep, 7, wire::EndReason::StopToken));
+                Expect(done.failed && done.httpStatus == 502 &&
+                       Parse(done.json)["error"]["code"].asString() == "invalid_tool_call",
+                       "Non-streaming unclosed <atem:function_calls> under required must fail 502");
+            }
+            for (const auto endReason : {wire::EndReason::StopToken, wire::EndReason::Length}) {
+                const std::string expectedFinish = (endReason == wire::EndReason::Length) ? "length" : "stop";
+                for (bool streaming : {false, true}) {
+                    const auto run = RunOutput(makeAtemRequest(streaming), text, 5, endReason);
+                    const auto parsed = Parse(run.completion.json);
+                    Expect(!run.completion.failed && run.completion.httpStatus == 200 &&
+                           parsed["choices"][0]["finish_reason"].asString() == expectedFinish &&
+                           parsed["choices"][0]["message"]["content"].asString() == text &&
+                           !parsed["choices"][0]["message"].isMember("tool_calls") &&
+                           !run.completion.warnings.empty(),
+                           "Unclosed <atem:function_calls> did not degrade to content with original prefix");
+                    if (streaming) {
+                        const auto view = Inspect(run.frames, true, true);
+                        Expect(view.content == text && view.toolCalls.empty() &&
+                               view.finishReason == expectedFinish && view.errors == 0,
+                               "Streamed unclosed <atem:function_calls> did not preserve original prefix in SSE");
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Malformed closed <atem:function_calls> blocks fail with HTTP 502 invalid_tool_call.
+    {
+        const std::vector<std::string> malformed = {
+            "<atem:function_calls>broken</atem:function_calls>",
+            R"(<atem:function_calls>{"name":"get_weather","arguments":{}}</atem:function_calls>)",
+            "<atem:function_calls><atem:invoke></atem:invoke></atem:function_calls>",
+            "<atem:function_calls><atem:invoke name=\"\"></atem:invoke></atem:function_calls>",
+            "<atem:function_calls><atem:invoke name=\"get_weather\" broken></atem:invoke></atem:function_calls>",
+            "<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Beijing</atem:parameter></atem:function_calls>",
+            "<atem:function_calls>prefix<atem:invoke name=\"get_weather\"></atem:invoke></atem:function_calls>",
+            "<atem:function_calls><atem:invoke name=\"get_weather\"></atem:invoke>trailing</atem:function_calls>",
+            "<atem:function_calls><atem:invoke name=\"get_weather\"></atem:invoke><atem:invoke name=\"calc\"></atem:invoke></atem:function_calls>",
+            "<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">a</atem:parameter><atem:parameter name=\"city\">b</atem:parameter></atem:invoke></atem:function_calls>",
+        };
+        for (const auto& text : malformed) {
+            ExpectToolFailure(makeAtemRequest(true), text, "invalid_tool_call");
+            const auto nonStreamPrep = makeAtemRequest(false);
+            ChatOutput out(Identity(), nonStreamPrep);
+            bool failedEarly = false;
+            try {
+                (void)out.PushText(text);
+            } catch (const ApiError& error) {
+                Expect(error.httpStatus == 502 && error.code == "invalid_tool_call",
+                       "Non-streaming malformed <atem:function_calls> threw unexpected error: " + error.code);
+                failedEarly = true;
+            }
+            const auto done = out.Finish(Summary(nonStreamPrep, 5, wire::EndReason::StopToken));
+            Expect(done.failed && done.httpStatus == 502 &&
+                   Parse(done.json)["error"]["code"].asString() == "invalid_tool_call",
+                   "Non-streaming malformed <atem:function_calls> did not fail 502 invalid_tool_call: " + text);
+            (void)failedEarly;
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3341,6 +3554,7 @@ int main() {
             {"batch 1 P0 long SSE, delta splitting, schema-aware XML tools and unclosed thinking", Batch1P0StreamingAndXmlToolFixes},
             {"batch 2 P1 OpenAI compatibility, stop sequences, MCP tools, cache hygiene and reasoning_tokens", [&] { Batch2P1OpenAiCompatibilityAndHygiene(fixture); }},
             {"batch 3 B3-1 incremental XML tool streaming and truncation safety", Batch3IncrementalXmlToolStreaming},
+            {"MuseGlimmer <atem:function_calls> multi-envelope tool support", MuseGlimmerAtemToolEnvelope},
             {"batch 3 B3-3 automatic answer-room thinking budget reserve", [&] { Batch3AutoThinkingBudgetReserve(fixture); }},
             {"issue #13 unified vision image limits (16/17 and legacy 8/9)", [&] {
                 const std::string dataUri =

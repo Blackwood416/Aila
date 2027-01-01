@@ -440,6 +440,7 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
         size_t marker_pos = std::string::npos;
         size_t marker_len = 0;
         ContentMarkerKind marker_kind = ContentMarkerKind::None;
+        std::string_view marker_open_tag;
         std::string marker_close_tag;
         bool hold_for_quote_lookahead = false;
         size_t hold_from = std::string::npos;
@@ -449,14 +450,15 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
                 size_t pos;
                 size_t len;
                 ContentMarkerKind kind;
+                const char* open_tag;
                 const char* close_tag;
                 bool check_fence_quote;
             };
-            Cand best{std::string::npos, 0, ContentMarkerKind::None, "", true};
+            Cand best{std::string::npos, 0, ContentMarkerKind::None, "", "", true};
             auto consider = [&](const char* tag, ContentMarkerKind kind, const char* close_tag, bool check_fq) {
                 const size_t p = buffer_.find(tag, search_pos);
                 if (p != std::string::npos && (best.pos == std::string::npos || p < best.pos)) {
-                    best = {p, std::char_traits<char>::length(tag), kind, close_tag, check_fq};
+                    best = {p, std::char_traits<char>::length(tag), kind, tag, close_tag, check_fq};
                 }
             };
             consider(kThinkOpen, ContentMarkerKind::ThinkOpen, kThinkClose, true);
@@ -500,6 +502,7 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             marker_pos = best.pos;
             marker_len = best.len;
             marker_kind = best.kind;
+            marker_open_tag = best.open_tag;
             marker_close_tag = best.close_tag;
             break;
         }
@@ -567,6 +570,7 @@ void StructuredStreamParser::process(std::vector<StructuredStreamEvent>& out_eve
             scan_offset_ = 0;
             state_ = State::Reasoning;
         } else if (marker_kind == ContentMarkerKind::ToolOpen) {
+            active_tool_open_ = marker_open_tag;
             active_tool_close_ = marker_close_tag;
             at_turn_boundary_ = false;
             if (tool_sink) {
