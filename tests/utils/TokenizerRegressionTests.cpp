@@ -8,6 +8,7 @@
 #include "utils/Tokenizer.hpp"
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cstdio>
@@ -171,6 +172,315 @@ std::string json_escape(const std::string& s) {
             out.push_back('\\');
         }
         out.push_back(c);
+    }
+    return out;
+}
+
+std::string base64_encode_bytes(const std::string& src) {
+    static constexpr char kAlpha[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((src.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i < src.size()) {
+        const uint32_t b0 = static_cast<unsigned char>(src[i++]);
+        const bool has1 = i < src.size();
+        const uint32_t b1 = has1 ? static_cast<unsigned char>(src[i++]) : 0;
+        const bool has2 = i < src.size();
+        const uint32_t b2 = has2 ? static_cast<unsigned char>(src[i++]) : 0;
+        const uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kAlpha[(triple >> 18) & 0x3Fu]);
+        out.push_back(kAlpha[(triple >> 12) & 0x3Fu]);
+        out.push_back(has1 ? kAlpha[(triple >> 6) & 0x3Fu] : '=');
+        out.push_back(has2 ? kAlpha[triple & 0x3Fu] : '=');
+    }
+    return out;
+}
+
+// Reference O(L^2) Tekken BPE encoder mirroring the original Tokenizer::tekken_bpe_encode.
+std::vector<int> reference_tekken_bpe_encode(
+    const std::string& piece,
+    const std::unordered_map<std::string, int>& bytes_to_rank,
+    int num_special) {
+    if (piece.empty()) return {};
+    auto full_it = bytes_to_rank.find(piece);
+    if (full_it != bytes_to_rank.end()) {
+        return {full_it->second + num_special};
+    }
+
+    std::vector<std::string> parts;
+    parts.reserve(piece.size());
+    for (unsigned char b : piece) {
+        parts.emplace_back(1, static_cast<char>(b));
+    }
+
+    std::string merged;
+    while (parts.size() > 1) {
+        int best_rank = INT_MAX;
+        size_t best_idx = parts.size();
+        for (size_t i = 0; i + 1 < parts.size(); ++i) {
+            merged.assign(parts[i]);
+            merged.append(parts[i + 1]);
+            auto it = bytes_to_rank.find(merged);
+            if (it != bytes_to_rank.end() && it->second < best_rank) {
+                best_rank = it->second;
+                best_idx = i;
+            }
+        }
+        if (best_idx >= parts.size()) break;
+        parts[best_idx].append(parts[best_idx + 1]);
+        parts.erase(parts.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+    }
+
+    std::vector<int> out;
+    out.reserve(parts.size());
+    for (const auto& p : parts) {
+        auto it = bytes_to_rank.find(p);
+        if (it != bytes_to_rank.end()) {
+            out.push_back(it->second + num_special);
+        }
+    }
+    return out;
+}
+
+// Reference O(N^2) Tekken pretokenizer mirroring the original match_tekken_letters
+// and d_ends digit grouping for exact parity verification.
+struct RefUtf8Char {
+    uint32_t cp = 0;
+    size_t bytes = 1;
+};
+
+RefUtf8Char ref_decode_utf8(std::string_view text, size_t offset) {
+    RefUtf8Char out{};
+    if (offset >= text.size()) return out;
+    const unsigned char c0 = static_cast<unsigned char>(text[offset]);
+    out.cp = c0;
+    out.bytes = 1;
+    if (c0 < 0x80) return out;
+    auto cont = [&](size_t idx) -> uint32_t {
+        return static_cast<unsigned char>(text[offset + idx]) & 0x3Fu;
+    };
+    if ((c0 & 0xE0) == 0xC0 && offset + 1 < text.size()) {
+        out.cp = ((c0 & 0x1Fu) << 6) | cont(1);
+        out.bytes = 2;
+    } else if ((c0 & 0xF0) == 0xE0 && offset + 2 < text.size()) {
+        out.cp = ((c0 & 0x0Fu) << 12) | (cont(1) << 6) | cont(2);
+        out.bytes = 3;
+    } else if ((c0 & 0xF8) == 0xF0 && offset + 3 < text.size()) {
+        out.cp = ((c0 & 0x07u) << 18) | (cont(1) << 12) | (cont(2) << 6) | cont(3);
+        out.bytes = 4;
+    }
+    return out;
+}
+
+bool ref_is_newline(uint32_t cp) { return cp == '\n' || cp == '\r'; }
+bool ref_is_ws(uint32_t cp) {
+    switch (cp) {
+    case '\t': case '\n': case '\v': case '\f': case '\r': case ' ': return true;
+    default: break;
+    }
+    return cp == 0x0085 || cp == 0x00A0 || cp == 0x1680 || cp == 0x2028 ||
+           cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000;
+}
+bool ref_is_mark(uint32_t cp) {
+    return (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+           (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF) ||
+           (cp >= 0xFE20 && cp <= 0xFE2F);
+}
+bool ref_is_digit(uint32_t cp) {
+    return (cp >= '0' && cp <= '9') || (cp >= 0x0660 && cp <= 0x0669) ||
+           (cp >= 0x06F0 && cp <= 0x06F9) || (cp >= 0x0966 && cp <= 0x096F) ||
+           (cp >= 0xFF10 && cp <= 0xFF19);
+}
+bool ref_is_punct_sym(uint32_t cp) {
+    if (cp < 0x80) return std::ispunct(static_cast<unsigned char>(cp)) != 0;
+    return (cp >= 0x2000 && cp <= 0x206F) || (cp >= 0x20A0 && cp <= 0x214F) ||
+           (cp >= 0x2190 && cp <= 0x27BF) || (cp >= 0x2E00 && cp <= 0x2E7F) ||
+           (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFE10 && cp <= 0xFE1F) ||
+           (cp >= 0xFE30 && cp <= 0xFE6F) || (cp >= 0xFF01 && cp <= 0xFF0F) ||
+           (cp >= 0xFF1A && cp <= 0xFF20) || (cp >= 0xFF3B && cp <= 0xFF40) ||
+           (cp >= 0xFF5B && cp <= 0xFF65) || (cp >= 0x1F300 && cp <= 0x1FAFF);
+}
+bool ref_is_letter(uint32_t cp) {
+    if (cp < 0x80) return std::isalpha(static_cast<unsigned char>(cp)) != 0;
+    if (ref_is_ws(cp) || ref_is_newline(cp) || ref_is_digit(cp) ||
+        ref_is_mark(cp) || ref_is_punct_sym(cp)) return false;
+    return cp >= 0x80;
+}
+bool ref_is_letter_or_mark(uint32_t cp) { return ref_is_letter(cp) || ref_is_mark(cp); }
+bool ref_is_tekken_upper(uint32_t cp) {
+    return (cp >= 'A' && cp <= 'Z') || (cp >= 0x80 && ref_is_letter(cp)) || ref_is_mark(cp);
+}
+bool ref_is_tekken_lower(uint32_t cp) {
+    return (cp >= 'a' && cp <= 'z') || (cp >= 0x80 && ref_is_letter(cp)) || ref_is_mark(cp);
+}
+bool ref_is_tekken_not_crlf_ln(uint32_t cp) {
+    return !ref_is_newline(cp) && !ref_is_letter_or_mark(cp) && !ref_is_digit(cp);
+}
+bool ref_is_tekken_punct(uint32_t cp) {
+    return !ref_is_ws(cp) && !ref_is_letter_or_mark(cp) && !ref_is_digit(cp);
+}
+
+size_t ref_match_tekken_letters(std::string_view text, size_t start) {
+    auto try_from = [&](size_t pos) -> size_t {
+        if (pos >= text.size()) return 0;
+        std::vector<size_t> ends;
+        std::vector<uint32_t> cps;
+        size_t cur = pos;
+        while (cur < text.size()) {
+            const RefUtf8Char ch = ref_decode_utf8(text, cur);
+            if (!ref_is_tekken_upper(ch.cp) && !ref_is_tekken_lower(ch.cp)) break;
+            cps.push_back(ch.cp);
+            cur += ch.bytes;
+            ends.push_back(cur);
+        }
+        if (cps.empty()) return 0;
+        const size_t n = cps.size();
+        for (size_t len = n; len >= 1; --len) {
+            if (!ref_is_tekken_lower(cps[len - 1])) continue;
+            size_t split = len - 1;
+            while (split > 0 && ref_is_tekken_lower(cps[split - 1])) --split;
+            bool ok = true;
+            for (size_t k = 0; k < split; ++k) {
+                if (!ref_is_tekken_upper(cps[k])) { ok = false; break; }
+            }
+            if (ok) return ends[len - 1];
+        }
+        size_t u = 0;
+        while (u < n && ref_is_tekken_upper(cps[u])) ++u;
+        if (u > 0) {
+            size_t end = u;
+            while (end < n && ref_is_tekken_lower(cps[end])) ++end;
+            return ends[end - 1];
+        }
+        return 0;
+    };
+    const size_t direct = try_from(start);
+    const RefUtf8Char first = ref_decode_utf8(text, start);
+    if (ref_is_tekken_not_crlf_ln(first.cp)) {
+        const size_t with_prefix = try_from(start + first.bytes);
+        if (with_prefix > 0) return with_prefix;
+    }
+    return direct;
+}
+
+std::vector<int> reference_tekken_encode(
+    std::string_view text,
+    const std::unordered_map<std::string, int>& bytes_to_rank,
+    const std::unordered_map<std::string, int>& specials,
+    int num_special) {
+    std::vector<std::string> sp_order;
+    for (const auto& [k, _] : specials) {
+        if (!k.empty()) sp_order.push_back(k);
+    }
+    std::sort(sp_order.begin(), sp_order.end(), [](const std::string& a, const std::string& b) {
+        if (a.size() != b.size()) return a.size() > b.size();
+        return a < b;
+    });
+
+    std::vector<std::string> pieces;
+    auto split_plain = [&](std::string_view seg) {
+        size_t i = 0;
+        while (i < seg.size()) {
+            const size_t l_end = ref_match_tekken_letters(seg, i);
+            if (l_end > i) {
+                pieces.emplace_back(seg.substr(i, l_end - i));
+                i = l_end;
+                continue;
+            }
+            const RefUtf8Char cur = ref_decode_utf8(seg, i);
+            if (ref_is_digit(cur.cp)) {
+                size_t scan = i;
+                size_t count = 0;
+                std::vector<size_t> d_ends;
+                while (scan < seg.size()) {
+                    const RefUtf8Char dc = ref_decode_utf8(seg, scan);
+                    if (!ref_is_digit(dc.cp)) break;
+                    scan += dc.bytes;
+                    d_ends.push_back(scan);
+                    ++count;
+                }
+                const size_t take = (count % 3 == 0) ? 3 : (count % 3);
+                pieces.emplace_back(seg.substr(i, d_ends[take - 1] - i));
+                i = d_ends[take - 1];
+                continue;
+            }
+            if (ref_is_tekken_punct(cur.cp) ||
+                (cur.cp == ' ' && i + cur.bytes < seg.size() &&
+                 ref_is_tekken_punct(ref_decode_utf8(seg, i + cur.bytes).cp))) {
+                size_t j = (cur.cp == ' ') ? (i + cur.bytes) : i;
+                while (j < seg.size()) {
+                    const RefUtf8Char pc = ref_decode_utf8(seg, j);
+                    if (!ref_is_tekken_punct(pc.cp)) break;
+                    j += pc.bytes;
+                }
+                while (j < seg.size()) {
+                    const RefUtf8Char nc = ref_decode_utf8(seg, j);
+                    if (nc.cp != '\r' && nc.cp != '\n' && nc.cp != '/') break;
+                    j += nc.bytes;
+                }
+                pieces.emplace_back(seg.substr(i, j - i));
+                i = j;
+                continue;
+            }
+            if (ref_is_ws(cur.cp)) {
+                size_t j = i;
+                size_t last_nl_end = 0;
+                size_t last_ws_start = i;
+                while (j < seg.size()) {
+                    const RefUtf8Char wc = ref_decode_utf8(seg, j);
+                    if (!ref_is_ws(wc.cp)) break;
+                    last_ws_start = j;
+                    j += wc.bytes;
+                    if (ref_is_newline(wc.cp)) last_nl_end = j;
+                }
+                if (last_nl_end > i) {
+                    pieces.emplace_back(seg.substr(i, last_nl_end - i));
+                    i = last_nl_end;
+                } else if (j < seg.size() && last_ws_start > i) {
+                    pieces.emplace_back(seg.substr(i, last_ws_start - i));
+                    i = last_ws_start;
+                } else {
+                    pieces.emplace_back(seg.substr(i, j - i));
+                    i = j;
+                }
+                continue;
+            }
+            pieces.emplace_back(seg.substr(i, cur.bytes));
+            i += cur.bytes;
+        }
+    };
+
+    size_t i = 0;
+    size_t plain_begin = 0;
+    while (i < text.size()) {
+        const std::string* match = nullptr;
+        for (const auto& tok : sp_order) {
+            if (i + tok.size() <= text.size() && text.compare(i, tok.size(), tok) == 0) {
+                match = &tok;
+                break;
+            }
+        }
+        if (match) {
+            if (i > plain_begin) split_plain(text.substr(plain_begin, i - plain_begin));
+            pieces.push_back(*match);
+            i += match->size();
+            plain_begin = i;
+        } else {
+            ++i;
+        }
+    }
+    if (plain_begin < text.size()) split_plain(text.substr(plain_begin));
+
+    std::vector<int> out;
+    for (const auto& piece : pieces) {
+        auto sp_it = specials.find(piece);
+        if (sp_it != specials.end()) {
+            out.push_back(sp_it->second);
+            continue;
+        }
+        auto sub = reference_tekken_bpe_encode(piece, bytes_to_rank, num_special);
+        out.insert(out.end(), sub.begin(), sub.end());
     }
     return out;
 }
@@ -838,6 +1148,255 @@ int main() {
                   tok.decode_view(4) == "hi" &&
                   tok.decode_view(5) == "!" &&
                   tok.decode(std::vector<int>{1, 3, 4, 5}) == "[VIS]hi!", "tekken");
+            std::filesystem::remove_all(dir);
+            dir.clear();
+        }
+
+        // 7. Tekken O(L log L) BPE + O(N) pretokenization parity, edge cases,
+        //    concurrency, and scaling tests.
+        {
+            dir = std::filesystem::temp_directory_path() /
+                  ("aila-tokenizer-tekken-opt-" + std::to_string(current_pid()));
+            std::filesystem::create_directories(dir);
+
+            constexpr int kNumSpecial = 16;
+            std::unordered_map<std::string, int> tekken_vocab;
+            std::vector<std::pair<int, std::string>> vocab_entries;
+            int next_rank = 0;
+            auto add_tekken_bytes = [&](const std::string& bytes) {
+                if (tekken_vocab.find(bytes) == tekken_vocab.end()) {
+                    tekken_vocab[bytes] = next_rank;
+                    vocab_entries.emplace_back(next_rank, bytes);
+                    ++next_rank;
+                }
+            };
+
+            // Add all 256 single bytes first.
+            for (int b = 0; b < 256; ++b) {
+                add_tekken_bytes(std::string(1, static_cast<char>(b)));
+            }
+            // Add multi-byte merge tokens (including tie-breaking chains, UTF-8,
+            // digits, and prefixed words).
+            const std::vector<std::string> multi_tokens = {
+                "aa", "aaa", "aaaa",
+                "ab", "ba", "aba", "bab", "abab",
+                "cd", "dc", "cdc",
+                "he", "hel", "hell", "hello", " hello",
+                "Wo", "Wor", "Worl", "World",
+                "AB", "ABC", " ABC",
+                "A\xC3\xA9", "A\xC3\xA9""B", "\xC3\xA9""B", "\xC3\xA9",
+                "e\xCC\x81", "\xCC\x81",
+                "12", "123", "456", "789", "012", "345", "678",
+                "\xD9\xA1\xD9\xA2", "\xD9\xA3\xD9\xA4\xD9\xA5",
+                "bc", "bcd", "abcd", "ef", "efg", "efgh", "abcdefgh",
+                "ij", "ijk", "ijkl", "mn", "mno", "mnop", "ijklmnop",
+            };
+            for (const auto& t : multi_tokens) {
+                add_tekken_bytes(t);
+            }
+
+            const std::unordered_map<std::string, int> specials = {
+                {"<s>", 1},
+                {"</s>", 2},
+                {"[INST]", 3},
+                {"[/INST]", 4},
+                {"[VIS]", 5},
+            };
+
+            std::string tekken_json =
+                "{\"config\":{\"default_num_special_tokens\":" + std::to_string(kNumSpecial) +
+                ",\"default_vocab_size\":" + std::to_string(kNumSpecial + next_rank + 16) +
+                "},\"special_tokens\":["
+                "{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true},"
+                "{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true},"
+                "{\"rank\":3,\"token_str\":\"[INST]\",\"is_control\":true},"
+                "{\"rank\":4,\"token_str\":\"[/INST]\",\"is_control\":true},"
+                "{\"rank\":5,\"token_str\":\"[VIS]\",\"is_control\":false}"
+                "],\"vocab\":[";
+            for (size_t idx = 0; idx < vocab_entries.size(); ++idx) {
+                if (idx > 0) tekken_json += ",";
+                tekken_json += "{\"rank\":" + std::to_string(vocab_entries[idx].first) +
+                               ",\"token_bytes\":\"" +
+                               base64_encode_bytes(vocab_entries[idx].second) + "\"}";
+            }
+            tekken_json += "]}";
+            write_file(dir / "tekken.json", tekken_json);
+
+            Tokenizer tekken_tok;
+            check("Tekken parity fixture loads", tekken_tok.load(dir.string()), "tekken");
+
+            // 7a. Exact parity against O(L^2) reference encoder + pretokenizer.
+            const std::vector<std::string> parity_cases = {
+                "",
+                "a",
+                "aaaaaaaaaaaaaaa",
+                "abababab",
+                "cdcdcdcd",
+                "helloWorld",
+                "ABC",
+                " ABC",
+                "ABCdef",
+                "aB",
+                "aBa",
+                // Ambiguous non-ASCII letters (upper_like && lower_like) before uppercase
+                "A\xC3\xA9""B",
+                "A\xC3\xA9""Ba",
+                "A\xC3\xA9""BaC",
+                " \xC3\xA9""B",
+                ".A\xC3\xA9""B",
+                "caf\xC3\xA9""Bar",
+                // Combining marks
+                "e\xCC\x81""B",
+                "A\xCC\x81""B",
+                "a\xCC\x81""bC",
+                // ASCII digit runs 1..10
+                "1", "12", "123", "1234", "12345", "123456", "1234567", "1234567890",
+                "abc12345def",
+                // Multi-byte UTF-8 digits (Arabic-Indic + Fullwidth)
+                "\xD9\xA1\xD9\xA2\xD9\xA3\xD9\xA4\xD9\xA5",
+                "\xEF\xBC\x91\xEF\xBC\x92\xEF\xBC\x93\xEF\xBC\x94",
+                // Special token boundaries, whitespace, and punctuation
+                "<s>[INST]hello World 12345![/INST]</s>",
+                "hello  [INST]   !!/\n\n  [VIS]A\xC3\xA9""B",
+                "<s></s>[INST][/INST]",
+            };
+            bool tekken_all_match = true;
+            std::string tekken_mismatch;
+            for (const auto& text : parity_cases) {
+                const auto expected = reference_tekken_encode(text, tekken_vocab, specials, kNumSpecial);
+                const auto actual = tekken_tok.encode(text);
+                if (actual != expected) {
+                    tekken_all_match = false;
+                    tekken_mismatch = text + ": got [" + ids_to_string(actual) +
+                                      "] expected [" + ids_to_string(expected) + "]";
+                    break;
+                }
+            }
+            check("Tekken O(L log L) BPE and O(N) pretokenization match O(L^2) reference",
+                  tekken_all_match, tekken_mismatch);
+
+            // Verify AéB splits at Aé + B (Branch 1 wins over Branch 2) rather than
+            // emitting the whole 4-byte "AéB" token.
+            const auto aeb_ids = tekken_tok.encode("A\xC3\xA9""B");
+            const int id_ae = tekken_vocab.at("A\xC3\xA9") + kNumSpecial;
+            const int id_B = tekken_vocab.at("B") + kNumSpecial;
+            check("Tekken match_tekken_letters Branch 1 wins at A\\xC3\\xA9 before B",
+                  aeb_ids == std::vector<int>{id_ae, id_B},
+                  ids_to_string(aeb_ids));
+
+            // 7b. Scaling assertion: 4,096-byte mergeable Tekken piece.
+            const std::string piece_unit = "abcdefghijklmnop";
+            std::string tekken_4k;
+            while (tekken_4k.size() < 4096) tekken_4k += piece_unit;
+            tekken_4k.resize(4096);
+
+            const std::string prefix_256 = tekken_4k.substr(0, 256);
+            const auto ref_prefix_256 =
+                reference_tekken_encode(prefix_256, tekken_vocab, specials, kNumSpecial);
+            check("Tekken 256-byte mergeable prefix matches O(L^2) reference",
+                  tekken_tok.encode(prefix_256) == ref_prefix_256,
+                  std::to_string(ref_prefix_256.size()) + " tokens");
+
+            const auto t_bpe0 = std::chrono::steady_clock::now();
+            const auto enc_4k = tekken_tok.encode(tekken_4k);
+            const auto t_bpe1 = std::chrono::steady_clock::now();
+            const double tekken_4k_ms =
+                std::chrono::duration<double, std::milli>(t_bpe1 - t_bpe0).count();
+            // 4096 bytes = 256 * 16 bytes -> 512 tokens ("abcdefgh" + "ijklmnop").
+            char tekken_4k_detail[128];
+            std::snprintf(tekken_4k_detail, sizeof(tekken_4k_detail), "%.3fms (%zu tokens)",
+                          tekken_4k_ms, enc_4k.size());
+            check("Tekken 4,096-byte mergeable piece encodes in O(L log L)",
+                  enc_4k.size() == 512 && tekken_4k_ms < 1000.0,
+                  tekken_4k_detail);
+
+            // 7c. Scaling assertion: 16,384-digit run (right-aligned 3-digit grouping).
+            // 16384 = 1 + 5461 * 3 -> 5462 chunks ("1", then 5461 x "123"/"456"/...).
+            std::string digits_16k;
+            digits_16k.reserve(16384);
+            digits_16k.push_back('1');
+            for (int g = 0; g < 5461; ++g) {
+                digits_16k += "123";
+            }
+            const auto t_dig0 = std::chrono::steady_clock::now();
+            const auto enc_digits = tekken_tok.encode(digits_16k);
+            const auto t_dig1 = std::chrono::steady_clock::now();
+            const double digits_16k_ms =
+                std::chrono::duration<double, std::milli>(t_dig1 - t_dig0).count();
+            const int id_1 = tekken_vocab.at("1") + kNumSpecial;
+            const int id_123 = tekken_vocab.at("123") + kNumSpecial;
+            bool digits_shape_ok = (enc_digits.size() == 5462 &&
+                                    enc_digits.front() == id_1 &&
+                                    enc_digits.back() == id_123);
+            char digits_detail[128];
+            std::snprintf(digits_detail, sizeof(digits_detail), "%.3fms (%zu tokens)",
+                          digits_16k_ms, enc_digits.size());
+            check("Tekken 16,384-digit run groups in O(D) without quadratic churn",
+                  digits_shape_ok && digits_16k_ms < 1000.0,
+                  digits_detail);
+
+            // 7d. Multi-threaded const Tokenizer::encode stress test.
+            const Tokenizer& shared_tekken = tekken_tok;
+            const std::vector<std::string> tekken_thread_inputs = {
+                tekken_4k,
+                digits_16k,
+                "<s>[INST]A\xC3\xA9""BaC helloWorld 1234567 e\xCC\x81""B[/INST]</s>",
+                "aaaaaaaaaaaaaaa abababab \xD9\xA1\xD9\xA2\xD9\xA3\xD9\xA4\xD9\xA5",
+            };
+            std::vector<std::vector<int>> tekken_expected;
+            tekken_expected.reserve(tekken_thread_inputs.size());
+            for (const auto& inp : tekken_thread_inputs) {
+                tekken_expected.push_back(shared_tekken.encode(inp));
+            }
+            std::atomic<bool> tekken_race{false};
+            std::vector<std::thread> tekken_workers;
+            constexpr int kTekkenThreads = 8;
+            constexpr int kTekkenIters = 15;
+            for (int t = 0; t < kTekkenThreads; ++t) {
+                tekken_workers.emplace_back([&, t]() {
+                    for (int iter = 0; iter < kTekkenIters; ++iter) {
+                        const size_t idx =
+                            static_cast<size_t>(t + iter) % tekken_thread_inputs.size();
+                        if (shared_tekken.encode(tekken_thread_inputs[idx]) != tekken_expected[idx]) {
+                            tekken_race.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                });
+            }
+            for (auto& w : tekken_workers) {
+                w.join();
+            }
+            check("Concurrent Tekken encode across 8 threads on shared const Tokenizer",
+                  !tekken_race.load(),
+                  std::to_string(kTekkenThreads) + " threads x " + std::to_string(kTekkenIters) + " iters");
+
+            std::filesystem::remove_all(dir);
+            dir.clear();
+
+            // 7e. Partial Tekken vocabulary missing single-byte entries + reload reset
+            //     onto the SAME Tokenizer instance.
+            dir = std::filesystem::temp_directory_path() /
+                  ("aila-tokenizer-tekken-partial-" + std::to_string(current_pid()));
+            std::filesystem::create_directories(dir);
+            // Only 'a' (rank 0) and "xy" (rank 1) are present; 'b', 'x', 'y' are missing.
+            write_file(dir / "tekken.json",
+                       "{\"config\":{\"default_num_special_tokens\":4,\"default_vocab_size\":8},"
+                       "\"special_tokens\":[],"
+                       "\"vocab\":["
+                       "{\"rank\":0,\"token_bytes\":\"YQ==\"},"
+                       "{\"rank\":1,\"token_bytes\":\"eHk=\"}"
+                       "]}");
+            check("Reloading partial Tekken tokenizer resets tekken_byte_ranks_",
+                  tekken_tok.load(dir.string()), "partial-reload");
+            const auto partial_single_missing = tekken_tok.encode("b");
+            const auto partial_mixed = tekken_tok.encode("abxyb");
+            check("Partial Tekken vocab skips missing single bytes and merges present pairs",
+                  partial_single_missing.empty() &&
+                      partial_mixed == std::vector<int>{4, 5},
+                  "b=[" + ids_to_string(partial_single_missing) + "] abxyb=[" +
+                      ids_to_string(partial_mixed) + "]");
+
             std::filesystem::remove_all(dir);
             dir.clear();
         }
