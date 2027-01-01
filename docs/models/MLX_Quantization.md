@@ -42,6 +42,7 @@ See [Supported Models](../getting-started/Supported_Models.md) for the complete 
 | **`Qwen4Exp`** | `mlx-community/Qwen4-35B-A3B-4bit` | `mlx_affine`: **4-bit, `group_size=64`** | `qwen4exp_nf4` | ESIMD Level Zero decode GEMV, online-dequant MLX4 XMX MoE prefill, AVX2 Q8 cold-expert CPU forward; supports DFlash 2 target + online MLX affine draft quantization. See [Qwen4Exp on A770](Qwen4Exp_A770.md). |
 | **`MuseGlimmer`** | `Muse-Glimmer-1.5-30B` (MLX4) | `mlx_affine`: **4-bit, `group_size=64`** | `muse_glimmer_mlx4` | Aurex `M <= 16` MLX4 burst/SwiGLU, sub-layer GPU/CPU MLP split with AVX2 Q8-g64 group-major packed microkernel, interleaved Copy Engine offload, and INT4 `fractional_q4` DFlash 2. See [MuseGlimmer on A770](MuseGlimmer_A770.md). |
 | **`MistralLarge5`** | `NemoChonk-Nano-95B-A7B-Preview` (MXFP4) | `mlx_mxfp4`: **4-bit, `group_size=32`** | `mistral_large5_mxfp4` | W1-only GPU `AdaptiveCache`, sparse `W2_col` large-page `HostArena`, AVX2 CPU overlap, heterogeneous ESIMD prefill, and native Level Zero decode graph. See [MistralLarge5 on A770](MistralLarge5_A770.md). |
+| **`Dory2`** | Nemotron-Labs Dory 2.0 4B (MLX) | `mlx_affine`: **2 / 3 / 4 / 5 / 6 / 8-bit** | `dory2_mlx` | Looped hybrid (Gated DeltaProduct + NoPE GQA + ReLU² MLP, 1..4 loops) with fused `MlxAffineLinear` projections and native Level Zero Regular Command List decode graph. |
 
 > **Note:** On `Qwen3` (`qwen3_nf4`), `Qwen3.5` (`qwen35_nf4`), and `Qwen4Exp` (`qwen4exp_nf4`), Aila reuses the `*_nf4` dispatch families while internally routing MLX checkpoints through native `mlx_affine` paths—no NF4 re-quantization occurs.
 
@@ -54,7 +55,7 @@ Aila separates MLX inference into three specialized execution paths so that neit
 ### 1. GPU Decode (`M = 1` / Small `M`)
 - **Kernel Path:** `aurex::gemv_mlx_affine_bf16` and Aurex ESIMD XMX burst kernels (`M <= 16`).
 - **Execution:** Packed `U32` weights, `scales`, and `biases` are read directly from VRAM into registers, dequantized inline, and accumulated without writing dequantized tensors back to global memory.
-- **Graph Capture:** Supported MoE families (`Qwen4Exp`, `MistralLarge5`) integrate the MLX decode path into native Level Zero command graphs to eliminate per-token host launch overhead.
+- **Graph Capture:** Supported families (`Qwen4Exp`, `MistralLarge5`, `Dory2`) integrate the MLX decode path into native Level Zero command graphs to eliminate per-token host launch overhead.
 
 ### 2. GPU Prefill (Large `M`)
 - **Kernel Path:** `aurex::gemm_mlx_affine_bf16` and online-dequant XMX MoE GEMM.

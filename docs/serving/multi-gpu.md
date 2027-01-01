@@ -18,7 +18,7 @@ Measured on dual **Intel Arc A770 16 GB** (Windows 11 LTSC, 64 GB RAM, driver `3
 
 ## CLI Flags & Environment Variables
 
-Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive and are not supported with `diffusion_gemma_nf4` (PD mode also rejects `muse_glimmer_mlx4`, `mistral_large5_mxfp4`, `dory2_bf16` and `dory2_mlx`). See [Environment_Variables.md](../internals/Environment_Variables.md) for the full registry.
+Precedence follows `CLI > Config > Env`. The three modes are mutually exclusive and are not supported with `diffusion_gemma_nf4`, `dory2_bf16`, and `dory2_mlx` (PD mode also rejects `muse_glimmer_mlx4` and `mistral_large5_mxfp4`). See [Environment_Variables.md](../internals/Environment_Variables.md) for the full registry.
 
 ### Pipeline Parallelism (`PP`, currently `qwen4exp_nf4` only)
 

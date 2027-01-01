@@ -32,6 +32,7 @@ TESTS_CMAKE = REPO_ROOT / "tests" / "CMakeLists.txt"
 IPC_V2_MD = REPO_ROOT / "docs" / "serving" / "ipc-v2.md"
 INFERENCE_SERVER_MD = REPO_ROOT / "docs" / "serving" / "inference-server.md"
 MULTI_GPU_MD = REPO_ROOT / "docs" / "serving" / "multi-gpu.md"
+SUPPORTED_MODELS_MD = REPO_ROOT / "docs" / "getting-started" / "Supported_Models.md"
 SESSIONS_SCHEDULING_MD = REPO_ROOT / "docs" / "internals" / "sessions-and-scheduling.md"
 
 BATCH_DECODE_CLASS_RE = re.compile(
@@ -186,15 +187,15 @@ def extract_sessions_bounds(cpp_source: str) -> tuple[int, int]:
     return int(match.group(1)), int(match.group(2))
 
 
-def extract_backend_catalog_entries(cpp_source: str, hpp_source: str) -> list[tuple[str, str, bool]]:
-    """Extract (backend_id, modality, supports_pd) entries from GetBackendCatalog()."""
+def extract_backend_catalog_entries(cpp_source: str, hpp_source: str) -> list[tuple[str, str, bool, bool]]:
+    """Extract (backend_id, modality, supports_dp, supports_pd) entries from GetBackendCatalog()."""
     constants = extract_string_view_constants(hpp_source)
     body = extract_function_body(cpp_source, r"GetBackendCatalog\s*\(\s*\)")
     match = re.search(r"\bkCatalog\s*=\s*\{", body)
     if not match:
         raise ValueError("Could not find kCatalog initializer in BackendCatalog.cpp")
     catalog_body = extract_brace_block(body, match.end() - 1)
-    entries: list[tuple[str, str, bool]] = []
+    entries: list[tuple[str, str, bool, bool]] = []
     idx = 0
     while idx < len(catalog_body):
         open_idx = catalog_body.find("{", idx)
@@ -213,11 +214,22 @@ def extract_backend_catalog_entries(cpp_source: str, hpp_source: str) -> list[tu
         else:
             raise ValueError(f"Unknown backend ID token in BackendCatalog.cpp: {id_token}")
         modality = fields[2]
+        supports_dp = fields[13] == "true"
         supports_pd = fields[14] == "true"
-        entries.append((backend_id, modality, supports_pd))
+        entries.append((backend_id, modality, supports_dp, supports_pd))
     if not entries:
         raise ValueError("Could not extract any entries from BackendCatalog.cpp")
     return entries
+
+
+def extract_dp_rejected_backends(cpp_source: str, hpp_source: str) -> set[str]:
+    """Extract LLM backends with supportsDp=false from BackendCatalog.cpp."""
+    entries = extract_backend_catalog_entries(cpp_source, hpp_source)
+    return {
+        backend_id
+        for backend_id, modality, supports_dp, _ in entries
+        if modality == "BackendModality::Llm" and not supports_dp
+    }
 
 
 def extract_pd_rejected_backends(cpp_source: str, hpp_source: str) -> set[str]:
@@ -225,9 +237,54 @@ def extract_pd_rejected_backends(cpp_source: str, hpp_source: str) -> set[str]:
     entries = extract_backend_catalog_entries(cpp_source, hpp_source)
     return {
         backend_id
-        for backend_id, modality, supports_pd in entries
+        for backend_id, modality, _, supports_pd in entries
         if modality == "BackendModality::Llm" and not supports_pd
     }
+
+
+def validate_supported_models_catalog_docs(doc_text: str, catalog_backends: set[str]) -> list[str]:
+    """Verify docs/getting-started/Supported_Models.md documents every BackendCatalog ID."""
+    missing = find_missing_tokens(catalog_backends, doc_text)
+    if missing:
+        return [f"Undocumented BackendCatalog IDs in docs/getting-started/Supported_Models.md: {missing}"]
+    return []
+
+
+def validate_multi_gpu_dp_pd_docs(
+    doc_text: str,
+    dp_rejected: set[str],
+    pd_rejected: set[str],
+) -> list[str]:
+    """Verify docs/serving/multi-gpu.md accurately documents DP and PD backend restrictions."""
+    errors: list[str] = []
+
+    missing_pd = find_missing_tokens(pd_rejected, doc_text)
+    if missing_pd:
+        errors.append(f"Undocumented PD-rejected backends in docs/serving/multi-gpu.md: {missing_pd}")
+
+    all_modes_clauses = re.findall(r"not supported with\s+([^\n(.]+)", doc_text, re.IGNORECASE)
+    dp_clauses = re.findall(r"\bDP\s+mode\s+(?:also\s+)?rejects\s+([^\n(.]+)", doc_text, re.IGNORECASE)
+    dp_unsupported_text = "\n".join(all_modes_clauses + dp_clauses)
+
+    missing_dp = find_missing_tokens(dp_rejected, dp_unsupported_text)
+    if missing_dp:
+        errors.append(
+            "Backends with supportsDp=false not documented as unsupported for DP / all multi-GPU modes "
+            f"in docs/serving/multi-gpu.md: {missing_dp}"
+        )
+
+    pd_only_clauses = re.findall(r"\(PD\s+mode\s+also\s+rejects\s+([^)\n]+)\)", doc_text, re.IGNORECASE)
+    pd_only_text = "\n".join(pd_only_clauses)
+    misclassified_dp = sorted(
+        backend_id for backend_id in dp_rejected if not find_missing_tokens({backend_id}, pd_only_text)
+    )
+    if misclassified_dp:
+        errors.append(
+            "Backends with supportsDp=false must not be classified as PD-only rejections "
+            f"in docs/serving/multi-gpu.md: {misclassified_dp}"
+        )
+
+    return errors
 
 
 def extract_thinking_budget_fields(hpp_source: str) -> set[str]:
@@ -417,20 +474,30 @@ class ServingAndIpcDocsDriftTests(unittest.TestCase):
             "docs/serving/inference-server.md must not contain stale 1..4 restart_required.sessions cap",
         )
 
+    def test_supported_models_documents_all_backend_catalog_ids(self) -> None:
+        catalog_hpp = BACKEND_CATALOG_HPP.read_text(encoding="utf-8")
+        catalog_cpp = BACKEND_CATALOG_CPP.read_text(encoding="utf-8")
+        doc = SUPPORTED_MODELS_MD.read_text(encoding="utf-8")
+
+        catalog_backends = {entry[0] for entry in extract_backend_catalog_entries(catalog_cpp, catalog_hpp)}
+        self.assertGreaterEqual(len(catalog_backends), 15, f"Expected >= 15 catalog backends, got {len(catalog_backends)}")
+        errors = validate_supported_models_catalog_docs(doc, catalog_backends)
+        self.assertEqual(errors, [], "\n".join(errors))
+
     def test_multi_gpu_pd_restrictions_and_health_dp_workers_documented(self) -> None:
         catalog_hpp = BACKEND_CATALOG_HPP.read_text(encoding="utf-8")
         catalog_cpp = BACKEND_CATALOG_CPP.read_text(encoding="utf-8")
         runner_cpp = strip_cpp_comments(REQUEST_RUNNER_CPP.read_text(encoding="utf-8"))
         doc = MULTI_GPU_MD.read_text(encoding="utf-8")
 
+        dp_rejected = extract_dp_rejected_backends(catalog_cpp, catalog_hpp)
         pd_rejected = extract_pd_rejected_backends(catalog_cpp, catalog_hpp)
-        self.assertGreaterEqual(len(pd_rejected), 3, f"Expected >= 3 PD-rejected backends, got {pd_rejected}")
-        missing_pd = find_missing_tokens(pd_rejected, doc)
-        self.assertEqual(
-            missing_pd,
-            [],
-            f"Undocumented PD-rejected backends in docs/serving/multi-gpu.md: {missing_pd}",
-        )
+        self.assertGreaterEqual(len(dp_rejected), 3, f"Expected >= 3 DP-rejected backends, got {dp_rejected}")
+        self.assertGreaterEqual(len(pd_rejected), 5, f"Expected >= 5 PD-rejected backends, got {pd_rejected}")
+        self.assertTrue({"diffusion_gemma_nf4", "dory2_bf16", "dory2_mlx"} <= dp_rejected)
+
+        errors = validate_multi_gpu_dp_pd_docs(doc, dp_rejected, pd_rejected)
+        self.assertEqual(errors, [], "\n".join(errors))
 
         self.assertRegex(
             runner_cpp,
@@ -537,6 +604,55 @@ class ServingAndIpcDocsDriftTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(discover_batch_decode_backends(models), {"RealBackend"})
+
+    def test_negative_supported_models_catalog_and_multi_gpu_dp_drift(self) -> None:
+        stale_supported_models = "Supported backends: `qwen3_nf4`, `dory2_bf16`."
+        catalog_errors = validate_supported_models_catalog_docs(
+            stale_supported_models,
+            {"qwen3_nf4", "dory2_bf16", "dory2_mlx"},
+        )
+        self.assertEqual(len(catalog_errors), 1)
+        self.assertIn("dory2_mlx", catalog_errors[0])
+
+        stale_multi_gpu_doc = (
+            "The three modes are mutually exclusive and are not supported with `diffusion_gemma_nf4` "
+            "(PD mode also rejects `muse_glimmer_mlx4`, `mistral_large5_mxfp4`, `dory2_bf16` and `dory2_mlx`).\n"
+        )
+        dp_pd_errors = validate_multi_gpu_dp_pd_docs(
+            stale_multi_gpu_doc,
+            dp_rejected={"diffusion_gemma_nf4", "dory2_bf16", "dory2_mlx"},
+            pd_rejected={
+                "diffusion_gemma_nf4",
+                "dory2_bf16",
+                "dory2_mlx",
+                "muse_glimmer_mlx4",
+                "mistral_large5_mxfp4",
+            },
+        )
+        self.assertEqual(len(dp_pd_errors), 2)
+        self.assertTrue(any("supportsDp=false not documented as unsupported for DP" in err for err in dp_pd_errors))
+        self.assertTrue(any("must not be classified as PD-only rejections" in err for err in dp_pd_errors))
+        for err in dp_pd_errors:
+            self.assertIn("dory2_bf16", err)
+            self.assertIn("dory2_mlx", err)
+
+        sample_hpp = (
+            'inline constexpr std::string_view kBackendSingleGpu = "single_gpu_llm";\n'
+            'inline constexpr std::string_view kBackendDpOnly = "dp_only_llm";\n'
+            'inline constexpr std::string_view kBackendAudio = "audio_only";\n'
+        )
+        sample_cpp = (
+            "const std::vector<BackendDescriptor>& GetBackendCatalog() {\n"
+            "    static const std::vector<BackendDescriptor> kCatalog = {\n"
+            '        { kBackendSingleGpu, "Single", BackendModality::Llm, "llm", ModelFamily::Dory2, "d", 128, "", 0.6, false, false, false, false, false, false, true },\n'
+            '        { kBackendDpOnly, "DpOnly", BackendModality::Llm, "llm", ModelFamily::MuseGlimmer, "m", 512, "", 0.6, false, false, false, true, true, false, true },\n'
+            '        { kBackendAudio, "Audio", BackendModality::Asr, "asr", ModelFamily::Qwen3ASR, "a", 512, "", 0.6, false, false, false, false, false, false, false },\n'
+            "    };\n"
+            "    return kCatalog;\n"
+            "}\n"
+        )
+        self.assertEqual(extract_dp_rejected_backends(sample_cpp, sample_hpp), {"single_gpu_llm"})
+        self.assertEqual(extract_pd_rejected_backends(sample_cpp, sample_hpp), {"single_gpu_llm", "dp_only_llm"})
 
     def test_negative_comment_stripping_and_missing_token_detection(self) -> None:
         sample_cpp = """

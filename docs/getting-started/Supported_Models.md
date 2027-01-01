@@ -13,9 +13,9 @@ Aila loads weights directly from standard Hugging Face and ModelScope `safetenso
 | Format | Precision / Layout | Loading Mode | Primary Backends | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | **bitsandbytes NF4** | 4-bit NormalFloat (`blocksize=64`) | Zero-conversion native load | `qwen3_nf4`, `qwen35_nf4`, `qwen4exp_nf4`, `diffusion_gemma_nf4`, `qwen3_asr`, `qwen3_forced_aligner` | Export custom checkpoints with [`tools/export/export_bnb_nf4.py`](../../tools/export/export_bnb_nf4.py) |
-| **Apple MLX (`affine`)** | 2 / 3 / 4 / 5 / 6 / 8-bit (`gs=64` typical) | Zero-conversion native load | `qwen3_nf4` (auto), `qwen35_nf4` (auto), `qwen4exp_nf4` (auto), `muse_glimmer_mlx4` | See [MLX Quantization Guide](../models/MLX_Quantization.md) |
+| **Apple MLX (`affine`)** | 2 / 3 / 4 / 5 / 6 / 8-bit (`gs=64` typical) | Zero-conversion native load | `qwen3_nf4` (auto), `qwen35_nf4` (auto), `qwen4exp_nf4` (auto), `muse_glimmer_mlx4`, `dory2_mlx` | See [MLX Quantization Guide](../models/MLX_Quantization.md) |
 | **Apple MLX (`mxfp4`)** | 4-bit Microscaling FP4 (`gs=32`) | Zero-conversion native load | `mistral_large5_mxfp4` | Block-scaled FP4 weights with UE8M0 scales; see [MLX Quantization Guide](../models/MLX_Quantization.md) |
-| **BF16 / FP16 / FP32** | Unquantized floating-point | Native load | `qwen3_bf16`, `qwen35_bf16`, `qwen3_asr`, `qwen3_forced_aligner`, `qwen3_tts`, `voxcpm2`, `yolo26` | `yolo26` (FP16) and `voxcpm2` AudioVAE V2 (FP32) require weight preparation scripts |
+| **BF16 / FP16 / FP32** | Unquantized floating-point | Native load | `qwen3_bf16`, `qwen35_bf16`, `dory2_bf16`, `qwen3_asr`, `qwen3_forced_aligner`, `qwen3_tts`, `voxcpm2`, `yolo26` | `yolo26` (FP16) and `voxcpm2` AudioVAE V2 (FP32) require weight preparation scripts |
 
 In `AilaServer` and the CLI, `--backend auto` (default) inspects the checkpoint directory (`config.json` / `quantize_config.json` / `safetensors` metadata) and selects the matching backend automatically. For `qwen3`, `qwen3.5`, and `qwen4exp`, the `*_nf4` backend handles both BNB NF4 and MLX checkpoints transparently.
 
@@ -32,6 +32,7 @@ In `AilaServer` and the CLI, `--backend auto` (default) inspects the checkpoint 
 | **Qwen4-35B-A3B-4bit** | [HF (`mlx-community`)](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit) | `qwen4exp_nf4` *(auto-detects MLX4)* | 40L MoE Hybrid (30 GDN + 10 QSA, 256E, PLE) | MLX `affine` (`4-bit`, `gs=64`, ~32.2 GB) | Text + Vision; omits built-in MTP head—pair with `--dflash2-model` for speculative decoding | [Qwen4Exp_A770.md](../models/Qwen4Exp_A770.md) |
 | **Qwen3.5-0.8B MLX (3/4/6/8-bit)** | [3-bit](https://huggingface.co/mlx-community/Qwen3.5-0.8B-3bit) / [4-bit](https://huggingface.co/mlx-community/Qwen3.5-0.8B-4bit) / [6-bit](https://huggingface.co/mlx-community/Qwen3.5-0.8B-6bit) / [8-bit](https://huggingface.co/mlx-community/Qwen3.5-0.8B-8bit) | `qwen35_nf4` *(auto-detects MLX)* | Hybrid (GQA + DeltaNet) | MLX `affine` (`gs=64`): ~0.56 / ~0.65 / ~0.84 / ~1.03 GB | Vision supported on vision-equipped checkpoints; backend supports any 2/3/4/5/6/8-bit MLX `affine` (`gs=64`) checkpoint in the Qwen3.5 family | [MLX_Quantization.md](../models/MLX_Quantization.md) |
 | **Qwen3-0.6B MLX (3/4/6/8-bit)** | [3-bit](https://huggingface.co/mlx-community/Qwen3-0.6B-3bit) / [4-bit](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit) / [6-bit](https://huggingface.co/mlx-community/Qwen3-0.6B-6bit) / [8-bit](https://huggingface.co/mlx-community/Qwen3-0.6B-8bit) | `qwen3_nf4` *(auto-detects MLX)* | Dense GQA | MLX `affine` (`gs=64`): ~0.28 / ~0.35 / ~0.50 / ~0.65 GB | Text-only; supports 2/3/4/5/6/8-bit MLX `affine` across the Qwen3 dense family | [MLX_Quantization.md](../models/MLX_Quantization.md) |
+| **Dory 2.0 4B MLX** | Nemotron-Labs Dory 2.0 4B (MLX affine) | `dory2_mlx` | Looped Hybrid (Gated DeltaProduct + NoPE GQA + ReLU² MLP, 1..4 loops) | MLX `affine` (2/3/4/5/6/8-bit, `gs=64` typical) | Text-only; native Level Zero decode graph, single-GPU only | [MLX_Quantization.md](../models/MLX_Quantization.md) |
 
 ### 2.2 bitsandbytes NF4 & BF16 Checkpoints (Verified)
 
@@ -41,6 +42,7 @@ In `AilaServer` and the CLI, `--backend auto` (default) inspects the checkpoint 
 | **Qwen3.8-Flash-Next-BNB-NF4-v2** | [ModelScope (`Blackwood416`)](https://www.modelscope.cn/models/Blackwood416/Qwen3.8-Flash-Next-BNB-NF4-v2) | `qwen4exp_nf4` | 48L MoE Hybrid (36 GDN + 12 QSA, 512E, PLE) | BNB NF4 | Vision ✅, built-in MTP ✅ | [Qwen4Exp_A770.md](../models/Qwen4Exp_A770.md) |
 | **Qwen3.5-0.8B / 4B (with Vision)** | [0.8B NF4](https://huggingface.co/Blackwood416/Qwen3.5-0.8B-BNB-NF4-with-vision) / [4B NF4](https://huggingface.co/Blackwood416/Qwen3.5-4B-BNB-NF4-with-vision) | `qwen35_nf4` / `qwen35_bf16` | Hybrid (GQA + DeltaNet) | BNB NF4, BF16 | Vision ✅, Continuous Batching ✅, DFlash 2 (4B) ✅ | — |
 | **Qwen3-0.6B / 4B** | [0.6B NF4](https://huggingface.co/Blackwood416/Qwen3-0.6B-BNB-NF4) / [4B NF4](https://huggingface.co/Blackwood416/Qwen3-4B-BNB-NF4) | `qwen3_nf4` / `qwen3_bf16` | Dense GQA | BNB NF4, BF16 | Text-only, Continuous Batching ✅ | — |
+| **Dory 2.0 4B** | Nemotron-Labs Dory 2.0 4B | `dory2_bf16` | Looped Hybrid (Gated DeltaProduct + NoPE GQA + ReLU² MLP, 1..4 loops) | BF16 | Text-only, single-GPU only | — |
 | **DiffusionGemma-26B-A4B-it-BNB-NF4** | [ModelScope (`Blackwood416`)](https://www.modelscope.cn/models/Blackwood416/DiffusionGemma-26B-A4B-it-BNB-NF4) | `diffusion_gemma_nf4` | Block Diffusion (Gemma 4 + MoE) | BNB NF4 | Vision ✅ | [DiffusionGemma_A770.md](../models/DiffusionGemma_A770.md) |
 
 ---
@@ -81,6 +83,7 @@ These models can be run standalone via CLI/`AilaServer` (`--model` or modality f
 | **`qwen4exp`** | BNB NF4, MLX affine (4-bit) | `qwen4exp_nf4` | ✅ | ✅ (`B=8`) / ✅ (MTP) | ✅ | ✅ (`--decode-batch-size 1..4`) | `PP`, `DP`, `PD` |
 | **`muse_glimmer`** | MLX affine (4-bit, `gs=64`) | `muse_glimmer_mlx4` | ✅ | ✅ (`B=16`) / ❌ | ❌ | ✅ (`--decode-batch-size 1..4`) | `DP` (`PP` is `qwen4exp_nf4` only; `PD` unsupported) |
 | **`mistral_large5`** | MLX `mxfp4` (4-bit, `gs=32`) | `mistral_large5_mxfp4` | ✅ | ❌ / ❌ | ❌ | ❌ | `DP` (`PP` is `qwen4exp_nf4` only; `PD` unsupported) |
+| **`dory2`** | MLX affine (2/3/4/5/6/8-bit), BF16 | `dory2_bf16`, `dory2_mlx` | ✅ (`dory2_mlx`) | ❌ / ❌ | ❌ | ❌ | Single-GPU only |
 | **`diffusion_gemma`** | BNB NF4 | `diffusion_gemma_nf4` | ❌ | ❌ / ❌ (block diffusion) | ✅ | ❌ | Single-GPU only |
 | **Audio / Detection** | BNB NF4 / BF16 / FP32 (`voxcpm2` VAE) / FP16 (`yolo26`) | `qwen3_asr`, `qwen3_forced_aligner`, `qwen3_tts`, `voxcpm2`, `yolo26` | — | — | Detection (`yolo26`) | — | Dedicated worker selector (`ONEAPI_DEVICE_SELECTOR`) |
 
