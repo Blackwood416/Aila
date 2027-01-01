@@ -302,7 +302,7 @@ public:
     void Retire(const RequestRun* run);
 
     // Config, models, health, telemetry.
-    ConfigSnapshot SnapshotConfig() const;
+    std::shared_ptr<const ConfigSnapshot> SnapshotConfig() const;
     std::chrono::milliseconds SnapshotRequestTimeout() const;
     std::chrono::milliseconds DrainTimeout() const;
     std::pair<size_t, std::chrono::milliseconds> SnapshotTransportLimits() const noexcept;
@@ -355,12 +355,14 @@ private:
         Json::Value listJson;
     };
 
+    void PublishConfigSnapshotLocked();
     ModelListState BuildModelListState() const;
     double ComputeLiveDecodeTps() const;
 
     mutable std::mutex configMutex_;
     ServerOptions options_;
     ChatSettings chat_;
+    std::shared_ptr<const ConfigSnapshot> configSnapshot_;
     PlannedModalities plannedModalities_;
     uint32_t maxNewTokensCeiling_ = 1024;
     PersistentServerConfig savedConfig_;

@@ -3523,6 +3523,120 @@ void TestWebUiStaticAssetHelpers() {
            "Vendored KaTeX woff2 font must be immutable");
 }
 
+void TestRequestRunnerImmutableConfigSnapshot() {
+    using namespace aila::server;
+    const auto uniqueSuffix = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path cfgPath =
+        std::filesystem::temp_directory_path() / ("aila_config_snapshot_test_" + uniqueSuffix + ".json");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } cleanup{cfgPath};
+
+    ServerOptions opts;
+    opts.modelDirectory = cfgPath.parent_path() / "fake_model_dir";
+    opts.backend = "qwen35_nf4";
+    opts.kvType = "tq4";
+    opts.contextTokens = 4096;
+    opts.maxNewTokens = 512;
+    opts.defaultTemperature = 0.7f;
+    opts.configFile = cfgPath;
+
+    auto runner = std::make_shared<RequestRunner>(opts, 1024);
+
+    // 1. Sequential and concurrent reads share the exact same immutable ConfigSnapshot pointer.
+    const auto initialSnap = runner->SnapshotConfig();
+    Expect(initialSnap != nullptr, "Initial SnapshotConfig() must be non-null");
+    Expect(initialSnap->options.maxNewTokens == 512 && initialSnap->chat.maxNewTokens == 512,
+           "Initial ConfigSnapshot must reflect constructor options and chat settings");
+    Expect(runner->SnapshotConfig().get() == initialSnap.get(),
+           "Repeated SnapshotConfig() calls without mutations must share the same pointer");
+
+    {
+        std::atomic<bool> start{false};
+        std::atomic<bool> mismatch{false};
+        std::vector<std::thread> readers;
+        readers.reserve(4);
+        for (int t = 0; t < 4; ++t) {
+            readers.emplace_back([&] {
+                while (!start.load(std::memory_order_acquire)) {}
+                for (int i = 0; i < 200; ++i) {
+                    const auto snap = runner->SnapshotConfig();
+                    if (!snap || snap.get() != initialSnap.get()) {
+                        mismatch.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (auto& th : readers) th.join();
+        Expect(!mismatch.load(std::memory_order_relaxed),
+               "Concurrent SnapshotConfig() reads without mutations must share identical pointer");
+    }
+
+    // 2. UpdateConfig publishes a replacement snapshot while preserving older in-flight snapshots.
+    runner->SetReady(true);
+    const Json::Value updatePayload = runner->UpdateConfig(
+        R"({"immediate":{"max_new_tokens":256,"default_temperature":0.42}})");
+    Expect(updatePayload.isObject(), "UpdateConfig must return a JSON object");
+
+    const auto updatedSnap = runner->SnapshotConfig();
+    Expect(updatedSnap != nullptr && updatedSnap.get() != initialSnap.get(),
+           "UpdateConfig must publish a new ConfigSnapshot pointer");
+    Expect(updatedSnap->options.maxNewTokens == 256 && updatedSnap->chat.maxNewTokens == 256,
+           "Updated ConfigSnapshot must reflect new max_new_tokens");
+    Expect(std::abs(updatedSnap->chat.defaultTemperature - 0.42f) < 1e-5f,
+           "Updated ConfigSnapshot must reflect new default_temperature");
+    Expect(initialSnap->options.maxNewTokens == 512 && initialSnap->chat.maxNewTokens == 512 &&
+           std::abs(initialSnap->chat.defaultTemperature - 0.7f) < 1e-5f,
+           "Previously held ConfigSnapshot must remain immutable after UpdateConfig");
+    Expect(runner->SnapshotConfig().get() == updatedSnap.get(),
+           "Subsequent SnapshotConfig() reads must share the newly published pointer");
+
+    // 3. Concurrent readers + UpdateConfig writers and post-destruction lifetime safety.
+    {
+        std::atomic<bool> writerDone{false};
+        std::atomic<bool> invalidSnap{false};
+        std::vector<std::thread> readers;
+        readers.reserve(3);
+        for (int t = 0; t < 3; ++t) {
+            readers.emplace_back([&] {
+                while (!writerDone.load(std::memory_order_acquire)) {
+                    const auto snap = runner->SnapshotConfig();
+                    if (!snap || snap->options.backend != "qwen35_nf4" ||
+                        snap->options.maxNewTokens != snap->chat.maxNewTokens ||
+                        snap->options.maxNewTokens < 128 || snap->options.maxNewTokens > 512) {
+                        invalidSnap.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        for (int i = 0; i < 12; ++i) {
+            const uint32_t nextTokens = 128u + static_cast<uint32_t>((i % 4) * 64);
+            (void)runner->UpdateConfig(
+                std::string(R"({"immediate":{"max_new_tokens":)") + std::to_string(nextTokens) + "}}");
+        }
+        writerDone.store(true, std::memory_order_release);
+        for (auto& th : readers) th.join();
+        Expect(!invalidSnap.load(std::memory_order_relaxed),
+               "Concurrent readers must always observe consistent immutable ConfigSnapshots");
+    }
+
+    const auto inFlightSnap = runner->SnapshotConfig();
+    const uint32_t capturedTokens = inFlightSnap->options.maxNewTokens;
+    runner.reset();
+    Expect(inFlightSnap->options.backend == "qwen35_nf4" &&
+           inFlightSnap->options.maxNewTokens == capturedTokens &&
+           inFlightSnap->chat.maxNewTokens == capturedTokens,
+           "In-flight ConfigSnapshot must remain valid after RequestRunner destruction");
+}
+
 int main() {
     try {
         TestServerLog();
@@ -3559,6 +3673,7 @@ int main() {
         TestBatch2BServerPerformanceContracts();
         TestRestartExitCodeAndWorkerPoolRollback();
         TestWebUiStaticAssetHelpers();
+        TestRequestRunnerImmutableConfigSnapshot();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

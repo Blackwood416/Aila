@@ -201,7 +201,8 @@ int RunHttpServer(const ServerOptions& options,
             loopStarted = true;
         }
         initSyncCv.notify_all();
-        const auto opts = runner->SnapshotConfig().options;
+        const auto configSnap = runner->SnapshotConfig();
+        const auto& opts = configSnap->options;
         DefaultServerLog().Info("server",
             "HTTP server bound on http://" + opts.host + ":" +
             std::to_string(opts.port) + " (initializing models)");

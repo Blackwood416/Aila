@@ -909,7 +909,7 @@ void RequestRun::Execute() noexcept {
             if (isTextCompletion_) {
                 throw ApiError(400, "unsupported_endpoint", "DiffusionGemma only supports /v1/chat/completions");
             }
-            auto prepared = PrepareDiffusionChat(body_, configSnap.chat);
+            auto prepared = PrepareDiffusionChat(body_, configSnap->chat);
             body_.clear(); body_.shrink_to_fit();
             streaming_ = prepared.stream;
             hasVisionRequest = !prepared.images.empty();
@@ -945,7 +945,7 @@ void RequestRun::Execute() noexcept {
                 "admitted id=" + identity_.id + " method=POST path=/v1/chat/completions model=" + identity_.model +
                 " backend=diffusion_gemma_nf4 stream=" + (streaming_ ? "true" : "false") +
                 " images=" + std::to_string(prepared.images.size()));
-            output = std::make_unique<ChatOutput>(identity_, prepared, configSnap.chat.maxOutputBytes);
+            output = std::make_unique<ChatOutput>(identity_, prepared, configSnap->chat.maxOutputBytes);
             if (Alive() && streaming_) { SendHeaders(); OfferAll(output->Begin()); }
             DiffusionChatParams dgParams;
             dgParams.maxNewTokens = prepared.options.generation.maxNewTokens;
@@ -1012,8 +1012,8 @@ void RequestRun::Execute() noexcept {
                 throw ApiError(503, "model_not_loaded", "No LLM tokenizer is loaded");
             }
             auto prepared = isTextCompletion_
-                ? PrepareCompletion(body_, *tokenizer, configSnap.chat)
-                : PrepareChat(body_, *tokenizer, configSnap.chat);
+                ? PrepareCompletion(body_, *tokenizer, configSnap->chat)
+                : PrepareChat(body_, *tokenizer, configSnap->chat);
             body_.clear(); body_.shrink_to_fit();
             streaming_ = prepared.stream;
             hasVisionRequest = !prepared.images.empty();
@@ -1052,7 +1052,7 @@ void RequestRun::Execute() noexcept {
                     }
                 }
                 if (visionMetaAllCached) {
-                    FinalizeVisionChat(prepared, cachedVisionCounts, *tokenizer, configSnap.chat);
+                    FinalizeVisionChat(prepared, cachedVisionCounts, *tokenizer, configSnap->chat);
                     buildRequestImageSpans();
                 } else {
                     (void)ExtractVisionProbePrefix(prepared, imageHashes, cachedOpt, *tokenizer,
@@ -1089,9 +1089,9 @@ void RequestRun::Execute() noexcept {
             };
             TakeSessionResult deferredVisionCached;
             bool forceWeakEvict = false;
-            std::vector<bool> skipWorkers(configSnap.options.WorkerCount(), false);
+            std::vector<bool> skipWorkers(configSnap->options.WorkerCount(), false);
             const auto createDeadline = HasTimeout() ? std::min(Deadline(), Clock::now() + 15s) : (Clock::now() + 15s);
-            const bool isPdMode = configSnap.options.IsPdMode();
+            const bool isPdMode = configSnap->options.IsPdMode();
             bool pdImportedOnDecode = false;
             std::optional<Clock::time_point> pdSubmittedAt;
             const std::optional<WorkerRole> decodeRoleFilter = isPdMode
@@ -1104,19 +1104,19 @@ void RequestRun::Execute() noexcept {
                     : std::pair<size_t, size_t>{0u, 0u};
                 const bool concurrentShortOffload =
                     prepared.promptIds.size() >= 2 &&
-                    prepared.promptIds.size() < configSnap.options.pdMinPrefillTokens &&
+                    prepared.promptIds.size() < configSnap->options.pdMinPrefillTokens &&
                     bestDecodeLcp == 0 &&
                     service->ActiveInferenceCount() > 1;
                 const bool shouldOffloadToPrefill =
                     service->Pool().HasHealthyWorkersWithRole(WorkerRole::Prefill) &&
                     (aila::server::detail::ShouldOffloadToPdPrefill(
                         prepared.promptIds.size(), bestDecodeLcp, bestPrefillLcp,
-                        configSnap.options.pdMinPrefillTokens) || concurrentShortOffload);
+                        configSnap->options.pdMinPrefillTokens) || concurrentShortOffload);
                 if (!shouldOffloadToPrefill) {
                     service->Pool().RecordPdBypassed();
                 } else {
                     std::vector<int32_t> pdPrefix(prepared.promptIds.begin(), prepared.promptIds.end() - 1);
-                    std::vector<bool> skipPrefillWorkers(configSnap.options.WorkerCount(), false);
+                    std::vector<bool> skipPrefillWorkers(configSnap->options.WorkerCount(), false);
                     bool pForceEvict = false;
                     bool pdCompleted = false;
                     std::string lastPdError;
@@ -1196,8 +1196,8 @@ void RequestRun::Execute() noexcept {
                             if (pCachedTokens < pdPrefix.size()) {
                                 std::vector<int32_t> pSuffix(pdPrefix.begin() + static_cast<ptrdiff_t>(pCachedTokens), pdPrefix.end());
                                 const uint32_t pChunk = std::min<uint32_t>(
-                                    service->Pool().WorkerPrefillChunkSizeAt(*pWorkerIdx, configSnap.chat.prefillChunkSize),
-                                    static_cast<uint32_t>(configSnap.chat.maxPromptTokens));
+                                    service->Pool().WorkerPrefillChunkSizeAt(*pWorkerIdx, configSnap->chat.prefillChunkSize),
+                                    static_cast<uint32_t>(configSnap->chat.maxPromptTokens));
                                 auto pReq = pSession->Prefill(std::move(pSuffix), pChunk, RemainingBudget());
                                 TouchActivity();
                                 bool pDone = false;
@@ -1245,7 +1245,7 @@ void RequestRun::Execute() noexcept {
                             exportOwnerClient = service->Pool().WorkerClientAt(*pWorkerIdx);
                             TouchActivity();
 
-                            if (configSnap.options.reuseSessions && prepared.cachePrompt) {
+                            if (configSnap->options.reuseSessions && prepared.cachePrompt) {
                                 CachedSession pKeep;
                                 pKeep.session = std::move(pSession);
                                 pKeep.tokens = pdPrefix;
@@ -1466,7 +1466,7 @@ void RequestRun::Execute() noexcept {
                         error.RemoteCode() == wire::ErrorCode::SchedulerStopped ||
                         error.RemoteCode() == wire::ErrorCode::TransportError;
                     if (isWorkerFault && failedIdx && *failedIdx < skipWorkers.size() &&
-                        configSnap.options.WorkerCount() > 1 && !skipWorkers[*failedIdx]) {
+                        configSnap->options.WorkerCount() > 1 && !skipWorkers[*failedIdx]) {
                         skipWorkers[*failedIdx] = true;
                         DefaultServerLog().Warn("http",
                             "Failing over id=" + identity_.id + " away from faulted LLM worker[" +
@@ -1547,7 +1547,7 @@ void RequestRun::Execute() noexcept {
                     }
                     service->Pool().RememberVisionTokenCounts(imageHashes, tokenCounts);
                     if (!visionMetaAllCached) {
-                        FinalizeVisionChat(prepared, tokenCounts, *tokenizer, configSnap.chat);
+                        FinalizeVisionChat(prepared, tokenCounts, *tokenizer, configSnap->chat);
                         buildRequestImageSpans();
                         if (deferredVisionCached.cachedTokens > 0) {
                             const size_t maxPrefix = prepared.promptIds.size() > 1 ? prepared.promptIds.size() - 1 : 0;
@@ -1568,7 +1568,7 @@ void RequestRun::Execute() noexcept {
                 }
             }
             const size_t totalPromptTokens = prepared.promptIds.size();
-            keepableSession = configSnap.options.reuseSessions && prepared.cachePrompt &&
+            keepableSession = configSnap->options.reuseSessions && prepared.cachePrompt &&
                 (!hasVisionRequest || requestImageSpans.size() == prepared.images.size());
             if (keepableSession) {
                 completedTokens = prepared.promptIds;
@@ -1588,7 +1588,7 @@ void RequestRun::Execute() noexcept {
                 "admitted id=" + identity_.id + " method=POST path=" +
                 std::string(isTextCompletion_ ? "/v1/completions" : "/v1/chat/completions") +
                 " model=" + identity_.model +
-                (configSnap.options.WorkerCount() > 1 && boundWorkerIndex
+                (configSnap->options.WorkerCount() > 1 && boundWorkerIndex
                     ? (" worker=" + std::to_string(*boundWorkerIndex))
                     : std::string{}) +
                 " stream=" + (streaming_ ? "true" : "false") +
@@ -1599,7 +1599,7 @@ void RequestRun::Execute() noexcept {
                 " trunc_restored=" + std::to_string(truncRestored) + ignoredSummary);
             const uint64_t reportedCachedTokens = pdImportedOnDecode ? 0u : cachedPromptTokens;
             prepared.cachedPromptTokens = reportedCachedTokens;
-            output = std::make_unique<ChatOutput>(identity_, prepared, configSnap.chat.maxOutputBytes);
+            output = std::make_unique<ChatOutput>(identity_, prepared, configSnap->chat.maxOutputBytes);
             if (cachedPromptTokens) {
                 prepared.promptIds.erase(prepared.promptIds.begin(),
                     prepared.promptIds.begin() + static_cast<size_t>(cachedPromptTokens));
@@ -1818,6 +1818,7 @@ RequestRunner::RequestRunner(ServerOptions options, uint32_t maxNewTokensCeiling
     cachedStreamBufferBytes_.store(options_.streamBufferBytes, std::memory_order_relaxed);
     cachedStreamStallTimeoutMs_.store(options_.streamStallTimeout.count(), std::memory_order_relaxed);
     telemetry_.InitFromOptions(options_);
+    PublishConfigSnapshotLocked();
 }
 
 RequestRunner::~RequestRunner() {
@@ -1933,6 +1934,7 @@ void RequestRunner::PublishLlmWorkers(std::vector<LlmWorkerInstance> loadedWorke
     chat_.maxNewTokens = EffectiveMaxNewTokens(options_.maxNewTokens, maxNewTokensCeiling_);
     chat_.maxBodyBytes = EffectiveMaxBodyBytes(options_.maxBodyBytes, chat_.maxContextTokens);
     chat_.maxOutputBytes = EffectiveMaxOutputBytes(options_.maxOutputBytes, chat_.maxNewTokens);
+    PublishConfigSnapshotLocked();
 }
 
 void RequestRunner::PublishDiffusionWorker(std::shared_ptr<MediaWorkerClient> worker,
@@ -1952,6 +1954,7 @@ void RequestRunner::PublishDiffusionWorker(std::shared_ptr<MediaWorkerClient> wo
         chat_.maxNewTokens = EffectiveMaxNewTokens(options_.maxNewTokens, maxNewTokensCeiling_);
         chat_.maxBodyBytes = EffectiveMaxBodyBytes(options_.maxBodyBytes, chat_.maxContextTokens);
         chat_.maxOutputBytes = EffectiveMaxOutputBytes(options_.maxOutputBytes, chat_.maxNewTokens);
+        PublishConfigSnapshotLocked();
     }
     workerPool_.ClearVisionTokenCountCache();
 }
@@ -1979,7 +1982,8 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
         }
         initSyncCv.notify_all();
     };
-    const ServerOptions options = SnapshotConfig().options;
+    const auto configSnap = SnapshotConfig();
+    const ServerOptions& options = configSnap->options;
     const bool hasLlm = !options.modelDirectory.empty();
     const auto* backendDesc = runtime::FindBackend(options.backend);
     const bool isDiffusionLlm = hasLlm && backendDesc != nullptr &&
@@ -2598,16 +2602,16 @@ void RequestRunner::Handle(const drogon::HttpRequestPtr& request, HttpReply call
     if (!request->getHeader("content-encoding").empty() && request->getHeader("content-encoding") != "identity")
         throw ApiError(415, "unsupported_content_encoding", "Compressed request bodies are not supported");
     const auto snap = SnapshotConfig();
-    const size_t bodyLimit = snap.chat.allowVision
-        ? std::max<size_t>(64ULL * 1024ULL * 1024ULL, snap.chat.maxBodyBytes)
-        : snap.chat.maxBodyBytes;
+    const size_t bodyLimit = snap->chat.allowVision
+        ? std::max<size_t>(64ULL * 1024ULL * 1024ULL, snap->chat.maxBodyBytes)
+        : snap->chat.maxBodyBytes;
     if (request->body().size() > bodyLimit)
         throw ApiError(413, "request_too_large", "The JSON body exceeds the configured limit");
     ChatIdentity identity;
     const std::string epochTag = hasSharedLlm ? primaryEpoch.substr(0, 12) : "diffusionv1";
     identity.id = (isTextCompletion ? std::string("cmpl-") : std::string("chatcmpl-")) +
                   epochTag + "-" + std::to_string(++nextId_);
-    identity.model = snap.options.modelId;
+    identity.model = snap->options.modelId;
     identity.createdUnixSeconds = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     auto run = std::make_shared<RequestRun>(shared_from_this(), connection, std::move(callback),
@@ -2617,8 +2621,8 @@ void RequestRunner::Handle(const drogon::HttpRequestPtr& request, HttpReply call
         const auto occupied = std::count_if(active_.begin(), active_.end(),
             [](const auto& entry) { return entry.second.run->UsesInferenceSlot(); });
         const size_t effectiveMaxSlots = hasSharedLlm
-            ? healthyLlmWorkers * static_cast<size_t>(snap.options.maxSessions)
-            : static_cast<size_t>(snap.options.maxSessions);
+            ? healthyLlmWorkers * static_cast<size_t>(snap->options.maxSessions)
+            : static_cast<size_t>(snap->options.maxSessions);
         if (stopping_.load() || static_cast<size_t>(occupied) >= effectiveMaxSlots) {
             ++rejected_;
             throw ApiError(429, "server_busy", "All request slots are occupied; retry after a request finishes");
@@ -2660,7 +2664,7 @@ size_t RequestRunner::ActiveInferenceCount() const {
 
 bool RequestRunner::CanPotentiallyAcquireSession(const RequestRun* requester,
                                                  std::optional<size_t> workerIndex) const {
-    const uint32_t defaultCap = SnapshotConfig().options.SessionCapacity();
+    const uint32_t defaultCap = SnapshotConfig()->options.SessionCapacity();
     if (workerPool_.HasAvailableOrUnlockedSlot(workerIndex, defaultCap)) {
         return true;
     }
@@ -2873,9 +2877,13 @@ void RequestRunner::Retire(const RequestRun* run) {
     idle_.notify_all();
 }
 
-RequestRunner::ConfigSnapshot RequestRunner::SnapshotConfig() const {
+void RequestRunner::PublishConfigSnapshotLocked() {
+    configSnapshot_ = std::make_shared<const ConfigSnapshot>(ConfigSnapshot{options_, chat_});
+}
+
+std::shared_ptr<const RequestRunner::ConfigSnapshot> RequestRunner::SnapshotConfig() const {
     std::lock_guard<std::mutex> lock(configMutex_);
-    return {options_, chat_};
+    return configSnapshot_;
 }
 
 std::chrono::milliseconds RequestRunner::SnapshotRequestTimeout() const {
@@ -2964,6 +2972,7 @@ Json::Value RequestRunner::UpdateConfig(std::string_view body) {
             chat_.maxNewTokens = EffectiveMaxNewTokens(options_.maxNewTokens, maxNewTokensCeiling_);
             chat_.maxOutputBytes = EffectiveMaxOutputBytes(options_.maxOutputBytes, chat_.maxNewTokens);
         }
+        PublishConfigSnapshotLocked();
         savedConfig_ = std::move(nextSaved);
         persistentLoaded_ = true;
         const PersistentServerConfig activeConfig{
@@ -3142,8 +3151,7 @@ Json::Value RequestRunner::BuildReadyEventJson() const {
     std::shared_ptr<MediaWorkerClient> snapAlign;
     std::shared_ptr<MediaWorkerClient> snapTts;
     std::shared_ptr<MediaWorkerClient> snapYolo;
-    ServerOptions snapOptions;
-    ChatSettings snapChat;
+    std::shared_ptr<const ConfigSnapshot> configSnap;
     {
         std::lock_guard<std::mutex> lock(configMutex_);
         snapDiffusion = diffusionWorker_;
@@ -3151,9 +3159,10 @@ Json::Value RequestRunner::BuildReadyEventJson() const {
         snapAlign = alignWorker_;
         snapTts = ttsWorker_;
         snapYolo = yoloWorker_;
-        snapOptions = options_;
-        snapChat = chat_;
+        configSnap = configSnapshot_;
     }
+    const auto& snapOptions = configSnap->options;
+    const auto& snapChat = configSnap->chat;
     Json::Value event(Json::objectValue);
     event["event"] = "ready";
     event["address"] = snapOptions.host;
@@ -3236,8 +3245,7 @@ Json::Value RequestRunner::Report() const {
     const bool isStopping = stopping_.load();
 
     // Step 1: Snapshot config & media workers under configMutex_.
-    ServerOptions snapOptions;
-    ChatSettings snapChat;
+    std::shared_ptr<const ConfigSnapshot> configSnap;
     PlannedModalities snapPlanned;
     std::string snapInitStage;
     std::string snapInitDetail;
@@ -3250,8 +3258,7 @@ Json::Value RequestRunner::Report() const {
     std::shared_ptr<MediaWorkerClient> snapYolo;
     {
         std::lock_guard<std::mutex> lock(configMutex_);
-        snapOptions = options_;
-        snapChat = chat_;
+        configSnap = configSnapshot_;
         snapPlanned = plannedModalities_;
         snapInitStage = initStage_;
         snapInitDetail = initDetail_;
@@ -3263,6 +3270,8 @@ Json::Value RequestRunner::Report() const {
         snapTts = ttsWorker_;
         snapYolo = yoloWorker_;
     }
+    const auto& snapOptions = configSnap->options;
+    const auto& snapChat = configSnap->chat;
 
     // Step 2: Snapshot worker pool under poolMutex_.
     auto snapWorkers = workerPool_.SnapshotForHealth();
