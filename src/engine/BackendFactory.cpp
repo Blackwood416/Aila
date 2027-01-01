@@ -17,6 +17,7 @@
 #include "core/Context.hpp"
 #include "memory/SessionMemory.hpp"
 #include "ops/Ops.hpp"
+#include "utils/ModelSpec.hpp"
 #include "utils/SafeTensors.hpp"
 
 #include <algorithm>
@@ -1294,39 +1295,10 @@ bool ValidateSharedModelSpec(const ModelSpec& spec,
                              ModelFamily expectedFamily,
                              bool denseWeights,
                              std::string* errorMessage) {
-    const bool hybrid = expectedFamily == ModelFamily::Qwen35Hybrid;
-    const bool qwen4exp = expectedFamily == ModelFamily::Qwen4Exp;
-    const bool museGlimmer = expectedFamily == ModelFamily::MuseGlimmer;
-    const bool mistralLarge5 = expectedFamily == ModelFamily::MistralLarge5;
-    const bool dory2 = expectedFamily == ModelFamily::Dory2;
-    const bool supportedQuant =
-        (museGlimmer
-            ? (spec.is_mlx_affine() && spec.quantization.bits == 4 && spec.quantization.group_size == 64)
-            : dory2
-                ? (spec.is_mlx_affine() && spec.quantization.group_size == 64)
-            : mistralLarge5
-                ? spec.is_mlx_mxfp4()
-                : ((spec.is_bitsandbytes_4bit() && spec.quantization.bnb_4bit_quant_type == "nf4") ||
-                   ((expectedFamily == ModelFamily::Qwen3Dense ||
-                     expectedFamily == ModelFamily::Qwen35Hybrid ||
-                     expectedFamily == ModelFamily::Qwen4Exp) &&
-                    spec.is_mlx_affine())));
-    if (spec.family != expectedFamily || (denseWeights ? spec.is_quantized() : !supportedQuant)) {
-        if (errorMessage) {
-            *errorMessage =
-                denseWeights ? (hybrid ? "This shared-model loader requires unquantized Qwen3.5 Hybrid BF16"
-                                       : dory2 ? "This shared-model loader requires unquantized Dory2 BF16"
-                                       : "This shared-model loader requires unquantized Qwen3 BF16")
-                : hybrid ? "This shared-model loader requires Qwen3.5 Hybrid NF4 or MLX affine"
-                : qwen4exp ? "This shared-model loader requires Qwen4Exp NF4 or MLX 4-bit"
-                : museGlimmer ? "This shared-model loader requires MuseGlimmer MLX 4-bit (group_size=64)"
-                : dory2 ? "This shared-model loader requires Dory2 MLX affine (group_size=64)"
-                : mistralLarge5 ? "This shared-model loader requires MistralLarge5 MXFP4"
-                                : "This shared-model loader requires Qwen3 NF4 or MLX affine";
-        }
-        return false;
-    }
-    return true;
+    aila::modelspec::ModelQuantValidationOptions quantOpts;
+    quantOpts.allowQwen35LinearDelta = aila::env::read_flag("AILA_Q35_LINEAR_DELTA", true);
+    return aila::modelspec::ValidateSharedModelSpec(
+        spec, expectedFamily, denseWeights, quantOpts, errorMessage);
 }
 
 SpeculativeSetupResult EstimatePreLoadSpeculativeMemory(

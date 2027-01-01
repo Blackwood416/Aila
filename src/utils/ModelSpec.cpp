@@ -1117,6 +1117,7 @@ bool load_from_dir(const std::string& model_dir,
             architecture == "voxcpm2") {
             spec.model_type = "voxcpm2";
             spec.family = ModelFamily::VoxCPM2;
+            parse_quantization(root, spec);
             return true;
         }
 
@@ -1171,6 +1172,322 @@ bool load_from_dir(const std::string& model_dir,
         set_error(error_message, std::string("parse config.json failed: ") + e.what());
         return false;
     }
+}
+
+bool ValidateModelSpecForLoad(const ModelSpec& spec,
+                              const ModelQuantValidationOptions& options,
+                              std::string* error) {
+    if (spec.family == ModelFamily::Unknown) {
+        set_error(error, "unsupported model family: " + spec.model_type);
+        return false;
+    }
+
+    if (!spec.is_quantized()) {
+        switch (spec.family) {
+            case ModelFamily::Qwen3Dense:
+            case ModelFamily::Dory2:
+            case ModelFamily::Qwen3ASR:
+            case ModelFamily::Qwen3ForceAligner:
+            case ModelFamily::Qwen3TTS:
+            case ModelFamily::VoxCPM2:
+            case ModelFamily::Yolo26:
+                return true;
+            case ModelFamily::Qwen35Hybrid:
+                if (!is_supported_qwen35_hybrid_text_spec(spec.qwen35_text)) {
+                    set_error(error, "Qwen3.5 hybrid currently supports only the exact supported hybrid specs");
+                    return false;
+                }
+                return true;
+            case ModelFamily::Qwen4Exp:
+                set_error(error, "Qwen4Exp requires bitsandbytes 4-bit NF4 or MLX affine 4-bit (group_size=64) weights");
+                return false;
+            case ModelFamily::MuseGlimmer:
+                set_error(error, "MuseGlimmer requires MLX affine 4-bit (group_size=64) weights");
+                return false;
+            case ModelFamily::MistralLarge5:
+                set_error(error, "MistralLarge5 requires MLX MXFP4 weights");
+                return false;
+            case ModelFamily::DiffusionGemma:
+                set_error(error, "DiffusionGemma requires bitsandbytes 4-bit NF4 weights");
+                return false;
+            case ModelFamily::Unknown:
+            default:
+                set_error(error, "unsupported model family: " + spec.model_type);
+                return false;
+        }
+    }
+
+    const auto& quant = spec.quantization;
+
+    if (spec.is_mlx_affine()) {
+        if (quant.bits != 2 && quant.bits != 3 && quant.bits != 4 &&
+            quant.bits != 5 && quant.bits != 6 && quant.bits != 8) {
+            set_error(error, "MLX affine quantization supports only 2/3/4/5/6/8-bit weights");
+            return false;
+        }
+        if (quant.group_size != 32 && quant.group_size != 64 && quant.group_size != 128) {
+            set_error(error, "MLX affine quantization supports only group_size 32, 64, or 128");
+            return false;
+        }
+        if (spec.family == ModelFamily::Qwen3Dense) {
+            return true;
+        }
+        if (spec.family == ModelFamily::Qwen35Hybrid) {
+            if (!is_supported_qwen35_hybrid_text_spec(spec.qwen35_text)) {
+                set_error(error, "Qwen3.5 MLX affine currently supports only the exact supported hybrid specs");
+                return false;
+            }
+            if (!options.allowQwen35LinearDelta) {
+                set_error(error, "Qwen3.5 MLX affine requires AILA_Q35_LINEAR_DELTA=1");
+                return false;
+            }
+            return true;
+        }
+        if (spec.family == ModelFamily::Qwen4Exp) {
+            if (quant.bits != 4 || quant.group_size != 64) {
+                set_error(error, "Qwen4Exp MLX affine currently supports only 4-bit group_size=64 weights");
+                return false;
+            }
+            if (!is_exact_qwen4exp_text_spec(spec.qwen4exp_text)) {
+                set_error(error, "Qwen4Exp MLX affine currently supports only the exact supported hybrid specs");
+                return false;
+            }
+            return true;
+        }
+        if (spec.family == ModelFamily::MuseGlimmer) {
+            if (quant.bits != 4 || quant.group_size != 64) {
+                set_error(error, "MuseGlimmer MLX affine currently supports only 4-bit group_size=64 weights");
+                return false;
+            }
+            return true;
+        }
+        if (spec.family == ModelFamily::Dory2) {
+            if (quant.group_size != 64) {
+                set_error(error, "Dory2 MLX affine currently supports only group_size=64 weights");
+                return false;
+            }
+            return true;
+        }
+        set_error(error, "MLX affine quantization is currently supported only for Qwen3 dense, Qwen3.5 hybrid, Qwen4Exp, MuseGlimmer, and Dory2 models");
+        return false;
+    }
+
+    if (spec.is_mlx_mxfp4()) {
+        if (spec.family == ModelFamily::MistralLarge5) {
+            return true;
+        }
+        set_error(error, "MLX MXFP4 quantization is currently supported only for MistralLarge5 models");
+        return false;
+    }
+
+    if (!spec.is_bitsandbytes_4bit()) {
+        set_error(error, "Only bitsandbytes 4-bit and MLX affine 2/3/4/5/6/8-bit checkpoints are supported in the quantized path");
+        return false;
+    }
+    if (quant.bnb_4bit_quant_type != "nf4") {
+        set_error(error, "Only bitsandbytes NF4 checkpoints are supported");
+        return false;
+    }
+    if (!quant.bnb_4bit_quant_storage.empty() &&
+        quant.bnb_4bit_quant_storage != "uint8") {
+        set_error(error, "Only bitsandbytes uint8 packed storage is supported");
+        return false;
+    }
+    const bool allow_bf16_compute =
+        (spec.family == ModelFamily::DiffusionGemma ||
+         spec.family == ModelFamily::Qwen4Exp ||
+         spec.family == ModelFamily::Qwen35Hybrid) &&
+        quant.bnb_4bit_compute_dtype == "bfloat16";
+    if (quant.bnb_4bit_compute_dtype != "float16" && !allow_bf16_compute) {
+        set_error(error, "On XPU, quantized bitsandbytes checkpoints must use bnb_4bit_compute_dtype=float16");
+        return false;
+    }
+
+    if (spec.family == ModelFamily::Qwen3Dense ||
+        spec.family == ModelFamily::Qwen3ASR ||
+        spec.family == ModelFamily::Qwen3ForceAligner) {
+        return true;
+    }
+    if (spec.family == ModelFamily::Qwen35Hybrid) {
+        if (!is_supported_qwen35_hybrid_text_spec(spec.qwen35_text)) {
+            set_error(error, "Qwen3.5 bitsandbytes v1 currently supports only the exact supported hybrid specs");
+            return false;
+        }
+        if (!options.allowQwen35LinearDelta) {
+            set_error(error, "Qwen3.5 bitsandbytes v1 requires AILA_Q35_LINEAR_DELTA=1");
+            return false;
+        }
+        return true;
+    }
+    if (spec.family == ModelFamily::Qwen4Exp) {
+        if (!is_exact_qwen4exp_text_spec(spec.qwen4exp_text)) {
+            set_error(error, "Qwen4Exp bitsandbytes v1 currently supports only the exact supported hybrid specs");
+            return false;
+        }
+        return true;
+    }
+    if (spec.family == ModelFamily::DiffusionGemma) {
+        return true;
+    }
+    set_error(error, "bitsandbytes quantized inference is currently supported only for Qwen3 dense, Qwen3.5 hybrid, Qwen4Exp, DiffusionGemma, Qwen3ASR, and Qwen3ForceAligner models");
+    return false;
+}
+
+bool ValidateSharedModelSpec(const ModelSpec& spec,
+                             ModelFamily expectedFamily,
+                             bool denseWeights,
+                             const ModelQuantValidationOptions& options,
+                             std::string* error) {
+    if (spec.family != expectedFamily) {
+        const bool hybrid = expectedFamily == ModelFamily::Qwen35Hybrid;
+        const bool qwen4exp = expectedFamily == ModelFamily::Qwen4Exp;
+        const bool museGlimmer = expectedFamily == ModelFamily::MuseGlimmer;
+        const bool mistralLarge5 = expectedFamily == ModelFamily::MistralLarge5;
+        const bool dory2 = expectedFamily == ModelFamily::Dory2;
+        const bool diffusionGemma = expectedFamily == ModelFamily::DiffusionGemma;
+        set_error(error,
+            denseWeights
+                ? (hybrid ? "This shared-model loader requires unquantized Qwen3.5 Hybrid BF16"
+                          : dory2 ? "This shared-model loader requires unquantized Dory2 BF16"
+                          : "This shared-model loader requires unquantized Qwen3 BF16")
+                : (hybrid ? "This shared-model loader requires Qwen3.5 Hybrid NF4 or MLX affine"
+                          : qwen4exp ? "This shared-model loader requires Qwen4Exp NF4 or MLX 4-bit"
+                          : museGlimmer ? "This shared-model loader requires MuseGlimmer MLX 4-bit (group_size=64)"
+                          : dory2 ? "This shared-model loader requires Dory2 MLX affine (group_size=64)"
+                          : mistralLarge5 ? "This shared-model loader requires MistralLarge5 MXFP4"
+                          : diffusionGemma ? "This shared-model loader requires DiffusionGemma NF4"
+                          : "This shared-model loader requires Qwen3 NF4 or MLX affine"));
+        return false;
+    }
+    if (denseWeights && spec.is_quantized()) {
+        set_error(error,
+            expectedFamily == ModelFamily::Qwen35Hybrid
+                ? "This shared-model loader requires unquantized Qwen3.5 Hybrid BF16"
+                : expectedFamily == ModelFamily::Dory2
+                    ? "This shared-model loader requires unquantized Dory2 BF16"
+                    : "This shared-model loader requires unquantized weights");
+        return false;
+    }
+    if (!denseWeights && !spec.is_quantized()) {
+        set_error(error,
+            expectedFamily == ModelFamily::Qwen35Hybrid
+                ? "This shared-model loader requires Qwen3.5 Hybrid NF4 or MLX affine"
+                : expectedFamily == ModelFamily::Qwen4Exp
+                    ? "This shared-model loader requires Qwen4Exp NF4 or MLX 4-bit"
+                    : expectedFamily == ModelFamily::MuseGlimmer
+                        ? "This shared-model loader requires MuseGlimmer MLX 4-bit (group_size=64)"
+                        : expectedFamily == ModelFamily::Dory2
+                            ? "This shared-model loader requires Dory2 MLX affine (group_size=64)"
+                            : expectedFamily == ModelFamily::MistralLarge5
+                                ? "This shared-model loader requires MistralLarge5 MXFP4"
+                                : expectedFamily == ModelFamily::DiffusionGemma
+                                    ? "This shared-model loader requires DiffusionGemma NF4"
+                                    : "This shared-model loader requires quantized weights");
+        return false;
+    }
+    if (expectedFamily == ModelFamily::Qwen35Hybrid && !options.allowQwen35LinearDelta) {
+        set_error(error, "Qwen3.5 shared sessions require AILA_Q35_LINEAR_DELTA=1");
+        return false;
+    }
+    return ValidateModelSpecForLoad(spec, options, error);
+}
+
+bool ClassifyValidatedModelSpec(const ModelSpec& spec,
+                                const ModelQuantValidationOptions& options,
+                                QuantizationTier* tier,
+                                std::string* detail) {
+    std::string validationError;
+    if (!ValidateModelSpecForLoad(spec, options, &validationError)) {
+        if (tier) *tier = QuantizationTier::None;
+        set_error(detail, validationError);
+        return false;
+    }
+
+    QuantizationTier resolvedTier = QuantizationTier::Unquantized;
+    if (spec.is_quantized()) {
+        if (spec.is_bitsandbytes_4bit()) {
+            resolvedTier = QuantizationTier::BnbNf4;
+        } else if (spec.is_mlx_affine()) {
+            resolvedTier = QuantizationTier::MlxAffine;
+        } else if (spec.is_mlx_mxfp4()) {
+            resolvedTier = QuantizationTier::MlxMxfp4;
+        } else {
+            if (tier) *tier = QuantizationTier::None;
+            set_error(detail, "unsupported quantization format");
+            return false;
+        }
+    }
+
+    if (tier) *tier = resolvedTier;
+    if (detail) {
+        switch (spec.family) {
+            case ModelFamily::Qwen3Dense:
+                if (resolvedTier == QuantizationTier::BnbNf4) {
+                    *detail = "model_type=" + spec.model_type + ", bnb_nf4";
+                } else if (resolvedTier == QuantizationTier::MlxAffine) {
+                    *detail = "model_type=" + spec.model_type + ", mlx_affine_" +
+                              std::to_string(spec.quantization.bits) + "bit";
+                } else {
+                    *detail = "model_type=" + spec.model_type + ", bf16";
+                }
+                break;
+            case ModelFamily::Qwen35Hybrid:
+                if (resolvedTier == QuantizationTier::BnbNf4) {
+                    *detail = "model_type=" + spec.model_type + ", bnb_nf4" +
+                              (spec.has_vision() ? ", vision" : "");
+                } else if (resolvedTier == QuantizationTier::MlxAffine) {
+                    *detail = "model_type=" + spec.model_type + ", mlx_affine_" +
+                              std::to_string(spec.quantization.bits) + "bit" +
+                              (spec.has_vision() ? ", vision" : "");
+                } else {
+                    *detail = "model_type=" + spec.model_type + ", bf16" +
+                              (spec.has_vision() ? ", vision" : "");
+                }
+                break;
+            case ModelFamily::Qwen4Exp:
+                if (resolvedTier == QuantizationTier::BnbNf4) {
+                    *detail = "model_type=" + spec.model_type + ", bnb_nf4" +
+                              (spec.has_vision() ? ", vision" : "");
+                } else {
+                    *detail = "model_type=" + spec.model_type + ", mlx_affine_4bit";
+                }
+                break;
+            case ModelFamily::MuseGlimmer:
+                *detail = "model_type=" + spec.model_type + ", mlx4_g64";
+                break;
+            case ModelFamily::MistralLarge5:
+                *detail = "model_type=" + spec.model_type + ", mxfp4";
+                break;
+            case ModelFamily::Dory2:
+                if (resolvedTier == QuantizationTier::MlxAffine) {
+                    *detail = "model_type=" + spec.model_type + ", mlx_affine_" +
+                              std::to_string(spec.quantization.bits) + "bit";
+                } else {
+                    *detail = "model_type=" + spec.model_type + ", bf16";
+                }
+                break;
+            case ModelFamily::DiffusionGemma:
+                *detail = "model_type=" + spec.model_type + ", bnb_nf4" +
+                          (spec.has_vision() ? ", vision" : "");
+                break;
+            case ModelFamily::Qwen3ASR:
+            case ModelFamily::Qwen3ForceAligner:
+                *detail = "model_type=" + spec.model_type +
+                          (resolvedTier == QuantizationTier::BnbNf4 ? ", bnb_nf4" : "");
+                break;
+            case ModelFamily::Qwen3TTS:
+            case ModelFamily::VoxCPM2:
+                *detail = "model_type=" + spec.model_type;
+                break;
+            case ModelFamily::Yolo26:
+                *detail = "yolo26";
+                break;
+            default:
+                *detail = "model_type=" + spec.model_type;
+                break;
+        }
+    }
+    return true;
 }
 
 } // namespace modelspec
