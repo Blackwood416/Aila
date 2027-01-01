@@ -237,12 +237,19 @@ struct TransportMetricsSnapshot {
     uint64_t pauseTicks = 0;
 };
 
+struct TelemetrySamplerHooks {
+    std::function<HardwareSnapshot()> sample;
+    std::function<void()> resetBaselines;
+};
+
 // Dedicated telemetry subsystem with its own telemetryMutex_.
 // Lock ordering: configMutex_ -> poolMutex_ -> telemetryMutex_.
 // SerializeTelemetrySnapshot() is static and always runs outside all mutexes.
 class ServerTelemetryCollector final {
 public:
     using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::milliseconds kDefaultTelemetrySampleInterval{1000};
+    static constexpr std::chrono::milliseconds kDefaultTelemetryConsumerLease{15000};
 
     ServerTelemetryCollector() = default;
     ~ServerTelemetryCollector();
@@ -268,6 +275,12 @@ public:
     void ObserveTransport(size_t pending, size_t handoff, bool paused) noexcept;
 
     // Background hardware and worker memory sampling threads.
+    void ConfigureTelemetrySamplingForTest(
+        std::chrono::milliseconds sampleInterval,
+        std::chrono::milliseconds consumerLease,
+        TelemetrySamplerHooks hooks = {});
+    bool IsTelemetrySamplingPaused() const;
+
     void StartTelemetrySampling(
         std::function<double()> liveDecodeProvider,
         std::function<std::vector<std::string>()> workerLogSourcesProvider,
@@ -320,6 +333,7 @@ private:
     std::string ResolveLuidForSelectorLocked(std::string_view selector) const;
     std::vector<std::string> BuildPpDeviceLuidStringsLocked(
         const std::vector<std::string>& ppDevices) const;
+    bool HasActiveConsumerLeaseLocked(Clock::time_point now) const noexcept;
     static void AtomicMax(std::atomic<uint64_t>& target, uint64_t value) noexcept;
 
     mutable std::mutex telemetryMutex_;
@@ -344,10 +358,16 @@ private:
     alignas(64) std::atomic<uint64_t> pauseTicks_{0};
 
     std::thread telemetryThread_;
-    std::condition_variable telemetryChanged_;
+    mutable std::condition_variable telemetryChanged_;
     bool telemetryStopRequested_ = false;
     bool telemetrySamplingStopped_ = true;
+    bool telemetrySamplingPaused_ = false;
     bool logObserverInstalled_ = false;
+    std::chrono::milliseconds telemetrySampleInterval_{kDefaultTelemetrySampleInterval};
+    std::chrono::milliseconds telemetryConsumerLease_{kDefaultTelemetryConsumerLease};
+    mutable Clock::time_point telemetryLeaseUntil_{};
+    mutable bool hasTelemetryConsumerLease_ = false;
+    TelemetrySamplerHooks testSamplerHooks_;
 
     std::thread memoryThread_;
     std::condition_variable memoryChanged_;

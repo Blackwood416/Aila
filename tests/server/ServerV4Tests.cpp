@@ -2722,6 +2722,276 @@ void TestTelemetryMutexDecouplingAndHealthFields() {
     }
 }
 
+void TestTelemetryConsumerLeaseAndDeltaReset() {
+    using namespace aila::server;
+    using namespace std::chrono_literals;
+
+    auto waitUntil = [](auto&& pred, std::chrono::milliseconds timeout = 2000ms) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(5ms);
+        }
+        return true;
+    };
+
+    // 1. Consumer lease wake/pause transitions, startup baseline, and delta reset on resume.
+    {
+        ServerTelemetryCollector collector;
+        std::atomic<int> sampleCount{0};
+        std::atomic<int> resetCount{0};
+
+        TelemetrySamplerHooks hooks;
+        hooks.sample = [&]() -> HardwareSnapshot {
+            const int n = ++sampleCount;
+            HardwareSnapshot hw;
+            hw.gpuName = "Intel Arc A770 Test";
+            hw.vramTotalBytes = 16ULL << 30;
+            hw.vramUsedBytes = 4ULL << 30;
+            hw.cpuPhysicalCores = 12;
+            hw.cpuLogicalCores = 24;
+            hw.cpuPct = 10.0 + static_cast<double>(n);
+            hw.ramTotalBytes = 64ULL << 30;
+            hw.ramUsedBytes = 16ULL << 30;
+            hw.ramAvailBytes = 48ULL << 30;
+            hw.gpuLoadPct = 25.0;
+            return hw;
+        };
+        hooks.resetBaselines = [&]() {
+            ++resetCount;
+        };
+
+        collector.ConfigureTelemetrySamplingForTest(25ms, 90ms, std::move(hooks));
+        collector.StartTelemetrySampling(
+            []() { return 42.0; },
+            []() { return std::vector<std::string>{}; },
+            false);
+
+        // Must capture exactly 1 startup baseline sample and then pause while idle.
+        Expect(waitUntil([&] { return collector.IsTelemetrySamplingPaused(); }),
+               "Telemetry collector must pause after startup baseline when no consumer polls");
+        Expect(sampleCount.load() == 1, "Startup must capture exactly 1 baseline sample before pausing");
+        Expect(resetCount.load() == 0, "Startup baseline must not invoke ResetBaselines");
+
+        std::this_thread::sleep_for(80ms);
+        Expect(sampleCount.load() == 1,
+               "Paused telemetry collector must execute zero samples while no consumer polls");
+
+        // First consumer poll returns populated startup metadata and wakes the collector.
+        TelemetrySnapshot snap;
+        collector.PopulateSnapshot(snap, {}, {}, 0);
+        Expect(snap.latestHardware.gpuName == "Intel Arc A770 Test",
+               "Startup baseline must populate gpuName before first consumer poll");
+        Expect(snap.latestHardware.vramTotalBytes == (16ULL << 30),
+               "Startup baseline must populate vramTotalBytes before first consumer poll");
+        Expect(snap.latestHardware.cpuPhysicalCores == 12 && snap.latestHardware.cpuLogicalCores == 24,
+               "Startup baseline must populate CPU core counts before first consumer poll");
+        Expect(snap.configuredCpuThreads == 6,
+               "Startup baseline must populate configuredCpuThreads before first consumer poll");
+
+        // Collector must wake immediately, reset delta baselines once, and resume periodic sampling.
+        Expect(waitUntil([&] { return sampleCount.load() >= 4; }),
+               "PopulateSnapshot must wake paused telemetry collector and resume periodic sampling");
+        Expect(resetCount.load() == 1,
+               "Resuming from idle must call ResetBaselines exactly once (not on every active tick)");
+
+        TelemetrySnapshot activeSnap;
+        collector.PopulateSnapshot(activeSnap, {}, {}, 0);
+        const Json::Value json = ServerTelemetryCollector::SerializeTelemetrySnapshot(activeSnap);
+        Expect(json.isObject() && json.isMember("hardware") && json.isMember("history"),
+               "Active /api/telemetry JSON must contain hardware and history fields");
+        Expect(json["history"].isObject() && json["history"]["cpu_pct"].isArray() &&
+               json["history"]["cpu_pct"].size() >= 3,
+               "Active sampling must accumulate telemetry history points");
+
+        // Once the consumer stops polling and the lease expires, sampling must pause again.
+        Expect(waitUntil([&] { return collector.IsTelemetrySamplingPaused(); }),
+               "Telemetry collector must pause again after consumer lease expires");
+        const int samplesAtPause = sampleCount.load();
+        std::this_thread::sleep_for(80ms);
+        Expect(sampleCount.load() == samplesAtPause,
+               "Telemetry collector must not sample after lease expiry pause");
+
+        // Second wake must trigger a second delta baseline reset.
+        TelemetrySnapshot wakeSnap;
+        collector.PopulateSnapshot(wakeSnap, {}, {}, 0);
+        Expect(waitUntil([&] { return sampleCount.load() > samplesAtPause; }),
+               "Second PopulateSnapshot must wake collector from idle pause");
+        Expect(resetCount.load() == 2,
+               "Second resume from idle must reset delta baselines again");
+
+        collector.StopTelemetrySampling();
+    }
+
+    // 2. Host SystemTelemetrySampler::ResetBaselines clears delta state for the next sample.
+    {
+        SystemTelemetrySampler sampler;
+        (void)sampler.Sample();
+        std::this_thread::sleep_for(60ms);
+        (void)sampler.Sample();
+        sampler.ResetBaselines();
+        const HardwareSnapshot afterReset = sampler.Sample();
+        Expect(afterReset.cpuPct == 0.0,
+               "First Sample() after ResetBaselines must not emit a stale CPU delta");
+        Expect(!afterReset.diskReadMbS.has_value() && !afterReset.diskWriteMbS.has_value(),
+               "First Sample() after ResetBaselines must not emit stale disk throughput deltas");
+        Expect(!afterReset.gpuLoadPct.has_value(),
+               "First Sample() after ResetBaselines must not emit a stale GPU load delta");
+    }
+}
+
+#ifdef __linux__
+void TestTelemetryDrmFdinfoCacheAndReuseGuards() {
+    using namespace aila::server;
+    using namespace std::chrono_literals;
+
+    struct FakeFdEntry {
+        struct stat st{};
+        DrmFdinfoSample fdinfo;
+        bool isDrmDevice = false;
+    };
+
+    auto makeDrmStat = [](unsigned minorNum) {
+        struct stat st{};
+        st.st_mode = S_IFCHR | 0660;
+        st.st_rdev = makedev(226, minorNum);
+        return st;
+    };
+    auto makeNonDrmCharStat = []() {
+        struct stat st{};
+        st.st_mode = S_IFCHR | 0666;
+        st.st_rdev = makedev(1, 3); // /dev/null
+        return st;
+    };
+    auto makeFanotifyLikeStat = []() {
+        struct stat st{};
+        st.st_mode = S_IFREG | 0600;
+        st.st_rdev = 0;
+        return st;
+    };
+    auto makeXeSample = [](const std::string& pdev, const std::string& clientId,
+                           uint64_t cycles, uint64_t totalCycles) {
+        DrmFdinfoSample s;
+        s.isDrm = true;
+        s.pdev = pdev;
+        s.clientId = clientId;
+        DrmEngineCounters c;
+        c.cycles = cycles;
+        c.totalCycles = totalCycles;
+        c.hasCycles = true;
+        c.hasTotalCycles = true;
+        s.counters["rcs"] = c;
+        return s;
+    };
+
+    std::map<std::pair<std::string, std::string>, FakeFdEntry> procTable;
+    int enumerateCalls = 0;
+    int statCalls = 0;
+    int fdinfoReads = 0;
+    int missingFdinfoReads = 0;
+    int nonDrmFdinfoReads = 0;
+
+    DrmFdProbeOps ops;
+    ops.enumerateProcFds = [&](const DrmFdProbeOps::EnumerateCallback& cb) -> bool {
+        ++enumerateCalls;
+        for (const auto& [key, entry] : procTable) {
+            cb(key.first, key.second, entry.st);
+        }
+        return true;
+    };
+    ops.statFd = [&](std::string_view pid, std::string_view fd, struct stat& st) -> bool {
+        ++statCalls;
+        const auto it = procTable.find({std::string(pid), std::string(fd)});
+        if (it == procTable.end()) return false;
+        st = it->second.st;
+        return true;
+    };
+    ops.readFdinfo = [&](std::string_view pid, std::string_view fd, DrmFdinfoSample& sample) -> bool {
+        ++fdinfoReads;
+        const auto it = procTable.find({std::string(pid), std::string(fd)});
+        if (it == procTable.end()) {
+            ++missingFdinfoReads;
+            return false;
+        }
+        if (!it->second.isDrmDevice) ++nonDrmFdinfoReads;
+        sample = it->second.fdinfo;
+        return true;
+    };
+
+    const std::string targetPci = "0000:03:00.0";
+    procTable[{"1001", "5"}] = FakeFdEntry{makeDrmStat(128), makeXeSample(targetPci, "42", 1000, 10000), true};
+    procTable[{"1002", "6"}] = FakeFdEntry{makeDrmStat(129), makeXeSample("0000:09:00.0", "77", 500, 10000), true};
+    procTable[{"1003", "7"}] = FakeFdEntry{makeFanotifyLikeStat(), DrmFdinfoSample{}, false};
+
+    DrmFdinfoCache cache(ops, 20000ms);
+    const auto t0 = DrmFdinfoCache::Clock::time_point{100s};
+    DrmClientEngineMap prevEngines;
+    Expect(cache.Sample(targetPci, t0, prevEngines), "Initial DRM discovery must succeed");
+    Expect(enumerateCalls == 1 && cache.FullDiscoveryCount() == 1,
+           "Initial sample must run one full /proc discovery sweep");
+    Expect(cache.CachedTargetCount() == 1,
+           "Only DRM FDs matching target GPU PCI address should be cached");
+    Expect(prevEngines.size() == 1 && prevEngines.count("42") == 1,
+           "Initial discovery must populate matching DRM client counters");
+    Expect(nonDrmFdinfoReads == 0,
+           "Full discovery must never open fdinfo for non-DRM descriptors");
+
+    // Cache hit within rescan interval: direct fdinfo read, zero /proc walks.
+    procTable[{"1001", "5"}].fdinfo = makeXeSample(targetPci, "42", 3500, 15000);
+    DrmClientEngineMap currEngines;
+    Expect(cache.Sample(targetPci, t0 + 1s, currEngines), "Cached DRM sample must succeed");
+    Expect(enumerateCalls == 1, "Active tick within rescan interval must not walk /proc");
+    Expect(cache.DirectReadCount() == 1, "Active tick must read cached DRM fdinfo directly");
+    const double loadPct = ComputeDrmEngineLoadPct(prevEngines, currEngines, 1000000000ULL);
+    Expect(std::abs(loadPct - 50.0) < 1e-6, "Cached DRM fdinfo delta must compute accurate 50% load");
+
+    // FD reuse guard: cached (1001, 5) reused as non-DRM descriptor (fanotify / /dev/null) must
+    // be rejected by IsTelemetryDrmDevice() WITHOUT reading fdinfo, evicted, and trigger rediscovery.
+    procTable[{"1001", "5"}] = FakeFdEntry{makeNonDrmCharStat(), DrmFdinfoSample{}, false};
+    procTable[{"2001", "8"}] = FakeFdEntry{makeDrmStat(128), makeXeSample(targetPci, "99", 2000, 20000), true};
+    DrmClientEngineMap afterReuse;
+    Expect(cache.Sample(targetPci, t0 + 2s, afterReuse), "Sample after FD reuse must succeed");
+    Expect(nonDrmFdinfoReads == 0,
+           "IsTelemetryDrmDevice reuse guard must prevent opening fdinfo on reused non-DRM FDs");
+    Expect(enumerateCalls == 2,
+           "Evicting the last cached DRM entry must trigger immediate rediscovery");
+    Expect(cache.CachedTargetCount() == 1 && afterReuse.count("99") == 1,
+           "Rediscovery after cache exhaustion must find replacement DRM FD");
+
+    // Closed FD eviction: statFd returns false -> evict without reading fdinfo, trigger rediscovery.
+    const uint64_t directReadsBeforeClose = cache.DirectReadCount();
+    procTable.erase({"2001", "8"});
+    DrmClientEngineMap afterClose;
+    Expect(cache.Sample(targetPci, t0 + 3s, afterClose), "Sample after FD close must succeed");
+    Expect(cache.DirectReadCount() == directReadsBeforeClose && missingFdinfoReads == 0,
+           "Closed cached FD must be evicted on stat failure without reading fdinfo");
+    Expect(enumerateCalls == 3 && cache.CachedTargetCount() == 0 && afterClose.empty(),
+           "Evicting closed final entry must rediscover and leave cache empty when no clients exist");
+
+    // Steady-state empty cache must NOT walk /proc on every 1 Hz tick.
+    DrmClientEngineMap idleEmpty;
+    Expect(cache.Sample(targetPci, t0 + 4s, idleEmpty), "Empty steady-state sample must succeed");
+    Expect(cache.Sample(targetPci, t0 + 15s, idleEmpty), "Empty steady-state sample within interval must succeed");
+    Expect(enumerateCalls == 3,
+           "Empty steady-state cache must wait for periodic rescan interval before walking /proc");
+
+    // Periodic rescan interval elapses (20s after t0 + 3s): discovers newly launched GPU process.
+    procTable[{"3001", "9"}] = FakeFdEntry{makeDrmStat(128), makeXeSample(targetPci, "123", 4000, 40000), true};
+    DrmClientEngineMap afterPeriodic;
+    Expect(cache.Sample(targetPci, t0 + 23s, afterPeriodic), "Periodic rescan sample must succeed");
+    Expect(enumerateCalls == 4, "Periodic rescan must run once rescan interval elapses");
+    Expect(cache.CachedTargetCount() == 1 && afterPeriodic.count("123") == 1,
+           "Periodic rescan must discover newly started GPU process");
+
+    // Mismatched drm-pdev eviction: cached FD now points to a different GPU's DRM device.
+    procTable[{"3001", "9"}].fdinfo = makeXeSample("0000:09:00.0", "123", 5000, 50000);
+    DrmClientEngineMap afterPdevMismatch;
+    Expect(cache.Sample(targetPci, t0 + 24s, afterPdevMismatch), "Sample after pdev mismatch must succeed");
+    Expect(enumerateCalls == 5 && cache.CachedTargetCount() == 0 && afterPdevMismatch.empty(),
+           "Cached entry with mismatched drm-pdev must be evicted immediately");
+}
+#endif
+
 namespace {
 // Minimal in-process mock InferenceTransport for direct CPU WorkerPool unit tests.
 class MockWorkerTransport final : public aila::runtime::InferenceTransport {
@@ -3694,6 +3964,10 @@ int main() {
         TestIssue48MultiGpuTelemetryAndStageExperts();
         TestMultiGpuTopologyGuard();
         TestTelemetryMutexDecouplingAndHealthFields();
+        TestTelemetryConsumerLeaseAndDeltaReset();
+#ifdef __linux__
+        TestTelemetryDrmFdinfoCacheAndReuseGuards();
+#endif
         TestWorkerPoolRoutingCacheAndPdRelease();
         TestSseStreamPumpBackpressure();
         TestEnvironmentDeltaHelpers();

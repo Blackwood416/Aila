@@ -254,6 +254,18 @@ struct SystemTelemetrySampler::Impl {
         }
     }
 
+    void ResetBaselines() {
+        hasCpuPrev = false;
+        prevIdle = 0;
+        prevKernel = 0;
+        prevUser = 0;
+        consecutiveEngineMisses = 0;
+        for (auto& prev : lastGpuLoadPct) prev.reset();
+        if (pdhQuery && pdhPrimed && pCollect) {
+            pCollect(pdhQuery);
+        }
+    }
+
     HardwareSnapshot Sample() {
         HardwareSnapshot snap;
         snap.gpus.clear();
@@ -467,6 +479,10 @@ HardwareSnapshot SystemTelemetrySampler::Sample() {
     return impl_ ? impl_->Sample() : HardwareSnapshot{};
 }
 
+void SystemTelemetrySampler::ResetBaselines() {
+    if (impl_) impl_->ResetBaselines();
+}
+
 int QueryHostPhysicalCoreCount() { return QueryPhysicalCoreCount(); }
 
 void PrewarmSystemTelemetry() noexcept {}
@@ -490,6 +506,7 @@ void PrewarmSystemTelemetry() noexcept {}
 
 #include <dirent.h>
 #include <dlfcn.h>
+#include <sys/stat.h>
 
 namespace aila::server {
 namespace {
@@ -619,7 +636,56 @@ std::string LookupPciName(const std::string& pciAddress) {
     return vendor.empty() ? std::string{} : "PCI " + vendor + ":" + product;
 }
 
-
+DrmFdProbeOps MakeProcDrmFdProbeOps() {
+    DrmFdProbeOps ops;
+    ops.enumerateProcFds = [](const DrmFdProbeOps::EnumerateCallback& cb) -> bool {
+        DIR* proc = opendir("/proc");
+        if (!proc) return false;
+        while (const dirent* process = readdir(proc)) {
+            const char* pid = process->d_name;
+            if (*pid < '0' || *pid > '9') continue;
+            const std::string fdDir = std::string("/proc/") + pid + "/fd";
+            DIR* fds = opendir(fdDir.c_str());
+            if (!fds) continue;
+            while (const dirent* fd = readdir(fds)) {
+                if (fd->d_name[0] < '0' || fd->d_name[0] > '9') continue;
+                // Non-DRM fdinfo (notably fanotify) can expand to many MiB per
+                // sample. Follow the proc link without opening the device.
+                struct stat st{};
+                if (fstatat(dirfd(fds), fd->d_name, &st, 0) != 0) continue;
+                cb(pid, fd->d_name, st);
+            }
+            closedir(fds);
+        }
+        closedir(proc);
+        return true;
+    };
+    ops.statFd = [](std::string_view pid, std::string_view fd, struct stat& st) -> bool {
+        std::string path;
+        path.reserve(10 + pid.size() + fd.size());
+        path.append("/proc/");
+        path.append(pid);
+        path.append("/fd/");
+        path.append(fd);
+        return ::stat(path.c_str(), &st) == 0;
+    };
+    ops.readFdinfo = [](std::string_view pid, std::string_view fd, DrmFdinfoSample& sample) -> bool {
+        std::string path;
+        path.reserve(14 + pid.size() + fd.size());
+        path.append("/proc/");
+        path.append(pid);
+        path.append("/fdinfo/");
+        path.append(fd);
+        std::ifstream in(path);
+        if (!in) return false;
+        std::string line;
+        while (std::getline(in, line)) {
+            ParseDrmFdinfoLine(line, sample);
+        }
+        return true;
+    };
+    return ops;
+}
 
 } // namespace
 
@@ -648,6 +714,7 @@ struct SystemTelemetrySampler::Impl {
     DrmClientEngineMap prevEngines;
     SteadyClock::time_point prevEngineTime{};
     bool hasEnginePrev = false;
+    DrmFdinfoCache drmCache_{MakeProcDrmFdProbeOps()};
 
     Impl() {
         physicalCores = QueryPhysicalCoreCount();
@@ -809,38 +876,21 @@ struct SystemTelemetrySampler::Impl {
     // Sum DRM fdinfo engine counters for every readable client of the
     // selected GPU. Processes of other users are not visible without
     // privileges, so the load covers this user's GPU clients.
-    bool ReadEngines(DrmClientEngineMap& engines) const {
-        DIR* proc = opendir("/proc");
-        if (!proc) return false;
-        while (const dirent* process = readdir(proc)) {
-            const char* pid = process->d_name;
-            if (*pid < '0' || *pid > '9') continue;
-            const std::string base = std::string("/proc/") + pid;
-            const std::string fdinfoDir = base + "/fdinfo/";
-            DIR* fds = opendir((base + "/fd").c_str());
-            if (!fds) continue;
-            while (const dirent* fd = readdir(fds)) {
-                if (fd->d_name[0] < '0' || fd->d_name[0] > '9') continue;
-                // Non-DRM fdinfo (notably fanotify) can expand to many MiB per
-                // sample. Follow the proc link without opening the device.
-                // Still check driver and PCI below: fds can close or be reused.
-                struct stat st{};
-                if (fstatat(dirfd(fds), fd->d_name, &st, 0) != 0 ||
-                    !IsTelemetryDrmDevice(st)) continue;
-                std::ifstream in(fdinfoDir + fd->d_name);
-                std::string line;
-                DrmFdinfoSample sample;
-                while (std::getline(in, line)) {
-                    ParseDrmFdinfoLine(line, sample);
-                }
-                if (!sample.isDrm || sample.pdev != gpuPci || sample.counters.empty()) continue;
-                // A client can be open through several fds; key by client id.
-                engines[sample.clientId.empty() ? std::string(pid) + ":" + fd->d_name : sample.clientId] = std::move(sample.counters);
-            }
-            closedir(fds);
-        }
-        closedir(proc);
-        return true;
+    bool ReadEngines(DrmClientEngineMap& engines) {
+        return drmCache_.Sample(gpuPci, SteadyClock::now(), engines);
+    }
+
+    void ResetBaselines() {
+        hasCpuPrev = false;
+        prevBusy = 0;
+        prevTotal = 0;
+        hasDiskPrev = false;
+        prevSectorsRead = 0;
+        prevSectorsWritten = 0;
+        prevDiskTime = {};
+        hasEnginePrev = false;
+        prevEngines.clear();
+        prevEngineTime = {};
     }
 
     HardwareSnapshot Sample() {
@@ -947,6 +997,10 @@ SystemTelemetrySampler::~SystemTelemetrySampler() { delete impl_; }
 
 HardwareSnapshot SystemTelemetrySampler::Sample() {
     return impl_ ? impl_->Sample() : HardwareSnapshot{};
+}
+
+void SystemTelemetrySampler::ResetBaselines() {
+    if (impl_) impl_->ResetBaselines();
 }
 
 int QueryHostPhysicalCoreCount() { return QueryPhysicalCoreCount(); }
