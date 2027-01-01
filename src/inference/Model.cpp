@@ -730,7 +730,12 @@ public:
                 device.context, *cache, posT, posH, posW, textPosDelta);
             appliedVisionSpans = std::move(newSpans);
             if (specCap && specState) {
-                specCap->OnVisionApplied(*cache, *specState, curLen);
+                // Muse Glimmer uses 1D sequential positions (no MRoPE) and DFlash-2
+                // captures the post-override target hidden states during vision prefill.
+                const bool isMuse1D = (model->family == ModelFamily::MuseGlimmer);
+                if (!isMuse1D || curLen == 0) {
+                    specCap->OnVisionApplied(*cache, *specState, curLen);
+                }
             }
         } catch (const aila::memory::AllocationLimitExceeded& error) {
             if (curLen > 0 && !appliedVisionSpans.empty()) {
@@ -1292,7 +1297,12 @@ private:
 
             SyncPendingAuxL0();
             if (specCap && specState) {
-                const bool visionActive = cache->HasVisionOrMrope() || !appliedVisionSpans.empty();
+                // Muse Glimmer uses 1D sequential positions (no MRoPE), so DFlash-2
+                // captures target hidden states (with injected ViT embeddings) during
+                // vision prefill and continues speculative decode afterwards.
+                const bool isMuse1D = (model->family == ModelFamily::MuseGlimmer);
+                const bool visionActive = !isMuse1D &&
+                    (cache->HasVisionOrMrope() || !appliedVisionSpans.empty());
                 auxCaptured = specCap->BeginForwardHook(
                     context, *cache, *specState, tokenIds.data(),
                     static_cast<int>(tokenIds.size()), startPos,

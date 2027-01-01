@@ -236,7 +236,16 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
                 if (detail) *detail = "model_type=" + spec.model_type + ", mlx4_g64";
                 return std::string("muse_glimmer_mlx4");
             }
-            if (detail) *detail = "MuseGlimmer server backend requires MLX affine 4-bit (group_size=64) weights";
+            if (spec.is_bitsandbytes_4bit() || spec.quantization.quant_method == "aila_int4sym") {
+                const bool int4sym = (spec.quantization.quant_method == "aila_int4sym");
+                if (detail) {
+                    *detail = "model_type=" + spec.model_type +
+                              (int4sym ? ", aila_int4sym" : ", bnb_nf4") +
+                              (spec.has_vision() ? ", vision (opt-in via -Vision / AILA_MUSE_VISION=1)" : "");
+                }
+                return std::string("muse_glimmer_nf4");
+            }
+            if (detail) *detail = "MuseGlimmer server backend requires MLX4, BNB NF4, or aila_int4sym weights";
             return std::nullopt;
         case ModelFamily::MistralLarge5:
             if (spec.is_mlx_mxfp4()) {

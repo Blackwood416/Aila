@@ -380,6 +380,10 @@ bool ExtractVisionProbePrefix(const PreparedChat& prepared,
         return false;
     }
     std::string prefix = prepared.renderedPromptTemplate.substr(0, earliestMissPos);
+    const bool museTokens =
+        tokenizer.special_token_id("<|image_start|>") >= 0 &&
+        tokenizer.special_token_id("<|patch|>") >= 0 &&
+        tokenizer.special_token_id("<|image_end|>") >= 0;
     std::vector<std::pair<size_t, uint32_t>> prefixImages; // (imageIdx, tokenCount)
     for (size_t i = 0; i < prepared.images.size(); ++i) {
         const std::string sentinel = prepared.visionSentinelPrefix + std::to_string(i) + ">>";
@@ -391,9 +395,11 @@ bool ExtractVisionProbePrefix(const PreparedChat& prepared,
         const uint32_t count = *cachedTokenCounts[i];
         std::string replacement;
         replacement.reserve(32 + static_cast<size_t>(count) * 13);
-        replacement += "<|vision_start|>";
-        for (uint32_t t = 0; t < count; ++t) replacement += "<|image_pad|>";
-        replacement += "<|vision_end|>";
+        replacement += museTokens ? "<|image_start|>" : "<|vision_start|>";
+        for (uint32_t t = 0; t < count; ++t) {
+            replacement += museTokens ? "<|patch|>" : "<|image_pad|>";
+        }
+        replacement += museTokens ? "<|image_end|>" : "<|vision_end|>";
         prefix.replace(pos, sentinel.size(), replacement);
         prefixImages.emplace_back(i, count);
     }
@@ -409,7 +415,8 @@ bool ExtractVisionProbePrefix(const PreparedChat& prepared,
         outPromptIds.push_back(static_cast<int32_t>(token));
     }
     if (!prefixImages.empty()) {
-        const int imagePadId = tokenizer.special_token_id("<|image_pad|>");
+        const int imagePadId = tokenizer.special_token_id(
+            museTokens ? "<|patch|>" : "<|image_pad|>");
         if (imagePadId < 0) {
             outPromptIds.clear();
             return false;

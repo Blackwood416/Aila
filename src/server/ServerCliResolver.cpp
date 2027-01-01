@@ -928,6 +928,29 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             DefaultServerLog().Info("server",
                 "Auto-detected backend=" + options.backend + " from " + options.modelDirectory.u8string() +
                 (inferDetail.empty() ? "" : " (" + inferDetail + ")"));
+            if (options.backend == "muse_glimmer_nf4" &&
+                inferDetail.find("vision") != std::string::npos) {
+                bool museVisionEnv = false;
+#ifdef _WIN32
+                char buf[16] = {};
+                const DWORD len = GetEnvironmentVariableA(
+                    "AILA_MUSE_VISION", buf, static_cast<DWORD>(sizeof(buf)));
+                if (len > 0 && len < sizeof(buf)) {
+                    museVisionEnv = (buf[0] == '1' || buf[0] == 't' || buf[0] == 'T' ||
+                                     buf[0] == 'y' || buf[0] == 'Y');
+                }
+#else
+                if (const char* v = std::getenv("AILA_MUSE_VISION")) {
+                    museVisionEnv = (v[0] == '1' || v[0] == 't' || v[0] == 'T' ||
+                                     v[0] == 'y' || v[0] == 'Y');
+                }
+#endif
+                if (!museVisionEnv) {
+                    DefaultServerLog().Info(
+                        "server",
+                        "Muse Glimmer: vision weights available; pass -Vision / AILA_MUSE_VISION=1 to enable image inputs");
+                }
+            }
         } else {
             const int mediaCount =
                 (!options.asrModelDirectory.empty() ? 1 : 0) +
