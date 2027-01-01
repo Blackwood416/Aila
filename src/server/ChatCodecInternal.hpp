@@ -41,6 +41,8 @@ std::string SafeDiagnostic(std::string_view value, size_t maximum);
 Json::Value ParseBody(std::string_view body, size_t maxBytes = kProtocolMaxBodyBytes);
 void Fields(const Json::Value& object, std::initializer_list<std::string_view> allowed,
             const std::string& prefix = {});
+std::string_view StringView(const Json::Value& value, const std::string& param, bool empty = true,
+                            size_t maxBytes = kProtocolMaxBodyBytes);
 std::string String(const Json::Value& value, const std::string& param, bool empty = true,
                    size_t maxBytes = kProtocolMaxBodyBytes);
 std::string Identifier(const Json::Value& value, const std::string& param,

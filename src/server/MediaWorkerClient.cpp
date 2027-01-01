@@ -1,4 +1,5 @@
 #include "server/MediaWorkerClient.hpp"
+#include "server/Base64.hpp"
 #include "runtime/V1MediaRpc.hpp"
 #include "utils/ModelSpec.hpp"
 
@@ -313,48 +314,7 @@ std::string NormalizeWavBytesToPcm16(std::string_view wavBytes, bool rawPcmOnly)
 }
 
 bool DecodeBase64Strict(std::string_view input, std::string& output) {
-    output.clear();
-    static constexpr int kInvalid = -1;
-    static constexpr int kPad = -2;
-    auto decodeChar = [](unsigned char ch) noexcept -> int {
-        if (ch >= 'A' && ch <= 'Z') return ch - 'A';
-        if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
-        if (ch >= '0' && ch <= '9') return ch - '0' + 52;
-        if (ch == '+') return 62;
-        if (ch == '/') return 63;
-        if (ch == '=') return kPad;
-        return kInvalid;
-    };
-
-    std::string cleaned;
-    cleaned.reserve(input.size());
-    for (const unsigned char ch : input) {
-        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
-        cleaned.push_back(static_cast<char>(ch));
-    }
-    if (cleaned.empty() || (cleaned.size() % 4) != 0) {
-        return false;
-    }
-
-    output.reserve((cleaned.size() / 4) * 3);
-    for (size_t i = 0; i < cleaned.size(); i += 4) {
-        const int a = decodeChar(static_cast<unsigned char>(cleaned[i]));
-        const int b = decodeChar(static_cast<unsigned char>(cleaned[i + 1]));
-        const int c = decodeChar(static_cast<unsigned char>(cleaned[i + 2]));
-        const int d = decodeChar(static_cast<unsigned char>(cleaned[i + 3]));
-        if (a < 0 || b < 0 || c == kInvalid || d == kInvalid) return false;
-        if (c == kPad && d != kPad) return false;
-        if ((c == kPad || d == kPad) && (i + 4 != cleaned.size())) return false;
-
-        const uint32_t triple = (static_cast<uint32_t>(a) << 18) |
-                                (static_cast<uint32_t>(b) << 12) |
-                                (static_cast<uint32_t>(c == kPad ? 0 : c) << 6) |
-                                static_cast<uint32_t>(d == kPad ? 0 : d);
-        output.push_back(static_cast<char>((triple >> 16) & 0xff));
-        if (c != kPad) output.push_back(static_cast<char>((triple >> 8) & 0xff));
-        if (d != kPad) output.push_back(static_cast<char>(triple & 0xff));
-    }
-    return true;
+    return DecodeBase64StrictLut(input, output);
 }
 
 std::vector<VisionDetection> ParseDetectionResultJson(std::string_view payloadJson) {

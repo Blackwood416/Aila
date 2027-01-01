@@ -1,5 +1,6 @@
 #include "server/ChatCodec.hpp"
 
+#include "server/Base64.hpp"
 #include "server/ChatCodecInternal.hpp"
 #include "server/ServerJson.hpp"
 
@@ -201,37 +202,19 @@ ChatVisionImage DecodeImageDataUri(std::string_view uri, const std::string& para
 
     const std::string_view payload = uri.substr(comma + 1);
     std::string bytes;
-    bytes.reserve((payload.size() / 4) * 3);
-    int val = 0;
-    int valb = -8;
-    int padCount = 0;
-    for (const unsigned char ch : payload) {
-        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
-        if (ch == '=') {
-            ++padCount;
-            if (padCount > 2) Invalid(param, "Invalid base64 padding in image data URI");
-            continue;
-        }
-        if (padCount > 0) Invalid(param, "Unexpected characters after base64 padding in image data URI");
-        int d = -1;
-        if (ch >= 'A' && ch <= 'Z') d = ch - 'A';
-        else if (ch >= 'a' && ch <= 'z') d = ch - 'a' + 26;
-        else if (ch >= '0' && ch <= '9') d = ch - '0' + 52;
-        else if (ch == '+') d = 62;
-        else if (ch == '/') d = 63;
-        else Invalid(param, "Invalid base64 character in image data URI");
-        val = (val << 6) | d;
-        valb += 6;
-        if (valb >= 0) {
-            if (bytes.size() >= kMaxSingleImageBytes) {
-                throw ApiError(413, "image_too_large", "Decoded image exceeds the 16 MiB limit", param);
-            }
-            bytes.push_back(static_cast<char>((val >> valb) & 0xFF));
-            valb -= 8;
-        }
-    }
-    if (bytes.empty()) {
-        Invalid(param, "Image data URI decoded to empty payload");
+    switch (DecodeBase64Bounded(payload, bytes, kMaxSingleImageBytes)) {
+        case Base64Status::Ok:
+            break;
+        case Base64Status::InvalidPadding:
+            Invalid(param, "Invalid base64 padding in image data URI");
+        case Base64Status::TrailingDataAfterPadding:
+            Invalid(param, "Unexpected characters after base64 padding in image data URI");
+        case Base64Status::InvalidCharacter:
+            Invalid(param, "Invalid base64 character in image data URI");
+        case Base64Status::OutputTooLarge:
+            throw ApiError(413, "image_too_large", "Decoded image exceeds the 16 MiB limit", param);
+        case Base64Status::EmptyOutput:
+            Invalid(param, "Image data URI decoded to empty payload");
     }
     return {std::move(bytes), std::move(ext)};
 }
@@ -241,14 +224,14 @@ struct ExtractedImages {
     size_t totalUriBytes = 0;
 };
 
-void ValidateImageUrlField(const Json::Value& imgField, std::string& uri, std::string& uriParam, std::vector<std::string>& ignored) {
+void ValidateImageUrlField(const Json::Value& imgField, std::string_view& uri, std::string& uriParam, std::vector<std::string>& ignored) {
     if (imgField.isString()) {
-        uri = String(imgField, uriParam, false, kMaxVisionBodyBytes);
+        uri = StringView(imgField, uriParam, false, kMaxVisionBodyBytes);
     } else if (imgField.isObject()) {
         RecordUnknownFields(imgField, {"url", "detail"}, uriParam, ignored);
-        uri = String(imgField["url"], uriParam + ".url", false, kMaxVisionBodyBytes);
+        uri = StringView(imgField["url"], uriParam + ".url", false, kMaxVisionBodyBytes);
         if (imgField.isMember("detail")) {
-            const auto detail = String(imgField["detail"], uriParam + ".detail", false, 16);
+            const auto detail = StringView(imgField["detail"], uriParam + ".detail", false, 16);
             if (detail != "auto" && detail != "low" && detail != "high") {
                 Invalid(uriParam + ".detail", "detail must be auto, low, or high");
             }
@@ -370,7 +353,7 @@ void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t ma
                             "At most " + std::to_string(maxVisionImages) +
                             " images are supported per chat request");
                 }
-                std::string uri;
+                std::string_view uri;
                 std::string uriParam = parameter + ".image_url";
                 if (partType == "image_url") {
                     RecordUnknownFields(part, {"type", "image_url"}, parameter, ignored);
@@ -379,7 +362,7 @@ void ValidateMessages(const Json::Value& messages, bool allowVision, uint32_t ma
                     RecordUnknownFields(part, {"type", "image", "image_url"}, parameter, ignored);
                     if (part.isMember("image") && part["image"].isString()) {
                         uriParam = parameter + ".image";
-                        uri = String(part["image"], uriParam, false, kMaxVisionBodyBytes);
+                        uri = StringView(part["image"], uriParam, false, kMaxVisionBodyBytes);
                     } else if (part.isMember("image_url")) {
                         ValidateImageUrlField(part["image_url"], uri, uriParam, ignored);
                     } else {
