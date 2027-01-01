@@ -302,6 +302,7 @@ function createAppHarness(opts = {}) {
     ensurePaneSessions: () => {},
     syncConcurrentPane: () => {},
     restoreFocusAfterDelete: () => {},
+    revokeTtsForMessages: () => {},
     revokeTtsForSession: () => {},
     autoResizePaneInput: () => {},
     renderComposerState: () => {

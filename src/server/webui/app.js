@@ -99,7 +99,7 @@
     pendingImagesRender: null,
     imagePreviewReturnFocus: null,
     autoOpenedMediaOnly: false,
-    ttsRuntime: new Map(), // msgId -> { url, loading, open, error }
+    ttsRuntime: new Map(), // msgId -> { url, loading, open, error, abortController }
     micRecorder: null,
     micRecording: false,
     micStarting: false,
@@ -248,21 +248,34 @@
   function revokeTtsForMessageId(msgId) {
     if (!msgId) return;
     const entry = state.ttsRuntime.get(msgId);
-    if (entry && entry.url) {
-      URL.revokeObjectURL(entry.url);
+    if (entry) {
+      if (entry.abortController) {
+        try { entry.abortController.abort(); } catch { /* ignore */ }
+      }
+      if (entry.url) {
+        URL.revokeObjectURL(entry.url);
+      }
     }
     state.ttsRuntime.delete(msgId);
   }
 
+  function revokeTtsForMessages(messages) {
+    if (!Array.isArray(messages)) return;
+    for (const m of messages) {
+      if (m && m.id) revokeTtsForMessageId(m.id);
+    }
+  }
+
   function revokeTtsForSession(session) {
     if (!session || !Array.isArray(session.messages)) return;
-    for (const m of session.messages) {
-      revokeTtsForMessageId(m.id);
-    }
+    revokeTtsForMessages(session.messages);
   }
 
   function revokeAllTts() {
     for (const entry of state.ttsRuntime.values()) {
+      if (entry && entry.abortController) {
+        try { entry.abortController.abort(); } catch { /* ignore */ }
+      }
       if (entry && entry.url) URL.revokeObjectURL(entry.url);
     }
     state.ttsRuntime.clear();
@@ -2175,6 +2188,7 @@
     if (!checkVisionImageLimit(session.messages, attached.length, state.editIndex)) return;
 
     if (state.editIndex !== null) {
+      revokeTtsForMessages(session.messages.slice(state.editIndex));
       session.messages = session.messages.slice(0, state.editIndex);
       state.editIndex = null;
     }
@@ -2210,6 +2224,7 @@
     if (!Number.isInteger(targetIdx) || targetIdx < 0 || targetIdx >= session.messages.length) return;
     if (session.messages[targetIdx].role !== 'assistant') return;
     if (!checkVisionImageLimit(session.messages, 0, targetIdx)) return;
+    revokeTtsForMessages(session.messages.slice(targetIdx));
     session.messages = session.messages.slice(0, targetIdx);
     if (!session.messages.length) return;
     if (state.viewMode === 'single' && state.activeId === session.id) {
@@ -4054,14 +4069,42 @@
     }
     const text = cleanTextForTts(msg.content || '');
     if (!text) return;
-    state.ttsRuntime.set(msg.id, { url: '', loading: true, open: true, error: '' });
+    const abortController = typeof AbortController === 'function' ? new AbortController() : null;
+    const runtimeEntry = {
+      url: '',
+      loading: true,
+      open: true,
+      error: '',
+      abortController,
+    };
+    const isTtsRequestLive = () => {
+      if (abortController && abortController.signal && abortController.signal.aborted) return false;
+      if (state.ttsRuntime.get(msg.id) !== runtimeEntry) return false;
+      const liveSession = getSessionById(session.id);
+      if (!liveSession || !Array.isArray(liveSession.messages)) return false;
+      return liveSession.messages.some((m) => m && m.id === msg.id);
+    };
+    const cleanupStaleEntry = () => {
+      if (state.ttsRuntime.get(msg.id) === runtimeEntry) {
+        state.ttsRuntime.delete(msg.id);
+      }
+    };
+    state.ttsRuntime.set(msg.id, runtimeEntry);
     updateAssistantDomForSession(session.id, false, idx);
     try {
-      const resp = await apiFetch('/v1/audio/speech', {
+      const fetchInit = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ input: text, response_format: 'wav' }),
-      });
+      };
+      if (abortController) {
+        fetchInit.signal = abortController.signal;
+      }
+      const resp = await apiFetch('/v1/audio/speech', fetchInit);
+      if (!isTtsRequestLive()) {
+        cleanupStaleEntry();
+        return;
+      }
       if (!resp.ok) {
         if (window.AilaExtras && typeof window.AilaExtras.buildErrorFromResponse === 'function') {
           throw await window.AilaExtras.buildErrorFromResponse(resp, 'tts');
@@ -4070,9 +4113,17 @@
         throw new Error((errData && errData.error && errData.error.message) || ('HTTP ' + resp.status));
       }
       const blob = await resp.blob();
+      if (!isTtsRequestLive()) {
+        cleanupStaleEntry();
+        return;
+      }
       const url = URL.createObjectURL(blob);
-      state.ttsRuntime.set(msg.id, { url, loading: false, open: true, error: '' });
+      state.ttsRuntime.set(msg.id, { url, loading: false, open: true, error: '', abortController: null });
     } catch (err) {
+      if ((err && err.name === 'AbortError') || !isTtsRequestLive()) {
+        cleanupStaleEntry();
+        return;
+      }
       let errText = t('ttsMsgErrorFmt', { err: err.message || String(err) });
       if (window.AilaExtras && typeof window.AilaExtras.formatFriendlyError === 'function') {
         const f = window.AilaExtras.formatFriendlyError(window.AilaExtras.errorToInfo(err, 'tts'));
@@ -4083,6 +4134,7 @@
         loading: false,
         open: true,
         error: errText,
+        abortController: null,
       });
     }
     updateAssistantDomForSession(session.id, false, idx);
@@ -4417,6 +4469,7 @@
         const editIdx = state.paneEditIndex.get(paneIdx);
         if (!checkVisionImageLimit(session.messages, editImages.length, editIdx)) return;
         clearPaneEditState(paneIdx);
+        revokeTtsForMessages(session.messages.slice(editIdx));
         session.messages = session.messages.slice(0, editIdx);
         const banner = pane.querySelector('.pane-edit-banner');
         if (banner) banner.classList.add('hidden');
