@@ -47,7 +47,8 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
             reply(JsonResponse(ApiError(400, "unsupported_protocol", "Use plaintext HTTP/1.1 without Upgrade").ToJson(), 400));
             return;
         }
-        const auto opts = runner->SnapshotConfig().options;
+        const auto configSnap = runner->SnapshotConfig();
+        const auto& opts = configSnap->options;
         const auto& path = request->path();
         if (request->method() == drogon::Options) {
             const std::string origin = request->getHeader("origin");
@@ -119,7 +120,8 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
     app.registerPreSendingAdvice([runner](const drogon::HttpRequestPtr& request, const drogon::HttpResponsePtr& response) {
         response->setCloseConnection(!response->asyncStreamCallback());
         response->addHeader("Connection", "close");
-        const auto opts = runner->SnapshotConfig().options;
+        const auto configSnap = runner->SnapshotConfig();
+        const auto& opts = configSnap->options;
         const std::string path = request ? request->path() : std::string{};
         const std::string reqOrigin = request ? request->getHeader("origin") : std::string{};
         const std::string reqHost = request ? request->getHeader("host") : std::string{};
@@ -162,7 +164,8 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
         Json::Value out(Json::objectValue);
         out["status"] = healthState;
         out["initializing"] = report["initializing"].asBool();
-        out["auth_required"] = !runner->SnapshotConfig().options.apiKey.empty();
+        const auto configSnap = runner->SnapshotConfig();
+        out["auth_required"] = !configSnap->options.apiKey.empty();
         reply(JsonResponse(JsonText(out), status));
     }, {drogon::Get});
 
