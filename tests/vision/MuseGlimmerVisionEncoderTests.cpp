@@ -10,8 +10,8 @@
 //   tiny_resize/      window-only variant with processor_config.json max_image_tokens=64;
 //                     golden_vision_resize.json holds a 200x120 -> 32x32 letterboxed
 //                     (content 32x20 at y offset 4) Lanczos-3 downscale golden
-//   Real-model smoke: env AILA_MUSEGLIMMER_VISION_REAL_DIR (default
-//   T:\models\meta-models\Muse-Glimmer-1.5-30B-BNB-NF4); skipped when config.json is absent.
+//   Real-model smoke: env AILA_MUSEGLIMMER_VISION_REAL_DIR; skipped when unset
+//   or when config.json is absent.
 //
 // The test exits with 77 (ctest SKIP) when the fixture directory or a GPU is absent.
 // Env overrides: AILA_MUSEGLIMMER_VISION_MODEL (tiny dir), AILA_MUSEGLIMMER_VISION_GOLDEN,
@@ -79,7 +79,6 @@ std::filesystem::path find_fixture_root() {
                             "../../../../_research/mg15_vision"}) {
         candidates.push_back(cwd / rel);
     }
-    candidates.emplace_back("C:/aila/_research/mg15_vision");
     for (const auto& c : candidates) {
         if (std::filesystem::exists(c / "tiny" / "config.json") &&
             std::filesystem::exists(c / "golden_vision.json")) {
@@ -868,8 +867,11 @@ void test_attention_perf_bench(Context& ctx, const std::filesystem::path& root) 
 // runs one 448x448 and one 1024x1024 forward on the GPU, checking token geometry,
 // finiteness/scale and timing. Skipped when the checkpoint directory is absent.
 void test_real_model(Context& ctx) {
-    std::string dir = env_or_empty("AILA_MUSEGLIMMER_VISION_REAL_DIR");
-    if (dir.empty()) dir = "T:/models/meta-models/Muse-Glimmer-1.5-30B-BNB-NF4";
+    const std::string dir = env_or_empty("AILA_MUSEGLIMMER_VISION_REAL_DIR");
+    if (dir.empty()) {
+        std::cout << "[skip] AILA_MUSEGLIMMER_VISION_REAL_DIR not set\n";
+        return;
+    }
     std::error_code ec;
     if (!std::filesystem::exists(std::filesystem::path(dir) / "config.json", ec)) {
         std::cout << "[skip] real Muse Glimmer checkpoint not present at " << dir << "\n";
