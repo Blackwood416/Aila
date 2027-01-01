@@ -1,6 +1,7 @@
 #include "../TestCommon.hpp"
 #include "types/Types.hpp"
 #include "utils/ModelSpec.hpp"
+#include "ops/MlxAffineHostDequant.hpp"
 #include "ops/MlxAffineHostQuant.hpp"
 
 #include <algorithm>
@@ -354,6 +355,106 @@ void test_mlx_host_quant_helper() {
     std::cout << "[Qwen4ExpModelSpecTests] MLX host quant helper passed.\n";
 }
 
+void test_synthetic_qwen4exp_oq4e_modelspec() {
+    std::string cfg = qwen4exp_awq_sample_config();
+    const size_t qpos = cfg.find("\"quantization_config\"");
+    const size_t tpos = cfg.find("\"text_config\"");
+    expect(qpos != std::string::npos && tpos != std::string::npos && qpos < tpos,
+           "AWQ fixture layout changed");
+    const std::string oq4e_quant = R"("quantization": {
+    "group_size": 64,
+    "bits": 4,
+    "mode": "affine",
+    "language_model.model.layers.0.mlp.shared_expert.down_proj": {
+      "bits": 8, "group_size": 128, "mode": "affine"
+    },
+    "language_model.model.layers.0.self_attn.q_proj": {
+      "bits": 8, "group_size": 64, "mode": "affine"
+    },
+    "language_model.lm_head": {
+      "bits": 6, "group_size": 64, "mode": "affine"
+    },
+    "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0": {
+      "bits": 4, "group_size": 32, "mode": "affine"
+    }
+  },
+  )";
+    cfg.replace(qpos, tpos - qpos, oq4e_quant);
+
+    aila::test::ScopedTempDir temp_dir("aila_qwen4exp_oq4e_modelspec_test");
+    {
+        std::ofstream out(temp_dir.path() / "config.json");
+        out << cfg;
+    }
+    ModelSpec spec;
+    std::string err;
+    expect(aila::modelspec::load_from_dir(temp_dir.path().string(), spec, &err),
+           "failed to load oQ4e config.json: " + err);
+    expect(spec.family == ModelFamily::Qwen4Exp, "oQ4e model family should be Qwen4Exp");
+    expect(spec.is_mlx_affine(), "oQ4e should be MLX affine");
+    expect(spec.is_mixed_mlx_affine(), "oQ4e should expose mixed MLX affine overrides");
+    expect(spec.quantization.bits == 4 && spec.quantization.group_size == 64,
+           "oQ4e default bits/group mismatch");
+    expect(spec.quantization.tensor_overrides.size() == 4,
+           "oQ4e override count mismatch");
+    int bits = 0, gs = 0;
+    expect(spec.quantization.resolve_tensor_affine(
+               "language_model.model.layers.0.mlp.shared_expert.down_proj.weight", &bits, &gs) &&
+               bits == 8 && gs == 128,
+           "oQ4e shared_expert g128 override resolution failed");
+    expect(spec.quantization.resolve_tensor_affine(
+               "language_model.lm_head.weight", &bits, &gs) &&
+               bits == 6 && gs == 64,
+           "oQ4e lm_head 6-bit override resolution failed");
+    expect(spec.quantization.resolve_tensor_affine(
+               "language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight", &bits, &gs) &&
+               bits == 4 && gs == 64,
+           "oQ4e default expert quantization resolution failed");
+    aila::modelspec::ModelQuantValidationOptions opts;
+    std::string validation_error;
+    expect(aila::modelspec::ValidateModelSpecForLoad(spec, opts, &validation_error),
+           "oQ4e validation failed: " + validation_error);
+    aila::modelspec::QuantizationTier tier = aila::modelspec::QuantizationTier::None;
+    std::string detail;
+    expect(aila::modelspec::ClassifyValidatedModelSpec(spec, opts, &tier, &detail) &&
+               tier == aila::modelspec::QuantizationTier::MlxAffine &&
+               detail.find("mlx_affine_mixed") != std::string::npos,
+           "oQ4e classification/detail mismatch: " + detail);
+    std::cout << "[Qwen4ExpModelSpecTests] Synthetic oQ4e mixed MLX fixture passed.\n";
+}
+
+void test_mlx_host_dequant_helper() {
+    int bits = 0;
+    int gs = 0;
+    int64_t in_f = 0;
+    expect(!aila::mlx_host::resolve_affine_layout(512, 32, &bits, &gs, &in_f),
+           "ambiguous MLX layout should fail without hints");
+    expect(aila::mlx_host::resolve_affine_layout(512, 32, &bits, &gs, &in_f, 8, 64) &&
+               bits == 8 && gs == 64 && in_f == 2048,
+           "8-bit g64 resolution failed");
+    expect(aila::mlx_host::resolve_affine_layout(16, 4, &bits, &gs, &in_f, 4, 32) &&
+               bits == 4 && gs == 32 && in_f == 128,
+           "4-bit g32 resolution failed");
+    // 8-bit g64 row: codes 0,1,2,3 with scale 2, bias -1 -> -1,1,3,5
+    const uint8_t w8[4] = {0, 1, 2, 3};
+    const float s[1] = {2.0f};
+    const float b[1] = {-1.0f};
+    float out8[4] = {};
+    aila::mlx_host::dequant_row<float, float>(w8, s, b, 4, 8, 4, out8);
+    expect(out8[0] == -1.0f && out8[1] == 1.0f && out8[2] == 3.0f && out8[3] == 5.0f,
+           "8-bit affine host dequant mismatch");
+    // 4-bit g32 row: codes 0..7 in two bytes with scale 1, bias 0
+    const uint8_t w4[4] = {0x10, 0x32, 0x54, 0x76}; // low-first nibbles: 0,1,2,3,4,5,6,7
+    const float s4[1] = {1.0f};
+    const float b4[1] = {0.0f};
+    float out4[8] = {};
+    aila::mlx_host::dequant_row<float, float>(w4, s4, b4, 8, 4, 8, out4);
+    for (int i = 0; i < 8; ++i) {
+        expect(out4[i] == static_cast<float>(i), "4-bit affine host dequant mismatch");
+    }
+    std::cout << "[Qwen4ExpModelSpecTests] MLX host dequant helper passed.\n";
+}
+
 static std::string resolve_qwen4exp_model_dir(const std::string& cli_model_dir = {}) {
     return aila::test::resolve_fixture_path(cli_model_dir, "AILA_QWEN4EXP_MODEL_DIR");
 }
@@ -412,7 +513,9 @@ int main(int argc, char** argv) {
         } else {
             test_synthetic_qwen4exp_modelspec();
             test_synthetic_qwen4exp_awq_modelspec();
+            test_synthetic_qwen4exp_oq4e_modelspec();
             test_mlx_host_quant_helper();
+            test_mlx_host_dequant_helper();
             (void)test_real_qwen4exp_modelspec_if_present(cli_model_dir);
         }
         std::cout << "AilaQwen4ExpModelSpecTests: ALL PASSED\n";

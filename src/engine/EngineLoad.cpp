@@ -298,10 +298,11 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                                   impl_->model_spec_.quantization.group_size,
                                   impl_->model_spec_.quantization.mode.c_str());
                 } else if (impl_->model_spec_.is_mlx_affine()) {
-                    AILA_LOG_INFO("[ModelSpec] quantization method=mlx_affine bits=%d group_size=%d mode=%s",
+                    AILA_LOG_INFO("[ModelSpec] quantization method=mlx_affine bits=%d group_size=%d mode=%s overrides=%zu",
                                   impl_->model_spec_.quantization.bits,
                                   impl_->model_spec_.quantization.group_size,
-                                  impl_->model_spec_.quantization.mode.c_str());
+                                  impl_->model_spec_.quantization.mode.c_str(),
+                                  impl_->model_spec_.quantization.tensor_overrides.size());
                 } else {
                     AILA_LOG_INFO("[ModelSpec] quantization method=%s 4bit=%s type=%s compute_dtype=%s storage=%s double_quant=%s",
                                   impl_->model_spec_.quantization.quant_method.c_str(),

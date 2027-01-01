@@ -1,6 +1,7 @@
 #include "Qwen4ExpPle.hpp"
 #include "base/ResourceConfig.hpp"
 #include "ops/CpuTilePool.hpp"
+#include "ops/MlxAffineHostDequant.hpp"
 #include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"
 #include <algorithm>
@@ -62,7 +63,9 @@ Qwen4ExpPle& Qwen4ExpPle::operator=(Qwen4ExpPle&& other) noexcept {
 
     shards_ = std::move(other.shards_);
     mlx_tables_ = std::move(other.mlx_tables_);
+    mlx_shards_ = std::move(other.mlx_shards_);
     is_mlx_ = other.is_mlx_;
+    mlx_shard_mode_ = other.mlx_shard_mode_;
     norm_plus_one_ = other.norm_plus_one_;
     rows_per_shard_ = other.rows_per_shard_;
     host_shard_arena_ = other.host_shard_arena_;
@@ -178,7 +181,9 @@ void Qwen4ExpPle::cleanup() {
     staging_embed_bytes_ = 0;
     shards_.clear();
     mlx_tables_.clear();
+    mlx_shards_.clear();
     is_mlx_ = false;
+    mlx_shard_mode_ = false;
     norm_plus_one_ = true;
     rows_per_shard_ = 0;
     release_host_shard_arena();
@@ -246,7 +251,8 @@ bool Qwen4ExpPle::init(Context& ctx,
                        std::string* error_message,
                        int embed_dim,
                        bool defer_host_ram_offload,
-                       bool raw_hf_norms) {
+                       bool raw_hf_norms,
+                       const QuantizationConfig* quant_cfg) {
     cleanup();
 
     const int eff_embed_dim = embed_dim > 0 ? embed_dim : EMBED_DIM;
@@ -267,15 +273,44 @@ bool Qwen4ExpPle::init(Context& ctx,
     row_packed_bytes_ = head_dim_ / 2;
     row_scales_count_ = head_dim_ / 32;
 
-    const std::string mlx_prefix = "model.layers." + std::to_string(ple_layer_id_) + ".ple.";
-    const std::string hf_prefix = "model.language_model.layers." + std::to_string(ple_layer_id_) + ".ple.";
-    const std::string prefix = (weights.has_host(mlx_prefix + "key_proj.weight") ||
-                                weights.has_host(mlx_prefix + "ple_embedding.ngram_embedding.0.weight"))
-        ? mlx_prefix : hf_prefix;
-    is_mlx_ = weights.has_host(prefix + "ple_embedding.ngram_embedding.0.weight") &&
-              weights.has_host(prefix + "ple_embedding.ngram_embedding.0.scales") &&
-              weights.has_host(prefix + "ple_embedding.ngram_embedding.0.biases");
-    norm_plus_one_ = is_mlx_ ? false : !raw_hf_norms;
+    const std::string layer_tag = "layers." + std::to_string(ple_layer_id_) + ".ple.";
+    const std::string candidate_prefixes[4] = {
+        "model." + layer_tag,
+        "language_model.model." + layer_tag,
+        "model.language_model." + layer_tag,
+        "language_model." + layer_tag,
+    };
+    std::string prefix = candidate_prefixes[2];
+    bool matched_prefix = false;
+    for (const auto& cand : candidate_prefixes) {
+        if (weights.has_host(cand + "key_proj.weight") ||
+            weights.has_host(cand + "ple_embedding.ngram_embedding.0.weight") ||
+            weights.has_host(cand + "ple_embedding.ngram_embedding.shards.0.weight") ||
+            weights.has_host(cand + "ple_embedding.ngram_embedding.shard_0.weight")) {
+            prefix = cand;
+            matched_prefix = true;
+            break;
+        }
+    }
+    if (!matched_prefix) {
+        prefix = candidate_prefixes[2];
+    }
+    const bool mlx_per_head =
+        weights.has_host(prefix + "ple_embedding.ngram_embedding.0.weight") &&
+        weights.has_host(prefix + "ple_embedding.ngram_embedding.0.scales") &&
+        weights.has_host(prefix + "ple_embedding.ngram_embedding.0.biases");
+    const bool mlx_shard =
+        weights.has_host(prefix + "ple_embedding.ngram_embedding.shards.0.weight") &&
+        weights.has_host(prefix + "ple_embedding.ngram_embedding.shards.0.scales") &&
+        weights.has_host(prefix + "ple_embedding.ngram_embedding.shards.0.biases");
+    is_mlx_ = mlx_per_head || mlx_shard;
+    mlx_shard_mode_ = mlx_shard;
+    norm_plus_one_ = !raw_hf_norms;
+    auto resolve_quant_hints = [&](const std::string& base, int* bits_hint, int* gs_hint) {
+        *bits_hint = 0;
+        *gs_hint = 0;
+        if (quant_cfg) quant_cfg->resolve_tensor_affine(base, bits_hint, gs_hint);
+    };
 
     // 1. Layer multipliers
     std::string mult_key = prefix + "ple_embedding.layer_multipliers";
@@ -290,27 +325,8 @@ bool Qwen4ExpPle::init(Context& ctx,
 
     shards_.clear();
     mlx_tables_.clear();
-    if (is_mlx_) {
-        mlx_tables_.resize(NUM_HEADS);
-        for (int h = 0; h < NUM_HEADS; ++h) {
-            const std::string base = prefix + "ple_embedding.ngram_embedding." + std::to_string(h);
-            auto w_view = weights.host_view(base + ".weight");
-            auto s_view = weights.host_view(base + ".scales");
-            auto b_view = weights.host_view(base + ".biases");
-            if (!w_view.valid() || !s_view.valid() || !b_view.valid() || w_view.shape.size() != 2) {
-                if (error_message) *error_message = "Qwen4ExpPle: invalid MLX ngram_embedding table " + base;
-                return false;
-            }
-            PleMlxTableRef ref{};
-            ref.packed_weight = reinterpret_cast<const uint32_t*>(w_view.ptr);
-            ref.scales = reinterpret_cast<const bf16*>(s_view.ptr);
-            ref.biases = reinterpret_cast<const bf16*>(b_view.ptr);
-            ref.rows = w_view.shape[0];
-            mlx_tables_[static_cast<size_t>(h)] = ref;
-            ngram_heads_vocab_sizes_[static_cast<size_t>(h)] = ref.rows;
-            ngram_heads_offsets_[static_cast<size_t>(h)] = 0; // direct per-table row index
-        }
-    } else {
+    mlx_shards_.clear();
+    auto load_ngram_vocab_and_offsets = [&]() {
         // 2. Ngram heads vocab sizes
         std::string vocab_key = prefix + "ple_embedding.ngram_heads_vocab_sizes";
         if (weights.has_host(vocab_key)) {
@@ -339,6 +355,89 @@ bool Qwen4ExpPle::init(Context& ctx,
                 cur += ngram_heads_vocab_sizes_[h];
             }
         }
+    };
+    if (mlx_per_head) {
+        mlx_tables_.resize(NUM_HEADS);
+        for (int h = 0; h < NUM_HEADS; ++h) {
+            const std::string base = prefix + "ple_embedding.ngram_embedding." + std::to_string(h);
+            auto w_view = weights.host_view(base + ".weight");
+            auto s_view = weights.host_view(base + ".scales");
+            auto b_view = weights.host_view(base + ".biases");
+            int table_bits = 0;
+            int table_gs = 0;
+            int table_bits_hint = 0;
+            int table_gs_hint = 0;
+            int64_t table_in = 0;
+            resolve_quant_hints(base, &table_bits_hint, &table_gs_hint);
+            if (!w_view.valid() || !s_view.valid() || !b_view.valid() ||
+                w_view.dtype != DT_U32 || s_view.dtype != DT_BF16 || b_view.dtype != DT_BF16 ||
+                w_view.shape.size() != 2 || s_view.shape.size() != 2 || b_view.shape.size() != 2 ||
+                w_view.shape[0] != s_view.shape[0] || s_view.shape[0] != b_view.shape[0] ||
+                s_view.shape[1] != b_view.shape[1] ||
+                !aila::mlx_host::resolve_affine_layout(
+                    w_view.shape[1], s_view.shape[1], &table_bits, &table_gs, &table_in,
+                    table_bits_hint, table_gs_hint) ||
+                table_in != head_dim_) {
+                if (error_message) *error_message = "Qwen4ExpPle: invalid MLX ngram_embedding table " + base;
+                return false;
+            }
+            PleMlxTableRef ref{};
+            ref.packed_weight = reinterpret_cast<const uint32_t*>(w_view.ptr);
+            ref.scales = reinterpret_cast<const bf16*>(s_view.ptr);
+            ref.biases = reinterpret_cast<const bf16*>(b_view.ptr);
+            ref.rows = w_view.shape[0];
+            ref.bits = table_bits;
+            ref.group_size = table_gs;
+            mlx_tables_[static_cast<size_t>(h)] = ref;
+            ngram_heads_vocab_sizes_[static_cast<size_t>(h)] = ref.rows;
+            ngram_heads_offsets_[static_cast<size_t>(h)] = 0; // direct per-table row index
+        }
+    } else if (mlx_shard) {
+        load_ngram_vocab_and_offsets();
+        mlx_shards_.reserve(NUM_SHARDS);
+        for (int s = 0; s < NUM_SHARDS; ++s) {
+            const std::string base = prefix + "ple_embedding.ngram_embedding.shards." +
+                                     std::to_string(s);
+            auto w_view = weights.host_view(base + ".weight");
+            auto s_view = weights.host_view(base + ".scales");
+            auto b_view = weights.host_view(base + ".biases");
+            if (!w_view.valid()) break;
+            int shard_bits = 0;
+            int shard_gs = 0;
+            int shard_bits_hint = 0;
+            int shard_gs_hint = 0;
+            int64_t shard_in = 0;
+            resolve_quant_hints(base, &shard_bits_hint, &shard_gs_hint);
+            if (!s_view.valid() || !b_view.valid() || w_view.dtype != DT_U32 ||
+                s_view.dtype != DT_BF16 || b_view.dtype != DT_BF16 ||
+                w_view.shape.size() != 2 || s_view.shape.size() != 2 || b_view.shape.size() != 2 ||
+                w_view.shape[0] != s_view.shape[0] || s_view.shape[0] != b_view.shape[0] ||
+                s_view.shape[1] != b_view.shape[1] ||
+                !aila::mlx_host::resolve_affine_layout(
+                    w_view.shape[1], s_view.shape[1], &shard_bits, &shard_gs, &shard_in,
+                    shard_bits_hint, shard_gs_hint) ||
+                shard_in != head_dim_) {
+                if (error_message) *error_message = "Qwen4ExpPle: invalid MLX ngram shard " + base;
+                cleanup();
+                return false;
+            }
+            PleMlxShardRef ref{};
+            ref.packed_weight = reinterpret_cast<const uint32_t*>(w_view.ptr);
+            ref.scales = reinterpret_cast<const bf16*>(s_view.ptr);
+            ref.biases = reinterpret_cast<const bf16*>(b_view.ptr);
+            ref.rows = w_view.shape[0];
+            ref.bits = shard_bits;
+            ref.group_size = shard_gs;
+            mlx_shards_.push_back(ref);
+        }
+        if (mlx_shards_.empty()) {
+            if (error_message) *error_message = "Qwen4ExpPle: empty MLX ngram shard table";
+            cleanup();
+            return false;
+        }
+        rows_per_shard_ = mlx_shards_[0].rows;
+    } else {
+        load_ngram_vocab_and_offsets();
 
         // 4. Index embedding shards from host_view (NF4 packed or BF16 dense).
         // First scan and validate BF16 shard headers so mixed or malformed BF16
@@ -468,7 +567,11 @@ bool Qwen4ExpPle::init(Context& ctx,
     auto init_ple_proj = [&](const std::string& w_name, Projection& proj) -> bool {
         if (is_mlx_) {
             MlxAffineWeightRef ref;
-            if (!LoadMlxAffineWeightRef(ctx, weights, w_name, ref, 4, 64, error_message)) {
+            int proj_bits_hint = 0;
+            int proj_gs_hint = 0;
+            resolve_quant_hints(w_name, &proj_bits_hint, &proj_gs_hint);
+            if (!LoadMlxAffineWeightRef(ctx, weights, w_name, ref,
+                                        proj_bits_hint, proj_gs_hint, error_message)) {
                 return false;
             }
             return proj.InitMlxAffine(ctx, ref, error_message);
@@ -1080,8 +1183,39 @@ void Qwen4ExpPle::dequant_to_staging(const int64_t* ids, int num_tokens, int slo
     bf16* staging = static_cast<bf16*>(pinned_staging_embed_slots_[slot]);
 
     if (is_mlx_) {
-        const int words_per_row = head_dim_ / 8;
-        const int groups_per_row = head_dim_ / 64;
+        if (mlx_shard_mode_) {
+            for (int t = 0; t < num_tokens; ++t) {
+                bf16* tok_embed = staging + static_cast<size_t>(t) * embed_dim_;
+                const int64_t* head_ids = ids + static_cast<size_t>(t) * NUM_HEADS;
+                for (int h = 0; h < NUM_HEADS; ++h) {
+                    bf16* h_out = tok_embed + static_cast<size_t>(h) * head_dim_;
+                    const int64_t id = head_ids[h];
+                    if (id < 0 || rows_per_shard_ <= 0 || mlx_shards_.empty()) {
+                        std::fill(h_out, h_out + head_dim_, bf16(0.0f));
+                        continue;
+                    }
+                    int64_t shard_idx = id / rows_per_shard_;
+                    const int64_t row_in_shard = id % rows_per_shard_;
+                    if (shard_idx >= static_cast<int64_t>(mlx_shards_.size())) {
+                        shard_idx = static_cast<int64_t>(mlx_shards_.size()) - 1;
+                    }
+                    const auto& shard = mlx_shards_[static_cast<size_t>(shard_idx)];
+                    if (!shard.valid() || row_in_shard < 0 || row_in_shard >= shard.rows) {
+                        std::fill(h_out, h_out + head_dim_, bf16(0.0f));
+                        continue;
+                    }
+                    const int words_per_row = head_dim_ * shard.bits / 32;
+                    const int groups_per_row = head_dim_ / shard.group_size;
+                    const uint8_t* w_row = reinterpret_cast<const uint8_t*>(
+                        shard.packed_weight + static_cast<size_t>(row_in_shard) * words_per_row);
+                    const bf16* s_row = shard.scales + static_cast<size_t>(row_in_shard) * groups_per_row;
+                    const bf16* b_row = shard.biases + static_cast<size_t>(row_in_shard) * groups_per_row;
+                    aila::mlx_host::dequant_row<bf16, bf16>(
+                        w_row, s_row, b_row, head_dim_, shard.bits, shard.group_size, h_out);
+                }
+            }
+            return;
+        }
         for (int t = 0; t < num_tokens; ++t) {
             bf16* tok_embed = staging + static_cast<size_t>(t) * embed_dim_;
             const int64_t* head_ids = ids + static_cast<size_t>(t) * NUM_HEADS;
@@ -1093,21 +1227,14 @@ void Qwen4ExpPle::dequant_to_staging(const int64_t* ids, int num_tokens, int slo
                     std::fill(h_out, h_out + head_dim_, bf16(0.0f));
                     continue;
                 }
-                const uint32_t* w_row = tbl.packed_weight + static_cast<size_t>(row) * words_per_row;
+                const int words_per_row = head_dim_ * tbl.bits / 32;
+                const int groups_per_row = head_dim_ / tbl.group_size;
+                const uint8_t* w_row = reinterpret_cast<const uint8_t*>(
+                    tbl.packed_weight + static_cast<size_t>(row) * words_per_row);
                 const bf16* s_row = tbl.scales + static_cast<size_t>(row) * groups_per_row;
                 const bf16* b_row = tbl.biases + static_cast<size_t>(row) * groups_per_row;
-                for (int g = 0; g < groups_per_row; ++g) {
-                    const float sc = static_cast<float>(s_row[g]);
-                    const float bi = static_cast<float>(b_row[g]);
-                    for (int w = 0; w < 8; ++w) {
-                        const uint32_t word = w_row[g * 8 + w];
-                        const int base = g * 64 + w * 8;
-                        for (int j = 0; j < 8; ++j) {
-                            const uint32_t q = (word >> (4 * j)) & 0xFu;
-                            h_out[base + j] = bf16(static_cast<float>(q) * sc + bi);
-                        }
-                    }
-                }
+                aila::mlx_host::dequant_row<bf16, bf16>(
+                    w_row, s_row, b_row, head_dim_, tbl.bits, tbl.group_size, h_out);
             }
         }
         return;
@@ -1186,21 +1313,42 @@ void Qwen4ExpPle::prefetch_gather_pages(const int64_t* ids, int num_tokens) cons
     // per-token demand-fault stalls during decode.
     static const int s_min_tokens =
         std::max(1, aila::env::read_int_raw("AILA_Q4E_PLE_PREFETCH_MIN", 1));
-    if (!s_enabled || num_tokens < s_min_tokens || (!is_mlx_ && (shards_.empty() || rows_per_shard_ <= 0)) ||
-        (is_mlx_ && mlx_tables_.empty())) return;
+    if (!s_enabled || num_tokens < s_min_tokens ||
+        (!is_mlx_ && (shards_.empty() || rows_per_shard_ <= 0)) ||
+        (is_mlx_ && !mlx_shard_mode_ && mlx_tables_.empty()) ||
+        (mlx_shard_mode_ && mlx_shards_.empty())) return;
 #endif
 #ifdef _WIN32
     std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
     ranges.reserve(static_cast<size_t>(num_tokens) * NUM_HEADS * (is_mlx_ ? 3 : 2));
-    if (is_mlx_) {
-        const size_t w_row_bytes = static_cast<size_t>(head_dim_ / 2);
-        const size_t sb_row_bytes = static_cast<size_t>(head_dim_ / 64) * sizeof(bf16);
+    if (is_mlx_ && mlx_shard_mode_) {
+        for (int t = 0; t < num_tokens; ++t) {
+            const int64_t* head_ids = ids + static_cast<size_t>(t) * NUM_HEADS;
+            for (int h = 0; h < NUM_HEADS; ++h) {
+                const int64_t id = head_ids[h];
+                if (id < 0 || rows_per_shard_ <= 0) continue;
+                int64_t shard_idx = id / rows_per_shard_;
+                const int64_t row = id % rows_per_shard_;
+                if (shard_idx >= static_cast<int64_t>(mlx_shards_.size()))
+                    shard_idx = static_cast<int64_t>(mlx_shards_.size()) - 1;
+                const auto& shard = mlx_shards_[static_cast<size_t>(shard_idx)];
+                if (!shard.valid() || row < 0 || row >= shard.rows) continue;
+                const size_t w_row_bytes = static_cast<size_t>(head_dim_) * shard.bits / 8;
+                const size_t sb_row_bytes = static_cast<size_t>(head_dim_ / shard.group_size) * sizeof(bf16);
+                ranges.push_back({const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(shard.packed_weight)) + static_cast<size_t>(row) * w_row_bytes, w_row_bytes});
+                ranges.push_back({const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(shard.scales)) + static_cast<size_t>(row) * sb_row_bytes, sb_row_bytes});
+                ranges.push_back({const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(shard.biases)) + static_cast<size_t>(row) * sb_row_bytes, sb_row_bytes});
+            }
+        }
+    } else if (is_mlx_) {
         for (int t = 0; t < num_tokens; ++t) {
             const int64_t* head_ids = ids + static_cast<size_t>(t) * NUM_HEADS;
             for (int h = 0; h < NUM_HEADS; ++h) {
                 const int64_t row = head_ids[h];
                 const auto& tbl = mlx_tables_[static_cast<size_t>(h)];
                 if (!tbl.packed_weight || row < 0 || row >= tbl.rows) continue;
+                const size_t w_row_bytes = static_cast<size_t>(head_dim_) * tbl.bits / 8;
+                const size_t sb_row_bytes = static_cast<size_t>(head_dim_ / tbl.group_size) * sizeof(bf16);
                 ranges.push_back({const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(tbl.packed_weight)) + static_cast<size_t>(row) * w_row_bytes, w_row_bytes});
                 ranges.push_back({const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(tbl.scales)) + static_cast<size_t>(row) * sb_row_bytes, sb_row_bytes});
                 ranges.push_back({const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(tbl.biases)) + static_cast<size_t>(row) * sb_row_bytes, sb_row_bytes});
@@ -1262,6 +1410,25 @@ void Qwen4ExpPle::prefetch_gather_pages(const int64_t* ids, int num_tokens) cons
         const int64_t* head_ids = ids + static_cast<size_t>(t) * NUM_HEADS;
         for (int h = 0; h < NUM_HEADS; ++h) {
             if (head_ids[h] < 0) continue;
+            if (mlx_shard_mode_) {
+                if (rows_per_shard_ <= 0 || mlx_shards_.empty()) continue;
+                int64_t shard_idx64 = head_ids[h] / rows_per_shard_;
+                const int64_t row_in_shard = head_ids[h] % rows_per_shard_;
+                if (shard_idx64 >= static_cast<int64_t>(mlx_shards_.size()))
+                    shard_idx64 = static_cast<int64_t>(mlx_shards_.size()) - 1;
+                const auto& shard = mlx_shards_[static_cast<size_t>(shard_idx64)];
+                if (!shard.valid() || row_in_shard < 0 || row_in_shard >= shard.rows) continue;
+                const size_t w_row_bytes = static_cast<size_t>(head_dim_) * shard.bits / 8;
+                const size_t sb_row_bytes = static_cast<size_t>(head_dim_ / shard.group_size) * sizeof(bf16);
+                add_range(reinterpret_cast<const uint8_t*>(shard.packed_weight) +
+                              static_cast<size_t>(row_in_shard) * w_row_bytes, w_row_bytes);
+                add_range(reinterpret_cast<const uint8_t*>(shard.scales) +
+                              static_cast<size_t>(row_in_shard) * sb_row_bytes, sb_row_bytes);
+                add_range(reinterpret_cast<const uint8_t*>(shard.biases) +
+                              static_cast<size_t>(row_in_shard) * sb_row_bytes, sb_row_bytes);
+                continue;
+            }
+            if (shards_.empty() || rows_per_shard_ <= 0) continue;
             int64_t shard_idx64 = head_ids[h] / rows_per_shard_;
             const int64_t row_in_shard = head_ids[h] % rows_per_shard_;
             if (shard_idx64 >= static_cast<int64_t>(shards_.size()))

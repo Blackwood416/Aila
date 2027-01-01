@@ -178,6 +178,26 @@ void parse_quantization(simdjson::dom::element root, ModelSpec& spec) {
             quant.load_in_8bit = false;
         }
     }
+
+    // Per-tensor MLX affine overrides used by mixed-precision (oQ) checkpoints.
+    if (quant.is_mlx_affine()) {
+        simdjson::dom::object obj;
+        if (quant_elem.get_object().get(obj) == simdjson::SUCCESS) {
+            for (auto field : obj) {
+                int64_t obits = 0;
+                int64_t ogs = 0;
+                const bool parsed = read_int64(field.value, "bits", obits) &&
+                                    read_int64(field.value, "group_size", ogs);
+                if (!parsed || obits <= 0 || ogs <= 0) continue;
+                TensorQuantOverride ov{};
+                ov.bits = static_cast<int>(obits);
+                ov.group_size = static_cast<int>(ogs);
+                ov.mode = read_string(field.value, "mode", quant.mode);
+                if (ov.mode.empty()) ov.mode = quant.mode;
+                quant.tensor_overrides.emplace_back(std::string(field.key), ov);
+            }
+        }
+    }
 }
 
 void parse_qwen3_dense(simdjson::dom::element root, ModelSpec& spec) {
@@ -1276,6 +1296,20 @@ bool ValidateModelSpecForLoad(const ModelSpec& spec,
             set_error(error, "MLX affine quantization supports only group_size 32, 64, or 128");
             return false;
         }
+        for (const auto& entry : quant.tensor_overrides) {
+            const auto& ov = entry.second;
+            const bool bits_ok = (ov.bits == 2 || ov.bits == 3 || ov.bits == 4 ||
+                                  ov.bits == 5 || ov.bits == 6 || ov.bits == 8);
+            const bool gs_ok = (ov.group_size == 32 || ov.group_size == 64 || ov.group_size == 128);
+            if (!bits_ok || !gs_ok || (ov.mode != "affine")) {
+                set_error(error, "Unsupported mixed MLX affine quantization override for: " + entry.first);
+                return false;
+            }
+        }
+        if (!quant.tensor_overrides.empty() && spec.family != ModelFamily::Qwen4Exp) {
+            set_error(error, "Mixed per-tensor MLX affine overrides are currently supported only for Qwen4Exp models");
+            return false;
+        }
         if (spec.family == ModelFamily::Qwen3Dense) {
             return true;
         }
@@ -1291,7 +1325,8 @@ bool ValidateModelSpecForLoad(const ModelSpec& spec,
             return true;
         }
         if (spec.family == ModelFamily::Qwen4Exp) {
-            if (quant.bits != 4 || quant.group_size != 64) {
+            if (quant.tensor_overrides.empty() &&
+                (quant.bits != 4 || quant.group_size != 64)) {
                 set_error(error, "Qwen4Exp MLX affine currently supports only 4-bit group_size=64 weights");
                 return false;
             }
@@ -1499,6 +1534,8 @@ bool ClassifyValidatedModelSpec(const ModelSpec& spec,
                               (spec.has_vision() ? ", vision" : "");
                 } else if (resolvedTier == QuantizationTier::CtPackInt4) {
                     *detail = "model_type=" + spec.model_type + ", compressed_tensors_pack_int4_g128";
+                } else if (spec.quantization.has_mixed_affine_overrides()) {
+                    *detail = "model_type=" + spec.model_type + ", mlx_affine_mixed";
                 } else {
                     *detail = "model_type=" + spec.model_type + ", mlx_affine_4bit";
                 }

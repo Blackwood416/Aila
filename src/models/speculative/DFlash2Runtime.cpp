@@ -6,6 +6,7 @@
 #include <level_zero/ze_api.h>
 #include "ops/gdn/GatedDeltaNetOps.hpp"
 #include "ops/Ops.hpp"
+#include "ops/MlxAffineHostDequant.hpp"
 #include "base/Profiling.hpp"
 #include <algorithm>
 #include <chrono>
@@ -523,24 +524,16 @@ void DFlash2Runtime::EnsureQwen4ExpBuffers(Context& head_ctx, Qwen4ExpBnb4Backen
                         emb_src.embed_host_.ptr + static_cast<size_t>(mask_id) * row_bytes,
                         row_bytes);
         } else {
-            const int words_per_row = H / 8;
-            const int groups_per_row = H / 64;
-            const uint32_t* w_row = emb_src.embed_mlx_host_.weight + static_cast<size_t>(mask_id) * words_per_row;
+            const int bits = emb_src.embed_mlx_host_.bits;
+            const int gs = emb_src.embed_mlx_host_.group_size;
+            const int words_per_row = H * bits / 32;
+            const int groups_per_row = H / gs;
+            const uint8_t* w_row = reinterpret_cast<const uint8_t*>(
+                emb_src.embed_mlx_host_.weight + static_cast<size_t>(mask_id) * words_per_row);
             const bf16* s_row = emb_src.embed_mlx_host_.scales + static_cast<size_t>(mask_id) * groups_per_row;
             const bf16* b_row = emb_src.embed_mlx_host_.biases + static_cast<size_t>(mask_id) * groups_per_row;
             auto* dst = reinterpret_cast<bf16*>(mask_row.data());
-            for (int g = 0; g < groups_per_row; ++g) {
-                const float sc = static_cast<float>(s_row[g]);
-                const float bi = static_cast<float>(b_row[g]);
-                for (int w = 0; w < 8; ++w) {
-                    const uint32_t word = w_row[g * 8 + w];
-                    const int base = g * 64 + w * 8;
-                    for (int j = 0; j < 8; ++j) {
-                        const uint32_t q = (word >> (4 * j)) & 0xFu;
-                        dst[base + j] = bf16(static_cast<float>(q) * sc + bi);
-                    }
-                }
-            }
+            mlx_host::dequant_row<bf16, bf16>(w_row, s_row, b_row, H, bits, gs, dst);
         }
         std::vector<uint8_t> mask_rows(static_cast<size_t>(B - 1) * row_bytes);
         for (int r = 0; r < B - 1; ++r) {
@@ -2379,23 +2372,15 @@ DFlash2StepResult DFlash2Runtime::StepQwen4Exp(
                         emb_src.embed_host_.ptr + static_cast<size_t>(token_id) * static_cast<size_t>(H) * sizeof(bf16),
                         static_cast<size_t>(H) * sizeof(bf16));
         } else {
-            const int words_per_row = H / 8;
-            const int groups_per_row = H / 64;
-            const uint32_t* w_row = emb_src.embed_mlx_host_.weight + static_cast<size_t>(token_id) * words_per_row;
+            const int bits = emb_src.embed_mlx_host_.bits;
+            const int gs = emb_src.embed_mlx_host_.group_size;
+            const int words_per_row = H * bits / 32;
+            const int groups_per_row = H / gs;
+            const uint8_t* w_row = reinterpret_cast<const uint8_t*>(
+                emb_src.embed_mlx_host_.weight + static_cast<size_t>(token_id) * words_per_row);
             const bf16* s_row = emb_src.embed_mlx_host_.scales + static_cast<size_t>(token_id) * groups_per_row;
             const bf16* b_row = emb_src.embed_mlx_host_.biases + static_cast<size_t>(token_id) * groups_per_row;
-            for (int g = 0; g < groups_per_row; ++g) {
-                const float sc = static_cast<float>(s_row[g]);
-                const float bi = static_cast<float>(b_row[g]);
-                for (int w = 0; w < 8; ++w) {
-                    const uint32_t word = w_row[g * 8 + w];
-                    const int base = g * 64 + w * 8;
-                    for (int j = 0; j < 8; ++j) {
-                        const uint32_t q = (word >> (4 * j)) & 0xFu;
-                        dst[base + j] = bf16(static_cast<float>(q) * sc + bi);
-                    }
-                }
-            }
+            mlx_host::dequant_row<bf16, bf16>(w_row, s_row, b_row, H, bits, gs, dst);
         }
     };
 
@@ -3245,23 +3230,15 @@ void DFlash2Runtime::DraftQwen4ExpSpecPingPong(
                         emb_src.embed_host_.ptr + static_cast<size_t>(token_id) * static_cast<size_t>(H) * sizeof(bf16),
                         static_cast<size_t>(H) * sizeof(bf16));
         } else {
-            const int words_per_row = H / 8;
-            const int groups_per_row = H / 64;
-            const uint32_t* w_row = emb_src.embed_mlx_host_.weight + static_cast<size_t>(token_id) * words_per_row;
+            const int bits = emb_src.embed_mlx_host_.bits;
+            const int gs = emb_src.embed_mlx_host_.group_size;
+            const int words_per_row = H * bits / 32;
+            const int groups_per_row = H / gs;
+            const uint8_t* w_row = reinterpret_cast<const uint8_t*>(
+                emb_src.embed_mlx_host_.weight + static_cast<size_t>(token_id) * words_per_row);
             const bf16* s_row = emb_src.embed_mlx_host_.scales + static_cast<size_t>(token_id) * groups_per_row;
             const bf16* b_row = emb_src.embed_mlx_host_.biases + static_cast<size_t>(token_id) * groups_per_row;
-            for (int g = 0; g < groups_per_row; ++g) {
-                const float sc = static_cast<float>(s_row[g]);
-                const float bi = static_cast<float>(b_row[g]);
-                for (int w = 0; w < 8; ++w) {
-                    const uint32_t word = w_row[g * 8 + w];
-                    const int base = g * 64 + w * 8;
-                    for (int j = 0; j < 8; ++j) {
-                        const uint32_t q = (word >> (4 * j)) & 0xFu;
-                        dst[base + j] = bf16(static_cast<float>(q) * sc + bi);
-                    }
-                }
-            }
+            mlx_host::dequant_row<bf16, bf16>(w_row, s_row, b_row, H, bits, gs, dst);
         }
     };
 

@@ -66,6 +66,8 @@ struct Qwen4ExpHyperConnectionLayer {
     MlxAffineLinear mix_down_mlx;
     MlxAffineLinear mix_up_mlx;
     Tensor owned_inject_w; // BF16 [4, hc_hidden] sliced & dequantized from MLX [260, hc_hidden]
+    Tensor owned_mix_down_w; // BF16 fallback for non-4b-g64 MLX HC (mixed-precision oQ)
+    Tensor owned_mix_up_w;
     bool mlx4 = false;
 };
 
@@ -1187,10 +1189,12 @@ private:
     // 1.3 GB table left in VRAM would displace ~460 expert slots.
     HostTensorView embed_host_{};
     struct MlxHostEmbedTable {
-        const uint32_t* weight = nullptr; // [vocab, hidden / 8]
-        const bf16* scales = nullptr;     // [vocab, hidden / 64]
-        const bf16* biases = nullptr;     // [vocab, hidden / 64]
+        const uint32_t* weight = nullptr; // [vocab, hidden * bits / 32]
+        const bf16* scales = nullptr;     // [vocab, hidden / group_size]
+        const bf16* biases = nullptr;     // [vocab, hidden / group_size]
         int64_t vocab = 0;
+        int bits = 4;
+        int group_size = 64;
         size_t total_bytes = 0;
         bool valid() const noexcept { return weight != nullptr && scales != nullptr && biases != nullptr && vocab > 0; }
     } embed_mlx_host_{};

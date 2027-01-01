@@ -14,6 +14,7 @@
 #include "base/EnvUtils.hpp"
 #include "base/DxgiMemory.hpp"
 #include "base/Profiling.hpp"
+#include "ops/MlxAffineHostDequant.hpp"
 #include "ops/MlxAffineHostQuant.hpp"
 #include <sycl/sycl.hpp>
 #include <algorithm>
@@ -409,15 +410,190 @@ bool Qwen4ExpBnb4Backend::load(
     is_ct_int4_ = spec.is_ct_pack_int4();
     expert_is_awq_g128_ = is_ct_int4_;
     expert_is_mlx4_ = is_mlx_ || is_ct_int4_;
-    // MLX checkpoints store norms already shifted to standard scale; the
-    // bitsandbytes and compressed-tensors checkpoints keep upstream Qwen4
-    // unit-offset RMSNorm weights (forward multiplies by 1 + weight).
-    raw_hf_norms_ = is_mlx_;
-    weight_prefix_ = (weights.has_host("model.embed_tokens.weight") ||
-                      weights.has_host("model.layers.0.mlp.gate.weight"))
-        ? "model." : "model.language_model.";
+    bool is_oq4e_layout = false;
+    if (weights.has_host("model.embed_tokens.weight") ||
+        weights.has_host("model.layers.0.mlp.gate.weight") ||
+        weights.has_host("model.hyper_connection_mixer.hc_norm.weight")) {
+        weight_prefix_ = "model.";
+    } else if (weights.has_host("language_model.model.embed_tokens.weight") ||
+               weights.has_host("language_model.model.layers.0.mlp.gate.weight")) {
+        weight_prefix_ = "language_model.model.";
+        is_oq4e_layout = true;
+    } else if (weights.has_host("language_model.embed_tokens.weight") ||
+               weights.has_host("language_model.layers.0.mlp.gate.weight")) {
+        weight_prefix_ = "language_model.";
+    } else {
+        weight_prefix_ = "model.language_model.";
+    }
+    // Legacy MLX checkpoints store norms already shifted to standard scale;
+    // bitsandbytes, compressed-tensors and oMLX/oQ checkpoints keep upstream
+    // Qwen4 unit-offset RMSNorm weights (forward multiplies by 1 + weight).
+    raw_hf_norms_ = is_mlx_ && !is_oq4e_layout;
+    std::string lm_head_base = "lm_head";
+    for (const char* cand : {"lm_head", "language_model.lm_head",
+                             "model.language_model.lm_head", "model.lm_head"}) {
+        const std::string base(cand);
+        if (weights.has_host(base + ".weight") || weights.has_host(base + ".scales") ||
+            weights.has(base + ".weight")) {
+            lm_head_base = base;
+            break;
+        }
+    }
     hidden_size_ = cfg_.hidden_size;
     max_seq_len_ = max_seq_len;
+
+    auto detect_mlx_host_layout = [&](const std::string& base_in, int* bits_out,
+                                      int* gs_out = nullptr,
+                                      int64_t* in_features_out = nullptr) -> bool {
+        std::string base = base_in;
+        if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0) {
+            base.resize(base.size() - 7);
+        }
+        if (!weights.has_host(base + ".weight") || !weights.has_host(base + ".scales") ||
+            !weights.has_host(base + ".biases")) {
+            return false;
+        }
+        const auto wv = weights.host_view(base + ".weight");
+        const auto sv = weights.host_view(base + ".scales");
+        if (!wv.valid() || !sv.valid() || wv.dtype != DT_U32 ||
+            wv.shape.size() != 2 || sv.shape.size() != 2) {
+            return false;
+        }
+        int bits_hint = 0;
+        int gs_hint = 0;
+        spec_.quantization.resolve_tensor_affine(base, &bits_hint, &gs_hint);
+        return aila::mlx_host::resolve_affine_layout(
+            wv.shape[1], sv.shape[1], bits_out, gs_out, in_features_out,
+            bits_hint, gs_hint);
+    };
+
+    struct LocalMlxHostMatrix {
+        std::vector<bf16> data;
+        int rows = 0;
+        int cols = 0;
+        int bits = 0;
+        int group_size = 0;
+    };
+    auto dequant_mlx_host_matrix = [&](const std::string& base_in) -> LocalMlxHostMatrix {
+        std::string base = base_in;
+        if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0) {
+            base.resize(base.size() - 7);
+        }
+        const auto wv = weights.host_view(base + ".weight");
+        const auto sv = weights.host_view(base + ".scales");
+        const auto bv = weights.host_view(base + ".biases");
+        if (!wv.valid() || !sv.valid() || !bv.valid() || wv.dtype != DT_U32 ||
+            wv.shape.size() != 2 || sv.shape.size() != 2 || bv.shape.size() != 2 ||
+            sv.dtype != bv.dtype || (sv.dtype != DT_BF16 && sv.dtype != DT_F32)) {
+            throw std::runtime_error("Invalid MLX affine host weight: " + base);
+        }
+        int bits = 0;
+        int gs = 0;
+        int bits_hint = 0;
+        int gs_hint = 0;
+        int64_t in_f = 0;
+        spec_.quantization.resolve_tensor_affine(base, &bits_hint, &gs_hint);
+        if (!aila::mlx_host::resolve_affine_layout(wv.shape[1], sv.shape[1], &bits, &gs, &in_f,
+                                                   bits_hint, gs_hint) ||
+            wv.shape[0] <= 0 || in_f <= 0 || sv.shape[0] != wv.shape[0] || bv.shape[0] != wv.shape[0] ||
+            bv.shape[1] != sv.shape[1]) {
+            throw std::runtime_error("Cannot resolve MLX affine host layout: " + base);
+        }
+        LocalMlxHostMatrix out;
+        out.rows = static_cast<int>(wv.shape[0]);
+        out.cols = static_cast<int>(in_f);
+        out.bits = bits;
+        out.group_size = gs;
+        out.data.resize(static_cast<size_t>(out.rows) * static_cast<size_t>(out.cols));
+        const size_t row_bytes = static_cast<size_t>(wv.shape[1]) * sizeof(uint32_t);
+        const size_t groups = static_cast<size_t>(sv.shape[1]);
+        const uint8_t* w_base = reinterpret_cast<const uint8_t*>(wv.ptr);
+        for (int r = 0; r < out.rows; ++r) {
+            const uint8_t* w_row = w_base + static_cast<size_t>(r) * row_bytes;
+            bf16* dst = out.data.data() + static_cast<size_t>(r) * static_cast<size_t>(out.cols);
+            if (sv.dtype == DT_BF16) {
+                aila::mlx_host::dequant_row<bf16, bf16>(
+                    w_row,
+                    reinterpret_cast<const bf16*>(sv.ptr) + static_cast<size_t>(r) * groups,
+                    reinterpret_cast<const bf16*>(bv.ptr) + static_cast<size_t>(r) * groups,
+                    out.cols, bits, gs, dst);
+            } else {
+                aila::mlx_host::dequant_row<float, bf16>(
+                    w_row,
+                    reinterpret_cast<const float*>(sv.ptr) + static_cast<size_t>(r) * groups,
+                    reinterpret_cast<const float*>(bv.ptr) + static_cast<size_t>(r) * groups,
+                    out.cols, bits, gs, dst);
+            }
+        }
+        return out;
+    };
+    auto upload_bf16_matrix = [&](const std::vector<bf16>& data, int rows, int cols) -> Tensor {
+        Tensor out = Tensor::allocate(ctx, {rows, cols}, aila::DType::bf16);
+        ctx.memcpy_h2d(out.data(), data.data(), data.size() * sizeof(bf16));
+        return out;
+    };
+    // Exact algebra: 8-bit g128 affine has the same packed byte codes as 8-bit
+    // g64; duplicating each g128 scale/bias into two g64 groups preserves
+    // (q * scale + bias) bit-for-bit while enabling the native g64 fast path.
+    auto make_mlx8_g128_as_g64 = [&](const std::string& base_in, int expected_out,
+                                      int expected_in) -> MlxAffineWeightRef {
+        std::string base = base_in;
+        if (base.size() > 7 && base.compare(base.size() - 7, 7, ".weight") == 0) {
+            base.resize(base.size() - 7);
+        }
+        int bits = 0;
+        int gs = 0;
+        int64_t in_f = 0;
+        int bits_hint = 0;
+        int gs_hint = 0;
+        spec_.quantization.resolve_tensor_affine(base, &bits_hint, &gs_hint);
+        const auto wv = weights.host_view(base + ".weight");
+        const auto sv = weights.host_view(base + ".scales");
+        const auto bv = weights.host_view(base + ".biases");
+        if (!wv.valid() || !sv.valid() || !bv.valid() || wv.dtype != DT_U32 ||
+            sv.dtype != DT_BF16 || bv.dtype != DT_BF16 ||
+            wv.shape.size() != 2 || sv.shape.size() != 2 || bv.shape.size() != 2 ||
+            !aila::mlx_host::resolve_affine_layout(wv.shape[1], sv.shape[1], &bits, &gs, &in_f,
+                                                   bits_hint, gs_hint) ||
+            bits != 8 || gs != 128 ||
+            static_cast<int>(wv.shape[0]) != expected_out ||
+            static_cast<int>(in_f) != expected_in ||
+            sv.shape[0] != wv.shape[0] || bv.shape[0] != wv.shape[0] ||
+            bv.shape[1] != sv.shape[1]) {
+            throw std::runtime_error("Expected 8-bit g128 MLX affine weight: " + base);
+        }
+        const int64_t rows = wv.shape[0];
+        const int64_t groups128 = sv.shape[1];
+        std::vector<bf16> s64(static_cast<size_t>(rows * groups128 * 2));
+        std::vector<bf16> b64(static_cast<size_t>(rows * groups128 * 2));
+        const auto* src_s = reinterpret_cast<const bf16*>(sv.ptr);
+        const auto* src_b = reinterpret_cast<const bf16*>(bv.ptr);
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t g = 0; g < groups128; ++g) {
+                const bf16 s = src_s[r * groups128 + g];
+                const bf16 b = src_b[r * groups128 + g];
+                s64[(r * groups128 + g) * 2 + 0] = s;
+                s64[(r * groups128 + g) * 2 + 1] = s;
+                b64[(r * groups128 + g) * 2 + 0] = b;
+                b64[(r * groups128 + g) * 2 + 1] = b;
+            }
+        }
+        Tensor& w_dev = weights.upload(base + ".weight", ctx);
+        weights.replace(base + ".__g64_s", upload_bf16_matrix(
+            s64, static_cast<int>(rows), static_cast<int>(groups128 * 2)));
+        weights.replace(base + ".__g64_b", upload_bf16_matrix(
+            b64, static_cast<int>(rows), static_cast<int>(groups128 * 2)));
+        MlxAffineWeightRef ref{};
+        ref.name = base + ".weight";
+        ref.packed_weight = &w_dev;
+        ref.scales = &weights.get(base + ".__g64_s");
+        ref.biases = &weights.get(base + ".__g64_b");
+        ref.out_features = static_cast<int>(rows);
+        ref.in_features = static_cast<int>(in_f);
+        ref.bits = 8;
+        ref.group_size = 64;
+        return ref;
+    };
 
     // Pipeline Parallelism (PP) discovery on the head stage (stage_id == 0, default config).
     if (!stage_cfg_.is_pipeline()) {
@@ -643,11 +819,30 @@ bool Qwen4ExpBnb4Backend::load(
             return proj.InitBf16(ctx, tw, in_dim, out_dim, /*preprocessed=*/false, /*prepare_gemv=*/false);
         }
         if (is_mlx_) {
+            const std::string base = (name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0)
+                ? name.substr(0, name.size() - 7) : name;
+            if (!weights.has_host(base + ".scales") && !weights.has(base + ".scales")) {
+                // Mixed checkpoints may keep an occasional dense projection BF16.
+                if (!weights.has_host(name)) {
+                    if (error_message) *error_message = "Missing weight: " + name;
+                    return false;
+                }
+                HostTensorView v = weights.host_view(name);
+                if (!v.valid() || v.dtype != DT_BF16 || v.shape.size() != 2 ||
+                    v.shape[0] <= 0 || v.shape[1] <= 0) {
+                    if (error_message) *error_message = "Invalid BF16 weight layout: " + name;
+                    return false;
+                }
+                Tensor& tw = weights.upload(name, ctx);
+                return proj.InitBf16(ctx, tw, static_cast<int>(v.shape[1]),
+                                     static_cast<int>(v.shape[0]),
+                                     /*preprocessed=*/false, /*prepare_gemv=*/false);
+            }
             MlxAffineWeightRef ref;
-            if (!LoadMlxAffineWeightRef(ctx, weights, name, ref,
-                                        spec_.quantization.bits > 0 ? spec_.quantization.bits : 4,
-                                        spec_.quantization.group_size > 0 ? spec_.quantization.group_size : 64,
-                                        &local_error)) {
+            int bits_hint = 0;
+            int gs_hint = 0;
+            spec_.quantization.resolve_tensor_affine(base, &bits_hint, &gs_hint);
+            if (!LoadMlxAffineWeightRef(ctx, weights, name, ref, bits_hint, gs_hint, &local_error)) {
                 if (error_message) *error_message = local_error;
                 return false;
             }
@@ -684,10 +879,10 @@ bool Qwen4ExpBnb4Backend::load(
     auto dequant_mlx_to_bf16 = [&](const std::string& name) -> Tensor {
         MlxAffineWeightRef ref;
         std::string err;
-        if (!LoadMlxAffineWeightRef(ctx, weights, name, ref,
-                                    spec_.quantization.bits > 0 ? spec_.quantization.bits : 4,
-                                    spec_.quantization.group_size > 0 ? spec_.quantization.group_size : 64,
-                                    &err)) {
+        int bits_hint = 0;
+        int gs_hint = 0;
+        spec_.quantization.resolve_tensor_affine(name, &bits_hint, &gs_hint);
+        if (!LoadMlxAffineWeightRef(ctx, weights, name, ref, bits_hint, gs_hint, &err)) {
             throw std::runtime_error("Failed to load MLX weight for dequant: " + err);
         }
         Tensor out = Tensor::allocate(ctx, {ref.out_features, ref.in_features}, aila::DType::bf16);
@@ -763,8 +958,21 @@ bool Qwen4ExpBnb4Backend::load(
             auto wv = weights.host_view(embed_name);
             auto sv = weights.host_view(embed_base + ".scales");
             auto bv = weights.host_view(embed_base + ".biases");
-            if (!wv.valid() || !sv.valid() || !bv.valid() || wv.shape.size() != 2 ||
-                wv.shape[1] != hidden_size_ / 8 || sv.shape[1] != hidden_size_ / 64) {
+            int embed_bits = 0;
+            int embed_gs = 0;
+            int embed_bits_hint = 0;
+            int embed_gs_hint = 0;
+            int64_t embed_in = 0;
+            spec_.quantization.resolve_tensor_affine(embed_base, &embed_bits_hint, &embed_gs_hint);
+            if (!wv.valid() || !sv.valid() || !bv.valid() || wv.dtype != DT_U32 ||
+                wv.shape.size() != 2 || sv.shape.size() != 2 || bv.shape.size() != 2 ||
+                sv.dtype != DT_BF16 || bv.dtype != DT_BF16 ||
+                wv.shape[0] != sv.shape[0] || wv.shape[0] != bv.shape[0] ||
+                sv.shape[1] != bv.shape[1] ||
+                !aila::mlx_host::resolve_affine_layout(
+                    wv.shape[1], sv.shape[1], &embed_bits, &embed_gs, &embed_in,
+                    embed_bits_hint, embed_gs_hint) ||
+                embed_in != hidden_size_) {
                 if (error_message) *error_message = "Invalid MLX embed_tokens tensor layout";
                 return false;
             }
@@ -772,6 +980,8 @@ bool Qwen4ExpBnb4Backend::load(
             embed_mlx_host_.scales = reinterpret_cast<const bf16*>(sv.ptr);
             embed_mlx_host_.biases = reinterpret_cast<const bf16*>(bv.ptr);
             embed_mlx_host_.vocab = wv.shape[0];
+            embed_mlx_host_.bits = embed_bits;
+            embed_mlx_host_.group_size = embed_gs;
             embed_mlx_host_.total_bytes = wv.bytes + sv.bytes + bv.bytes;
         } else {
             static const bool s_host_embed = aila::env::read_flag("AILA_Q4E_HOST_EMBED", true);
@@ -789,20 +999,25 @@ bool Qwen4ExpBnb4Backend::load(
     static const bool s_bf16_absmax = aila::env::read_flag("AILA_Q4E_BF16_ABSMAX", true);
     static const bool s_attn_nf4_q8_load = aila::env::read_flag("AILA_Q4E_ATTN_NF4_Q8", false);
     if (stage_cfg_.is_last_stage()) {
-    if (is_mlx_ && weights.has_host("lm_head.scales") && weights.has_host("lm_head.biases")) {
+    const std::string lm_head_weight_name = lm_head_base + ".weight";
+    if (is_mlx_ && weights.has_host(lm_head_base + ".scales") && weights.has_host(lm_head_base + ".biases")) {
         MlxAffineWeightRef ref;
         std::string err;
-        if (!LoadMlxAffineWeightRef(ctx, weights, "lm_head.weight", ref, 4, 64, &err) ||
+        int lm_bits_hint = 0;
+        int lm_gs_hint = 0;
+        spec_.quantization.resolve_tensor_affine(lm_head_base, &lm_bits_hint, &lm_gs_hint);
+        if (!LoadMlxAffineWeightRef(ctx, weights, lm_head_weight_name, ref,
+                                    lm_bits_hint, lm_gs_hint, &err) ||
             !lm_head_mlx_.init(ctx, ref, &err)) {
             if (error_message) *error_message = "Failed to load MLX lm_head: " + err;
             return false;
         }
         lmHeadMlxEnabled_ = true;
-        AILA_LOG_INFO("[Q4E LM Head MLX4 Load] enabled=1 hidden=%d vocab=%d group=64 weight_mb=%.1f",
-                      hidden_size_, cfg_.vocab_size,
+        AILA_LOG_INFO("[Q4E LM Head MLX Load] enabled=1 hidden=%d vocab=%d bits=%d group=%d weight_mb=%.1f",
+                      hidden_size_, cfg_.vocab_size, ref.bits, ref.group_size,
                       (ref.packed_weight->size_bytes() + ref.scales->size_bytes() + ref.biases->size_bytes()) / (1024.0 * 1024.0));
     } else {
-    const HostTensorView lm_head_host = weights.has_host("lm_head.weight") ? weights.host_view("lm_head.weight") : HostTensorView{};
+    const HostTensorView lm_head_host = weights.has_host(lm_head_weight_name) ? weights.host_view(lm_head_weight_name) : HostTensorView{};
     const bool use_nf4_head = s_lm_head_nf4 && (hidden_size_ % 256) == 0 && cfg_.vocab_size == 248320 &&
         lm_head_host.valid() && lm_head_host.dtype == DT_BF16 && lm_head_host.shape.size() == 2 &&
         lm_head_host.shape[0] == cfg_.vocab_size && lm_head_host.shape[1] == hidden_size_;
@@ -810,7 +1025,7 @@ bool Qwen4ExpBnb4Backend::load(
         lm_head_host.valid() && lm_head_host.dtype == DT_BF16 && lm_head_host.shape.size() == 2 &&
         lm_head_host.shape[0] == cfg_.vocab_size && lm_head_host.shape[1] == hidden_size_ &&
         ops::bf16_q8_head_supported(ctx, hidden_size_, cfg_.vocab_size);
-    Tensor& raw_lm_head = weights.upload("lm_head.weight", ctx);
+    Tensor& raw_lm_head = weights.upload(lm_head_weight_name, ctx);
     if (use_nf4_head) {
         if (raw_lm_head.context() != &ctx || raw_lm_head.dtype() != aila::DType::bf16 ||
             raw_lm_head.ndim() != 2 || raw_lm_head.shape(0) != cfg_.vocab_size || raw_lm_head.shape(1) != hidden_size_)
@@ -824,7 +1039,7 @@ bool Qwen4ExpBnb4Backend::load(
             s_bf16_absmax ? aurex::DType::BF16 : aurex::DType::F32,
             cfg_.vocab_size, hidden_size_);
         ctx.synchronize();
-        weights.erase("lm_head.weight");
+        weights.erase(lm_head_weight_name);
         lmHeadNf4Enabled_ = true;
         AILA_LOG_INFO("[Q4E LM Head NF4 Load] enabled=1 hidden=%d vocab=%d block=64 weight_mb=%.1f absmax_mb=%.1f",
             hidden_size_, cfg_.vocab_size,
@@ -849,7 +1064,7 @@ bool Qwen4ExpBnb4Backend::load(
         } else {
             ctx.synchronize(); // Raw BF16 cannot be freed until conversion drains.
         }
-        weights.erase("lm_head.weight"); // Keeps host mmap; no transposed BF16 or oneDNN head.
+        weights.erase(lm_head_weight_name); // Keeps host mmap; no transposed BF16 or oneDNN head.
         lmHeadQ8Enabled_ = true;
         AILA_LOG_DEBUG("[Q4E LM Head Q8 Load] actual_enabled=1 hidden=%d vocab=%d block=64 weight_bytes=%llu scale_bytes=%llu saved_head_bytes=%llu host_original_bf16=1",
             hidden_size_, cfg_.vocab_size,
@@ -862,7 +1077,7 @@ bool Qwen4ExpBnb4Backend::load(
         lm_head_weight_transposed_ = Tensor::allocate(ctx, {hidden_size_, cfg_.vocab_size}, aila::DType::bf16);
         ops::transpose(ctx, raw_lm_head, lm_head_weight_transposed_);
         ctx.synchronize();
-        weights.erase("lm_head.weight");
+        weights.erase(lm_head_weight_name);
         lm_head_.init(ctx, lm_head_weight_transposed_, hidden_size_, cfg_.vocab_size, /*preprocessed=*/true, /*prepare_gemv=*/false);
     }
     } // end non-MLX lm_head
@@ -902,6 +1117,44 @@ bool Qwen4ExpBnb4Backend::load(
         if (is_mlx_) {
             const std::string down_base = hc_prefix + "input_mix_weight_down";
             const std::string up_base = hc_prefix + "input_mix_weight_up";
+            int hc_bits = 0;
+            int hc_gs = 0;
+            if (!detect_mlx_host_layout(down_base, &hc_bits, &hc_gs) ||
+                !detect_mlx_host_layout(up_base, &hc_bits, &hc_gs)) {
+                throw std::runtime_error("Cannot resolve MLX HC quantization layout: " + hc_prefix);
+            }
+            if (!(hc_bits == 4 && hc_gs == 64)) {
+                // Mixed-precision (oQ) HC layers use 8-bit g64; re-encode the
+                // dequantized BF16 weights into W8A16 group-64 so the existing
+                // fused L0/eager HC kernels keep 8-bit bandwidth instead of
+                // paying 2x BF16 reads.
+                Tensor raw_down = upload_bf16_matrix(
+                    dequant_mlx_host_matrix(down_base).data, hc_lowrank, hc_hidden);
+                Tensor raw_up = upload_bf16_matrix(
+                    dequant_mlx_host_matrix(up_base).data, hc_hidden, hc_lowrank);
+                hc.mix_down_q8_w = Tensor::allocate(ctx, {hc_lowrank, hc_hidden}, aila::DType::s8);
+                hc.mix_up_q8_w = Tensor::allocate(ctx, {hc_hidden, hc_lowrank}, aila::DType::s8);
+                hc.mix_down_q8_s = Tensor::allocate(ctx, {hc_lowrank, hc_hidden / 64}, aila::DType::f32);
+                hc.mix_up_q8_s = Tensor::allocate(ctx, {hc_hidden, hc_lowrank / 64}, aila::DType::f32);
+                ops::quantize_bf16_weights_q8_64(ctx, raw_down, hc.mix_down_q8_w, hc.mix_down_q8_s);
+                ops::quantize_bf16_weights_q8_64(ctx, raw_up, hc.mix_up_q8_w, hc.mix_up_q8_s);
+                ctx.synchronize();
+                if (with_inject) {
+                    if (weights.has_host(hc_prefix + "block_inject_weight.scales")) {
+                        auto inject = dequant_mlx_host_matrix(hc_prefix + "block_inject_weight");
+                        hc.owned_inject_w = upload_bf16_matrix(inject.data, 4, hc_hidden);
+                        hc.inject_w = &hc.owned_inject_w;
+                    } else {
+                        hc.inject_w = &weights.upload(hc_prefix + "block_inject_weight.weight", ctx);
+                    }
+                    hc.block_inject_weight.init(ctx, *hc.inject_w, hc_hidden, 4, false);
+                }
+                hc.mlx4 = false;
+                hc.w8a16 = true;
+                hc.mix_down_w = nullptr;
+                hc.mix_up_w = nullptr;
+                return;
+            }
             auto dw_v = weights.host_view(down_base + ".weight");
             auto ds_v = weights.host_view(down_base + ".scales");
             auto db_v = weights.host_view(down_base + ".biases");
@@ -1193,10 +1446,91 @@ bool Qwen4ExpBnb4Backend::load(
         }
         layer.shared_expert_gate.init(ctx, *layer.shared_expert_gate_w, hidden_size_, 1, false);
 
-        if (!init_quant_linear(prefix + "mlp.shared_expert.down_proj.weight", layer.shared_down_proj)) {
-            return false;
+        bool shared_mlx_g128_to_g64 = false;
+        bool shared_mlx_dequant_bf16 = false;
+        if (is_mlx_) {
+            int shared_bits = 0;
+            int shared_gs = 0;
+            if (detect_mlx_host_layout(prefix + "mlp.shared_expert.gate_proj",
+                                       &shared_bits, &shared_gs)) {
+                if (shared_bits == 8 && shared_gs == 128) {
+                    shared_mlx_g128_to_g64 = true;
+                } else if (shared_gs != 64) {
+                    shared_mlx_dequant_bf16 = true;
+                }
+            }
         }
-        if (is_ct_int4_) {
+        if (shared_mlx_g128_to_g64) {
+            try {
+                Projection shared_gate_proj, shared_up_proj;
+                std::string local_err;
+                const int shared_inter = cfg_.shared_expert_intermediate_size;
+                auto gref = make_mlx8_g128_as_g64(prefix + "mlp.shared_expert.gate_proj",
+                                                  shared_inter, hidden_size_);
+                auto uref = make_mlx8_g128_as_g64(prefix + "mlp.shared_expert.up_proj",
+                                                  shared_inter, hidden_size_);
+                auto dref = make_mlx8_g128_as_g64(prefix + "mlp.shared_expert.down_proj",
+                                                  hidden_size_, shared_inter);
+                if (!shared_gate_proj.InitMlxAffine(ctx, gref, &local_err) ||
+                    !shared_up_proj.InitMlxAffine(ctx, uref, &local_err) ||
+                    !layer.shared_gate_up_proj.InitMlxAffineFusedRows(
+                        ctx, shared_gate_proj, shared_up_proj, &local_err) ||
+                    !layer.shared_down_proj.InitMlxAffine(ctx, dref, &local_err)) {
+                    if (error_message) *error_message = local_err;
+                    return false;
+                }
+                // The fused gate/up layer owns private copies; release the
+                // per-projection device tensors to reclaim VRAM.
+                for (const std::string& src_base :
+                     {prefix + "mlp.shared_expert.gate_proj", prefix + "mlp.shared_expert.up_proj"}) {
+                    weights.erase(src_base + ".weight");
+                    weights.erase(src_base + ".__g64_s");
+                    weights.erase(src_base + ".__g64_b");
+                }
+            } catch (const std::exception& ex) {
+                if (error_message) *error_message = ex.what();
+                return false;
+            }
+        } else if (shared_mlx_dequant_bf16) {
+            // Mixed-precision (oQ) shared experts use 8-bit g128; dequantize to
+            // BF16 so the single-g64 L0/eager fast paths remain available.
+            try {
+                auto gate = dequant_mlx_host_matrix(prefix + "mlp.shared_expert.gate_proj");
+                auto up = dequant_mlx_host_matrix(prefix + "mlp.shared_expert.up_proj");
+                auto down = dequant_mlx_host_matrix(prefix + "mlp.shared_expert.down_proj");
+                const int gate_up_dim = 2 * cfg_.shared_expert_intermediate_size;
+                if (gate.rows + up.rows != gate_up_dim ||
+                    gate.cols != hidden_size_ || up.cols != hidden_size_ ||
+                    down.rows != hidden_size_ ||
+                    down.cols != cfg_.shared_expert_intermediate_size) {
+                    if (error_message) *error_message = "Unexpected MLX shared_expert shapes";
+                    return false;
+                }
+                std::vector<bf16> fused_host;
+                fused_host.reserve(gate.data.size() + up.data.size());
+                fused_host.insert(fused_host.end(), gate.data.begin(), gate.data.end());
+                fused_host.insert(fused_host.end(), up.data.begin(), up.data.end());
+                weights.replace(prefix + "shared_gate_up_proj.__bf16",
+                                upload_bf16_matrix(fused_host, gate_up_dim, hidden_size_));
+                weights.replace(prefix + "shared_expert_down_proj.__bf16",
+                                upload_bf16_matrix(down.data, hidden_size_,
+                                                   cfg_.shared_expert_intermediate_size));
+                Tensor& fused = weights.get(prefix + "shared_gate_up_proj.__bf16");
+                Tensor& down_t = weights.get(prefix + "shared_expert_down_proj.__bf16");
+                if (!layer.shared_gate_up_proj.InitBf16(ctx, fused, hidden_size_, gate_up_dim,
+                                                         /*preprocessed=*/false, /*prepare_gemv=*/false) ||
+                    !layer.shared_down_proj.InitBf16(ctx, down_t,
+                                                     cfg_.shared_expert_intermediate_size,
+                                                     hidden_size_,
+                                                     /*preprocessed=*/false, /*prepare_gemv=*/false)) {
+                    if (error_message) *error_message = "Failed to init BF16 shared expert projections";
+                    return false;
+                }
+            } catch (const std::exception& ex) {
+                if (error_message) *error_message = ex.what();
+                return false;
+            }
+        } else if (is_ct_int4_) {
             try {
                 const int gate_up_dim = 2 * cfg_.shared_expert_intermediate_size;
                 if (s_awq_dense_mlx8) {
@@ -1226,7 +1560,13 @@ bool Qwen4ExpBnb4Backend::load(
                 if (error_message) *error_message = ex.what();
                 return false;
             }
+            if (!init_quant_linear(prefix + "mlp.shared_expert.down_proj.weight", layer.shared_down_proj)) {
+                return false;
+            }
         } else {
+            if (!init_quant_linear(prefix + "mlp.shared_expert.down_proj.weight", layer.shared_down_proj)) {
+                return false;
+            }
             Projection shared_gate_proj, shared_up_proj;
             if (!init_quant_linear(prefix + "mlp.shared_expert.gate_proj.weight", shared_gate_proj) ||
                 !init_quant_linear(prefix + "mlp.shared_expert.up_proj.weight", shared_up_proj)) {
@@ -1258,7 +1598,8 @@ bool Qwen4ExpBnb4Backend::load(
         const int ple_embed_dim = cfg_.ple_embed_dim > 0 ? cfg_.ple_embed_dim : hidden_size_;
         AILA_LOG_INFO("[Qwen4Exp] Initializing PLE (Layer 1, embed_dim=%d, staging_cap=%d)...", ple_embed_dim, ple_chunk_cap);
         if (!ple_.init(ctx, weights, 1, ple_chunk_cap, cfg_.rms_norm_eps, error_message, ple_embed_dim,
-                       /*defer_host_ram_offload=*/true, /*raw_hf_norms=*/raw_hf_norms_)) {
+                       /*defer_host_ram_offload=*/true, /*raw_hf_norms=*/raw_hf_norms_,
+                       &spec_.quantization)) {
             return false;
         }
     }
@@ -1278,6 +1619,12 @@ bool Qwen4ExpBnb4Backend::load(
     const bool mtp_enabled = !dflash2_enabled &&
                              (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
                               aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
+    if (mtp_enabled && is_mlx_ && spec.is_mixed_mlx_affine()) {
+        if (error_message) {
+            *error_message = "MTP draft is not yet supported for mixed-precision MLX checkpoints (use --no-mtp)";
+        }
+        return false;
+    }
     if (mtp_enabled && is_ct_int4_ && stage_cfg_.is_last_stage()) {
         if (!ConvertAwqBf16MtpExperts(ctx, weights, cfg_.num_experts, hidden_size_,
                                       cfg_.moe_intermediate_size, error_message)) {
@@ -1548,9 +1895,14 @@ bool Qwen4ExpBnb4Backend::load(
     // embed_tokens in pageable host memory by default (large-page lock is opt-in)
     // so 1.18 GiB does not stay pinned against PLE's mmap working set.
     if (embed_mlx_host_.valid()) {
-        const size_t w_bytes = static_cast<size_t>(embed_mlx_host_.vocab) * static_cast<size_t>(hidden_size_ / 2);
-        const size_t s_bytes = static_cast<size_t>(embed_mlx_host_.vocab) * static_cast<size_t>(hidden_size_ / 64) * sizeof(bf16);
+        const size_t w_bytes = static_cast<size_t>(embed_mlx_host_.vocab) *
+            static_cast<size_t>(hidden_size_) * static_cast<size_t>(embed_mlx_host_.bits) / 8u;
+        const size_t s_bytes = static_cast<size_t>(embed_mlx_host_.vocab) *
+            static_cast<size_t>(hidden_size_ / embed_mlx_host_.group_size) * sizeof(bf16);
         const size_t total = w_bytes + 2u * s_bytes;
+        if (total != embed_mlx_host_.total_bytes) {
+            throw std::runtime_error("MLX embed_tokens resident copy size mismatch");
+        }
 #ifdef _WIN32
         resident_embedding_ = VirtualAlloc(nullptr, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (!resident_embedding_) throw std::bad_alloc();

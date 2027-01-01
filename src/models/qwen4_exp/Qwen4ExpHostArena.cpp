@@ -399,7 +399,12 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
             }
             const std::string base_prefix =
                 weights.has_host("model.layers.0.mlp.experts.0.gate_proj.weight_packed")
-                    ? "model." : "model.language_model.";
+                    ? "model."
+                    : weights.has_host("language_model.model.layers.0.mlp.experts.0.gate_proj.weight_packed")
+                        ? "language_model.model."
+                        : weights.has_host("language_model.layers.0.mlp.experts.0.gate_proj.weight_packed")
+                            ? "language_model."
+                            : "model.language_model.";
             static const int s_fill_threads =
                 aila::config::ResolveArenaFillThreads(4, "AILA_Q4E_ARENA_FILL_THREADS");
 #ifdef _WIN32
@@ -491,8 +496,14 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
             const size_t gate_packed_bytes = geom_.gu_packed_bytes / 2;
             const size_t gate_scale_bytes = geom_.gu_absmax_bytes / 2;
             const size_t gate_bias_bytes = geom_.gu_biases_bytes / 2;
-            const std::string base_prefix = weights.has_host("model.layers.0.mlp.switch_mlp.gate_proj.weight")
-                ? "model." : "model.language_model.";
+            const std::string base_prefix =
+                weights.has_host("model.layers.0.mlp.switch_mlp.gate_proj.weight")
+                    ? "model."
+                    : weights.has_host("language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight")
+                        ? "language_model.model."
+                        : weights.has_host("language_model.layers.0.mlp.switch_mlp.gate_proj.weight")
+                            ? "language_model."
+                            : "model.language_model.";
             static const bool s_mlx_prefetch = aila::env::read_flag("AILA_Q4E_HOST_ARENA_PREFETCH", true);
             static const size_t s_mlx_pf_chunk = static_cast<size_t>(std::clamp(
                 aila::env::read_int("AILA_Q4E_HOST_ARENA_PREFETCH_CHUNK_KB", 1024), 64, 16384)) * 1024;
@@ -636,7 +647,15 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
         };
         auto resolve_layer_refs = [&](int target, Bnb4BitHostWeightRef& gu,
                                       Bnb4BitHostWeightRef& dn) {
-            const auto prefix = "model.language_model.layers." + std::to_string(target) + ".mlp.experts.";
+            const std::string bnb_prefix =
+                weights.has_host("model.language_model.layers." + std::to_string(target) + ".mlp.experts.gate_up_proj.weight")
+                    ? "model.language_model."
+                    : (weights.has_host("model.layers." + std::to_string(target) + ".mlp.experts.gate_up_proj.weight")
+                           ? "model."
+                           : (weights.has_host("language_model.model.layers." + std::to_string(target) + ".mlp.experts.gate_up_proj.weight")
+                                  ? "language_model.model."
+                                  : "model.language_model."));
+            const auto prefix = bnb_prefix + "layers." + std::to_string(target) + ".mlp.experts.";
             auto load = [&](const std::string& base, Bnb4BitHostWeightRef& ref, int hint) {
                 const std::string name = weights.has_host(base) ? base : base + ".weight";
                 std::string detail;

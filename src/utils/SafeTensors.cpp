@@ -1245,7 +1245,9 @@ ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx, bo
         for (const auto& name : layer_names) {
             const auto& meta = metadata[name];
             validate_tensor_meta(name, meta, header.remaining_file_bytes);
-            if (!include_visual && (name.rfind("model.visual.", 0) == 0 || name.rfind("visual.", 0) == 0)) {
+            if (!include_visual && (name.rfind("model.visual.", 0) == 0 ||
+                                    name.rfind("visual.", 0) == 0 ||
+                                    name.rfind("vision_tower.", 0) == 0)) {
                 continue;
             }
             HostTensorEntry entry;

@@ -474,6 +474,12 @@ struct VisionConfig {
     int spatial_merge_size = 0;
 };
 
+struct TensorQuantOverride {
+    int bits = 0;
+    int group_size = 0;
+    std::string mode;
+};
+
 struct QuantizationConfig {
     std::string quant_method;
     bool load_in_4bit = false;
@@ -485,6 +491,31 @@ struct QuantizationConfig {
     int bits = 0;
     int group_size = 0;
     std::string mode;
+    // Optional per-tensor MLX affine overrides (oQ mixed-precision checkpoints).
+    std::vector<std::pair<std::string, TensorQuantOverride>> tensor_overrides;
+
+    bool has_mixed_affine_overrides() const { return !tensor_overrides.empty(); }
+
+    bool resolve_tensor_affine(const std::string& name, int* bits_out, int* group_size_out) const {
+        std::string key = name;
+        constexpr const char* kWeightSuffix = ".weight";
+        if (key.size() > 7 && key.compare(key.size() - 7, 7, kWeightSuffix) == 0) {
+            key.resize(key.size() - 7);
+        }
+        for (const auto& entry : tensor_overrides) {
+            if (entry.first == key) {
+                if (bits_out) *bits_out = entry.second.bits;
+                if (group_size_out) *group_size_out = entry.second.group_size;
+                return true;
+            }
+        }
+        if (bits > 0 && group_size > 0) {
+            if (bits_out) *bits_out = bits;
+            if (group_size_out) *group_size_out = group_size;
+            return true;
+        }
+        return false;
+    }
 
     bool enabled() const {
         return !quant_method.empty() || load_in_4bit || load_in_8bit || bits > 0;
@@ -712,6 +743,9 @@ struct ModelSpec {
     bool is_quantized() const { return quantization.enabled(); }
     bool is_bitsandbytes_4bit() const { return quantization.is_bitsandbytes_4bit(); }
     bool is_mlx_affine() const { return quantization.is_mlx_affine(); }
+    bool is_mixed_mlx_affine() const {
+        return quantization.is_mlx_affine() && quantization.has_mixed_affine_overrides();
+    }
     bool is_mlx_mxfp4() const { return quantization.is_mlx_mxfp4(); }
     bool is_ct_pack_int4() const { return quantization.is_ct_pack_int4(); }
 };

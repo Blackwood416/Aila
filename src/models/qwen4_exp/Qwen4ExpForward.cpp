@@ -2,6 +2,7 @@
 #include "Qwen4ExpBackendInternal.hpp"
 #include "core/AurexBridge.hpp"
 #include "ops/CpuTilePool.hpp"
+#include "ops/MlxAffineHostDequant.hpp"
 #include "memory/SessionMemory.hpp"
 #include "ops/qwen4_exp/QsaIndexerOps.hpp"
 #include "ops/speculative/DFlash2Ops.hpp"
@@ -205,30 +206,23 @@ void Qwen4ExpBnb4Backend::GatherEmbedRowsToPinned(int count) const {
     const size_t row_bytes = static_cast<size_t>(hidden_size_) * sizeof(bf16);
     if (embed_mlx_host_.valid()) {
         const int64_t vocab_rows = embed_mlx_host_.vocab;
-        const int words_per_row = hidden_size_ / 8;
-        const int groups_per_row = hidden_size_ / 64;
+        const int bits = embed_mlx_host_.bits;
+        const int gs = embed_mlx_host_.group_size;
+        const int words_per_row = hidden_size_ * bits / 32;
+        const int groups_per_row = hidden_size_ / gs;
         auto* dst_all = reinterpret_cast<bf16*>(embed_host_rows_);
         for (int t = 0; t < count; ++t) {
             const int id = embed_host_ids_[t];
             if (id < 0 || id >= vocab_rows) {
                 throw std::runtime_error("Qwen4ExpBnb4Backend: token id " + std::to_string(id) + " outside the MLX embedding table");
             }
-            const uint32_t* w_row = embed_mlx_host_.weight + static_cast<size_t>(id) * words_per_row;
+            const uint8_t* w_row = reinterpret_cast<const uint8_t*>(
+                embed_mlx_host_.weight + static_cast<size_t>(id) * words_per_row);
             const bf16* s_row = embed_mlx_host_.scales + static_cast<size_t>(id) * groups_per_row;
             const bf16* b_row = embed_mlx_host_.biases + static_cast<size_t>(id) * groups_per_row;
             bf16* dst = dst_all + static_cast<size_t>(t) * hidden_size_;
-            for (int g = 0; g < groups_per_row; ++g) {
-                const float sc = static_cast<float>(s_row[g]);
-                const float bi = static_cast<float>(b_row[g]);
-                for (int w = 0; w < 8; ++w) {
-                    const uint32_t word = w_row[g * 8 + w];
-                    const int base = g * 64 + w * 8;
-                    for (int j = 0; j < 8; ++j) {
-                        const uint32_t q = (word >> (4 * j)) & 0xFu;
-                        dst[base + j] = bf16(static_cast<float>(q) * sc + bi);
-                    }
-                }
-            }
+            aila::mlx_host::dequant_row<bf16, bf16>(
+                w_row, s_row, b_row, hidden_size_, bits, gs, dst);
         }
         return;
     }

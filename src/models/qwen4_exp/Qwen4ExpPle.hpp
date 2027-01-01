@@ -6,6 +6,7 @@
 #include "ops/Projection.hpp"
 #include "ops/qwen4_exp/HyperConnectionOps.hpp"
 #include "utils/SafeTensors.hpp"
+#include "types/Types.hpp"
 
 #include <array>
 #include <condition_variable>
@@ -54,10 +55,24 @@ struct PleShardRef {
 };
 
 struct PleMlxTableRef {
-    const uint32_t* packed_weight = nullptr; // [rows, head_dim / 8] u32
-    const bf16* scales = nullptr;            // [rows, head_dim / 64] bf16
-    const bf16* biases = nullptr;            // [rows, head_dim / 64] bf16
+    const uint32_t* packed_weight = nullptr; // [rows, head_dim * bits / 32] u32
+    const bf16* scales = nullptr;            // [rows, head_dim / group_size] bf16
+    const bf16* biases = nullptr;            // [rows, head_dim / group_size] bf16
     int64_t rows = 0;
+    int bits = 4;
+    int group_size = 64;
+};
+
+struct PleMlxShardRef {
+    const uint32_t* packed_weight = nullptr; // [rows, head_dim * bits / 32] u32
+    const bf16* scales = nullptr;            // [rows, head_dim / group_size] bf16
+    const bf16* biases = nullptr;            // [rows, head_dim / group_size] bf16
+    int64_t rows = 0;
+    int bits = 4;
+    int group_size = 64;
+    bool valid() const noexcept {
+        return packed_weight != nullptr && scales != nullptr && biases != nullptr && rows > 0;
+    }
 };
 
 // P0 Candidate R1: PleTicket tracking session generation, ticket epoch,
@@ -135,7 +150,8 @@ public:
               std::string* error_message = nullptr,
               int embed_dim = EMBED_DIM,
               bool defer_host_ram_offload = false,
-              bool raw_hf_norms = false);
+              bool raw_hf_norms = false,
+              const QuantizationConfig* quant_cfg = nullptr);
 
     // Optional host-RAM offload for the N-gram lookup shards (AILA_Q4E_PLE_HOST_RAM=1).
     // Safe to call after Qwen4ExpHostArena allocation so physical RAM headroom reflects actual free memory.
@@ -363,7 +379,9 @@ private:
 
     std::vector<PleShardRef> shards_;
     std::vector<PleMlxTableRef> mlx_tables_;
+    std::vector<PleMlxShardRef> mlx_shards_;
     bool is_mlx_ = false;
+    bool mlx_shard_mode_ = false;
     bool norm_plus_one_ = true;
     int64_t rows_per_shard_ = 0;
     void* host_shard_arena_ = nullptr;
