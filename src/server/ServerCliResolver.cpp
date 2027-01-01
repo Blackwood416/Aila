@@ -111,7 +111,7 @@ constexpr CliOptionDef kCliOptions[] = {
     {"--config", {}, CliArgKind::Required, "--config PATH",
      "Persistent JSON config file (default: aila-server.json beside " AILA_SERVER_TEXT ")"},
     {"--backend", {}, CliArgKind::Required, "--backend NAME",
-     "auto (default: infer from --model), qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, muse_glimmer_mlx4, mistral_large5_mxfp4, dory2_bf16, dory2_mlx, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2, yolo26"},
+     "auto (default: infer from --model), qwen3_nf4, qwen3_bf16, qwen35_nf4, qwen35_bf16, qwen4exp_nf4, muse_glimmer_mlx4, muse_glimmer_nf4, mistral_large5_mxfp4, dory2_bf16, dory2_mlx, diffusion_gemma_nf4, qwen3_asr, qwen3_forced_aligner, qwen3_tts, voxcpm2, yolo26"},
     {"--model-id", {}, CliArgKind::Required, "--model-id NAME",
      "HTTP model name (default: sanitized model directory name; fallback per backend)"},
     {"--asr-model", {}, CliArgKind::Required, "--asr-model PATH",
@@ -520,7 +520,7 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             options.contextTokens = static_cast<uint32_t>(ParseCliUnsigned(value, 32, 1048576, name));
             result.cliProvided.context = true;
         } else if (name == "--prefill-chunk-size") {
-            options.prefillChunkSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 8192, name));
+            options.prefillChunkSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 16384, name));
             result.cliProvided.prefillChunkSize = true;
         } else if (name == "--mtp-max-context") {
             options.mtpMaxContext = static_cast<uint32_t>(ParseCliUnsigned(value, 2, 1048576, name));
@@ -551,10 +551,12 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
             std::string ql(value);
             std::transform(ql.begin(), ql.end(), ql.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if (ql != "nf4" && ql != "bf16" && ql != "q0" && ql != "q1" && ql != "q2" && ql != "q3" &&
+                ql != "q4" && ql != "q5" && ql != "int4sym" && ql != "int4sym-fc" &&
+                ql != "int4sym-all" && ql != "int4sym-all-linear" &&
                 ql != "mlx2" && ql != "mlx3" && ql != "mlx4" && ql != "mlx4-all" && ql != "mlx4-all-linear" &&
                 ql != "mlx5" && ql != "mlx6" && ql != "mlx8") {
                 throw std::invalid_argument(
-                    "Invalid --dflash2-quant (expected nf4, bf16, q1, q2, q3, mlx2, mlx3, mlx4, mlx4-all, mlx5, mlx6 or mlx8)");
+                    "Invalid --dflash2-quant (expected nf4, bf16, q1..q5, int4sym, int4sym-all, mlx2, mlx3, mlx4, mlx4-all, mlx5, mlx6 or mlx8)");
             }
             result.cliEnvOverrides["AILA_DFLASH2_QUANT"] = std::string(value);
             result.cliProvided.env = true;
@@ -865,8 +867,8 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (options.contextTokens < 32 || options.contextTokens > 1048576) {
         throw std::invalid_argument("--context must be in 32..1048576");
     }
-    if (options.prefillChunkSize < 1 || options.prefillChunkSize > 8192) {
-        throw std::invalid_argument("--prefill-chunk-size must be in 1..8192");
+    if (options.prefillChunkSize < 1 || options.prefillChunkSize > 16384) {
+        throw std::invalid_argument("--prefill-chunk-size must be in 1..16384");
     }
     if (options.maxSessions < 1 || options.maxSessions > 8) {
         throw std::invalid_argument("--sessions must be in 1..8");
@@ -1005,6 +1007,21 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
 
     if (!cliProvided.prefillChunkSize && !filePresence.prefillChunkSize && resolvedBackend != nullptr) {
         options.prefillChunkSize = resolvedBackend->defaultPrefillChunkSize;
+        if (options.backend == "muse_glimmer_nf4") {
+            const auto ppDevicesOpt = [&]() -> std::optional<std::string> {
+                if (const auto it = parsed.cliEnvOverrides.find("AILA_PP_DEVICES");
+                    it != parsed.cliEnvOverrides.end() && !it->second.empty()) {
+                    return it->second;
+                }
+                if (const auto it = options.env.find("AILA_PP_DEVICES"); it != options.env.end() && !it->second.empty()) {
+                    return it->second;
+                }
+                return ReadProcessEnvUtf8("AILA_PP_DEVICES");
+            }();
+            const bool musePpPipeline =
+                ppDevicesOpt.has_value() && ppDevicesOpt->find(',') != std::string::npos;
+            options.prefillChunkSize = musePpPipeline ? 16384u : 8192u;
+        }
     }
     {
         // Propagate --prefill-chunk-size / aila-server.json prefill_chunk_size to
@@ -1217,7 +1234,7 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
                 gpuCodebooks = (it->second == "1" || it->second == "true" || it->second == "on");
             } else if (const auto envCb = ReadProcessEnvUtf8("AILA_DFLASH2_GPU_CODEBOOKS"); envCb) {
                 gpuCodebooks = (*envCb == "1" || *envCb == "true" || *envCb == "on");
-            } else if (hasPpMultiGpu) {
+            } else if (hasPpMultiGpu && options.backend != "muse_glimmer_nf4") {
                 gpuCodebooks = true;
                 options.env["AILA_DFLASH2_GPU_CODEBOOKS"] = "1";
                 _putenv_s("AILA_DFLASH2_GPU_CODEBOOKS", "1");

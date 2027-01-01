@@ -1894,9 +1894,11 @@ SpeculativeSetupResult AttachSpeculativeRuntime(
         }
 
         const auto& dfCfg = dfRt->Config();
+        const int dfTargetCap = (dfCfg.sliding_window >= 256)
+            ? std::max(4096, dfCfg.sliding_window + dfCfg.block_size)
+            : (dfCfg.sliding_window + dfCfg.block_size);
         const int dfKvCap = (dfCfg.sliding_window > 0)
-            ? std::min(std::max(maxSeqLen, dfCfg.block_size),
-                       dfCfg.sliding_window + dfCfg.block_size)
+            ? std::min(std::max(maxSeqLen, dfCfg.block_size), dfTargetCap)
             : std::max(maxSeqLen, dfCfg.block_size);
         dfSessionKvBytes =
             static_cast<size_t>(dfCfg.num_hidden_layers) * 2u *

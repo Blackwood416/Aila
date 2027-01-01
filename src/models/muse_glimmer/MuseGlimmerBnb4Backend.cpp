@@ -4939,14 +4939,29 @@ bool MuseGlimmerBnb4Backend::ValidateAndEstimateSessionMemory(
     maxSeqLen = std::min(maxSeqLen, config.max_position_embeddings);
     const size_t kvHeads = aila::memory::positive_memory_dimension(config.num_key_value_heads);
     const size_t headDim = aila::memory::positive_memory_dimension(config.head_dim);
+    const bool enable_global_i8 =
+        ops::muse_global_kv_int8_enabled() &&
+        config.head_dim == 128 &&
+        config.num_key_value_heads > 0 &&
+        config.num_attention_heads == 16 * config.num_key_value_heads;
+    const bool host_global_kv =
+        enable_global_i8 && aila::env::read_flag("AILA_MUSE_GLOBAL_KV_HOST", false);
     size_t total = 0;
     for (int l = 0; l < config.num_hidden_layers; ++l) {
+        const bool sliding =
+            config.sliding_window > 0 && config.is_sliding_layer(l);
+        const bool int8_kv = !sliding && enable_global_i8;
+        if (int8_kv && host_global_kv) continue;
         const size_t rows = static_cast<size_t>(
             aila::memory::muse_glimmer_layer_kv_rows(config, maxSeqLen, l));
-        const size_t layer_bytes = aila::memory::checked_memory_product(
-            aila::memory::checked_memory_product(size_t{2} * sizeof(uint16_t),
-                                                 aila::memory::checked_memory_product(kvHeads, headDim)),
-            rows);
+        const size_t row_bytes = int8_kv
+            ? aila::memory::checked_memory_sum(
+                  aila::memory::checked_memory_product(size_t{2} * sizeof(int8_t),
+                                                       aila::memory::checked_memory_product(kvHeads, headDim)),
+                  aila::memory::checked_memory_product(size_t{2} * sizeof(float), kvHeads))
+            : aila::memory::checked_memory_product(size_t{2} * sizeof(uint16_t),
+                                                   aila::memory::checked_memory_product(kvHeads, headDim));
+        const size_t layer_bytes = aila::memory::checked_memory_product(row_bytes, rows);
         total = aila::memory::checked_memory_sum(total, layer_bytes);
     }
     outReservation = {total, 0};
@@ -4965,15 +4980,30 @@ void MuseGlimmerBnb4Backend::UpdatePostLoadSessionMemory(
     if (ranges.empty()) return;
     const size_t kvHeads = aila::memory::positive_memory_dimension(config.num_key_value_heads);
     const size_t headDim = aila::memory::positive_memory_dimension(config.head_dim);
+    const bool enable_global_i8 =
+        ops::muse_global_kv_int8_enabled() &&
+        config.head_dim == 128 &&
+        config.num_key_value_heads > 0 &&
+        config.num_attention_heads == 16 * config.num_key_value_heads;
+    const bool host_global_kv =
+        enable_global_i8 && aila::env::read_flag("AILA_MUSE_GLOBAL_KV_HOST", false);
     size_t total = 0;
     for (const auto& [begin, end] : ranges) {
         for (int l = begin; l < end; ++l) {
+            const bool sliding =
+                config.sliding_window > 0 && config.is_sliding_layer(l);
+            const bool int8_kv = !sliding && enable_global_i8;
+            if (int8_kv && host_global_kv) continue;
             const size_t rows = static_cast<size_t>(
                 aila::memory::muse_glimmer_layer_kv_rows(config, maxSeqLen, l));
-            const size_t layer_bytes = aila::memory::checked_memory_product(
-                aila::memory::checked_memory_product(size_t{2} * sizeof(uint16_t),
-                                                     aila::memory::checked_memory_product(kvHeads, headDim)),
-                rows);
+            const size_t row_bytes = int8_kv
+                ? aila::memory::checked_memory_sum(
+                      aila::memory::checked_memory_product(size_t{2} * sizeof(int8_t),
+                                                           aila::memory::checked_memory_product(kvHeads, headDim)),
+                      aila::memory::checked_memory_product(size_t{2} * sizeof(float), kvHeads))
+                : aila::memory::checked_memory_product(size_t{2} * sizeof(uint16_t),
+                                                       aila::memory::checked_memory_product(kvHeads, headDim));
+            const size_t layer_bytes = aila::memory::checked_memory_product(row_bytes, rows);
             total = aila::memory::checked_memory_sum(total, layer_bytes);
         }
     }

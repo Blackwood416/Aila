@@ -198,8 +198,8 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     if (config.context < 32 || config.context > 1048576) {
         InvalidParam("restart_required.context", "context must be in 32..1048576");
     }
-    if (config.prefillChunkSize < 1 || config.prefillChunkSize > 8192) {
-        InvalidParam("restart_required.prefill_chunk_size", "prefill_chunk_size must be in 1..8192");
+    if (config.prefillChunkSize < 1 || config.prefillChunkSize > 16384) {
+        InvalidParam("restart_required.prefill_chunk_size", "prefill_chunk_size must be in 1..16384");
     }
     if (config.sessions < 1 || config.sessions > 8) {
         InvalidParam("restart_required.sessions", "sessions must be in 1..8");
@@ -494,7 +494,7 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
         }
         if (rr.isMember("prefill_chunk_size")) {
             target.restartRequired.prefillChunkSize = static_cast<uint32_t>(
-                RequireUnsignedRange(rr["prefill_chunk_size"], "restart_required.prefill_chunk_size", 1, 8192));
+                RequireUnsignedRange(rr["prefill_chunk_size"], "restart_required.prefill_chunk_size", 1, 16384));
             if (presence) presence->prefillChunkSize = true;
         }
         if (rr.isMember("sessions")) {

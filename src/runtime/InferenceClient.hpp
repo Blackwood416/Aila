@@ -217,6 +217,9 @@ public:
     std::shared_ptr<InferenceModel> LoadMuseGlimmer(
         const std::string& modelDirectory, InferenceModelOptions options = {},
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
+    std::shared_ptr<InferenceModel> LoadMuseGlimmerNf4(
+        const std::string& modelDirectory, InferenceModelOptions options = {},
+        std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
     std::shared_ptr<InferenceModel> LoadMistralLarge5(
         const std::string& modelDirectory, InferenceModelOptions options = {},
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
