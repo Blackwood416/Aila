@@ -116,7 +116,7 @@ void append_mlx_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
         const_cast<void*>(lin.biases_tensor()->data()), N, K / gs, s_dt);
     const auto x_v = aurex::TensorView::make_1d(x_ptr, K, aurex::DType::BF16);
     const auto y_v = aurex::TensorView::make_1d(y_ptr, N, aurex::DType::BF16);
-    (void)aurex::detail::append_gemv_mlx_affine_bf16_l0(
+    (void)aurex::l0::append_gemv_mlx_affine_bf16_l0(
         actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
 }
 
@@ -1230,7 +1230,7 @@ bool MistralLarge5Backend::RecordL0DecodeCL(Context& /*ctx*/, Session& session, 
                                  plan.ev_route(m), 0, nullptr),
                              "copy topk_ids d2h");
                 const int* layer_slot_map = slot_table_dev + static_cast<size_t>(m) * E;
-                (void)aurex::detail::append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(
+                (void)aurex::l0::append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(
                     actx, cl, resident_descs, layer_slot_map,
                     topk_ids_.data_as<int32_t>(), moe_z_.data_as<bf16>(), disp_h_dev,
                     /*num_tokens=*/1, top_k, L, Eh, cfg_.activation_tanh_clamp_scale);
@@ -1423,7 +1423,7 @@ bool MistralLarge5Backend::RecordL0DecodeCL(Context& /*ctx*/, Session& session, 
 
         append_mlx_gemv_l0(actx, cl, lm_head_.lin, h_out_.data(), logits_.data());
         ml5_l0_barrier(cl);
-        (void)aurex::detail::append_argmax_margin_rows_bf16_l0(
+        (void)aurex::l0::append_argmax_margin_rows_bf16_l0(
             actx, cl,
             logits_.data_as<bf16>(),
             plan.d_argmax_scratch,

@@ -1938,14 +1938,14 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
                     const auto y_v = (rows == 1)
                         ? aurex::TensorView::make_1d(out_ptr, out_dim, aurex::DType::BF16)
                         : aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
-                    aurex::detail::append_gemv_mlx_affine_bf16_l0(
+                    aurex::l0::append_gemv_mlx_affine_bf16_l0(
                         actx, cl, w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
                 } else if (gs_ok && (in_dim % 64 == 0)) {
                     const auto x_v = aurex::TensorView::make_2d(
                         const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16);
                     const auto y_v = aurex::TensorView::make_2d(
                         out_ptr, rows, out_dim, aurex::DType::BF16);
-                    aurex::detail::append_gemm_mlx_affine_bf16_l0(
+                    aurex::l0::append_gemm_mlx_affine_bf16_l0(
                         actx, cl, x_v, w_v, s_v, b_v, y_v, mlx_w.bits, mlx_w.group_size);
                 } else {
                     for (int off = 0; off < rows; off += 4) {
@@ -1956,7 +1956,7 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
                         const auto y_v = (chunk == 1)
                             ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
                             : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
-                        aurex::detail::append_gemv_mlx_affine_bf16_l0(
+                        aurex::l0::append_gemv_mlx_affine_bf16_l0(
                             actx, cl, w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
                     }
                 }
@@ -1975,7 +1975,7 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
                     const auto y_v = (chunk == 1)
                         ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
                         : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
-                    aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                    aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
                 }
             } else {
                 const auto w_v = aurex::TensorView::make_2d(
@@ -1988,7 +1988,7 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
                     const auto y_v = (chunk == 1)
                         ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
                         : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
-                    aurex::detail::append_gemv_bf16_l0(actx, cl, w_v, x_v, y_v);
+                    aurex::l0::append_gemv_bf16_l0(actx, cl, w_v, x_v, y_v);
                 }
             }
         };
@@ -2564,12 +2564,12 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     const auto y_v = (rows == 1)
                         ? aurex::TensorView::make_1d(out_ptr, out_dim, aurex::DType::BF16)
                         : aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
-                    aurex::detail::append_gemv_mlx_affine_bf16_l0(
+                    aurex::l0::append_gemv_mlx_affine_bf16_l0(
                         actx, cl, w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
                 } else if (rows >= 5 && gs_ok && (in_dim % 64 == 0)) {
                     const auto x_v = aurex::TensorView::make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
                     const auto y_v = aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
-                    aurex::detail::append_gemm_mlx_affine_bf16_l0(
+                    aurex::l0::append_gemm_mlx_affine_bf16_l0(
                         actx, cl, x_v, w_v, s_v, b_v, y_v, mlx_w.bits, mlx_w.group_size);
                 } else {
                     for (int off = 0; off < rows; off += 4) {
@@ -2580,7 +2580,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         const auto y_v = (chunk == 1)
                             ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
                             : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
-                        aurex::detail::append_gemv_mlx_affine_bf16_l0(
+                        aurex::l0::append_gemv_mlx_affine_bf16_l0(
                             actx, cl, w_v, s_v, b_v, x_v, y_v, mlx_w.bits, mlx_w.group_size);
                     }
                 }
@@ -2606,7 +2606,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     const auto y_v = (chunk == 1)
                         ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
                         : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
-                    aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                    aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
                 }
             } else {
                 const auto w_v = aurex::TensorView::make_2d(
@@ -2619,7 +2619,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     const auto y_v = (chunk == 1)
                         ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
                         : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
-                    aurex::detail::append_gemv_bf16_l0(actx, cl, w_v, x_v, y_v);
+                    aurex::l0::append_gemv_bf16_l0(actx, cl, w_v, x_v, y_v);
                 }
             }
         };
@@ -2747,12 +2747,12 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     if (single_pass_row && (H % 256 == 0) && gs_ok) {
                         const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
                         const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
-                        aurex::detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
+                        aurex::l0::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
                             actx, cl, w_v, s_v, b_v, x_v, y_v, lw.gate_up_mlx.bits, lw.gate_up_mlx.group_size);
                     } else if (B >= 5 && B <= 16 && gs_ok && (H % 64 == 0) && (I % 64 == 0)) {
                         const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
                         const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
-                        aurex::detail::append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(
+                        aurex::l0::append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(
                             actx, cl, x_v, w_v, s_v, b_v, y_v, lw.gate_up_mlx.bits, lw.gate_up_mlx.group_size);
                     } else {
                         for (int off = 0; off < B; off += 4) {
@@ -2761,7 +2761,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                                 conv_out_buf_.data_as<bf16>() + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
                             const auto y_v = aurex::TensorView::make_2d(
                                 gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, chunk, I, aurex::DType::BF16);
-                            aurex::detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
+                            aurex::l0::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
                                 actx, cl, w_v, s_v, b_v, x_v, y_v, lw.gate_up_mlx.bits, lw.gate_up_mlx.group_size);
                         }
                     }
@@ -2787,7 +2787,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                             const auto y_v = (chunk == 1)
                                 ? aurex::TensorView::make_1d(gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, I, aurex::DType::BF16)
                                 : aurex::TensorView::make_2d(gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, chunk, I, aurex::DType::BF16);
-                            aurex::detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                            aurex::l0::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
                         }
                     }
                     barrier();
@@ -2854,12 +2854,12 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     const auto y_v = (proposals == 1)
                         ? aurex::TensorView::make_1d(logits_dev, V, aurex::DType::BF16)
                         : aurex::TensorView::make_2d(logits_dev, proposals, V, aurex::DType::BF16);
-                    aurex::detail::append_gemv_mlx_affine_bf16_l0(
+                    aurex::l0::append_gemv_mlx_affine_bf16_l0(
                         actx, cl, w_v, s_v, b_v, x_v, y_v, lm_head.bits, lm_head.group_size);
                 } else if (proposals >= 5 && lm_head.group_size == 64 && (H % 64 == 0)) {
                     const auto x_v = aurex::TensorView::make_2d(pred_hidden, proposals, H, aurex::DType::BF16);
                     const auto y_v = aurex::TensorView::make_2d(logits_dev, proposals, V, aurex::DType::BF16);
-                    aurex::detail::append_gemm_mlx_affine_bf16_l0(
+                    aurex::l0::append_gemm_mlx_affine_bf16_l0(
                         actx, cl, x_v, w_v, s_v, b_v, y_v, lm_head.bits, lm_head.group_size);
                 } else {
                     for (int off = 0; off < proposals; off += 4) {
@@ -2870,7 +2870,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         const auto y_v = (chunk == 1)
                             ? aurex::TensorView::make_1d(logits_dev + static_cast<size_t>(off) * V, V, aurex::DType::BF16)
                             : aurex::TensorView::make_2d(logits_dev + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
-                        aurex::detail::append_gemv_mlx_affine_bf16_l0(
+                        aurex::l0::append_gemv_mlx_affine_bf16_l0(
                             actx, cl, w_v, s_v, b_v, x_v, y_v, lm_head.bits, lm_head.group_size);
                     }
                 }
@@ -2892,7 +2892,7 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                             pred_hidden + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
                         const auto y_v = aurex::TensorView::make_2d(
                             logits_dev + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
-                        aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, lm_head.group_size);
+                        aurex::l0::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, lm_head.group_size);
                     }
                 }
             } else if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::NF4) {
@@ -2909,13 +2909,13 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     const auto y_v = (chunk == 1)
                         ? aurex::TensorView::make_1d(logits_dev + static_cast<size_t>(off) * V, V, aurex::DType::BF16)
                         : aurex::TensorView::make_2d(logits_dev + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
-                    aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, lm_head.group_size, nullptr);
+                    aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, lm_head.group_size, nullptr);
                 }
             } else if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::BF16_NT) {
                 const auto a_v = aurex::TensorView::make_2d(pred_hidden, proposals, H, aurex::DType::BF16);
                 const auto b_v = aurex::TensorView::make_2d(const_cast<void*>(lm_head.weight_ptr), V, H, aurex::DType::BF16);
                 const auto c_v = aurex::TensorView::make_2d(logits_dev, proposals, V, aurex::DType::BF16);
-                aurex::detail::append_gemm_bf16_nt_l0(actx, cl, a_v, b_v, c_v);
+                aurex::l0::append_gemm_bf16_nt_l0(actx, cl, a_v, b_v, c_v);
             }
             barrier();
 

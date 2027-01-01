@@ -27,3 +27,14 @@ std::shared_ptr<aurex::Context> Context::aurex_shared() {
 aurex::Context& Context::aurex() {
     return *aurex_shared();
 }
+
+void Context::detach_aurex_context() noexcept {
+    if (!aurex_ctx_) {
+        return;
+    }
+    try {
+        aurex_ctx_->detach_external_scratch();
+    } catch (...) {
+    }
+    aurex_ctx_.reset();
+}

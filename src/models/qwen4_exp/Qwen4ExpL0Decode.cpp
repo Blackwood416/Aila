@@ -80,11 +80,11 @@ void append_bnb4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
         ? aurex::TensorView::make_1d(y_ptr, N, aurex::DType::BF16)
         : aurex::TensorView::make_2d(y_ptr, rows, N, aurex::DType::BF16);
     if (lin.is_standard_nf4_qmap()) {
-        aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, nullptr);
+        aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, nullptr);
     } else {
         const auto q_v = aurex::TensorView::make_1d(
             const_cast<void*>(lin.quant_map_tensor()->data()), 16, aurex::DType::F32);
-        aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, &q_v);
+        aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, &q_v);
     }
 }
 
@@ -109,7 +109,7 @@ void append_mlx_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
     const auto y_v = (rows == 1)
         ? aurex::TensorView::make_1d(y_ptr, N, aurex::DType::BF16)
         : aurex::TensorView::make_2d(y_ptr, rows, N, aurex::DType::BF16);
-    aurex::detail::append_gemv_mlx_affine_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
+    aurex::l0::append_gemv_mlx_affine_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
 }
 
 void append_quant_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
@@ -139,11 +139,11 @@ void append_bnb4_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle_
         ? aurex::TensorView::make_1d(y_ptr, ff_dim, aurex::DType::BF16)
         : aurex::TensorView::make_2d(y_ptr, rows, ff_dim, aurex::DType::BF16);
     if (lin.is_standard_nf4_qmap()) {
-        aurex::detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, nullptr);
+        aurex::l0::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, nullptr);
     } else {
         const auto q_v = aurex::TensorView::make_1d(
             const_cast<void*>(lin.quant_map_tensor()->data()), 16, aurex::DType::F32);
-        aurex::detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, &q_v);
+        aurex::l0::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, &q_v);
     }
 }
 
@@ -171,7 +171,7 @@ void append_quant_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle
         const auto y_v = (rows == 1)
             ? aurex::TensorView::make_1d(y_ptr, ff_dim, aurex::DType::BF16)
             : aurex::TensorView::make_2d(y_ptr, rows, ff_dim, aurex::DType::BF16);
-        aurex::detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
+        aurex::l0::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
         return;
     }
     append_bnb4_gate_up_swiglu_l0(actx, cl, *proj.AsNf4(), x_ptr, y_ptr, ff_dim, rows);
@@ -183,7 +183,7 @@ void append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
                   const bf16* pending_y, const float* pending_inj,
                   bool with_inject, float eps, int hidden_size, int lowrank,
                   int rows = 1, bool plus_one = true) {
-    aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+    aurex::l0::append_hc_inject_add_grouped_rms_norm_bf16_l0(
         actx, cl,
         buf.hidden4.data_as<bf16>(),
         pending_y, pending_inj,
@@ -192,7 +192,7 @@ void append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
         eps, rows, 4, hidden_size, plus_one);
     l0_barrier(cl);
     if (hc.mlx4) {
-        aurex::detail::append_hc_decode_down_inject_mlx4_bf16_l0(
+        aurex::l0::append_hc_decode_down_inject_mlx4_bf16_l0(
             actx, cl,
             buf.hc_N.data_as<bf16>(),
             hc.mix_down_mlx.packed_weight_tensor()->data(),
@@ -203,7 +203,7 @@ void append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
             with_inject ? buf.hc_inject_f32.data_as<float>() : nullptr,
             lowrank, hidden_size, 4, rows);
         l0_barrier(cl);
-        aurex::detail::append_hc_decode_up_mix_mlx4_bf16_l0(
+        aurex::l0::append_hc_decode_up_mix_mlx4_bf16_l0(
             actx, cl,
             buf.hc_mix_down.data_as<bf16>(),
             hc.mix_up_mlx.packed_weight_tensor()->data(),
@@ -219,7 +219,7 @@ void append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
             ? aurex::DType::BF16 : aurex::DType::F32;
         const aurex::DType su_dt = (hc.mix_up_q8_s.dtype() == aila::DType::bf16)
             ? aurex::DType::BF16 : aurex::DType::F32;
-        aurex::detail::append_hc_decode_down_inject_w8a16_bf16_l0(
+        aurex::l0::append_hc_decode_down_inject_w8a16_bf16_l0(
             actx, cl,
             buf.hc_N.data_as<bf16>(),
             hc.mix_down_q8_w.data_as<int8_t>(),
@@ -229,7 +229,7 @@ void append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
             with_inject ? buf.hc_inject_f32.data_as<float>() : nullptr,
             lowrank, hidden_size, 4, rows);
         l0_barrier(cl);
-        aurex::detail::append_hc_decode_up_mix_w8a16_bf16_l0(
+        aurex::l0::append_hc_decode_up_mix_w8a16_bf16_l0(
             actx, cl,
             buf.hc_mix_down.data_as<bf16>(),
             hc.mix_up_q8_w.data_as<int8_t>(),
@@ -239,7 +239,7 @@ void append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
             lowrank, hidden_size, 4, rows);
         return;
     }
-    aurex::detail::append_hc_decode_down_inject_bf16_l0(
+    aurex::l0::append_hc_decode_down_inject_bf16_l0(
         actx, cl,
         buf.hc_N.data_as<bf16>(),
         hc.mix_down_w->data_as<bf16>(),
@@ -248,7 +248,7 @@ void append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
         with_inject ? buf.hc_inject_f32.data_as<float>() : nullptr,
         lowrank, hidden_size, 4, rows);
     l0_barrier(cl);
-    aurex::detail::append_hc_decode_up_mix_bf16_l0(
+    aurex::l0::append_hc_decode_up_mix_bf16_l0(
         actx, cl,
         buf.hc_mix_down.data_as<bf16>(),
         hc.mix_up_w->data_as<bf16>(),
@@ -286,11 +286,11 @@ ze_command_list_handle_t create_regular_cl(aurex::Context& actx) {
     return cl;
 }
 
-void fill_kv_stream_write_desc(aurex::detail::KvStreamWriteDesc& dst,
+void fill_kv_stream_write_desc(aurex::KvStreamWriteDesc& dst,
                                const Qwen4ExpLayerCache& cache,
                                int session_capacity) {
     const auto segs = cache.KvHostSegments(session_capacity);
-    dst = aurex::detail::KvStreamWriteDesc{};
+    dst = aurex::KvStreamWriteDesc{};
     for (int s = 0; s < segs.num_segments && s < 16; ++s) {
         dst.host_k[s] = segs.k[s];
         dst.host_v[s] = segs.v[s];
@@ -571,17 +571,17 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
 
     size_t kv_segs_bytes = 0;
     if (any_kv_stream && num_full > 0) {
-        kv_segs_bytes = static_cast<size_t>(num_full) * sizeof(aurex::detail::KvStreamWriteDesc);
+        kv_segs_bytes = static_cast<size_t>(num_full) * sizeof(aurex::KvStreamWriteDesc);
         const size_t kv_maps_bytes =
-            static_cast<size_t>(num_full) * sizeof(aurex::detail::QsaKvStreamMapDesc);
-        plan->d_kv_segs = static_cast<aurex::detail::KvStreamWriteDesc*>(
+            static_cast<size_t>(num_full) * sizeof(aurex::QsaKvStreamMapDesc);
+        plan->d_kv_segs = static_cast<aurex::KvStreamWriteDesc*>(
             alloc_dev(kv_segs_bytes, "zeMemAllocDevice(d_kv_segs)"));
-        plan->h_kv_segs = static_cast<aurex::detail::KvStreamWriteDesc*>(
+        plan->h_kv_segs = static_cast<aurex::KvStreamWriteDesc*>(
             alloc_host(kv_segs_bytes, "zeMemAllocHost(h_kv_segs)"));
-        plan->d_kv_maps = static_cast<aurex::detail::QsaKvStreamMapDesc*>(
+        plan->d_kv_maps = static_cast<aurex::QsaKvStreamMapDesc*>(
             alloc_dev(kv_maps_bytes, "zeMemAllocDevice(d_kv_maps)"));
 
-        std::vector<aurex::detail::QsaKvStreamMapDesc> h_maps(static_cast<size_t>(num_full));
+        std::vector<aurex::QsaKvStreamMapDesc> h_maps(static_cast<size_t>(num_full));
         for (int L = 0; L < cfg_.num_hidden_layers; ++L) {
             const int fidx = full_layer_of[L];
             if (fidx < 0) continue;
@@ -667,7 +667,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                          ple_embed_bytes, nullptr, 0, nullptr),
                      "ple_cl copy dev_embed");
         }
-        aurex::detail::append_hc_inject_add_bf16_l0(
+        aurex::l0::append_hc_inject_add_bf16_l0(
             actx, pcl,
             buf_.hidden4.data_as<bf16>(), buf_.y.data_as<bf16>(),
             buf_.hc_inject_f32.data_as<float>(), aurex::DType::F32,
@@ -675,30 +675,30 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         l0_barrier(pcl);
         append_quant_gemv_l0(actx, pcl, ple_.key_proj(), ple_.dev_embed_slot0(), ple_.key_buf_ptr(), rows);
         append_quant_gemv_l0(actx, pcl, ple_.value_proj(), ple_.dev_embed_slot0(), ple_.value_buf_ptr(), rows);
-        aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+        aurex::l0::append_hc_inject_add_grouped_rms_norm_bf16_l0(
             actx, pcl,
             buf_.hidden4.data_as<bf16>(), nullptr, nullptr,
             ple_.norm_query_weight().data_as<float>(), ple_.query_normed_ptr(),
             ple_.eps(), rows, 4, hidden_size_, ple_.norm_plus_one());
         l0_barrier(pcl);
-        aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+        aurex::l0::append_hc_inject_add_grouped_rms_norm_bf16_l0(
             actx, pcl,
             ple_.key_buf_ptr(), nullptr, nullptr,
             ple_.norm_key_weight().data_as<float>(), ple_.key_normed_ptr(),
             ple_.eps(), rows, 4, hidden_size_, ple_.norm_plus_one());
         l0_barrier(pcl);
-        aurex::detail::append_ple_gate_value_bf16_l0(
+        aurex::l0::append_ple_gate_value_bf16_l0(
             actx, pcl,
             ple_.key_normed_ptr(), ple_.query_normed_ptr(), ple_.value_buf_ptr(),
             ple_.gv_buf_ptr(), rows, 4, hidden_size_);
         l0_barrier(pcl);
-        aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+        aurex::l0::append_hc_inject_add_grouped_rms_norm_bf16_l0(
             actx, pcl,
             ple_.gv_buf_ptr(), nullptr, nullptr,
             ple_.norm_conv_weight().data_as<float>(), ple_.gv_normed_ptr(),
             ple_.eps(), rows, 4, hidden_size_, ple_.norm_plus_one());
         l0_barrier(pcl);
-        aurex::detail::append_ple_dilated_conv_silu_add_bf16_l0(
+        aurex::l0::append_ple_dilated_conv_silu_add_bf16_l0(
             actx, pcl,
             ple_.gv_normed_ptr(), ple_.gv_buf_ptr(),
             session.ple_state_.conv_state.data_as<float>(),
@@ -739,7 +739,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                      buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(),
                      /*with_inject=*/true, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows, !is_mlx_);
         l0_barrier(cl);
-        aurex::detail::append_moe_front_fused_bf16_l0(
+        aurex::l0::append_moe_front_fused_bf16_l0(
             actx, cl,
             layer.router_w->data_as<bf16>(),
             layer.shared_expert_gate_w->data_as<bf16>(),
@@ -750,13 +750,13 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             hidden_size_, cfg_.num_experts, rows);
         l0_barrier(cl);
         if (cfg_.num_experts == 512) {
-            aurex::detail::append_router_softmax_topk512_bf16_l0(
+            aurex::l0::append_router_softmax_topk512_bf16_l0(
                 actx, cl,
                 buf_.router_scores.data_as<bf16>(),
                 router_host_ids_, router_host_weights_,
                 rows, top_k, true);
         } else {
-            aurex::detail::append_router_softmax_topk256_bf16_l0(
+            aurex::l0::append_router_softmax_topk256_bf16_l0(
                 actx, cl,
                 buf_.router_scores.data_as<bf16>(),
                 router_host_ids_, router_host_weights_,
@@ -770,13 +770,13 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             buf_.x.data(), buf_.shared_inter_buf.data(),
             cfg_.shared_expert_intermediate_size, rows);
         if (is_mlx_) {
-            aurex::detail::append_moe_mlx4_gate_up_swiglu_routed_bf16_l0(
+            aurex::l0::append_moe_mlx4_gate_up_swiglu_routed_bf16_l0(
                 actx, cl,
                 plan->d_resident_mlx4_slots, layer_slot_map, router_host_ids_,
                 buf_.x.data_as<bf16>(), buf_.moe_h.data_as<bf16>(),
                 rows, top_k, hidden_size_, intermediate);
         } else {
-            aurex::detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+            aurex::l0::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
                 actx, cl,
                 plan->d_resident_slots, layer_slot_map, router_host_ids_,
                 nested_meta.gu_nested_quant_map_dev,
@@ -789,13 +789,13 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             actx, cl, layer.shared_down_proj,
             buf_.shared_inter_buf.data(), buf_.shared_out_buf.data(), rows);
         if (is_mlx_) {
-            aurex::detail::append_moe_mlx4_down_to_rank_routed_f32_l0(
+            aurex::l0::append_moe_mlx4_down_to_rank_routed_f32_l0(
                 actx, cl,
                 plan->d_resident_mlx4_slots, layer_slot_map, router_host_ids_,
                 buf_.moe_h.data_as<bf16>(), down_base,
                 rows, top_k, intermediate, hidden_size_);
         } else {
-            aurex::detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+            aurex::l0::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
                 actx, cl,
                 plan->d_resident_slots, layer_slot_map, router_host_ids_,
                 nested_meta.dn_nested_quant_map_dev,
@@ -877,7 +877,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             ++dflash2_lin_idx;
             const int gdn_v_dim = layer.geom.v_heads * layer.geom.head_v_dim;
             if (rows == 2) {
-                aurex::detail::append_gdn_decode_2step_esimd_bf16_l0(
+                aurex::l0::append_gdn_decode_2step_esimd_bf16_l0(
                     actx, cl,
                     buf_.linear_all.data_as<bf16>(),
                     layer.linear_conv1d_weight->data_as<bf16>(),
@@ -893,13 +893,13 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                     /*sigmoid_gate=*/true, /*commit_history=*/false);
                 l0_barrier(cl);
                 // Overlap conv-history commit with linear_o_proj (eliminates 1 PIPE_CONTROL barrier/layer!).
-                aurex::detail::append_gdn_commit_conv_history_esimd_l0(
+                aurex::l0::append_gdn_commit_conv_history_esimd_l0(
                     actx, cl, buf_.linear_all.data_as<bf16>(),
                     cache.linear_conv_state.data_as<float>(),
                     0, &plan->d_conv_heads[0 * 48 + L],
                     layer.geom.q_heads, layer.geom.v_heads, /*steps=*/2);
             } else if (rows == 1) {
-                aurex::detail::append_gdn_decode_esimd_bf16_l0(
+                aurex::l0::append_gdn_decode_esimd_bf16_l0(
                     actx, cl,
                     buf_.linear_all.data_as<bf16>(),
                     layer.linear_conv1d_weight->data_as<bf16>(),
@@ -915,14 +915,14 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                     /*sigmoid_gate=*/true, /*commit_history=*/false);
                 l0_barrier(cl);
                 // Overlap conv-history commit with linear_o_proj (eliminates 30 PIPE_CONTROL barriers/tok!).
-                aurex::detail::append_gdn_commit_conv_history_esimd_l0(
+                aurex::l0::append_gdn_commit_conv_history_esimd_l0(
                     actx, cl, buf_.linear_all.data_as<bf16>(),
                     cache.linear_conv_state.data_as<float>(),
                     0, &plan->d_conv_heads[0 * 48 + L],
                     layer.geom.q_heads, layer.geom.v_heads, /*steps=*/1);
             } else if (rows == 3 || rows == 4) {
                 if (rows == 3) {
-                    aurex::detail::append_gdn_decode_3step_esimd_bf16_l0(
+                    aurex::l0::append_gdn_decode_3step_esimd_bf16_l0(
                         actx, cl,
                         buf_.linear_all.data_as<bf16>(),
                         layer.linear_conv1d_weight->data_as<bf16>(),
@@ -937,7 +937,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                         layer.geom.eps, layer.geom.scale,
                         /*sigmoid_gate=*/true, /*commit_history=*/false);
                 } else {
-                    aurex::detail::append_gdn_decode_4step_esimd_bf16_l0(
+                    aurex::l0::append_gdn_decode_4step_esimd_bf16_l0(
                         actx, cl,
                         buf_.linear_all.data_as<bf16>(),
                         layer.linear_conv1d_weight->data_as<bf16>(),
@@ -954,14 +954,14 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                 }
                 l0_barrier(cl);
                 // Overlap conv-history commit (3 rows max) with linear_o_proj!
-                aurex::detail::append_gdn_commit_conv_history_esimd_l0(
+                aurex::l0::append_gdn_commit_conv_history_esimd_l0(
                     actx, cl, buf_.linear_all.data_as<bf16>(),
                     cache.linear_conv_state.data_as<float>(),
                     0, &plan->d_conv_heads[0 * 48 + L],
                     layer.geom.q_heads, layer.geom.v_heads, /*steps=*/rows);
             } else {
                 for (int r = 0; r < rows; ++r) {
-                    aurex::detail::append_gdn_decode_esimd_bf16_l0(
+                    aurex::l0::append_gdn_decode_esimd_bf16_l0(
                         actx, cl,
                         buf_.linear_all.data_as<bf16>() + static_cast<size_t>(r) * linear_all_dim_,
                         layer.linear_conv1d_weight->data_as<bf16>(),
@@ -985,7 +985,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             const aurex::DType kv_dtype = any_kv_int8 ? aurex::DType::I8 : aurex::DType::BF16;
             float* k_sc_ptr = any_kv_int8 ? cache.k_scale.data_as<float>() : nullptr;
             float* v_sc_ptr = any_kv_int8 ? cache.v_scale.data_as<float>() : nullptr;
-            const aurex::detail::KvStreamWriteDesc* seg_ptr =
+            const aurex::KvStreamWriteDesc* seg_ptr =
                 any_kv_stream ? &plan->d_kv_segs[fidx] : nullptr;
 
             const auto x_v = (rows == 1)
@@ -997,21 +997,21 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                 const auto idxk_out_v = (rows == 1)
                     ? aurex::TensorView::make_1d(buf_.indexer_qk.data(), k_dim, aurex::DType::BF16)
                     : aurex::TensorView::make_2d(buf_.indexer_qk.data(), rows, k_dim, aurex::DType::BF16);
-                aurex::detail::append_gemv_bf16_l0(actx, cl, w_idxk, x_v, idxk_out_v);
+                aurex::l0::append_gemv_bf16_l0(actx, cl, w_idxk, x_v, idxk_out_v);
             } else {
                 const auto w_idxqk = aurex::TensorView::make_2d(
                     const_cast<void*>(layer.index_qk_weight->data()), idx_qk_dim, hidden_size_, aurex::DType::BF16);
                 const auto idxqk_out_v = (rows == 1)
                     ? aurex::TensorView::make_1d(buf_.indexer_qk.data(), idx_qk_dim, aurex::DType::BF16)
                     : aurex::TensorView::make_2d(buf_.indexer_qk.data(), rows, idx_qk_dim, aurex::DType::BF16);
-                aurex::detail::append_gemv_bf16_l0(actx, cl, w_idxqk, x_v, idxqk_out_v);
+                aurex::l0::append_gemv_bf16_l0(actx, cl, w_idxqk, x_v, idxqk_out_v);
             }
             append_quant_gemv_l0(actx, cl, layer.qkv_proj, buf_.x.data(), buf_.full_qkv.data(), rows);
             l0_barrier(cl);
 
             // QSA Indexer Q prepare + raw K write + automatic 4-token block compression,
             // overlapped with multi-row Q/K RMSNorm + partial RoPE + BF16/INT8 KV write (direct or streamed).
-            aurex::detail::append_qsa_prepare_q_compress_k_ctrl_l0(
+            aurex::l0::append_qsa_prepare_q_compress_k_ctrl_l0(
                 actx, cl,
                 buf_.indexer_qk.data_as<bf16>(),
                 sparse_phase ? layer.index_q_norm_weight->data_as<bf16>() : nullptr,
@@ -1020,7 +1020,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                 cache.indexer_compressed_k.data_as<bf16>(),
                 sparse_phase ? buf_.indexer_q.data_as<bf16>() : nullptr,
                 &plan->d_ctrl[0], rows, cfg_.rope.rope_theta, cache.indexer_k_tail_only);
-            aurex::detail::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
+            aurex::l0::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
                 actx, cl,
                 buf_.full_qkv.data_as<bf16>(),
                 layer.q_norm_weight->data_as<bf16>(),
@@ -1036,7 +1036,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
 
             if (sparse_phase) {
                 const int score_stride = static_cast<int>(buf_.qsa_tile_block_scores.shape(1));
-                aurex::detail::append_qsa_score_and_select_blocks_ctrl_l0(
+                aurex::l0::append_qsa_score_and_select_blocks_ctrl_l0(
                     actx, cl,
                     buf_.indexer_q.data_as<bf16>(),
                     cache.indexer_compressed_k.data_as<bf16>(),
@@ -1047,7 +1047,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             }
 
             if (any_kv_stream) {
-                aurex::detail::append_qsa_kv_stream_resolve_ctrl_l0(
+                aurex::l0::append_qsa_kv_stream_resolve_ctrl_l0(
                     actx, cl,
                     &plan->d_kv_maps[fidx],
                     &plan->d_kv_segs[fidx],
@@ -1064,7 +1064,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                 ? buf_.qsa_resolved_blocks.data_as<int32_t>()
                 : (sparse_phase ? buf_.qsa_tile_active_blocks.data_as<int32_t>() : nullptr);
             const int sdpa_ab_stride = (sdpa_ab != nullptr) ? (block_topk + 4) : 0;
-            aurex::detail::append_sdpa_decode_qsa_d256_ctrl_l0(
+            aurex::l0::append_sdpa_decode_qsa_d256_ctrl_l0(
                 actx, cl,
                 buf_.q.data_as<bf16>(),
                 cache.k.data(), cache.v.data(), kv_dtype,
@@ -1088,7 +1088,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             for (int r = 0; r < rows; ++r) {
                 const int* r2r_ptr = esimd_moe_r2r_host_ + static_cast<size_t>(L * 4 + r) * 16u;
                 const float* w_ptr = esimd_moe_weights_host_ + static_cast<size_t>(L * 4 + r) * 16u;
-                aurex::detail::append_moe_ordered_accumulate_bf16_l0(
+                aurex::l0::append_moe_ordered_accumulate_bf16_l0(
                     actx, full_cl,
                     down_base + static_cast<size_t>(r) * top_k * hidden_size_,
                     cpu_out_host, r2r_ptr, w_ptr,
@@ -1111,7 +1111,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                 for (int r = 0; r < rows; ++r) {
                     const int* r2r_ptr = esimd_moe_r2r_host_ + static_cast<size_t>(L * 4 + r) * 16u;
                     const float* w_ptr = esimd_moe_weights_host_ + static_cast<size_t>(L * 4 + r) * 16u;
-                    aurex::detail::append_moe_ordered_accumulate_bf16_l0(
+                    aurex::l0::append_moe_ordered_accumulate_bf16_l0(
                         actx, acl,
                         down_base + static_cast<size_t>(r) * top_k * hidden_size_,
                         cpu_out_host, r2r_ptr, w_ptr,
@@ -1141,7 +1141,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         if (!plan->monolithic_enabled) plan->head_cl = cl;
         if (!is_last) {
             if (l_end > 1) {
-                aurex::detail::append_hc_inject_add_bf16_l0(
+                aurex::l0::append_hc_inject_add_bf16_l0(
                     actx, cl,
                     buf_.hidden4.data_as<bf16>(), buf_.y.data_as<bf16>(),
                     buf_.hc_inject_f32.data(), aurex::DType::F32,
@@ -1166,7 +1166,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             const auto y_v = (rows == 1)
                 ? aurex::TensorView::make_1d(buf_.logits.data(), cfg_.vocab_size, aurex::DType::BF16)
                 : aurex::TensorView::make_2d(buf_.logits.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
-            aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+            aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
         } else {
             const auto w_v = aurex::TensorView::make_2d(
                 lm_head_q8_weight_.data(), cfg_.vocab_size, hidden_size_, aurex::DType::I8);
@@ -1177,11 +1177,11 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
                 buf_.x.data(), rows, hidden_size_, aurex::DType::BF16);
             const auto y_v = aurex::TensorView::make_2d(
                 buf_.logits.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
-            aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+            aurex::l0::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
         }
         if (plan->head_argmax_enabled) {
             l0_barrier(cl);
-            aurex::detail::append_argmax_margin_rows_bf16_l0(
+            aurex::l0::append_argmax_margin_rows_bf16_l0(
                 actx, cl,
                 buf_.logits.data_as<bf16>(),
                 plan->d_argmax_scratch,
@@ -1742,12 +1742,12 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
                 if (count > 1) dst_tokens[i] = gpu_cold_tokens[i];
             }
             const int* cold_tokens_ptr = (count > 1) ? dst_tokens : nullptr;
-            aurex::detail::append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
+            aurex::l0::append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
                 actx, dcl, dst_slots, nullptr, cold_tokens_ptr,
                 nested_meta.gu_nested_quant_map_dev,
                 x_base, h_base, staging.count, hidden_size_, intermediate);
             l0_barrier(dcl);
-            aurex::detail::append_moe_nf4_nested256_down_to_rank_f32_l0(
+            aurex::l0::append_moe_nf4_nested256_down_to_rank_f32_l0(
                 actx, dcl, dst_slots, nullptr, dst_ranks, cold_tokens_ptr,
                 nested_meta.dn_nested_quant_map_dev,
                 h_base, down_base, staging.count, top_k, intermediate, hidden_size_);
@@ -2291,16 +2291,16 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
     size_t kv_segs_bytes = 0;
     if (any_kv_stream && num_full > 0) {
         const size_t total_kv_entries = static_cast<size_t>(rows) * static_cast<size_t>(num_full);
-        kv_segs_bytes = total_kv_entries * sizeof(aurex::detail::KvStreamWriteDesc);
-        const size_t kv_maps_bytes = total_kv_entries * sizeof(aurex::detail::QsaKvStreamMapDesc);
-        plan->d_kv_segs = static_cast<aurex::detail::KvStreamWriteDesc*>(
+        kv_segs_bytes = total_kv_entries * sizeof(aurex::KvStreamWriteDesc);
+        const size_t kv_maps_bytes = total_kv_entries * sizeof(aurex::QsaKvStreamMapDesc);
+        plan->d_kv_segs = static_cast<aurex::KvStreamWriteDesc*>(
             alloc_dev(kv_segs_bytes, "batch zeMemAllocDevice(d_kv_segs)"));
-        plan->h_kv_segs = static_cast<aurex::detail::KvStreamWriteDesc*>(
+        plan->h_kv_segs = static_cast<aurex::KvStreamWriteDesc*>(
             alloc_host(kv_segs_bytes, "batch zeMemAllocHost(h_kv_segs)"));
-        plan->d_kv_maps = static_cast<aurex::detail::QsaKvStreamMapDesc*>(
+        plan->d_kv_maps = static_cast<aurex::QsaKvStreamMapDesc*>(
             alloc_dev(kv_maps_bytes, "batch zeMemAllocDevice(d_kv_maps)"));
 
-        std::vector<aurex::detail::QsaKvStreamMapDesc> h_maps(total_kv_entries);
+        std::vector<aurex::QsaKvStreamMapDesc> h_maps(total_kv_entries);
         for (int r = 0; r < rows; ++r) {
             auto& s = *sessions[static_cast<size_t>(r)];
             for (int L = 0; L < cfg_.num_hidden_layers; ++L) {
@@ -2384,7 +2384,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
                      pcl, ple_.dev_embed_slot0(), ple_.pinned_staging_embed_slot0(),
                      ple_embed_bytes, nullptr, 0, nullptr),
                  "batch ple copy dev_embed");
-        aurex::detail::append_hc_inject_add_bf16_l0(
+        aurex::l0::append_hc_inject_add_bf16_l0(
             actx, pcl,
             buf_.hidden4.data_as<bf16>(), buf_.y.data_as<bf16>(),
             buf_.hc_inject_f32.data_as<float>(), aurex::DType::F32,
@@ -2392,24 +2392,24 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
         l0_barrier(pcl);
         append_quant_gemv_l0(actx, pcl, ple_.key_proj(), ple_.dev_embed_slot0(), ple_.key_buf_ptr(), rows);
         append_quant_gemv_l0(actx, pcl, ple_.value_proj(), ple_.dev_embed_slot0(), ple_.value_buf_ptr(), rows);
-        aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+        aurex::l0::append_hc_inject_add_grouped_rms_norm_bf16_l0(
             actx, pcl,
             buf_.hidden4.data_as<bf16>(), nullptr, nullptr,
             ple_.norm_query_weight().data_as<float>(), ple_.query_normed_ptr(),
             ple_.eps(), rows, 4, hidden_size_, true);
         l0_barrier(pcl);
-        aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+        aurex::l0::append_hc_inject_add_grouped_rms_norm_bf16_l0(
             actx, pcl,
             ple_.key_buf_ptr(), nullptr, nullptr,
             ple_.norm_key_weight().data_as<float>(), ple_.key_normed_ptr(),
             ple_.eps(), rows, 4, hidden_size_, true);
         l0_barrier(pcl);
-        aurex::detail::append_ple_gate_value_bf16_l0(
+        aurex::l0::append_ple_gate_value_bf16_l0(
             actx, pcl,
             ple_.key_normed_ptr(), ple_.query_normed_ptr(), ple_.value_buf_ptr(),
             ple_.gv_buf_ptr(), rows, 4, hidden_size_);
         l0_barrier(pcl);
-        aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+        aurex::l0::append_hc_inject_add_grouped_rms_norm_bf16_l0(
             actx, pcl,
             ple_.gv_buf_ptr(), nullptr, nullptr,
             ple_.norm_conv_weight().data_as<float>(), ple_.gv_normed_ptr(),
@@ -2417,7 +2417,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
         l0_barrier(pcl);
         const size_t hc_ch = static_cast<size_t>(4 * hidden_size_);
         for (int r = 0; r < rows; ++r) {
-            aurex::detail::append_ple_dilated_conv_silu_add_bf16_l0(
+            aurex::l0::append_ple_dilated_conv_silu_add_bf16_l0(
                 actx, pcl,
                 ple_.gv_normed_ptr() + static_cast<size_t>(r) * hc_ch,
                 ple_.gv_buf_ptr() + static_cast<size_t>(r) * hc_ch,
@@ -2463,7 +2463,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
                      buf_.y.data_as<bf16>(), buf_.hc_inject_f32.data_as<float>(),
                      /*with_inject=*/true, cfg_.rms_norm_eps, hidden_size_, cfg_.hc_lowrank, rows);
         l0_barrier(cl);
-        aurex::detail::append_moe_front_fused_bf16_l0(
+        aurex::l0::append_moe_front_fused_bf16_l0(
             actx, cl,
             layer.router_w->data_as<bf16>(),
             layer.shared_expert_gate_w->data_as<bf16>(),
@@ -2474,13 +2474,13 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
             hidden_size_, cfg_.num_experts, rows);
         l0_barrier(cl);
         if (cfg_.num_experts == 512) {
-            aurex::detail::append_router_softmax_topk512_bf16_l0(
+            aurex::l0::append_router_softmax_topk512_bf16_l0(
                 actx, cl,
                 buf_.router_scores.data_as<bf16>(),
                 router_host_ids_, router_host_weights_,
                 rows, top_k, true);
         } else {
-            aurex::detail::append_router_softmax_topk256_bf16_l0(
+            aurex::l0::append_router_softmax_topk256_bf16_l0(
                 actx, cl,
                 buf_.router_scores.data_as<bf16>(),
                 router_host_ids_, router_host_weights_,
@@ -2492,7 +2492,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
             actx, cl, layer.shared_gate_up_proj,
             buf_.x.data(), buf_.shared_inter_buf.data(),
             cfg_.shared_expert_intermediate_size, rows);
-        aurex::detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+        aurex::l0::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
             actx, cl,
             plan->d_resident_slots, layer_slot_map, router_host_ids_,
             nested_meta.gu_nested_quant_map_dev,
@@ -2503,7 +2503,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
         append_quant_gemv_l0(
             actx, cl, layer.shared_down_proj,
             buf_.shared_inter_buf.data(), buf_.shared_out_buf.data(), rows);
-        aurex::detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+        aurex::l0::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
             actx, cl,
             plan->d_resident_slots, layer_slot_map, router_host_ids_,
             nested_meta.dn_nested_quant_map_dev,
@@ -2539,7 +2539,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
             // All B sessions have independent GDN states: launch concurrently with ZERO inter-row barriers!
             for (int r = 0; r < rows; ++r) {
                 auto& r_cache = sessions[static_cast<size_t>(r)]->layerCaches_[L];
-                aurex::detail::append_gdn_decode_esimd_bf16_l0(
+                aurex::l0::append_gdn_decode_esimd_bf16_l0(
                     actx, cl,
                     buf_.linear_all.data_as<bf16>() + static_cast<size_t>(r) * linear_all_dim_,
                     layer.linear_conv1d_weight->data_as<bf16>(),
@@ -2558,7 +2558,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
             // Overlap conv-history commit for all B sessions with batched linear_o_proj!
             for (int r = 0; r < rows; ++r) {
                 auto& r_cache = sessions[static_cast<size_t>(r)]->layerCaches_[L];
-                aurex::detail::append_gdn_commit_conv_history_esimd_l0(
+                aurex::l0::append_gdn_commit_conv_history_esimd_l0(
                     actx, cl,
                     buf_.linear_all.data_as<bf16>() + static_cast<size_t>(r) * linear_all_dim_,
                     r_cache.linear_conv_state.data_as<float>(),
@@ -2575,13 +2575,13 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
                     const_cast<void*>(layer.index_k_weight.data()), k_dim, hidden_size_, aurex::DType::BF16);
                 const auto idxk_out_v = aurex::TensorView::make_2d(
                     buf_.indexer_qk.data(), rows, k_dim, aurex::DType::BF16);
-                aurex::detail::append_gemv_bf16_l0(actx, cl, w_idxk, x_v, idxk_out_v);
+                aurex::l0::append_gemv_bf16_l0(actx, cl, w_idxk, x_v, idxk_out_v);
             } else {
                 const auto w_idxqk = aurex::TensorView::make_2d(
                     const_cast<void*>(layer.index_qk_weight->data()), idx_qk_dim, hidden_size_, aurex::DType::BF16);
                 const auto idxqk_out_v = aurex::TensorView::make_2d(
                     buf_.indexer_qk.data(), rows, idx_qk_dim, aurex::DType::BF16);
-                aurex::detail::append_gemv_bf16_l0(actx, cl, w_idxqk, x_v, idxqk_out_v);
+                aurex::l0::append_gemv_bf16_l0(actx, cl, w_idxqk, x_v, idxqk_out_v);
             }
             append_quant_gemv_l0(actx, cl, layer.qkv_proj, buf_.x.data(), buf_.full_qkv.data(), rows);
             l0_barrier(cl);
@@ -2593,10 +2593,10 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
                 const int r_kv_stride = static_cast<int>(r_cache.k.shape(1));
                 float* rk_sc = any_kv_int8 ? r_cache.k_scale.data_as<float>() : nullptr;
                 float* rv_sc = any_kv_int8 ? r_cache.v_scale.data_as<float>() : nullptr;
-                const aurex::detail::KvStreamWriteDesc* r_seg_ptr =
+                const aurex::KvStreamWriteDesc* r_seg_ptr =
                     any_kv_stream ? &plan->d_kv_segs[r * num_full + fidx] : nullptr;
 
-                aurex::detail::append_qsa_prepare_q_compress_k_ctrl_l0(
+                aurex::l0::append_qsa_prepare_q_compress_k_ctrl_l0(
                     actx, cl,
                     buf_.indexer_qk.data_as<bf16>() + static_cast<size_t>(r) * idx_row_stride,
                     any_sparse ? layer.index_q_norm_weight->data_as<bf16>() : nullptr,
@@ -2605,7 +2605,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
                     r_cache.indexer_compressed_k.data_as<bf16>(),
                     any_sparse ? (buf_.indexer_q.data_as<bf16>() + static_cast<size_t>(r) * idx_q_dim) : nullptr,
                     &plan->d_ctrl[r], /*rows=*/1, cfg_.rope.rope_theta, r_cache.indexer_k_tail_only);
-                aurex::detail::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
+                aurex::l0::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
                     actx, cl,
                     buf_.full_qkv.data_as<bf16>() + static_cast<size_t>(r) * full_fused_qkv_dim_,
                     layer.q_norm_weight->data_as<bf16>(),
@@ -2627,7 +2627,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
                 for (int r = 0; r < rows; ++r) {
                     if ((sparse_mask & (1u << r)) == 0) continue;
                     auto& r_cache = sessions[static_cast<size_t>(r)]->layerCaches_[L];
-                    aurex::detail::append_qsa_score_and_select_blocks_ctrl_l0(
+                    aurex::l0::append_qsa_score_and_select_blocks_ctrl_l0(
                         actx, cl,
                         buf_.indexer_q.data_as<bf16>() + static_cast<size_t>(r) * idx_q_dim,
                         r_cache.indexer_compressed_k.data_as<bf16>(),
@@ -2645,7 +2645,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
                     const int r_kv_stride = static_cast<int>(r_cache.k.shape(1));
                     float* rk_sc = any_kv_int8 ? r_cache.k_scale.data_as<float>() : nullptr;
                     float* rv_sc = any_kv_int8 ? r_cache.v_scale.data_as<float>() : nullptr;
-                    aurex::detail::append_qsa_kv_stream_resolve_ctrl_l0(
+                    aurex::l0::append_qsa_kv_stream_resolve_ctrl_l0(
                         actx, cl,
                         &plan->d_kv_maps[r * num_full + fidx],
                         &plan->d_kv_segs[r * num_full + fidx],
@@ -2670,7 +2670,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
                     ? (buf_.qsa_resolved_blocks.data_as<int32_t>() + static_cast<size_t>(r) * ab_stride)
                     : (r_sparse ? (buf_.qsa_tile_active_blocks.data_as<int32_t>() + static_cast<size_t>(r) * ab_stride) : nullptr);
                 const int r_sdpa_ab_stride = (r_sdpa_ab != nullptr) ? ab_stride : 0;
-                aurex::detail::append_sdpa_decode_qsa_d256_ctrl_l0(
+                aurex::l0::append_sdpa_decode_qsa_d256_ctrl_l0(
                     actx, cl,
                     buf_.q.data_as<bf16>() + static_cast<size_t>(r) * full_q_dim_,
                     r_cache.k.data(), r_cache.v.data(), kv_dtype,
@@ -2694,7 +2694,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
             for (int r = 0; r < rows; ++r) {
                 const int* r2r_ptr = esimd_moe_r2r_host_ + static_cast<size_t>(L * 4 + r) * 16u;
                 const float* w_ptr = esimd_moe_weights_host_ + static_cast<size_t>(L * 4 + r) * 16u;
-                aurex::detail::append_moe_ordered_accumulate_bf16_l0(
+                aurex::l0::append_moe_ordered_accumulate_bf16_l0(
                     actx, full_cl,
                     down_base + static_cast<size_t>(r) * top_k * hidden_size_,
                     cpu_out_host, r2r_ptr, w_ptr,
@@ -2715,7 +2715,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
                 for (int r = 0; r < rows; ++r) {
                     const int* r2r_ptr = esimd_moe_r2r_host_ + static_cast<size_t>(L * 4 + r) * 16u;
                     const float* w_ptr = esimd_moe_weights_host_ + static_cast<size_t>(L * 4 + r) * 16u;
-                    aurex::detail::append_moe_ordered_accumulate_bf16_l0(
+                    aurex::l0::append_moe_ordered_accumulate_bf16_l0(
                         actx, acl,
                         down_base + static_cast<size_t>(r) * top_k * hidden_size_,
                         cpu_out_host, r2r_ptr, w_ptr,
@@ -2741,7 +2741,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
         if (!plan->monolithic_enabled) plan->head_cl = cl;
         if (!is_last) {
             if (l_end > 1) {
-                aurex::detail::append_hc_inject_add_bf16_l0(
+                aurex::l0::append_hc_inject_add_bf16_l0(
                     actx, cl,
                     buf_.hidden4.data_as<bf16>(), buf_.y.data_as<bf16>(),
                     buf_.hc_inject_f32.data(), aurex::DType::F32,
@@ -2762,7 +2762,7 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
                 lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
             const auto x_v = aurex::TensorView::make_2d(buf_.x.data(), rows, hidden_size_, aurex::DType::BF16);
             const auto y_v = aurex::TensorView::make_2d(buf_.logits.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
-            aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+            aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
         } else {
             const auto w_v = aurex::TensorView::make_2d(
                 lm_head_q8_weight_.data(), cfg_.vocab_size, hidden_size_, aurex::DType::I8);
@@ -2771,11 +2771,11 @@ std::unique_ptr<Qwen4ExpL0DecodePlan> Qwen4ExpBnb4Backend::BuildL0BatchDecodePla
                 lm_head_q8_scale_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
             const auto x_v = aurex::TensorView::make_2d(buf_.x.data(), rows, hidden_size_, aurex::DType::BF16);
             const auto y_v = aurex::TensorView::make_2d(buf_.logits.data(), rows, cfg_.vocab_size, aurex::DType::BF16);
-            aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
+            aurex::l0::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64);
         }
         if (plan->head_argmax_enabled) {
             l0_barrier(cl);
-            aurex::detail::append_argmax_margin_rows_bf16_l0(
+            aurex::l0::append_argmax_margin_rows_bf16_l0(
                 actx, cl,
                 buf_.logits.data_as<bf16>(),
                 plan->d_argmax_scratch,
@@ -3282,12 +3282,12 @@ bool Qwen4ExpBnb4Backend::TryForwardL0BatchDecode(
                 dst_ranks[i] = gpu_cold_ranks[i];
                 dst_tokens[i] = gpu_cold_tokens[i];
             }
-            aurex::detail::append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
+            aurex::l0::append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
                 actx, dcl, dst_slots, nullptr, dst_tokens,
                 nested_meta.gu_nested_quant_map_dev,
                 x_base, h_base, staging.count, hidden_size_, intermediate);
             l0_barrier(dcl);
-            aurex::detail::append_moe_nf4_nested256_down_to_rank_f32_l0(
+            aurex::l0::append_moe_nf4_nested256_down_to_rank_f32_l0(
                 actx, dcl, dst_slots, nullptr, dst_ranks, dst_tokens,
                 nested_meta.dn_nested_quant_map_dev,
                 h_base, down_base, staging.count, top_k, intermediate, hidden_size_);

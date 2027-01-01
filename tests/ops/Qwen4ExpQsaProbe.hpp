@@ -346,7 +346,7 @@ void test_qsa_512k_bench(Context& ctx) {
             ze_command_list_handle_t cl = nullptr;
             if (zeCommandListCreate(ze_ctx, ze_dev, &cl_desc, &cl) != ZE_RESULT_SUCCESS)
                 throw std::runtime_error("zeCommandListCreate failed");
-            aurex::detail::append_qsa_score_and_select_blocks_ctrl_l0(
+            aurex::l0::append_qsa_score_and_select_blocks_ctrl_l0(
                 actx, cl,
                 q_batched.data_as<bf16>(),
                 comp_k.data_as<bf16>(),

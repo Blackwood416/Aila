@@ -7,7 +7,26 @@
 #include <type_traits>
 #include "base/EnvUtils.hpp"
 
-static_assert(sizeof(ops::MoeExpertSlotDev) == sizeof(aurex::MoeNf4NestedSlotDesc),
+static_assert(std::is_standard_layout_v<ops::MoeNestedScaleDev> &&
+              std::is_trivially_copyable_v<ops::MoeNestedScaleDev> &&
+              sizeof(ops::MoeNestedScaleDev) == sizeof(aurex::MoeNestedScaleDesc) &&
+              alignof(ops::MoeNestedScaleDev) == alignof(aurex::MoeNestedScaleDesc) &&
+              offsetof(ops::MoeNestedScaleDev, codes) == offsetof(aurex::MoeNestedScaleDesc, codes) &&
+              offsetof(ops::MoeNestedScaleDev, nested_absmax) == offsetof(aurex::MoeNestedScaleDesc, nested_absmax) &&
+              offsetof(ops::MoeNestedScaleDev, nested_quant_map) == offsetof(aurex::MoeNestedScaleDesc, nested_quant_map) &&
+              offsetof(ops::MoeNestedScaleDev, offset) == offsetof(aurex::MoeNestedScaleDesc, offset) &&
+              offsetof(ops::MoeNestedScaleDev, blocksize) == offsetof(aurex::MoeNestedScaleDesc, blocksize),
+              "MoeNestedScaleDev must match aurex::MoeNestedScaleDesc layout field-for-field");
+static_assert(std::is_standard_layout_v<ops::MoeExpertSlotDev> &&
+              std::is_trivially_copyable_v<ops::MoeExpertSlotDev> &&
+              sizeof(ops::MoeExpertSlotDev) == sizeof(aurex::MoeNf4NestedSlotDesc) &&
+              alignof(ops::MoeExpertSlotDev) == alignof(aurex::MoeNf4NestedSlotDesc) &&
+              offsetof(ops::MoeExpertSlotDev, gate_up_packed) == offsetof(aurex::MoeNf4NestedSlotDesc, gate_up_packed) &&
+              offsetof(ops::MoeExpertSlotDev, gate_up_absmax) == offsetof(aurex::MoeNf4NestedSlotDesc, gate_up_absmax) &&
+              offsetof(ops::MoeExpertSlotDev, down_packed) == offsetof(aurex::MoeNf4NestedSlotDesc, down_packed) &&
+              offsetof(ops::MoeExpertSlotDev, down_absmax) == offsetof(aurex::MoeNf4NestedSlotDesc, down_absmax) &&
+              offsetof(ops::MoeExpertSlotDev, gate_up_nested) == offsetof(aurex::MoeNf4NestedSlotDesc, gate_up_nested) &&
+              offsetof(ops::MoeExpertSlotDev, down_nested) == offsetof(aurex::MoeNf4NestedSlotDesc, down_nested),
               "MoeExpertSlotDev must remain binary-compatible with aurex::MoeNf4NestedSlotDesc");
 
 namespace ops {

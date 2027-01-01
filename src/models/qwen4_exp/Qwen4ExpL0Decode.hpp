@@ -107,8 +107,8 @@ struct Qwen4ExpL0DecodePlan {
     aurex::MoeMlx4SlotDesc* d_resident_mlx4_slots = nullptr; // [num_resident_slots] (MLX4 only)
     int32_t* d_argmax_scratch = nullptr;                     // [rows * 320] s32
     aurex::ArgmaxMarginResult* d_argmax_out = nullptr;       // [rows]
-    aurex::detail::KvStreamWriteDesc* d_kv_segs = nullptr;   // [num_full_layers] (streamed KV only)
-    aurex::detail::QsaKvStreamMapDesc* d_kv_maps = nullptr;  // [num_full_layers] (streamed KV only)
+    aurex::KvStreamWriteDesc* d_kv_segs = nullptr;   // [num_full_layers] (streamed KV only)
+    aurex::QsaKvStreamMapDesc* d_kv_maps = nullptr;  // [num_full_layers] (streamed KV only)
     float* d_sdpa_partials = nullptr;                        // fallback only if buf_.decode_attn_partials too small
 
     // Pinned host staging mirrors for embed_cl / sync_slots_cl H2D uploads.
@@ -118,7 +118,7 @@ struct Qwen4ExpL0DecodePlan {
     aurex::MoeNf4NestedSlotDesc* h_resident_slots = nullptr;
     aurex::MoeMlx4SlotDesc* h_resident_mlx4_slots = nullptr;
     aurex::ArgmaxMarginResult* h_argmax_out = nullptr;       // [rows] pinned D2H mirror
-    aurex::detail::KvStreamWriteDesc* h_kv_segs = nullptr;
+    aurex::KvStreamWriteDesc* h_kv_segs = nullptr;
 
     // Static Level Zero Event Pool (host-visible, zero cross-queue events).
     //   [0..47] : ev_route(L)  - signaled after router_softmax_topk in layer_cl[L]

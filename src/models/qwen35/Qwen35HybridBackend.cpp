@@ -3401,7 +3401,7 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
                             const auto* lin_all_base = static_cast<const bf16*>(ins[0]);
                             auto* lin_out_base = static_cast<bf16*>(outs[0]);
                             for (int r = 0; r < count; ++r) {
-                                aurex::detail::append_gdn_decode_esimd_bf16_l0(
+                                aurex::l0::append_gdn_decode_esimd_bf16_l0(
                                     *actx_raw, cl,
                                     lin_all_base + static_cast<size_t>(r) * l_all_dim,
                                     conv_w_ptr, norm_w_ptr, a_log_ptr, dt_bias_ptr,
@@ -3416,7 +3416,7 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
                                 throw std::runtime_error("Q35 BatchDecodeGraph: GDN barrier failed");
                             }
                             for (int r = 0; r < count; ++r) {
-                                aurex::detail::append_gdn_commit_conv_history_esimd_l0(
+                                aurex::l0::append_gdn_commit_conv_history_esimd_l0(
                                     *actx_raw, cl,
                                     lin_all_base + static_cast<size_t>(r) * l_all_dim,
                                     r_conv[static_cast<size_t>(r)],
@@ -3479,7 +3479,7 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
                                     q_base + static_cast<size_t>(r) * fq_dim, 1, fq_dim, aurex::DType::BF16);
                                 const auto g_v = aurex::TensorView::make_2d(
                                     gate_base + static_cast<size_t>(r) * fq_dim, 1, fq_dim, aurex::DType::BF16);
-                                aurex::detail::append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
+                                aurex::l0::append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
                                     *actx_raw, cl, fqkv_v, q_norm_v, k_norm_v, kc_v, vc_v, q_v, g_v,
                                     &d_ctrl[r], fq_heads, fkv_heads, fhead_dim, full_rotary_dim, rope_theta, eps);
                             }
@@ -3497,7 +3497,7 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
                                     q_base + static_cast<size_t>(r) * fq_dim, 1, fq_dim, aurex::DType::BF16);
                                 const auto a_v = aurex::TensorView::make_2d(
                                     attn_base + static_cast<size_t>(r) * fq_dim, 1, fq_dim, aurex::DType::BF16);
-                                aurex::detail::append_sdpa_decode_bf16_ctrl_l0(
+                                aurex::l0::append_sdpa_decode_bf16_ctrl_l0(
                                     *actx_raw, cl, q_v, kc_v, vc_v, a_v,
                                     &d_ctrl[r], fq_heads, fkv_heads, r_cap[static_cast<size_t>(r)], sdpa_scale);
                             }
@@ -3581,7 +3581,7 @@ bool Qwen35HybridBackend::TryForwardBatchDecodeGraph(
                     ze_command_list_handle_t cl,
                     const std::vector<void*>& ins,
                     const std::vector<void*>&) {
-                    aurex::detail::append_argmax_margin_rows_bf16_l0(
+                    aurex::l0::append_argmax_margin_rows_bf16_l0(
                         *actx_raw, cl,
                         static_cast<const bf16*>(ins[0]),
                         d_argmax_scratch, d_argmax_out, h_argmax_out,

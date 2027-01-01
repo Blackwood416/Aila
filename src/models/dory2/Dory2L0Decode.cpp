@@ -320,7 +320,7 @@ std::unique_ptr<Dory2L0DecodePlan> Dory2Backend::BuildL0DecodePlan(
             const_cast<void*>(m->biases_tensor()->data()), N, Ki / gs, sdt);
         auto x_v = make_2d(x_ptr, 1, Ki);
         auto y_v = make_2d(y_ptr, 1, N);
-        aurex::detail::append_gemv_mlx_affine_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v,
+        aurex::l0::append_gemv_mlx_affine_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v,
                                                       bits, gs);
         count_kernel();
     };
@@ -328,7 +328,7 @@ std::unique_ptr<Dory2L0DecodePlan> Dory2Backend::BuildL0DecodePlan(
         auto x_v = make_2d(x_ptr, 1, D);
         auto w_v = make_1d(w.data(), D);
         auto o_v = make_2d(out_ptr, 1, D);
-        aurex::detail::append_rms_norm_unit_offset_bf16_l0(actx, cl, x_v, &w_v, o_v, eps,
+        aurex::l0::append_rms_norm_unit_offset_bf16_l0(actx, cl, x_v, &w_v, o_v, eps,
                                                            /*unit_offset=*/false);
         count_kernel();
     };
@@ -336,7 +336,7 @@ std::unique_ptr<Dory2L0DecodePlan> Dory2Backend::BuildL0DecodePlan(
         auto a_v = make_2d(a_ptr, 1, D);
         auto b_v = make_2d(b_ptr, 1, D);
         auto o_v = make_2d(out_ptr, 1, D);
-        aurex::detail::append_residual_add_bf16_l0(actx, cl, a_v, b_v, o_v);
+        aurex::l0::append_residual_add_bf16_l0(actx, cl, a_v, b_v, o_v);
         count_kernel();
     };
 
@@ -498,7 +498,7 @@ std::unique_ptr<Dory2L0DecodePlan> Dory2Backend::BuildL0DecodePlan(
             auto k_v = make_3d(kvls.k_cache.data(), nkv, max_seq_len_, hd);
             auto v_v = make_3d(kvls.v_cache.data(), nkv, max_seq_len_, hd);
             auto o_v = make_2d(attn_out_p, 1, q_dim);
-            aurex::detail::append_sdpa_decode_bf16_ctrl_l0(actx, cl, q_v, k_v, v_v, o_v,
+            aurex::l0::append_sdpa_decode_bf16_ctrl_l0(actx, cl, q_v, k_v, v_v, o_v,
                                                            plan->d_ctrl, nh, nkv,
                                                            max_seq_len_, 0.0f);
             count_kernel();

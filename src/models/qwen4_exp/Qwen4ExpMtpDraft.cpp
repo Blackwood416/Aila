@@ -54,7 +54,7 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
         bool with_argmax = false;
         bool partial_slots = false;
         ze_command_list_handle_t cl = nullptr;
-        aurex::detail::QsaKvStreamMapDesc* d_kv_maps = nullptr;
+        aurex::QsaKvStreamMapDesc* d_kv_maps = nullptr;
     };
 
     struct CopyEntry {
@@ -73,7 +73,7 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
     bf16* h_embed_row = nullptr;
     std::array<aurex::GraphControl*, 3> h_ctrl_kv{};
     std::array<bf16*, 3> h_embed_row_kv{};
-    std::array<aurex::detail::KvStreamWriteDesc*, 3> h_kv_segs_kv{};
+    std::array<aurex::KvStreamWriteDesc*, 3> h_kv_segs_kv{};
     int32_t* d_router_ids = nullptr;
     float* d_router_weights = nullptr;
     // Partial-slot hybrid path host buffers (only allocated when num_slots_ < num_experts_).
@@ -81,8 +81,8 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
     int32_t* h_router_ids = nullptr;
     float* h_cpu_out = nullptr;
     int32_t* h_cpu_rank_to_row = nullptr;
-    aurex::detail::KvStreamWriteDesc* d_kv_segs = nullptr;
-    aurex::detail::KvStreamWriteDesc* h_kv_segs = nullptr;
+    aurex::KvStreamWriteDesc* d_kv_segs = nullptr;
+    aurex::KvStreamWriteDesc* h_kv_segs = nullptr;
     float* d_sdpa_partials = nullptr;
     int32_t* d_argmax_scratch = nullptr;
     aurex::ArgmaxMarginResult* d_argmax_out = nullptr;
@@ -1562,11 +1562,11 @@ void draft_append_bnb4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl
         ? aurex::TensorView::make_1d(y_ptr, N, aurex::DType::BF16)
         : aurex::TensorView::make_2d(y_ptr, rows, N, aurex::DType::BF16);
     if (lin.is_standard_nf4_qmap()) {
-        aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, nullptr);
+        aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, nullptr);
     } else {
         const auto q_v = aurex::TensorView::make_1d(
             const_cast<void*>(lin.quant_map_tensor()->data()), 16, aurex::DType::F32);
-        aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, &q_v);
+        aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, &q_v);
     }
 }
 
@@ -1589,11 +1589,11 @@ void draft_append_bnb4_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_h
     const auto x_v = aurex::TensorView::make_1d(x_ptr, K, aurex::DType::BF16);
     const auto y_v = aurex::TensorView::make_1d(y_ptr, ff_dim, aurex::DType::BF16);
     if (lin.is_standard_nf4_qmap()) {
-        aurex::detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, nullptr);
+        aurex::l0::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, nullptr);
     } else {
         const auto q_v = aurex::TensorView::make_1d(
             const_cast<void*>(lin.quant_map_tensor()->data()), 16, aurex::DType::F32);
-        aurex::detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, &q_v);
+        aurex::l0::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, gs, &q_v);
     }
 }
 
@@ -1608,7 +1608,7 @@ void draft_append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
                         Qwen4ExpBuffers& buf,
                         const bf16* pending_y, const float* pending_inj,
                         bool with_inject, float eps, int hidden_size, int lowrank) {
-    aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+    aurex::l0::append_hc_inject_add_grouped_rms_norm_bf16_l0(
         actx, cl,
         buf.hidden4.data_as<bf16>(),
         pending_y, pending_inj,
@@ -1621,7 +1621,7 @@ void draft_append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
             ? aurex::DType::BF16 : aurex::DType::F32;
         const aurex::DType su_dt = (hc.mix_up_q8_s.dtype() == aila::DType::bf16)
             ? aurex::DType::BF16 : aurex::DType::F32;
-        aurex::detail::append_hc_decode_down_inject_w8a16_bf16_l0(
+        aurex::l0::append_hc_decode_down_inject_w8a16_bf16_l0(
             actx, cl,
             buf.hc_N.data_as<bf16>(),
             hc.mix_down_q8_w.data_as<int8_t>(),
@@ -1631,7 +1631,7 @@ void draft_append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
             with_inject ? buf.hc_inject_f32.data_as<float>() : nullptr,
             lowrank, hidden_size, 4, 1);
         draft_l0_barrier(cl);
-        aurex::detail::append_hc_decode_up_mix_w8a16_bf16_l0(
+        aurex::l0::append_hc_decode_up_mix_w8a16_bf16_l0(
             actx, cl,
             buf.hc_mix_down.data_as<bf16>(),
             hc.mix_up_q8_w.data_as<int8_t>(),
@@ -1641,7 +1641,7 @@ void draft_append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
             lowrank, hidden_size, 4, 1);
         return;
     }
-    aurex::detail::append_hc_decode_down_inject_bf16_l0(
+    aurex::l0::append_hc_decode_down_inject_bf16_l0(
         actx, cl,
         buf.hc_N.data_as<bf16>(),
         hc.mix_down_w->data_as<bf16>(),
@@ -1650,7 +1650,7 @@ void draft_append_hc_l0(aurex::Context& actx, ze_command_list_handle_t cl,
         with_inject ? buf.hc_inject_f32.data_as<float>() : nullptr,
         lowrank, hidden_size, 4, 1);
     draft_l0_barrier(cl);
-    aurex::detail::append_hc_decode_up_mix_bf16_l0(
+    aurex::l0::append_hc_decode_up_mix_bf16_l0(
         actx, cl,
         buf.hc_mix_down.data_as<bf16>(),
         hc.mix_up_w->data_as<bf16>(),
@@ -1840,13 +1840,13 @@ bool Qwen4ExpMtpDraft::TryStepL0(
         for (int ks = 0; ks < 3; ++ks) {
             l0_cache_->h_ctrl_kv[ks] = static_cast<aurex::GraphControl*>(alloc_h(sizeof(aurex::GraphControl)));
             l0_cache_->h_embed_row_kv[ks] = static_cast<bf16*>(alloc_h(static_cast<size_t>(hidden_) * sizeof(bf16)));
-            l0_cache_->h_kv_segs_kv[ks] = static_cast<aurex::detail::KvStreamWriteDesc*>(
-                alloc_h(sizeof(aurex::detail::KvStreamWriteDesc)));
+            l0_cache_->h_kv_segs_kv[ks] = static_cast<aurex::KvStreamWriteDesc*>(
+                alloc_h(sizeof(aurex::KvStreamWriteDesc)));
         }
         l0_cache_->d_router_ids = static_cast<int32_t*>(alloc_d(64));
         l0_cache_->d_router_weights = static_cast<float*>(alloc_d(64));
-        l0_cache_->d_kv_segs = static_cast<aurex::detail::KvStreamWriteDesc*>(alloc_d(sizeof(aurex::detail::KvStreamWriteDesc)));
-        l0_cache_->h_kv_segs = static_cast<aurex::detail::KvStreamWriteDesc*>(alloc_h(sizeof(aurex::detail::KvStreamWriteDesc)));
+        l0_cache_->d_kv_segs = static_cast<aurex::KvStreamWriteDesc*>(alloc_d(sizeof(aurex::KvStreamWriteDesc)));
+        l0_cache_->h_kv_segs = static_cast<aurex::KvStreamWriteDesc*>(alloc_h(sizeof(aurex::KvStreamWriteDesc)));
         l0_cache_->d_argmax_scratch = static_cast<int32_t*>(alloc_d(320 * sizeof(int32_t)));
         l0_cache_->d_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(alloc_d(sizeof(aurex::ArgmaxMarginResult)));
         l0_cache_->h_argmax_out = static_cast<aurex::ArgmaxMarginResult*>(alloc_h(sizeof(aurex::ArgmaxMarginResult)));
@@ -1896,7 +1896,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
     const int kv_slot = kvOnly ? asyncKvSlot : -1;
     bf16* h_embed_ptr = (kv_slot >= 0) ? dc.h_embed_row_kv[kv_slot] : dc.h_embed_row;
     aurex::GraphControl* h_ctrl_ptr = (kv_slot >= 0) ? dc.h_ctrl_kv[kv_slot] : dc.h_ctrl;
-    aurex::detail::KvStreamWriteDesc* h_kv_segs_ptr = (kv_slot >= 0) ? dc.h_kv_segs_kv[kv_slot] : dc.h_kv_segs;
+    aurex::KvStreamWriteDesc* h_kv_segs_ptr = (kv_slot >= 0) ? dc.h_kv_segs_kv[kv_slot] : dc.h_kv_segs;
     const uint32_t sig_ev_idx = (kv_slot >= 0) ? static_cast<uint32_t>(2 + kv_slot) : 0u;
 
     const uint64_t cur_runtime_gen = target_.runtime_generation();
@@ -1938,12 +1938,12 @@ bool Qwen4ExpMtpDraft::TryStepL0(
         if (kv_stream) {
             ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
             draft_l0_check(zeMemAllocDevice(actx.ze_context(), &mdesc,
-                                            sizeof(aurex::detail::QsaKvStreamMapDesc), 64,
+                                            sizeof(aurex::QsaKvStreamMapDesc), 64,
                                             actx.ze_device(),
                                             reinterpret_cast<void**>(&entry.d_kv_maps)),
                            "draft alloc entry.d_kv_maps");
             auto& m = cache.kv_stream_map;
-            aurex::detail::QsaKvStreamMapDesc h_map{};
+            aurex::QsaKvStreamMapDesc h_map{};
             h_map.page_table = m.page_table.data_as<int32_t>();
             h_map.slot_block = m.slot_block.data_as<int32_t>();
             h_map.slot_stamp = m.slot_stamp.data_as<int32_t>();
@@ -2001,18 +2001,18 @@ bool Qwen4ExpMtpDraft::TryStepL0(
                        "draft copy d_ctrl");
         if (kv_stream) {
             draft_l0_check(zeCommandListAppendMemoryCopy(
-                               cl, dc.d_kv_segs, h_kv_segs_ptr, sizeof(aurex::detail::KvStreamWriteDesc),
+                               cl, dc.d_kv_segs, h_kv_segs_ptr, sizeof(aurex::KvStreamWriteDesc),
                                nullptr, 0, nullptr),
                            "draft copy d_kv_segs");
         }
         draft_l0_barrier(cl);
 
         // 2. Pre-FC RMSNorms (in parallel) + FC projections (in parallel) + broadcast add.
-        aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+        aurex::l0::append_hc_inject_add_grouped_rms_norm_bf16_l0(
             actx, cl, embed_.data_as<bf16>(), nullptr, nullptr,
             normEmbedding_->data_as<float>(), embedNorm_.data_as<bf16>(),
             eps_, 1, 1, hidden_, true);
-        aurex::detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(
+        aurex::l0::append_hc_inject_add_grouped_rms_norm_bf16_l0(
             actx, cl, const_cast<bf16*>(hidden), nullptr, nullptr,
             normHidden_->data_as<float>(), hiddenNorm_.data_as<bf16>(),
             eps_, 1, 1, hc_hidden_, true);
@@ -2022,7 +2022,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
         draft_append_bnb4_gemv_l0(actx, cl, fcHidden_, hiddenNorm_.data(), b.hidden4.data(), 4);
         draft_l0_barrier(cl);
 
-        aurex::detail::append_broadcast_add_rows_bf16_l0(
+        aurex::l0::append_broadcast_add_rows_bf16_l0(
             actx, cl, b.hidden4.data_as<bf16>(), embedFc_.data_as<bf16>(), 4, hidden_);
         draft_l0_barrier(cl);
 
@@ -2036,12 +2036,12 @@ bool Qwen4ExpMtpDraft::TryStepL0(
             const auto w_idxk = aurex::TensorView::make_2d(
                 const_cast<void*>(layer_.index_k_weight.data()), 128, hidden_, aurex::DType::BF16);
             const auto out_v = aurex::TensorView::make_1d(b.indexer_qk.data(), 128, aurex::DType::BF16);
-            aurex::detail::append_gemv_bf16_l0(actx, cl, w_idxk, x_v, out_v);
+            aurex::l0::append_gemv_bf16_l0(actx, cl, w_idxk, x_v, out_v);
         } else {
             const auto w_idxqk = aurex::TensorView::make_2d(
                 const_cast<void*>(layer_.index_qk_weight->data()), 640, hidden_, aurex::DType::BF16);
             const auto out_v = aurex::TensorView::make_1d(b.indexer_qk.data(), 640, aurex::DType::BF16);
-            aurex::detail::append_gemv_bf16_l0(actx, cl, w_idxqk, x_v, out_v);
+            aurex::l0::append_gemv_bf16_l0(actx, cl, w_idxqk, x_v, out_v);
         }
         draft_append_bnb4_gemv_l0(actx, cl, layer_.qkv_proj, b.x.data(), b.full_qkv.data(), 1);
         draft_l0_barrier(cl);
@@ -2049,7 +2049,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
         const int kv_stride = static_cast<int>(cache.k.shape(1));
         const aurex::DType kv_dtype = kv_int8 ? aurex::DType::I8 : aurex::DType::BF16;
         bf16* idx_k_bank_ptr = cache.indexer_k.data_as<bf16>() + static_cast<size_t>(ring_bank) * 4u * 128u;
-        aurex::detail::append_qsa_prepare_q_compress_k_ctrl_l0(
+        aurex::l0::append_qsa_prepare_q_compress_k_ctrl_l0(
             actx, cl,
             b.indexer_qk.data_as<bf16>(),
             sparse_phase ? layer_.index_q_norm_weight->data_as<bf16>() : nullptr,
@@ -2058,7 +2058,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
             cache.indexer_compressed_k.data_as<bf16>(),
             sparse_phase ? b.indexer_q.data_as<bf16>() : nullptr,
             dc.d_ctrl, 1, target_.cfg_.rope.rope_theta, tail_only);
-        aurex::detail::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
+        aurex::l0::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
             actx, cl,
             b.full_qkv.data_as<bf16>(),
             layer_.q_norm_weight->data_as<bf16>(),
@@ -2080,7 +2080,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
             draft_l0_barrier(cl);
             if (sparse_phase) {
                 const int score_stride = static_cast<int>(b.qsa_tile_block_scores.shape(1));
-                aurex::detail::append_qsa_score_and_select_blocks_ctrl_l0(
+                aurex::l0::append_qsa_score_and_select_blocks_ctrl_l0(
                     actx, cl,
                     b.indexer_q.data_as<bf16>(),
                     cache.indexer_compressed_k.data_as<bf16>(),
@@ -2090,7 +2090,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
                 draft_l0_barrier(cl);
             }
             if (kv_stream) {
-                aurex::detail::append_qsa_kv_stream_resolve_ctrl_l0(
+                aurex::l0::append_qsa_kv_stream_resolve_ctrl_l0(
                     actx, cl,
                     entry.d_kv_maps, dc.d_kv_segs,
                     cache.k.data(), cache.v.data(), kv_dtype,
@@ -2107,7 +2107,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
                 : (sparse_phase ? b.qsa_tile_active_blocks.data_as<int32_t>() : nullptr);
             const int sdpa_ab_stride = (sdpa_ab != nullptr) ? 516 : 0;
             const float sdpa_scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
-            aurex::detail::append_sdpa_decode_qsa_d256_ctrl_l0(
+            aurex::l0::append_sdpa_decode_qsa_d256_ctrl_l0(
                 actx, cl,
                 b.q.data_as<bf16>(),
                 cache.k.data(), cache.v.data(), kv_dtype,
@@ -2130,7 +2130,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
                                /*with_inject=*/true, eps_, hidden_, hc_lowrank_);
             draft_l0_barrier(cl);
 
-            aurex::detail::append_moe_front_fused_bf16_l0(
+            aurex::l0::append_moe_front_fused_bf16_l0(
                 actx, cl,
                 layer_.router_w->data_as<bf16>(),
                 layer_.shared_expert_gate_w->data_as<bf16>(),
@@ -2141,11 +2141,11 @@ bool Qwen4ExpMtpDraft::TryStepL0(
             draft_l0_barrier(cl);
 
             if (num_experts_ == 512) {
-                aurex::detail::append_router_softmax_topk512_bf16_l0(
+                aurex::l0::append_router_softmax_topk512_bf16_l0(
                     actx, cl, b.router_scores.data_as<bf16>(),
                     dc.d_router_ids, dc.d_router_weights, 1, top_k_, true);
             } else {
-                aurex::detail::append_router_softmax_topk256_bf16_l0(
+                aurex::l0::append_router_softmax_topk256_bf16_l0(
                     actx, cl, b.router_scores.data_as<bf16>(),
                     dc.d_router_ids, dc.d_router_weights, 1, top_k_, true);
             }
@@ -2160,7 +2160,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
 
             draft_append_bnb4_gate_up_swiglu_l0(
                 actx, cl, layer_.shared_gate_up_proj, b.x.data(), b.shared_inter_buf.data(), shared_inter_);
-            aurex::detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+            aurex::l0::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
                 actx, cl, d_draft_slots_, d_draft_slot_map_, dc.d_router_ids,
                 gu_nested_quant_map_dev_, b.x.data_as<bf16>(), draftH_.data_as<bf16>(),
                 1, top_k_, hidden_, intermediate_);
@@ -2168,7 +2168,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
 
             draft_append_bnb4_gemv_l0(
                 actx, cl, layer_.shared_down_proj, b.shared_inter_buf.data(), b.shared_out_buf.data(), 1);
-            aurex::detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+            aurex::l0::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
                 actx, cl, d_draft_slots_, d_draft_slot_map_, dc.d_router_ids,
                 dn_nested_quant_map_dev_, draftH_.data_as<bf16>(), draftDown_.data_as<float>(),
                 1, top_k_, intermediate_, hidden_);
@@ -2178,12 +2178,12 @@ bool Qwen4ExpMtpDraft::TryStepL0(
                 ze_event_handle_t ev_cpu_done = dc.events->event(6);
                 draft_l0_check(zeCommandListAppendWaitOnEvents(cl, 1, &ev_cpu_done),
                                "draft wait ev_cpu_done");
-                aurex::detail::append_moe_ordered_accumulate_bf16_l0(
+                aurex::l0::append_moe_ordered_accumulate_bf16_l0(
                     actx, cl, draftDown_.data_as<float>(), dc.h_cpu_out, dc.h_cpu_rank_to_row,
                     dc.d_router_weights, b.shared_out_buf.data_as<bf16>(), b.shared_gate_buf.data_as<bf16>(),
                     b.y.data_as<bf16>(), top_k_, hidden_);
             } else {
-                aurex::detail::append_moe_ordered_accumulate_bf16_l0(
+                aurex::l0::append_moe_ordered_accumulate_bf16_l0(
                     actx, cl, draftDown_.data_as<float>(), nullptr, nullptr,
                     dc.d_router_weights, b.shared_out_buf.data_as<bf16>(), b.shared_gate_buf.data_as<bf16>(),
                     b.y.data_as<bf16>(), top_k_, hidden_);
@@ -2204,7 +2204,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
                     target_.lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
                 const auto lx_v = aurex::TensorView::make_1d(b.x.data(), hidden_, aurex::DType::BF16);
                 const auto ly_v = aurex::TensorView::make_1d(b.logits.data(), target_.cfg_.vocab_size, aurex::DType::BF16);
-                aurex::detail::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, lx_v, ly_v, 64, nullptr);
+                aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, lx_v, ly_v, 64, nullptr);
             } else {
                 const auto w_v = aurex::TensorView::make_2d(
                     target_.lm_head_q8_weight_.data(), target_.cfg_.vocab_size, hidden_, aurex::DType::I8);
@@ -2213,11 +2213,11 @@ bool Qwen4ExpMtpDraft::TryStepL0(
                     target_.lm_head_q8_scale_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
                 const auto lx_v = aurex::TensorView::make_2d(b.x.data(), 1, hidden_, aurex::DType::BF16);
                 const auto ly_v = aurex::TensorView::make_2d(b.logits.data(), 1, target_.cfg_.vocab_size, aurex::DType::BF16);
-                aurex::detail::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, lx_v, ly_v, 64);
+                aurex::l0::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, lx_v, ly_v, 64);
             }
             if (with_argmax) {
                 draft_l0_barrier(cl);
-                aurex::detail::append_argmax_margin_rows_bf16_l0(
+                aurex::l0::append_argmax_margin_rows_bf16_l0(
                     actx, cl,
                     b.logits.data_as<bf16>(),
                     dc.d_argmax_scratch,
@@ -2247,7 +2247,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
     if (kv_stream) {
         const auto segs = cache.KvHostSegments(capacity);
         auto& dst = h_kv_segs_ptr[0];
-        dst = aurex::detail::KvStreamWriteDesc{};
+        dst = aurex::KvStreamWriteDesc{};
         for (int s = 0; s < segs.num_segments && s < 16; ++s) {
             dst.host_k[s] = segs.k[s];
             dst.host_v[s] = segs.v[s];

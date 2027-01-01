@@ -404,6 +404,7 @@ public:
     aurex::Context& aurex();
     std::shared_ptr<aurex::Context> aurex_shared();
     bool has_aurex() const noexcept { return static_cast<bool>(aurex_ctx_); }
+    void detach_aurex_context() noexcept;
 
     // USM Device memory allocation
     void* alloc_device(size_t bytes) {
@@ -617,7 +618,7 @@ public:
         clear_precomputed_argmax();
         clear_cached_device_token();
         workspaces_.clear();
-        aurex_ctx_.reset();
+        detach_aurex_context();
         free_device(scratchpad_);
         scratchpad_ = nullptr;
         scratchpad_capacity_ = 0;

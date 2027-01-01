@@ -436,7 +436,7 @@ void append_muse_glimmer_attention_ctrl_l0(
         auto k_v = aurex::TensorView::make_3d(const_cast<bf16*>(k_cache), num_kv_heads, kv_cap, head_dim, aurex::DType::BF16);
         auto v_v = aurex::TensorView::make_3d(const_cast<bf16*>(v_cache), num_kv_heads, kv_cap, head_dim, aurex::DType::BF16);
         auto o_v = aurex::TensorView::make_2d(out, seq_len, q_dim, aurex::DType::BF16);
-        (void)aurex::detail::append_sdpa_gqa_splitk_bf16_ctrl_l0(
+        (void)aurex::l0::append_sdpa_gqa_splitk_bf16_ctrl_l0(
             actx, cl, q_v, k_v, v_v, o_v, d_start_pos,
             num_heads, num_kv_heads, seq_len, kv_cap,
             /*scale=*/0.0f, sliding_window, &g_v, splitk_scratch);

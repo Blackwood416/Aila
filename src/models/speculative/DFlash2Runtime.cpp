@@ -1903,7 +1903,7 @@ bool DFlash2Runtime::TrySubmitQ4StageL0Rollback(Q4StageState& st,
                     static_cast<size_t>(li) * static_cast<size_t>(B) * static_cast<size_t>(st.backend->linear_all_dim_);
                 bf16* dummy_out = dummy_base + static_cast<size_t>(li) * per_layer_dummy_elems;
                 if (commit_len == 1) {
-                    aurex::detail::append_gdn_decode_esimd_bf16_l0(
+                    aurex::l0::append_gdn_decode_esimd_bf16_l0(
                         actx, gcl, lin_in,
                         layer.linear_conv1d_weight->data_as<bf16>(),
                         layer.linear_norm_weight->data_as<float>(),
@@ -1916,7 +1916,7 @@ bool DFlash2Runtime::TrySubmitQ4StageL0Rollback(Q4StageState& st,
                         /*sigmoid_gate=*/true, /*commit_history=*/true,
                         /*state_in=*/ckpt_state);
                 } else if (commit_len == 2) {
-                    aurex::detail::append_gdn_decode_2step_esimd_bf16_l0(
+                    aurex::l0::append_gdn_decode_2step_esimd_bf16_l0(
                         actx, gcl, lin_in,
                         layer.linear_conv1d_weight->data_as<bf16>(),
                         layer.linear_norm_weight->data_as<float>(),
@@ -1929,7 +1929,7 @@ bool DFlash2Runtime::TrySubmitQ4StageL0Rollback(Q4StageState& st,
                         /*sigmoid_gate=*/true, /*commit_history=*/true,
                         /*state_in=*/ckpt_state);
                 } else {
-                    aurex::detail::append_gdn_decode_3step_esimd_bf16_l0(
+                    aurex::l0::append_gdn_decode_3step_esimd_bf16_l0(
                         actx, gcl, lin_in,
                         layer.linear_conv1d_weight->data_as<bf16>(),
                         layer.linear_norm_weight->data_as<float>(),

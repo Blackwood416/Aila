@@ -1182,7 +1182,7 @@ void test_ml5_l0_ops_vs_eager(Context& ctx) {
         actx, cl, t_acc_g.data_as<float>(), h_cpu_out, h_cpu_mask,
         tw_l.data_as<float>(), t_rnw.data_as<bf16>(), ms_l.data_as<bf16>(), TK, L, eps);
     bar();
-    (void)aurex::detail::append_argmax_margin_rows_bf16_l0(
+    (void)aurex::l0::append_argmax_margin_rows_bf16_l0(
         actx, cl, t_logits.data_as<bf16>(), d_am_scratch, d_am_out, h_am_out, 1, vocab);
     bar();
 

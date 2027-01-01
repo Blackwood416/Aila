@@ -1021,9 +1021,9 @@ void MuseGlimmerBackend::EnsureRuntimeBuffers(Context& ctx, int count) {
         ((cfg_.num_attention_heads / cfg_.num_key_value_heads) % 4) == 0) {
         const int hq = cfg_.num_attention_heads;
         const size_t max_bytes = std::max({
-            aurex::detail::sdpa_gqa_splitk_scratch_bytes(hq, 1, 64),
-            aurex::detail::sdpa_gqa_splitk_scratch_bytes(hq, 4, 32),
-            aurex::detail::sdpa_gqa_splitk_scratch_bytes(hq, 16, 16)
+            aurex::l0::sdpa_gqa_splitk_scratch_bytes(hq, 1, 64),
+            aurex::l0::sdpa_gqa_splitk_scratch_bytes(hq, 4, 32),
+            aurex::l0::sdpa_gqa_splitk_scratch_bytes(hq, 16, 16)
         });
         sdpa_splitk_scratch_ = Tensor::allocate(
             ctx, {static_cast<int64_t>(max_bytes)}, aila::DType::u8);
@@ -1476,11 +1476,11 @@ MuseGlimmerBackend::L0SegmentedPlan* MuseGlimmerBackend::GetOrBuildL0Plan(
                                          : make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
             const auto y_v = (rows == 1) ? make_1d(out_ptr, out_dim, aurex::DType::BF16)
                                          : make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
-            aurex::detail::append_gemv_mlx_affine_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
+            aurex::l0::append_gemv_mlx_affine_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
         } else if (rows >= 5 && gs_ok && (in_dim % 64 == 0)) {
             const auto x_v = make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
             const auto y_v = make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
-            aurex::detail::append_gemm_mlx_affine_bf16_l0(actx, cl, x_v, w_v, s_v, b_v, y_v, bits, gs);
+            aurex::l0::append_gemm_mlx_affine_bf16_l0(actx, cl, x_v, w_v, s_v, b_v, y_v, bits, gs);
         } else {
             for (int off = 0; off < rows; off += 4) {
                 const int ch = std::min(4, rows - off);
@@ -1490,7 +1490,7 @@ MuseGlimmerBackend::L0SegmentedPlan* MuseGlimmerBackend::GetOrBuildL0Plan(
                 const auto y_v = (ch == 1)
                     ? make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
                     : make_2d(out_ptr + static_cast<size_t>(off) * out_dim, ch, out_dim, aurex::DType::BF16);
-                aurex::detail::append_gemv_mlx_affine_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
+                aurex::l0::append_gemv_mlx_affine_bf16_l0(actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
             }
         }
     };
@@ -1511,19 +1511,19 @@ MuseGlimmerBackend::L0SegmentedPlan* MuseGlimmerBackend::GetOrBuildL0Plan(
         if (single_pass_row && (in_dim % 256 == 0) && gs_ok) {
             const auto x_v = make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
             const auto y_v = make_2d(out_ptr, rows, ff_dim, aurex::DType::BF16);
-            aurex::detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
+            aurex::l0::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
                 actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
         } else if (rows >= 5 && rows <= 16 && gs_ok && (in_dim % 64 == 0) && (ff_dim % 64 == 0)) {
             const auto x_v = make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
             const auto y_v = make_2d(out_ptr, rows, ff_dim, aurex::DType::BF16);
-            aurex::detail::append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(
+            aurex::l0::append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(
                 actx, cl, x_v, w_v, s_v, b_v, y_v, bits, gs);
         } else {
             for (int off = 0; off < rows; off += 4) {
                 const int ch = std::min(4, rows - off);
                 const auto x_v = make_2d(in_ptr + static_cast<size_t>(off) * in_dim, ch, in_dim, aurex::DType::BF16);
                 const auto y_v = make_2d(out_ptr + static_cast<size_t>(off) * ff_dim, ch, ff_dim, aurex::DType::BF16);
-                aurex::detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
+                aurex::l0::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
                     actx, cl, w_v, s_v, b_v, x_v, y_v, bits, gs);
             }
         }
@@ -1546,7 +1546,7 @@ MuseGlimmerBackend::L0SegmentedPlan* MuseGlimmerBackend::GetOrBuildL0Plan(
     mg_ze_check(zeCommandListAppendMemoryCopy(cur_cl, hidden_.data(), host_embed_scratch_, act_bytes,
                                               nullptr, 0, nullptr), "copy embeds");
     barrier(cur_cl);
-    aurex::detail::append_rms_norm_unit_offset_bf16_l0(
+    aurex::l0::append_rms_norm_unit_offset_bf16_l0(
         actx, cur_cl, hidden_v, nullptr, hidden_v, cfg_.rms_norm_eps, /*unit_offset=*/false);
     barrier(cur_cl);
 
@@ -1559,7 +1559,7 @@ MuseGlimmerBackend::L0SegmentedPlan* MuseGlimmerBackend::GetOrBuildL0Plan(
         ++next_cap_idx;
     }
     const auto ln0_w_v = make_1d(layers_[0].input_ln_w.data(), H, aurex::DType::BF16);
-    aurex::detail::append_rms_norm_unit_offset_bf16_l0(
+    aurex::l0::append_rms_norm_unit_offset_bf16_l0(
         actx, cur_cl, hidden_v, &ln0_w_v, normed_v, cfg_.rms_norm_eps, /*unit_offset=*/true);
     barrier(cur_cl);
 
@@ -1570,17 +1570,17 @@ MuseGlimmerBackend::L0SegmentedPlan* MuseGlimmerBackend::GetOrBuildL0Plan(
         if (l + 1 < L) {
             const auto next_in_w_v = make_1d(layers_[static_cast<size_t>(l + 1)].input_ln_w.data(),
                                              H, aurex::DType::BF16);
-            aurex::detail::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
+            aurex::l0::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
                 actx, cl, proj_v, &post_ffn_w_v, hidden_v, &next_in_w_v, &normed_v,
                 cfg_.post_norm_eps, cfg_.rms_norm_eps, true, true);
             barrier(cl);
         } else if (fuse_final_norm) {
-            aurex::detail::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
+            aurex::l0::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
                 actx, cl, proj_v, &post_ffn_w_v, hidden_v, &final_w_v, &normed_v,
                 cfg_.post_norm_eps, cfg_.rms_norm_eps, true, false);
             barrier(cl);
         } else {
-            aurex::detail::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
+            aurex::l0::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
                 actx, cl, proj_v, &post_ffn_w_v, hidden_v, nullptr, nullptr,
                 cfg_.post_norm_eps, cfg_.rms_norm_eps, true, false);
             barrier(cl);
@@ -1590,7 +1590,7 @@ MuseGlimmerBackend::L0SegmentedPlan* MuseGlimmerBackend::GetOrBuildL0Plan(
                     hidden_.data_as<bf16>() + static_cast<size_t>(count - 1) * H,
                     1, H, aurex::DType::BF16);
                 const auto normed1_v = make_2d(normed_.data_as<bf16>(), 1, H, aurex::DType::BF16);
-                aurex::detail::append_rms_norm_unit_offset_bf16_l0(
+                aurex::l0::append_rms_norm_unit_offset_bf16_l0(
                     actx, cl, last_h_v, &final_w_v, normed1_v, cfg_.rms_norm_eps, /*unit_offset=*/false);
                 barrier(cl);
             }
@@ -1635,7 +1635,7 @@ MuseGlimmerBackend::L0SegmentedPlan* MuseGlimmerBackend::GetOrBuildL0Plan(
         barrier(cur_cl);
         const auto post_attn_w_v = make_1d(lw.post_attn_ln_w.data(), H, aurex::DType::BF16);
         const auto pre_ffn_w_v = make_1d(lw.pre_ffn_ln_w.data(), H, aurex::DType::BF16);
-        aurex::detail::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
+        aurex::l0::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
             actx, cur_cl, proj_v, &post_attn_w_v, hidden_v, &pre_ffn_w_v, &normed_v,
             cfg_.post_norm_eps, cfg_.rms_norm_eps, true, true);
         barrier(cur_cl);
@@ -1681,7 +1681,7 @@ MuseGlimmerBackend::L0SegmentedPlan* MuseGlimmerBackend::GetOrBuildL0Plan(
                                 nullptr, 0, nullptr),
                             "split H2D copy(partial)");
                 barrier(cur_cl);
-                aurex::detail::append_residual_add_bf16_l0(
+                aurex::l0::append_residual_add_bf16_l0(
                     actx, cur_cl, proj_v, partial_v, proj_v);
                 barrier(cur_cl);
             }

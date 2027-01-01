@@ -742,9 +742,9 @@ void test_decode_attention_splitk_l0_and_eager(Context& ctx) {
     };
     auto& actx = ctx.aurex();
     const size_t max_scratch = std::max({
-        aurex::detail::sdpa_gqa_splitk_scratch_bytes(Hq, 1, 64),
-        aurex::detail::sdpa_gqa_splitk_scratch_bytes(Hq, 4, 32),
-        aurex::detail::sdpa_gqa_splitk_scratch_bytes(Hq, 16, 16)
+        aurex::l0::sdpa_gqa_splitk_scratch_bytes(Hq, 1, 64),
+        aurex::l0::sdpa_gqa_splitk_scratch_bytes(Hq, 4, 32),
+        aurex::l0::sdpa_gqa_splitk_scratch_bytes(Hq, 16, 16)
     });
     Tensor scratch = Tensor::allocate(ctx, {static_cast<int64_t>(max_scratch)}, aila::DType::u8);
     int32_t* d_start_pos = sycl::malloc_device<int32_t>(1, ctx.queue());
