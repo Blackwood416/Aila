@@ -749,6 +749,21 @@ void PromptAndServerLimits(const Fixture& fixture) {
         const uint32_t expectedRem = longSettings.maxContextTokens - static_cast<uint32_t>(longAuto.promptIds.size());
         Expect(longAuto.autoMaxNewTokens && longAuto.options.generation.maxNewTokens == expectedRem,
                "Omitted max_tokens in 128K context should adapt to full remaining context");
+        // Clients (e.g. OpenAI-compatible agents) often echo /v1/models max_completion_tokens
+        // (= context_length - 1). Clamp cleanly to remaining context instead of returning 400.
+        auto agentBody = Request();
+        agentBody["max_completion_tokens"] = longSettings.maxNewTokens;
+        const auto agentPrep = PrepareChat(Serialize(agentBody), fixture.tokenizer, longSettings);
+        Expect(!agentPrep.autoMaxNewTokens && agentPrep.options.generation.maxNewTokens == expectedRem,
+               "Explicit max_completion_tokens exceeding remaining context should clamp cleanly");
+        Json::Value compBody(Json::objectValue);
+        compBody["model"] = longSettings.modelId;
+        compBody["prompt"] = "hello";
+        compBody["max_tokens"] = longSettings.maxNewTokens;
+        const auto compPrep = PrepareCompletion(Serialize(compBody), fixture.tokenizer, longSettings);
+        const uint32_t expectedCompRem = longSettings.maxContextTokens - static_cast<uint32_t>(compPrep.promptIds.size());
+        Expect(!compPrep.autoMaxNewTokens && compPrep.options.generation.maxNewTokens == expectedCompRem,
+               "Explicit /v1/completions max_tokens exceeding remaining context should clamp cleanly");
     }
     settings.maxContextTokens = 4096; --settings.maxPromptTokens;
     ExpectError([&] { PrepareChat(Serialize(body), fixture.tokenizer, settings); }, 400, "invalid_parameter", "messages");

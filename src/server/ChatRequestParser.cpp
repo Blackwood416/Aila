@@ -1138,14 +1138,14 @@ PreparedChat PrepareChat(std::string_view body, const Tokenizer& tokenizer, cons
         if (ids.empty() || ids.size() > settings.maxPromptTokens) {
             Invalid("messages", "Rendered prompt token count exceeds the server limit or is empty");
         }
+        if (ids.size() >= settings.maxContextTokens) {
+            throw ApiError(400, "context_length_exceeded", "Prompt fills or exceeds the configured context", "messages");
+        }
+        const uint32_t remaining = settings.maxContextTokens - static_cast<uint32_t>(ids.size());
         if (prepared.autoMaxNewTokens) {
-            if (ids.size() >= settings.maxContextTokens) {
-                throw ApiError(400, "context_length_exceeded", "Prompt fills or exceeds the configured context", "messages");
-            }
-            const uint32_t remaining = settings.maxContextTokens - static_cast<uint32_t>(ids.size());
             generation.maxNewTokens = std::min(settings.maxNewTokens, remaining);
-        } else if (ids.size() > settings.maxContextTokens || generation.maxNewTokens > settings.maxContextTokens - ids.size()) {
-            throw ApiError(400, "context_length_exceeded", "Prompt and requested completion do not fit the configured context", "max_completion_tokens");
+        } else if (generation.maxNewTokens > remaining) {
+            generation.maxNewTokens = remaining;
         }
         prepared.promptIds.reserve(ids.size());
         for (const int token : ids) {
@@ -1298,14 +1298,14 @@ PreparedChat PrepareCompletion(std::string_view body, const Tokenizer& tokenizer
     if (ids.empty() || ids.size() > settings.maxPromptTokens) {
         Invalid("prompt", "Prompt token count exceeds the server limit or is empty");
     }
+    if (ids.size() >= settings.maxContextTokens) {
+        throw ApiError(400, "context_length_exceeded", "Prompt fills or exceeds the configured context", "prompt");
+    }
+    const uint32_t remaining = settings.maxContextTokens - static_cast<uint32_t>(ids.size());
     if (prepared.autoMaxNewTokens) {
-        if (ids.size() >= settings.maxContextTokens) {
-            throw ApiError(400, "context_length_exceeded", "Prompt fills or exceeds the configured context", "prompt");
-        }
-        const uint32_t remaining = settings.maxContextTokens - static_cast<uint32_t>(ids.size());
         generation.maxNewTokens = std::min(settings.maxNewTokens, remaining);
-    } else if (ids.size() > settings.maxContextTokens || generation.maxNewTokens > settings.maxContextTokens - ids.size()) {
-        throw ApiError(400, "context_length_exceeded", "Prompt and requested completion do not fit the configured context", "max_tokens");
+    } else if (generation.maxNewTokens > remaining) {
+        generation.maxNewTokens = remaining;
     }
     prepared.promptIds.reserve(ids.size());
     for (const int token : ids) {

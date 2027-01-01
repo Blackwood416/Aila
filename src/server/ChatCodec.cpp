@@ -184,32 +184,29 @@ void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tok
     if (ids.empty() || ids.size() > settings.maxPromptTokens) {
         Invalid("messages", "Rendered multimodal prompt token count exceeds the server limit or is empty");
     }
-    if (prepared.autoMaxNewTokens) {
-        if (ids.size() >= settings.maxContextTokens) {
-            throw ApiError(400, "context_length_exceeded",
-                           "Multimodal prompt fills or exceeds the configured context",
-                           "messages");
-        }
-        const uint32_t remaining = settings.maxContextTokens - static_cast<uint32_t>(ids.size());
-        prepared.options.generation.maxNewTokens = std::min(settings.maxNewTokens, remaining);
-        if (prepared.autoThinkingReserve && prepared.options.thinkingBudget) {
-            const uint32_t maxNew = prepared.options.generation.maxNewTokens;
-            if (maxNew < 4096) {
-                prepared.options.thinkingBudget.reset();
-                prepared.chatRequest.generation_config.thinking_budget_tokens = -1;
-                prepared.autoThinkingReserve = false;
-            } else {
-                const uint32_t reserve = std::clamp<uint32_t>(maxNew / 4, 1024u, 8192u);
-                prepared.options.thinkingBudget->maxTokens = maxNew - reserve;
-                prepared.chatRequest.generation_config.thinking_budget_tokens =
-                    static_cast<int>(prepared.options.thinkingBudget->maxTokens);
-            }
-        }
-    } else if (ids.size() > settings.maxContextTokens ||
-        prepared.options.generation.maxNewTokens > settings.maxContextTokens - ids.size()) {
+    if (ids.size() >= settings.maxContextTokens) {
         throw ApiError(400, "context_length_exceeded",
-                       "Multimodal prompt and requested completion do not fit the configured context",
-                       "max_completion_tokens");
+                       "Multimodal prompt fills or exceeds the configured context",
+                       "messages");
+    }
+    const uint32_t remaining = settings.maxContextTokens - static_cast<uint32_t>(ids.size());
+    if (prepared.autoMaxNewTokens) {
+        prepared.options.generation.maxNewTokens = std::min(settings.maxNewTokens, remaining);
+    } else if (prepared.options.generation.maxNewTokens > remaining) {
+        prepared.options.generation.maxNewTokens = remaining;
+    }
+    if (prepared.autoThinkingReserve && prepared.options.thinkingBudget) {
+        const uint32_t maxNew = prepared.options.generation.maxNewTokens;
+        if (maxNew < 4096) {
+            prepared.options.thinkingBudget.reset();
+            prepared.chatRequest.generation_config.thinking_budget_tokens = -1;
+            prepared.autoThinkingReserve = false;
+        } else {
+            const uint32_t reserve = std::clamp<uint32_t>(maxNew / 4, 1024u, 8192u);
+            prepared.options.thinkingBudget->maxTokens = maxNew - reserve;
+            prepared.chatRequest.generation_config.thinking_budget_tokens =
+                static_cast<int>(prepared.options.thinkingBudget->maxTokens);
+        }
     }
     prepared.promptIds.clear();
     prepared.promptIds.reserve(ids.size());

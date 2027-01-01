@@ -25,6 +25,7 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
     struct Entry {
         uint64_t state_id = 0;
         uint64_t buffer_gen = 0;
+        uint64_t runtime_gen = 0;
         const void* hidden_ptr = nullptr;
         const void* k_ptr = nullptr;
         const void* v_ptr = nullptr;
@@ -58,6 +59,7 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
 
     struct CopyEntry {
         uint64_t state_id = 0;
+        uint64_t runtime_gen = 0;
         void* dst = nullptr;
         const void* src = nullptr;
         size_t bytes = 0;
@@ -88,8 +90,37 @@ struct Qwen4ExpMtpDraft::L0DraftCache {
     int sdpa_split = 64;
     bool last_step_was_l0 = false;
     int last_async_ev = -1;
+    uint64_t runtime_gen = 0;
     std::vector<Entry> entries;
     std::vector<CopyEntry> copy_entries;
+
+    void purge_for_runtime_gen(uint64_t cur_runtime_gen) noexcept {
+        if (runtime_gen == cur_runtime_gen) return;
+        if ((!entries.empty() || !copy_entries.empty() || last_async_ev >= 0) && actx) {
+            try { actx->sync_compute(); } catch (...) {}
+        }
+        for (auto& e : entries) {
+            if (e.cl) {
+                (void)zeCommandListDestroy(e.cl);
+                e.cl = nullptr;
+            }
+            if (e.d_kv_maps && actx && actx->ze_context()) {
+                (void)zeMemFree(actx->ze_context(), e.d_kv_maps);
+                e.d_kv_maps = nullptr;
+            }
+        }
+        entries.clear();
+        for (auto& c : copy_entries) {
+            if (c.cl) {
+                (void)zeCommandListDestroy(c.cl);
+                c.cl = nullptr;
+            }
+        }
+        copy_entries.clear();
+        last_async_ev = -1;
+        last_step_was_l0 = false;
+        runtime_gen = cur_runtime_gen;
+    }
 
     void destroy() noexcept {
         if (actx) {
@@ -1683,10 +1714,13 @@ bool Qwen4ExpMtpDraft::TryCopyHiddenL0Async(bf16* dst, const bf16* src, size_t e
     }
     auto& dc = *l0_cache_;
     auto& actx = *dc.actx;
+    const uint64_t cur_runtime_gen = target_.runtime_generation();
+    dc.purge_for_runtime_gen(cur_runtime_gen);
     const size_t bytes = elems * sizeof(bf16);
     L0DraftCache::CopyEntry* found = nullptr;
     for (auto& c : dc.copy_entries) {
-        if (c.state_id == state_id && c.dst == dst && c.src == src && c.bytes == bytes) {
+        if (c.state_id == state_id && c.runtime_gen == cur_runtime_gen &&
+            c.dst == dst && c.src == src && c.bytes == bytes) {
             found = &c;
             break;
         }
@@ -1701,6 +1735,7 @@ bool Qwen4ExpMtpDraft::TryCopyHiddenL0Async(bf16* dst, const bf16* src, size_t e
         }
         L0DraftCache::CopyEntry ce{};
         ce.state_id = state_id;
+        ce.runtime_gen = cur_runtime_gen;
         ce.dst = dst;
         ce.src = src;
         ce.bytes = bytes;
@@ -1864,9 +1899,13 @@ bool Qwen4ExpMtpDraft::TryStepL0(
     aurex::detail::KvStreamWriteDesc* h_kv_segs_ptr = (kv_slot >= 0) ? dc.h_kv_segs_kv[kv_slot] : dc.h_kv_segs;
     const uint32_t sig_ev_idx = (kv_slot >= 0) ? static_cast<uint32_t>(2 + kv_slot) : 0u;
 
+    const uint64_t cur_runtime_gen = target_.runtime_generation();
+    dc.purge_for_runtime_gen(cur_runtime_gen);
+
     L0DraftCache::Entry* found = nullptr;
     for (auto& e : dc.entries) {
         if (e.state_id == state.state_id && e.buffer_gen == state.buffer_gen &&
+            e.runtime_gen == cur_runtime_gen &&
             e.hidden_ptr == hidden && e.k_ptr == k_ptr && e.v_ptr == v_ptr &&
             e.k_scale_ptr == ks_ptr && e.v_scale_ptr == vs_ptr &&
             e.idx_k_ptr == ik_ptr && e.comp_k_ptr == ck_ptr && e.pt_ptr == pt_ptr &&
@@ -1918,6 +1957,7 @@ bool Qwen4ExpMtpDraft::TryStepL0(
         }
         entry.state_id = state.state_id;
         entry.buffer_gen = state.buffer_gen;
+        entry.runtime_gen = cur_runtime_gen;
         entry.hidden_ptr = hidden;
         entry.k_ptr = k_ptr;
         entry.v_ptr = v_ptr;
