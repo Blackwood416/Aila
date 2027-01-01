@@ -667,6 +667,12 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_MUSE_ONEDNN_M1_BF16_SCALES` | bool | `0` | Use BF16 weight scales instead of F32 in oneDNN `s8xs4` per-token prefill mode. |
 | `AILA_MUSE_ONEDNN_TAIL_MIN_M` | int | `384` | Skip oneDNN cold-JIT compilation for uncached non-multiple-of-64 tails below this M (`0` disables). |
 | `AILA_MUSE_FUSED_SWIGLU_QUANT` | bool | `1` | Fuse SwiGLU activation with dynamic INT8 quantization into oneDNN `s8xs4` `down_proj` prefill. |
+| `AILA_DFLASH2_FUSED_QKV` | bool | `1` | Fuse DFlash2 INT4Sym Q/K/V weights into one `s4_ba` matrix for `ForwardBlockBatch`. |
+| `AILA_MUSE_DFLASH2_BATCH` | bool | `1` | Enable batched DFlash2 draft forward path (`ForwardBlockBatch`) using oneDNN `s4_ba`. |
+| `AILA_DF2_FUSE_CONV_RES` | bool | `1` | Fuse residual add into DFlash2 grouped convolution kernel in `ForwardBlockBatch`. |
+| `AILA_DF2_PACK_KERNEL` | bool | `1` | Use fused GPU pack kernel for DFlash2 batch Q/K/V buffer assembly. |
+| `AILA_DF2_LPROF` | bool | `0` | Log per-stage timing breakdown inside `DFlash2DraftModel::ForwardBlockBatch`. |
+| `AILA_DFLASH2_L0_BF16_GEMM` | bool | `1` | Use BF16 GEMM path inside DFlash2 Level Zero draft command lists when available. |
 
 ---
 

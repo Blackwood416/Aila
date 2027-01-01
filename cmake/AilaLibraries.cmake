@@ -498,7 +498,7 @@ add_library(AilaDFlash2Draft STATIC
 )
 target_compile_definitions(AilaDFlash2Draft PRIVATE AILA_STATIC_LIB)
 target_link_libraries(AilaDFlash2Draft PRIVATE AilaSyclKernelOptions)
-target_link_libraries(AilaDFlash2Draft PUBLIC AilaCoreOps)
+target_link_libraries(AilaDFlash2Draft PUBLIC AilaCoreOps AilaModelDense)
 target_include_directories(AilaDFlash2Draft PUBLIC
     "${PROJECT_SOURCE_DIR}/include"
     "${PROJECT_SOURCE_DIR}/src"

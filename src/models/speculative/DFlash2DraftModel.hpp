@@ -13,20 +13,24 @@
 #include <random>
 #include <vector>
 
+namespace ops { struct DFlash2DraftTree; }
+
 namespace aila {
 
 enum class DFlash2QuantMode {
-    BF16 = 0,          // Q0: all weights BF16 (baseline)
-    NF4Backbone = 1,   // Q1: 5-layer q/k/v/o/gate/up/down NF4 (gs=64, F32 absmax); fc/conv/selector BF16
-    NF4BackboneFc = 2, // Q2: Q1 + feature projection fc NF4; conv/selector BF16
-    NF4AllLinear = 3,  // Q3: Q2 + conv kernel_projection + selector hidden_projection NF4; norms/codebooks BF16
-    Mlx8BackboneFc = 4, // MLX affine 8-bit: backbone + fc (gs=64); conv/selector BF16
-    Mlx6BackboneFc = 5, // MLX affine 6-bit: backbone + fc (gs=64); conv/selector BF16
-    Mlx4BackboneFc = 6, // MLX affine 4-bit: backbone + fc (gs=64); conv/selector BF16
-    Mlx3BackboneFc = 7, // MLX affine 3-bit: backbone + fc (gs=64); conv/selector BF16
-    Mlx2BackboneFc = 8, // MLX affine 2-bit: backbone + fc (gs=64); conv/selector BF16
-    Mlx5BackboneFc = 9, // MLX affine 5-bit: backbone + fc (gs=64); conv/selector BF16
-    Mlx4AllLinear = 10, // MLX affine 4-bit: backbone + fc + conv kernel_proj + selector hidden_proj
+    BF16 = 0,              // Q0: all weights BF16 (baseline)
+    NF4Backbone = 1,       // Q1: 5-layer q/k/v/o/gate/up/down NF4 (gs=64, F32 absmax); fc/conv/selector BF16
+    NF4BackboneFc = 2,     // Q2: Q1 + feature projection fc NF4; conv/selector BF16
+    NF4AllLinear = 3,      // Q3: Q2 + conv kernel_projection + selector hidden_projection NF4; norms/codebooks BF16
+    Mlx8BackboneFc = 4,    // MLX affine 8-bit: backbone + fc (gs=64); conv/selector BF16
+    Mlx6BackboneFc = 5,    // MLX affine 6-bit: backbone + fc (gs=64); conv/selector BF16
+    Mlx4BackboneFc = 6,    // MLX affine 4-bit: backbone + fc (gs=64); conv/selector BF16
+    Mlx3BackboneFc = 7,    // MLX affine 3-bit: backbone + fc (gs=64); conv/selector BF16
+    Mlx2BackboneFc = 8,    // MLX affine 2-bit: backbone + fc (gs=64); conv/selector BF16
+    Mlx5BackboneFc = 9,    // MLX affine 5-bit: backbone + fc (gs=64); conv/selector BF16
+    Mlx4AllLinear = 10,    // MLX affine 4-bit: backbone + fc + conv kernel_proj + selector hidden_proj
+    INT4SymBackboneFc = 11, // Q4: 5-layer backbone + fc INT4Sym (gs=64, BF16 scales, scale-factored dpas)
+    INT4SymAllLinear = 12,  // Q5: Q4 + conv kernel_projection + selector hidden_projection INT4Sym
 };
 
 inline int DFlash2QuantModeMlxBits(DFlash2QuantMode mode) noexcept {
@@ -48,17 +52,19 @@ inline bool DFlash2QuantModeIsMlx(DFlash2QuantMode mode) noexcept {
 
 inline const char* DFlash2QuantModeName(DFlash2QuantMode mode) noexcept {
     switch (mode) {
-        case DFlash2QuantMode::BF16:           return "Q0/bf16";
-        case DFlash2QuantMode::NF4Backbone:    return "Q1/nf4-backbone";
-        case DFlash2QuantMode::NF4BackboneFc:  return "Q2/nf4-backbone-fc";
-        case DFlash2QuantMode::NF4AllLinear:   return "Q3/nf4-all-linear";
-        case DFlash2QuantMode::Mlx8BackboneFc: return "mlx8/backbone-fc";
-        case DFlash2QuantMode::Mlx6BackboneFc: return "mlx6/backbone-fc";
-        case DFlash2QuantMode::Mlx4BackboneFc: return "mlx4/backbone-fc";
-        case DFlash2QuantMode::Mlx3BackboneFc: return "mlx3/backbone-fc";
-        case DFlash2QuantMode::Mlx2BackboneFc: return "mlx2/backbone-fc";
-        case DFlash2QuantMode::Mlx5BackboneFc: return "mlx5/backbone-fc";
-        case DFlash2QuantMode::Mlx4AllLinear:  return "mlx4/all-linear";
+        case DFlash2QuantMode::BF16:              return "Q0/bf16";
+        case DFlash2QuantMode::NF4Backbone:       return "Q1/nf4-backbone";
+        case DFlash2QuantMode::NF4BackboneFc:     return "Q2/nf4-backbone-fc";
+        case DFlash2QuantMode::NF4AllLinear:      return "Q3/nf4-all-linear";
+        case DFlash2QuantMode::Mlx8BackboneFc:    return "mlx8/backbone-fc";
+        case DFlash2QuantMode::Mlx6BackboneFc:    return "mlx6/backbone-fc";
+        case DFlash2QuantMode::Mlx4BackboneFc:    return "mlx4/backbone-fc";
+        case DFlash2QuantMode::Mlx3BackboneFc:    return "mlx3/backbone-fc";
+        case DFlash2QuantMode::Mlx2BackboneFc:    return "mlx2/backbone-fc";
+        case DFlash2QuantMode::Mlx5BackboneFc:    return "mlx5/backbone-fc";
+        case DFlash2QuantMode::Mlx4AllLinear:     return "mlx4/all-linear";
+        case DFlash2QuantMode::INT4SymBackboneFc: return "Q4/int4sym-backbone-fc";
+        case DFlash2QuantMode::INT4SymAllLinear:  return "Q5/int4sym-all-linear";
     }
     return "Q0/bf16";
 }
@@ -75,9 +81,11 @@ inline DFlash2QuantMode ParseDFlash2QuantMode(const std::string& raw) {
     if (raw == "mlx3" || raw == "MLX3" || raw == "mlx3-backbone-fc") return DFlash2QuantMode::Mlx3BackboneFc;
     if (raw == "mlx2" || raw == "MLX2" || raw == "mlx2-backbone-fc") return DFlash2QuantMode::Mlx2BackboneFc;
     if (raw == "mlx4-all" || raw == "MLX4-ALL" || raw == "mlx4-all-linear") return DFlash2QuantMode::Mlx4AllLinear;
+    if (raw == "q4" || raw == "Q4" || raw == "int4sym" || raw == "int4sym-backbone-fc") return DFlash2QuantMode::INT4SymBackboneFc;
+    if (raw == "q5" || raw == "Q5" || raw == "int4sym-all" || raw == "int4sym-all-linear") return DFlash2QuantMode::INT4SymAllLinear;
     throw std::invalid_argument(
         "Unknown DFlash2 quant mode: " + raw +
-        " (expected bf16|nf4|q1|q2|q3|mlx2|mlx3|mlx4|mlx4-all|mlx5|mlx6|mlx8)");
+        " (expected bf16|nf4|q1|q2|q3|q4|q5|int4sym|int4sym-all|mlx2|mlx3|mlx4|mlx4-all|mlx5|mlx6|mlx8)");
 }
 
 struct DFlash2LoadOptions {
@@ -134,8 +142,56 @@ public:
         std::vector<bf16> suspended_kv;
         int suspended_start_pos = 0;
         int suspended_count = 0;
+        // C1l: Host-side token history for zero-VRAM Prompt Lookup inside DFlash-2.
+        // lookup_tokens[i] mirrors KV position i (0 <= i < prefix_len).
+        std::vector<int32_t> lookup_tokens;
+        int lookup_cooldown = 0;
+        // C10-2: Single-slot speculative Stage 0 prefetch on confident Prompt Lookup streaks.
+        int lookup_full_streak = 0;
+        bool spec_s0_valid = false;
+        int spec_s0_start_pos = 0;
+        int spec_s0_match_pos = -1;
+        uint32_t spec_s0_slot = 0;
+        std::vector<int32_t> spec_s0_ids;
 
-        void Reset() noexcept { prefix_len = 0; }
+        void ClearSpecS0() noexcept {
+            spec_s0_valid = false;
+            spec_s0_start_pos = 0;
+            spec_s0_match_pos = -1;
+            spec_s0_slot = 0;
+            spec_s0_ids.clear();
+        }
+
+        void Reset() noexcept {
+            prefix_len = 0;
+            lookup_tokens.clear();
+            lookup_cooldown = 0;
+            lookup_full_streak = 0;
+            ClearSpecS0();
+        }
+        void TruncateTokens(int new_len) noexcept {
+            if (new_len < 0) new_len = 0;
+            if (static_cast<size_t>(new_len) < lookup_tokens.size()) {
+                lookup_tokens.resize(static_cast<size_t>(new_len));
+            }
+            lookup_cooldown = 0;
+            lookup_full_streak = 0;
+            ClearSpecS0();
+        }
+        void RecordTokens(int start_pos, const int32_t* toks, int count) {
+            if (!toks || count <= 0 || start_pos < 0) return;
+            const size_t need = static_cast<size_t>(start_pos) + static_cast<size_t>(count);
+            if (start_pos == 0) {
+                lookup_tokens.assign(toks, toks + count);
+                return;
+            }
+            if (static_cast<size_t>(start_pos) <= lookup_tokens.size()) {
+                if (need > lookup_tokens.size()) lookup_tokens.resize(need);
+                for (int i = 0; i < count; ++i) {
+                    lookup_tokens[static_cast<size_t>(start_pos + i)] = toks[i];
+                }
+            }
+        }
     };
 
     DFlash2DraftModel();
@@ -196,7 +252,9 @@ public:
                                 std::vector<int32_t>& out_tokens,
                                 const DFlash2DraftSamplingParams* sample_params = nullptr,
                                 DFlash2DraftDist* out_dist = nullptr,
-                                std::vector<float>* out_margins = nullptr);
+                                std::vector<float>* out_margins = nullptr,
+                                ::ops::DFlash2DraftTree* out_tree = nullptr,
+                                int tree_max_children = 6);
 
     // Direct entry point from precomputed Top-K candidates (for unit testing & InferRef alignment).
     void SelectTokensFromTopK(Context& ctx,
@@ -223,7 +281,31 @@ public:
                                 std::vector<int32_t>& out_tokens,
                                 std::vector<float>* out_margins = nullptr,
                                 const DFlash2DraftSamplingParams* sample_params = nullptr,
-                                DFlash2DraftDist* out_dist = nullptr);
+                                DFlash2DraftDist* out_dist = nullptr,
+                                ::ops::DFlash2DraftTree* out_tree = nullptr,
+                                int tree_max_children = 6);
+
+    // Stage 2C: Batched draft forward across c=2..4 sessions (M = c * block_size <= 64).
+    // Reads the 5 drafter layers ONCE through oneDNN 3.13.2 (in-place s4_ba, 0 extra weight VRAM)
+    // and writes the c * (block_size - 1) prediction hidden rows contiguously into out_pred_hidden.
+    bool SupportsBatchDraft() const noexcept;
+    bool ForwardBlockBatch(Context& ctx,
+                           const std::vector<const State*>& states,
+                           const std::vector<const bf16*>& anchor_embeds_host,
+                           const bf16* mask_embeds_dev,
+                           const std::vector<int>& start_positions,
+                           bf16* out_pred_hidden_dev);
+    // Batched Top-K + selector hidden projection across cd sessions (1 launch instead of cd).
+    void BatchSelectTokensFromLogits(Context& ctx,
+                                     const bf16* pred_hidden_dev,
+                                     const bf16* unary_logits_dev,
+                                     const std::vector<int32_t>& anchor_token_ids,
+                                     std::vector<std::vector<int32_t>>& out_tokens,
+                                     const std::vector<const DFlash2DraftSamplingParams*>& sample_params,
+                                     std::vector<DFlash2DraftDist*>& out_dists,
+                                     std::vector<std::vector<float>*>& out_margins,
+                                     std::vector<::ops::DFlash2DraftTree*>* out_trees = nullptr,
+                                     int tree_max_children = 4);
 
     // Wait for any pending SYCL/L0 AppendTargetContext barriers before cross-queue/reset work.
     void WaitPendingContextSync();
@@ -237,6 +319,11 @@ public:
     size_t EstimatePdDraftBytes(const State& state) const;
     size_t ExportPdDraftState(Context& ctx, State& state, void* dst, size_t capacity);
     bool ImportPdDraftState(Context& ctx, State& state, const void* src, size_t size, int expectedTargetLength);
+    // C11-2b: Prefix-cache exact-aligned KV tail export/import (capped to sliding_window, no redundant SaveSnapshot).
+    bool ExportPrefixCacheKv(Context& ctx, const State& state, int target_end_pos,
+                             int& out_start_pos, int& out_count, std::vector<uint8_t>& out_bytes);
+    bool ImportPrefixCacheKv(Context& ctx, State& state, int expected_prefix_len,
+                             int start_pos, int count, const void* bytes, size_t byte_size);
 
 private:
     struct Nf4LinearWeight {
@@ -244,6 +331,8 @@ private:
         Tensor absmax;   // [N, K/64] f32 or bf16
         int out_features = 0;
         int in_features = 0;
+        bool is_int4sym = false;
+        bool s4_ba = false;
         bool valid() const noexcept { return packed.valid() && absmax.valid(); }
     };
 
@@ -277,6 +366,7 @@ private:
         Linear q_proj, k_proj, v_proj, o_proj;
         Nf4LinearWeight q_proj_nf4, k_proj_nf4, v_proj_nf4, o_proj_nf4;
         MlxLinearWeight q_proj_mlx, k_proj_mlx, v_proj_mlx, o_proj_mlx;
+        Nf4LinearWeight qkv_nf4; // optional fused [q_dim + 2*kv_dim, H/2] for ForwardBlockBatch (AILA_DFLASH2_FUSED_QKV=1)
         Tensor q_norm_w, k_norm_w;
         Tensor gate_proj_w, up_proj_w, down_proj_w;
         Linear gate_proj, up_proj, down_proj;
@@ -340,6 +430,7 @@ private:
     Tensor o_out_buf_;         // [B, H] bf16
     Tensor gate_buf_;          // [B, inter] bf16
     Tensor up_buf_;            // [B, inter] bf16
+    Tensor gu_scratch_buf_;    // [B, 2*inter] bf16 (unfused b256 gate_up scratch)
     Tensor mlp_out_buf_;       // [B, H] bf16
     Tensor draft_hidden_out_;  // [B, H] bf16
 
@@ -349,6 +440,34 @@ private:
     Tensor topk_ids_dev_;      // [B-1, K] s32
     Tensor topk_vals_dev_;     // [B-1, K] f32
     Tensor selected_toks_dev_; // [B-1] s32
+    Tensor selected_margins_dev_; // [B-1] f32
+    // Stage 2C lazy batch draft scratch (M = c * B <= 64).
+    int batch_cap_rows_ = 0;
+    Tensor batch_h_buf_;
+    Tensor batch_normed_buf_;
+    Tensor batch_conv_delta_buf_;
+    Tensor batch_conv_out_buf_;
+    Tensor batch_q_buf_;
+    Tensor batch_k_cur_buf_;
+    Tensor batch_v_cur_buf_;
+    Tensor batch_qkv_buf_;
+    Tensor batch_attn_out_buf_;
+    Tensor batch_o_out_buf_;
+    Tensor batch_gate_buf_;
+    Tensor batch_up_buf_;
+    Tensor batch_gu_buf_;
+    Tensor batch_mlp_out_buf_;
+    Tensor batch_hidden_out_;
+    Tensor batch_attn_partial_o_;
+    Tensor batch_attn_partial_m_;
+    Tensor batch_attn_partial_l_;
+    Tensor batch_prefix_lens_dev_;
+    int batch_topk_cap_rows_ = 0;
+    Tensor batch_sel_proj_h_;
+    Tensor batch_topk_scratch_vals_;
+    Tensor batch_topk_scratch_ids_;
+    Tensor batch_topk_ids_dev_;
+    Tensor batch_topk_vals_dev_;
     struct DraftL0Plan;
     std::unique_ptr<DraftL0Plan> l0_plan_;
     struct CtxL0Plan;

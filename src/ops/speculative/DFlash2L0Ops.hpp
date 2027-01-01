@@ -79,6 +79,35 @@ void append_dflash2_block_attention_splitk_ctrl_bf16_l0(
     int block_size, int kv_capacity, int num_heads, int num_kv_heads,
     int head_dim, int is_causal, int sliding_window);
 
+struct DFlash2BatchAttnSlots {
+    static constexpr int kMaxSlots = 4;
+    const bf16* k_cache[kMaxSlots]{};
+    const bf16* v_cache[kMaxSlots]{};
+    int kv_capacity[kMaxSlots]{};
+};
+
+// Stage 2H: Batched zero-barrier SG16 Split-K FlashDecoding across c<=4 sessions
+// (1 Stage-1 + 1 Stage-2 launch instead of 2*c!).
+void dflash2_block_attention_splitk_batch_sycl(
+    sycl::queue& q,
+    const bf16* q_all, const bf16* k_cur_all, const bf16* v_cur_all,
+    const DFlash2BatchAttnSlots& slots, bf16* out_all,
+    const int32_t* d_prefix_lens,
+    float* partial_o, float* partial_m, float* partial_l,
+    int c, int block_size, int num_heads, int num_kv_heads,
+    int is_causal, int sliding_window,
+    int q_ld = 0, int kv_ld = 0);
+
+// Stage 2C: SYCL launcher for the exact zero-barrier SG16 Split-K FlashDecoding kernel (head_dim=128).
+void dflash2_block_attention_splitk_sycl(
+    sycl::queue& q,
+    const bf16* q_buf, const bf16* k_cur, const bf16* v_cur,
+    const bf16* k_cache, const bf16* v_cache, bf16* out,
+    const int32_t* d_prefix_len,
+    float* partial_o, float* partial_m, float* partial_l,
+    int block_size, int kv_capacity, int num_heads, int num_kv_heads,
+    int is_causal, int sliding_window);
+
 void append_dflash2_write_ctx_kv_ctrl_bf16_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
     const bf16* k_in, const bf16* v_in, const bf16* k_norm_weight,
