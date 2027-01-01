@@ -605,7 +605,9 @@ public:
         bool captured = false;
         if (dflash2_ && qs.dflash2State) {
             const bool contiguous = (startPos == 0) || (qs.dflash2Valid && qs.dflash2State->prefix_len == startPos);
-            if (!visionActive && contiguous && !legacyPrefillLogits) {
+            // The drafter consumes target hidden rows, so image rows are ordinary context for it.
+            const bool visionCapturable = session.VisionTextReplayEnabled() && !backend_.is_pipeline_head();
+            if ((!visionActive || visionCapturable) && contiguous && !legacyPrefillLogits) {
                 dflash2_->BeginAuxCapture(ctx, backend_, count);
                 captured = true;
             }
@@ -685,7 +687,8 @@ public:
                 curLen < 1 || curLen + 2 > maxSeqLen) {
                 return std::nullopt;
             }
-            if (q4eSession.HasVisionOrMrope()) return std::nullopt;
+            // Same boundary as MTP: the whole four-token QSA block must be past the explicit MRoPE prompt.
+            if (!q4eSession.CanReplayTextSuffix()) return std::nullopt;
             const int effWidth = std::min(maxWidth > 0 ? maxWidth : blockSize,
                                           std::min(blockSize, maxSeqLen - curLen));
             if (effWidth < 2) return std::nullopt;

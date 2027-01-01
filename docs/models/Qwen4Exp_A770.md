@@ -171,7 +171,7 @@ For text-only generation — supporting **both greedy and lossless speculative s
   - Aligns `PrefillQwen4Exp` with `AILA_Q35_PREFILL_CHUNK=8192` and caps `dflash2_capture_` (`aux_row_offset`) to the trailing `sliding_window + block_size` (`2056` rows = `40.2 MB` transient peak), holding 6.4K–216K long-context prefill within `~0.8–1.5%` of the non-DFlash2 baseline.
 - **Server Multi-Turn / Offload / Warmup Parity & Fallback Safety**:
   - `DFlash2DraftModel` & `DFlash2Runtime` implement `SaveSnapshot` / `RestoreSnapshot` and `SuspendState` / `ResumeState` parity with built-in MTP for multi-session prefix cache rollback and idle session VRAM offload (`AILA_Q4E_IDLE_SESSION_OFFLOAD`), plus startup warmup in `LoadedModel`.
-  - Text-only requests (greedy or sampled with `top_k <= 64`, `AILA_DEVICE_SAMPLING=1`, and no penalties; plus `thinking_budget <= 0` in standalone CLI) use windowed `ForwardWindow` (up to 8 tokens/step on Qwen4, 16 on Qwen3.5); penalties, `top_k > 64`, host-forced sampling, and vision requests transparently fall back to standard single-token decode while keeping `DFlash2` context synchronized.
+  - Text-only requests (greedy or sampled with `top_k <= 64`, `AILA_DEVICE_SAMPLING=1`, and no penalties; plus `thinking_budget <= 0` in standalone CLI) use windowed `ForwardWindow` (up to 8 tokens/step on Qwen4, 16 on Qwen3.5); penalties, `top_k > 64`, host-forced sampling, and vision requests transparently fall back to standard single-token decode while keeping `DFlash2` context synchronized. On a single GPU, `AILA_Q4E_VISION_TEXT_REPLAY=1` also enables windowed decode for the text that follows an image prompt.
 
 ### A770 16 GB Linux Measured Scoreboard (`Qwen4-35B-A3B BNB NF4`, Greedy, No-Think)
 
