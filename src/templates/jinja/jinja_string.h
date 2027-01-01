@@ -38,6 +38,7 @@ struct string {
     void mark_input();
 
     std::string str() const;
+    bool equals(const string & other) const;
     size_t length() const;
     void hash_update(hasher & hash) const noexcept;
     bool all_parts_are_input() const;

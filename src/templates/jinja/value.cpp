@@ -1291,7 +1291,8 @@ const func_builtins & value_object_t::get_builtins() const {
             //const bool case_sensitive = val_case->as_bool(); // undefined == false
             const bool reverse = val_reverse->as_bool(); // undefined == false
             const bool by_value = is_val<value_string>(val_by) && val_by->as_string().str() == "value" ? true : false;
-            auto result = mk_val<value_object>(val_input); // copy
+            auto result = mk_val<value_object>();
+            result->val_obj = val_input->val_obj;
             std::sort(result->val_obj.begin(), result->val_obj.end(), [&](const auto & a, const auto & b) {
                 if (by_value) {
                     return value_compare(a.second, b.second, reverse ? value_compare_op::gt : value_compare_op::lt);
@@ -1299,6 +1300,7 @@ const func_builtins & value_object_t::get_builtins() const {
                     return value_compare(a.first, b.first, reverse ? value_compare_op::gt : value_compare_op::lt);
                 }
             });
+            result->rebuild_index();
             return result;
         }},
         {"join", object_join_not_implemented},

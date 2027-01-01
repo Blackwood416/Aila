@@ -220,6 +220,157 @@ void run_chat_template_engine_tests() {
         AILA_CHAT_EXPECT_TRUE(!render_template("{% set a = ['a', 'b', 'c'] %}{{ a[::0] | join('') }}", text, err));
         AILA_CHAT_EXPECT_TRUE(err.find("zero") != std::string::npos);
     }
+
+    // lexical scope chaining: loop variable shadowing and inner set isolation
+    {
+        std::string text;
+        std::string err;
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% set x = 'outer' %}{% set y = 'keep' %}"
+            "{% for x in ['a', 'b'] %}{% set y = x %}{{ x }}:{{ y }}|{% endfor %}"
+            "{{ x }}:{{ y }}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("a:a|b:b|outer:keep"));
+
+        // Nested loop shadowing of loop variable and `loop` object
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% set item = 'root' %}"
+            "{% for item in ['A', 'B'] %}"
+            "{{ loop.index }}:{{ item }}("
+            "{% for item in [1, 2] %}{{ loop.index }}:{{ item }}{% if not loop.last %},{% endif %}{% endfor %}"
+            ")={{ item }}|{% endfor %}{{ item }}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("1:A(1:1,2:2)=A|2:B(1:1,2:2)=B|root"));
+    }
+
+    // namespace mutations inside loops and macros
+    {
+        std::string text;
+        std::string err;
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% set ns = namespace(sum=0, last='') %}"
+            "{% for v in [1, 2, 3, 4] %}"
+            "{% set ns.sum = ns.sum + v %}"
+            "{% set ns.last = v | string %}"
+            "{% endfor %}"
+            "{{ ns.sum }}:{{ ns.last }}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("10:4"));
+
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% set ns = namespace(log='') %}"
+            "{% macro record(tag, val) %}"
+            "{% set ns.log = ns.log + tag + '=' + (val | string) + ';' %}"
+            "{% endmacro %}"
+            "{% for i in [1, 2, 3] %}{{ record('k', i) }}{% endfor %}"
+            "{{ ns.log }}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("k=1;k=2;k=3;"));
+    }
+
+    // filtered `for ... if` loops
+    {
+        std::string text;
+        std::string err;
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% set x = 'outer' %}"
+            "{% for x in [1, 2, 3, 4, 5, 6] if x % 2 == 0 %}"
+            "{{ loop.index }}/{{ loop.length }}:{{ x }}{% if not loop.last %},{% endif %}"
+            "{% endfor %}|{{ x }}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("1/3:2,2/3:4,3/3:6|outer"));
+
+        // Filtered loop where no item matches falls through to else block
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% for x in [1, 3, 5] if x % 2 == 0 %}{{ x }}{% else %}empty{% endfor %}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("empty"));
+    }
+
+    // recursive macros with isolated per-frame parameters and local bindings
+    {
+        std::string text;
+        std::string err;
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% macro countdown(n) %}"
+            "{% set local = n * 10 %}"
+            "{% if n > 0 %}{{ n }}({{ local }}){% if n > 1 %}-{{ countdown(n - 1) }}{% endif %}:{{ local }}{% endif %}"
+            "{% endmacro %}"
+            "{{ countdown(3) }}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("3(30)-2(20)-1(10):10:20:30"));
+    }
+
+    // object key updates preserving insertion order
+    {
+        std::string text;
+        std::string err;
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% set ns = namespace(a=1, b=2, c=3) %}"
+            "{% set ns.b = 20 %}"
+            "{% set ns.a = 10 %}"
+            "{% set ns.d = 40 %}"
+            "{% for k, v in ns.items() %}{{ k }}={{ v }}{% if not loop.last %},{% endif %}{% endfor %}"
+            "|{{ ns.a }},{{ ns['b'] }},{{ ns.c }},{{ ns.d }}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("a=10,b=20,c=3,d=40|10,20,3,40"));
+
+        // Duplicate keys in object literal preserve first-insertion position
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% set d = {'first': 1, 'second': 2, 'first': 99, 'third': 3} %}"
+            "{% for k, v in d.items() %}{{ k }}={{ v }}{% if not loop.last %},{% endif %}{% endfor %}"
+            "|{{ d.first }}:{{ d['first'] }}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("first=99,second=2,third=3|99:99"));
+    }
+
+    // dictsort followed by key lookups (verifies rebuilt index)
+    {
+        std::string text;
+        std::string err;
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% set d = {'c': 3, 'a': 1, 'b': 2} %}"
+            "{% set s = d | dictsort %}"
+            "{% for k, v in s.items() %}{{ k }}={{ v }}{% if not loop.last %},{% endif %}{% endfor %}"
+            "|a={{ s['a'] }},b={{ s.b }},c={{ s['c'] }}|{{ 'b' in s }}:{{ 'z' in s }}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("a=1,b=2,c=3|a=1,b=2,c=3|True:False"));
+
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% set d = {'x': 10, 'y': 30, 'z': 20} %}"
+            "{% set s = d | dictsort(false, 'value', true) %}"
+            "{% for k, v in s.items() %}{{ k }}={{ v }}{% if not loop.last %},{% endif %}{% endfor %}"
+            "|x={{ s.x }},y={{ s['y'] }},z={{ s.get('z') }}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("y=30,z=20,x=10|x=10,y=30,z=20"));
+    }
+
+    // mixed string and integer object keys (including dictsort + membership + updates)
+    {
+        std::string text;
+        std::string err;
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% set d = {1: 'int_one', '1': 'str_one', 2: 'int_two', 'a': 'alpha'} %}"
+            "{{ d[1] }}|{{ d['1'] }}|{{ d[2] }}|{{ d.a }}|"
+            "{{ 1 in d }}:{{ '1' in d }}:{{ 3 in d }}:{{ 'b' in d }}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("int_one|str_one|int_two|alpha|True:True:False:False"));
+
+        // Numeric equivalence (1 == True) stays distinct from string '1'
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% set d = {1: 'orig', '1': 'str_one', True: 'updated'} %}"
+            "{{ d[1] }}|{{ d[True] }}|{{ d['1'] }}|len={{ d | length }}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("updated|updated|str_one|len=2"));
+
+        // Multi-part string key matches single-part string key
+        AILA_CHAT_EXPECT_TRUE(render_template(
+            "{% set d = {'hello_world': 42} %}"
+            "{% set k = 'hello' + '_' + 'world' %}"
+            "{{ d[k] }}:{{ k in d }}:{{ d.get(k) }}",
+            text, err));
+        AILA_CHAT_EXPECT_EQ(text, std::string("42:True:42"));
+    }
 }
 
 } // namespace aila::chat::test

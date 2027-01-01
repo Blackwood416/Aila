@@ -53,6 +53,40 @@ std::string string::str() const {
     return oss.str();
 }
 
+bool string::equals(const string & other) const {
+    if (parts.size() == 1 && other.parts.size() == 1) {
+        return parts[0].val == other.parts[0].val;
+    }
+    if (length() != other.length()) {
+        return false;
+    }
+    size_t i = 0;
+    size_t oi = 0;
+    size_t j = 0;
+    size_t oj = 0;
+    while (i < parts.size() && j < other.parts.size()) {
+        if (oi == parts[i].val.size()) {
+            ++i;
+            oi = 0;
+            continue;
+        }
+        if (oj == other.parts[j].val.size()) {
+            ++j;
+            oj = 0;
+            continue;
+        }
+        const size_t rem_a = parts[i].val.size() - oi;
+        const size_t rem_b = other.parts[j].val.size() - oj;
+        const size_t chunk = std::min(rem_a, rem_b);
+        if (parts[i].val.compare(oi, chunk, other.parts[j].val, oj, chunk) != 0) {
+            return false;
+        }
+        oi += chunk;
+        oj += chunk;
+    }
+    return true;
+}
+
 size_t string::length() const {
     size_t len = 0;
     for (const auto & part : parts) {

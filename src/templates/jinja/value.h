@@ -317,7 +317,7 @@ struct value_string_t : public value_t {
     }
 protected:
     virtual bool equivalent(const value_t & other) const override {
-        return typeid(*this) == typeid(other) && val_str.str() == other.val_str.str();
+        return typeid(*this) == typeid(other) && val_str.equals(other.val_str);
     }
 };
 using value_string = std::shared_ptr<value_string_t>;
@@ -481,14 +481,13 @@ using value_tuple = std::shared_ptr<value_tuple_t>;
 
 
 struct value_object_t : public value_t {
-    std::unordered_map<value, value, value_hasher, value_equivalence> unordered;
+    std::unordered_map<std::string, size_t> str_unordered;
+    std::unordered_map<value, size_t, value_hasher, value_equivalence> unordered;
     bool has_builtins = true; // context and loop objects do not have builtins
     value_object_t() = default;
     value_object_t(value & v) {
         val_obj = v->val_obj;
-        for (const auto & pair : val_obj) {
-            unordered[pair.first] = pair.second;
-        }
+        rebuild_index();
     }
     value_object_t(const std::map<value, value> & obj) {
         for (const auto & pair : obj) {
@@ -500,8 +499,32 @@ struct value_object_t : public value_t {
             insert(pair.first, pair.second);
         }
     }
+    void rebuild_index() {
+        str_unordered.clear();
+        unordered.clear();
+        for (size_t i = 0; i < val_obj.size(); ++i) {
+            const auto & key = val_obj[i].first;
+            if (const auto * str_key = cast_val<value_string>(key)) {
+                if (str_key->val_str.parts.size() == 1) {
+                    str_unordered[str_key->val_str.parts[0].val] = i;
+                } else {
+                    str_unordered[str_key->val_str.str()] = i;
+                }
+            } else {
+                unordered[key] = i;
+            }
+        }
+    }
     void insert(const std::string & key, const value & val) {
-        insert(mk_val<value_string>(key), val);
+        if (is_immutable()) {
+            throw std::runtime_error("Attempting to modify immutable type");
+        }
+        auto [it, inserted] = str_unordered.emplace(key, val_obj.size());
+        if (inserted) {
+            val_obj.push_back({mk_val<value_string>(key), val});
+        } else {
+            val_obj[it->second].second = val;
+        }
     }
     virtual std::string type() const override { return "Object"; }
     virtual bool is_immutable() const override { return false; }
@@ -518,53 +541,87 @@ struct value_object_t : public value_t {
         return ss.str();
     }
     virtual bool as_bool() const override {
-        return !unordered.empty();
+        return !val_obj.empty();
     }
     virtual bool has_key(const value & key) override {
+        if (const auto * str_key = cast_val<value_string>(key)) {
+            if (str_key->val_str.parts.size() == 1) {
+                return str_unordered.find(str_key->val_str.parts[0].val) != str_unordered.end();
+            }
+            return str_unordered.find(str_key->val_str.str()) != str_unordered.end();
+        }
         if (!key->is_immutable() || !key->is_hashable()) {
             throw std::runtime_error("Object key of unhashable type: " + key->type());
         }
         return unordered.find(key) != unordered.end();
     }
     virtual void insert(const value & key, const value & val) override {
-        bool replaced = false;
         if (is_immutable()) {
             throw std::runtime_error("Attempting to modify immutable type");
         }
-        if (has_key(key)) {
-            // if key exists, replace value in ordered list instead of appending
-            for (auto & pair : val_obj) {
-                if (*(pair.first) == *key) {
-                    pair.second = val;
-                    replaced = true;
-                    break;
-                }
+        if (const auto * str_key = cast_val<value_string>(key)) {
+            auto [it, inserted] = (str_key->val_str.parts.size() == 1)
+                ? str_unordered.emplace(str_key->val_str.parts[0].val, val_obj.size())
+                : str_unordered.emplace(str_key->val_str.str(), val_obj.size());
+            if (inserted) {
+                val_obj.push_back({key, val});
+            } else {
+                val_obj[it->second].second = val;
             }
+            return;
         }
-        unordered[key] = val;
-        if (!replaced) {
+        if (!key->is_immutable() || !key->is_hashable()) {
+            throw std::runtime_error("Object key of unhashable type: " + key->type());
+        }
+        auto [it, inserted] = unordered.emplace(key, val_obj.size());
+        if (inserted) {
             val_obj.push_back({key, val});
+        } else {
+            val_obj[it->second].second = val;
         }
     }
     virtual value & at(const value & key, value & default_val) override {
-        if (!has_key(key)) {
-            return default_val;
+        if (const auto * str_key = cast_val<value_string>(key)) {
+            auto it = (str_key->val_str.parts.size() == 1)
+                ? str_unordered.find(str_key->val_str.parts[0].val)
+                : str_unordered.find(str_key->val_str.str());
+            return it != str_unordered.end() ? val_obj[it->second].second : default_val;
         }
-        return unordered.at(key);
+        if (!key->is_immutable() || !key->is_hashable()) {
+            throw std::runtime_error("Object key of unhashable type: " + key->type());
+        }
+        auto it = unordered.find(key);
+        return it != unordered.end() ? val_obj[it->second].second : default_val;
     }
     virtual value & at(const value & key) override {
-        if (!has_key(key)) {
+        if (const auto * str_key = cast_val<value_string>(key)) {
+            auto it = (str_key->val_str.parts.size() == 1)
+                ? str_unordered.find(str_key->val_str.parts[0].val)
+                : str_unordered.find(str_key->val_str.str());
+            if (it == str_unordered.end()) {
+                throw std::runtime_error("Key '" + key->as_string().str() + "' not found in value of type " + type());
+            }
+            return val_obj[it->second].second;
+        }
+        if (!key->is_immutable() || !key->is_hashable()) {
+            throw std::runtime_error("Object key of unhashable type: " + key->type());
+        }
+        auto it = unordered.find(key);
+        if (it == unordered.end()) {
             throw std::runtime_error("Key '" + key->as_string().str() + "' not found in value of type " + type());
         }
-        return unordered.at(key);
+        return val_obj[it->second].second;
     }
     virtual value & at(const std::string & key, value & default_val) override {
-        value key_val = mk_val<value_string>(key);
-        return at(key_val, default_val);
+        auto it = str_unordered.find(key);
+        return it != str_unordered.end() ? val_obj[it->second].second : default_val;
     }
     virtual value & at(const std::string & key) override {
-        value key_val = mk_val<value_string>(key);
-        return at(key_val);
+        auto it = str_unordered.find(key);
+        if (it == str_unordered.end()) {
+            throw std::runtime_error("Key '" + key + "' not found in value of type " + type());
+        }
+        return val_obj[it->second].second;
     }
     virtual const func_builtins & get_builtins() const override;
     virtual bool is_hashable() const override {
