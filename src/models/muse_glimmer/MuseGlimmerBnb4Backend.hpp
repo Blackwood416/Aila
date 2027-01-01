@@ -106,7 +106,12 @@ struct MuseGlimmerLayer {
 // Together these give the measured |dlogit| ~0.03 / cosine ~0.9988 on the
 // fixture; the greedy-margin tolerance in the session test is sized for that
 // noise floor (see MuseGlimmerSessionTests.cpp).
-class MuseGlimmerBnb4Backend : public IModelBackend {
+class MuseGlimmerBnb4Backend : public IModelBackend,
+                               public ISessionCapability,
+                               public IBatchDecodeCapability,
+                               public IPipelineParallelCapability,
+                               public IAuxiliaryModelCapability {
+    using bf16 = sycl::ext::oneapi::bfloat16;
     struct SessionOwner {};
     struct L0DecodePlan;
     struct L0DecodePlanDeleter {
@@ -142,16 +147,16 @@ public:
     // and logits remain one execution slot. Callers serialize all operations,
     // keep Context/model resources alive, and drain the queue before destroying
     // a Session. No weights or execution buffers are copied into a Session.
-    class Session {
+    class Session : public IBackendSession {
     public:
-        ~Session();
+        ~Session() override;
         Session(const Session&) = delete;
         Session& operator=(const Session&) = delete;
         Session(Session&&) = delete;
         Session& operator=(Session&&) = delete;
 
-        int CurrentLength() const { return currentLen_; }
-        int PipelineTailLength() const noexcept {
+        int CurrentLength() const override { return currentLen_; }
+        int PipelineTailLength() const noexcept override {
             return peer_sessions_.empty() || !peer_sessions_.back()
                 ? currentLen_
                 : peer_sessions_.back()->currentLen_;
@@ -162,9 +167,11 @@ public:
         const Session* PipelineTailSession() const noexcept {
             return peer_sessions_.empty() ? this : peer_sessions_.back().get();
         }
-        int Capacity() const { return capacity_; }
+        int Capacity() const override { return capacity_; }
         // KV bytes owned by this stage (used by the per-stage memory reservation).
-        std::size_t CacheBytes() const { return cacheBytes_; }
+        std::size_t CacheBytes() const override { return cacheBytes_; }
+        bool HasVisionOrMrope() const noexcept override { return has_vision_; }
+        bool CanReplayTextSuffix() const noexcept override { return true; }
         // Own + follower-stage cache bytes (head sessions only).
         std::size_t TotalCacheBytes() const;
         // Test/diagnostic only: number of L0 decode command lists this session
@@ -273,7 +280,7 @@ public:
     // reservation sums over all of them (see Model.cpp and SessionMemory.hpp).
     std::vector<std::pair<int, int>> pipeline_stage_layer_ranges() const;
     bool is_pipeline_head() const noexcept { return !pp_peers_.empty(); }
-    bool SupportsPipelinePingPong() const noexcept {
+    bool SupportsPipelinePingPong() const noexcept override {
         static const bool s_pp = aila::env::read_flag("AILA_MUSE_PP_PINGPONG", true);
         return s_pp && pp_peers_.size() == 1 && pp_transport_ != nullptr;
     }
@@ -363,7 +370,7 @@ public:
     // projection weight reads while attention, KV writes and the position of
     // every row stay per Session. The returned contiguous [B, vocab] BF16 view
     // uses the execution slot. Validate the whole group before submission.
-    bool SupportsDecodeBatch() const noexcept;
+    bool SupportsDecodeBatch() const noexcept override;
     Tensor& ForwardDecodeBatch(Context& ctx, const std::vector<Session*>& sessions,
                                const int* deviceTokenIds);
     void run_decode_batch_stage(Context& ctx, const std::vector<Session*>& sessions,
@@ -396,6 +403,20 @@ public:
         int8_t depth[kMaxSlots][kMaxNodes]{};
         uint16_t anc_mask[kMaxSlots][kMaxNodes]{};
     };
+    struct TreeVerifySpec {
+        uint32_t active = 0;
+        int8_t depth[16]{};
+        uint16_t anc_mask[16]{};
+    };
+    void ForwardVerifyStage0(Context& ctx, Session& session,
+                             const int* tokenIdsDevice, const int* hostTokenIds,
+                             int count, uint32_t slot,
+                             const void* auxSrcDev, size_t auxBytes,
+                             const TreeVerifySpec* treeSpec);
+    Tensor& ForwardVerifyStageTail(Session& session, int count, uint32_t slot,
+                                   void* auxDstDev, size_t auxDstCap,
+                                   const TreeVerifySpec* treeSpec);
+    void SetTreeVerifyCtrlAllStages(const TreeVerifySpec* spec) noexcept;
 
     // Stage 2B: Batched DFlash-2 verify across c=2..4 concurrent sessions
     // (M = sum(counts) <= 64), routing linear projections through oneDNN 3.13.2
@@ -418,8 +439,101 @@ public:
     // Returns the restored length. Invalid lengths leave the Session intact.
     int Truncate(Session& session, int newLength);
 
-    void SetExecutionPolicy(const aila::ExecutionPolicy& policy);
+    void SetExecutionPolicy(const aila::ExecutionPolicy& policy) override;
     const aila::ExecutionPolicy& GetExecutionPolicy() const { return policy_; }
+
+    // Capability accessors
+    ISessionCapability* AsSessionCapability() noexcept override { return this; }
+    const ISessionCapability* AsSessionCapability() const noexcept override { return this; }
+    IBatchDecodeCapability* AsBatchDecodeCapability() noexcept override { return this; }
+    const IBatchDecodeCapability* AsBatchDecodeCapability() const noexcept override { return this; }
+    IPipelineParallelCapability* AsPipelineParallelCapability() noexcept override { return this; }
+    const IPipelineParallelCapability* AsPipelineParallelCapability() const noexcept override { return this; }
+    IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
+    const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
+
+    // ISessionCapability
+    bool ValidateAndEstimateSessionMemory(
+        const ModelSpec& spec, int& maxSeqLen, size_t maxRecurrentSnapshots,
+        bool useInt8Kv, int& outVocabSize,
+        aila::memory::SessionMemoryReservation& outReservation,
+        std::string* errorMessage) const override;
+    void UpdatePostLoadSessionMemory(
+        const ModelSpec& spec, int maxSeqLen, size_t maxRecurrentSnapshots,
+        bool useInt8Kv,
+        aila::memory::SessionMemoryReservation& ioReservation) const override;
+    std::unique_ptr<IBackendSession> CreateBackendSession(
+        Context& ctx, size_t maxRecurrentSnapshots) override {
+        (void)maxRecurrentSnapshots;
+        return CreateSession(ctx);
+    }
+    Tensor& ForwardSession(Context& ctx, IBackendSession& session,
+                           const int* tokenIdsDevice, int count,
+                           const ForwardOptions& options) override {
+        return Forward(ctx, static_cast<Session&>(session), tokenIdsDevice, count,
+                       options.host_token_ids, options.skip_logits_d2d_if_l0_argmax, false);
+    }
+    bool SupportsLegacyPrefillLogits() const noexcept override { return true; }
+    Tensor& ForwardSessionLegacyLogits(Context& ctx, IBackendSession& session,
+                                       const int* tokenIdsDevice, int count) override {
+        return ForwardLegacyLogits(ctx, static_cast<Session&>(session), tokenIdsDevice, count);
+    }
+    void ResetSession(IBackendSession& session) override {
+        Reset(static_cast<Session&>(session));
+    }
+    int TruncateSession(IBackendSession& session, int newLength) override {
+        return Truncate(static_cast<Session&>(session), newLength);
+    }
+    bool ConsumeLastSingleL0Argmax(int* outToken) override {
+        return ConsumeLastL0Argmax(outToken);
+    }
+
+    // IBatchDecodeCapability
+    int MaxBatchSize() const noexcept override { return 4; }
+    Tensor& ForwardDecodeBatchSessions(
+        Context& ctx, const std::vector<IBackendSession*>& sessions,
+        const int* tokenIdsDevice, const int* hostTokenIds,
+        bool skipLogitsD2DIfL0Argmax) override;
+    bool ConsumeLastBatchArgmax(int expectedRows, int32_t* outTokens) override {
+        return ConsumeLastL0ArgmaxRows(expectedRows, outTokens);
+    }
+
+    // IPipelineParallelCapability
+    bool IsPipelineEnabled() const noexcept override {
+        return is_pipeline_stage() || is_pipeline_head();
+    }
+    const aila::pipeline::PipelineStageSpec& StageSpec() const noexcept override {
+        return stage_cfg_;
+    }
+    const aila::pipeline::PipelinePlan* ActivePipelinePlan() const noexcept override {
+        return nullptr;
+    }
+    void ExecutePipelinePingPongStep(
+        Context& headCtx,
+        const std::vector<SpecDecodeRowInput>& stage0Rows, uint32_t stage0Slot,
+        const std::vector<SpecDecodeRowInput>& tailRows, uint32_t tailSlot,
+        int vocabSize, int* headTokenIdsDevice,
+        std::vector<SpecDecodeRowOutput>& tailResults) override;
+
+    // IAuxiliaryModelCapability
+    bool PrefersLazyWeights(const ModelSpec& spec, bool hasLora) const noexcept override {
+        (void)spec;
+        (void)hasLora;
+        return true;
+    }
+    int DefaultPrefillChunkSize(const ModelSpec& spec) const noexcept override {
+        (void)spec;
+        return 512;
+    }
+    bool PrefersHostTokenIds() const noexcept override { return true; }
+    const char* ThinkingCloseTag() const noexcept override {
+        return "<|eom|><|start|>assistant to=user<|message|>";
+    }
+    bool ThinkingCloseAppendsNewlines() const noexcept override { return false; }
+    const char* FamilyLogTag(bool denseWeights) const noexcept override {
+        (void)denseWeights;
+        return "muse_glimmer_nf4";
+    }
 
     // Test/diagnostic only: while a callback is installed, forward captures the
     // last row of the BF16 hidden state and hands it to the callback (after

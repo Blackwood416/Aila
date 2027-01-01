@@ -27,9 +27,16 @@ struct SpeculativeSetupResult {
     int capacity = 0;
 };
 
+// Returns true when spec selects the BNB NF4 / aila_int4sym MuseGlimmer backend
+// rather than the upstream MLX4 MuseGlimmerBackend.
+bool IsMuseGlimmerBnb4Spec(const ModelSpec& spec) noexcept;
+
 // Instantiates the concrete IModelBackend for the given ModelFamily.
 // Returns nullptr for non-IModelBackend families (e.g. Yolo26, VoxCPM2, Unknown).
 std::unique_ptr<IModelBackend> CreateModelBackend(ModelFamily family);
+
+// Spec-aware factory that distinguishes MuseGlimmer MLX4 vs BNB4/INT4Sym.
+std::unique_ptr<IModelBackend> CreateModelBackendForSpec(const ModelSpec& spec);
 
 // Validates family and quantization compatibility for LoadedModel::Load.
 bool ValidateSharedModelSpec(const ModelSpec& spec,

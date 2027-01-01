@@ -391,6 +391,23 @@ public:
         throw std::runtime_error("Backend does not support pipeline spec ping-pong");
     }
 
+    virtual bool SupportsPipelineSpecBatchVerify() const noexcept { return false; }
+    virtual std::vector<std::optional<aila::inference::DecodeWindowResult>> ExecutePipelineSpecBatchVerify(
+        Context& headCtx,
+        void* poolHandle,
+        const std::vector<SpecPingPongRowInput>& rows,
+        uint32_t slot,
+        int maxSeqLen,
+        int vocabSize) {
+        (void)headCtx;
+        (void)poolHandle;
+        (void)rows;
+        (void)slot;
+        (void)maxSeqLen;
+        (void)vocabSize;
+        throw std::runtime_error("Backend does not support pipeline spec batch verify");
+    }
+
     virtual void ResetStats() {}
 
     // --- Legacy single-session InferenceEngine hooks ---

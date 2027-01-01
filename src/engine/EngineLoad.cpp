@@ -184,6 +184,10 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 }
                 return false;
             }
+            if (spec.family == ModelFamily::MuseGlimmer &&
+                quant.quant_method == "aila_int4sym") {
+                return true;
+            }
             if (!spec.is_bitsandbytes_4bit()) {
                 if (error_message) {
                     *error_message = "Only bitsandbytes 4-bit and MLX affine 2/3/4/5/6/8-bit checkpoints are supported in the quantized path";
@@ -205,7 +209,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
             }
             const bool allow_bf16_compute =
                 (spec.family == ModelFamily::DiffusionGemma || spec.family == ModelFamily::Qwen4Exp ||
-                 spec.family == ModelFamily::Qwen35Hybrid) &&
+                 spec.family == ModelFamily::Qwen35Hybrid || spec.family == ModelFamily::MuseGlimmer) &&
                 quant.bnb_4bit_compute_dtype == "bfloat16";
             if (quant.bnb_4bit_compute_dtype != "float16" &&
                 !allow_bf16_compute) {
@@ -242,7 +246,8 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
                 }
                 return true;
             }
-            if (spec.family == ModelFamily::DiffusionGemma) {
+            if (spec.family == ModelFamily::DiffusionGemma ||
+                spec.family == ModelFamily::MuseGlimmer) {
                 return true;
             }
             if (error_message) {
@@ -457,7 +462,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
         // 4. Create backend & load model weights
         AILA_LOG_INFO("[4/4] Loading model weights...");
-        impl_->backend_ = aila::models::CreateModelBackend(impl_->model_spec_.family);
+        impl_->backend_ = aila::models::CreateModelBackendForSpec(impl_->model_spec_);
         if (!impl_->backend_) {
             AILA_LOG_ERROR("Unsupported model family for InferenceEngine");
             return false;

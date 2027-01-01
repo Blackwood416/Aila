@@ -144,6 +144,7 @@ public:
         PingPongBatchState* inflightTailState,
         uint32_t tailSlot);
     bool SupportsPipelineSpecPingPong() const noexcept { return session->SupportsPipelineSpecPingPong(); }
+    bool SupportsPipelineSpecBatchVerify() const noexcept { return session->SupportsPipelineSpecBatchVerify(); }
     bool SpecWindowEligible(size_t outputSlots) const;
     struct SpecPingPongInflightState {
         std::shared_ptr<RequestState> request;
@@ -167,6 +168,13 @@ public:
         uint32_t tailSlot,
         bool tailDraftNext,
         const std::vector<std::shared_ptr<RequestState>>& preludeDraftReqs);
+    static std::vector<std::vector<StepResult>> StepPipelineSpecBatchVerify(
+        const std::shared_ptr<RequestState>& anchor,
+        void* poolHandle,
+        const std::vector<std::shared_ptr<RequestState>>& requests,
+        const std::vector<size_t>& outputSlots,
+        const std::vector<bool>& draftNextFlags,
+        uint32_t slot);
     RequestSnapshot Snapshot() const;
     RequestProgress Progress() const;
 

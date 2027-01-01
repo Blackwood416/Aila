@@ -54,6 +54,10 @@ public:
         const std::string& /*directory*/, InferenceModelOptions /*options*/) {
         throw aila::inference::Error(aila::inference::ErrorCode::UnsupportedModel, "MuseGlimmer backend not supported by this factory");
     }
+    virtual std::shared_ptr<InferenceModel> LoadMuseGlimmerNf4(
+        const std::string& /*directory*/, InferenceModelOptions /*options*/) {
+        throw aila::inference::Error(aila::inference::ErrorCode::UnsupportedModel, "MuseGlimmer NF4/INT4Sym backend not supported by this factory");
+    }
     virtual std::shared_ptr<InferenceModel> LoadMistralLarge5(
         const std::string& /*directory*/, InferenceModelOptions /*options*/) {
         throw aila::inference::Error(aila::inference::ErrorCode::UnsupportedModel, "MistralLarge5 backend not supported by this factory");

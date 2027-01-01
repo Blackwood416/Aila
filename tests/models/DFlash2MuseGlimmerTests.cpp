@@ -14,7 +14,7 @@
 //                               [--quant q0|q1|q2|q3] [--gpu-codebooks] [--no-extra]
 
 #include "core/Context.hpp"
-#include "models/DFlash2Config.hpp"
+#include "models/speculative/DFlash2Config.hpp"
 #include "models/speculative/DFlash2DraftModel.hpp"
 #include "simdjson.h"
 

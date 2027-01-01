@@ -3,7 +3,7 @@
 #include "inference/Session.hpp"
 #include "base/EnvUtils.hpp"
 #include "core/Context.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/SafeTensors.hpp"
 // Test-only hook into the Muse Glimmer backend: DebugHiddenCapture is a static

@@ -58,6 +58,10 @@ public:
         const std::string& directory, InferenceModelOptions options) override {
         return Load(directory, options, inference::LoadedModel::LoadMuseGlimmerMlx4);
     }
+    std::shared_ptr<InferenceModel> LoadMuseGlimmerNf4(
+        const std::string& directory, InferenceModelOptions options) override {
+        return Load(directory, options, inference::LoadedModel::LoadMuseGlimmerNf4);
+    }
     std::shared_ptr<InferenceModel> LoadMistralLarge5(
         const std::string& directory, InferenceModelOptions options) override {
         return Load(directory, options, inference::LoadedModel::LoadMistralLarge5Mxfp4);
