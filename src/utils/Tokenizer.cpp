@@ -230,6 +230,9 @@ bool Tokenizer::load(const std::string& model_dir) {
     special_tokens_.clear();
     special_token_order_.clear();
     special_first_byte_.fill(false);
+    for (auto& bucket : special_token_buckets_) {
+        bucket.clear();
+    }
     added_token_ids_.clear();
     true_special_token_ids_.clear();
     chat_template_.clear();
@@ -768,56 +771,140 @@ bool Tokenizer::load(const std::string& model_dir) {
 
 
 // ============================================================
-// Pretokenize: split text into words
+// Reusable per-call BPE scratch & bounded GPT-2 word cache
 // ============================================================
 
-std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
-    if (sentencepiece_bpe_) {
-        return pretokenize_sentencepiece(text);
-    }
+struct Tokenizer::BpeScratch {
+    struct BpeNode {
+        int32_t prev = -1;
+        int32_t next = -1;
+        uint32_t sym = kUnknownSymbol;
+        uint32_t version = 0;
+        size_t byte_offset = 0;
+        uint32_t byte_len = 0;
+        bool alive = true;
+    };
 
-    std::vector<std::string> result;
-    if (text.empty()) return result;
+    struct HeapEntry {
+        int32_t rank;
+        int32_t left;
+        int32_t right;
+        uint32_t left_version;
+        uint32_t right_version;
+        uint32_t merged_sym;
+    };
 
-    // Split on added/special tokens before regex pretokenization (matching
-    // HuggingFace tokenizers AddedVocabulary semantics). This guarantees no
-    // regex branch (space+punct, whitespace backtracking, letters, etc.) can
-    // consume across a special-token boundary or see the start of a special
-    // token as trailing non-whitespace for `\s+(?!\S)`.
-    const std::string_view full(text);
-    size_t plain_begin = 0;
-    size_t pos = 0;
-    while (pos < full.size()) {
-        const std::string* matched = nullptr;
-        if (special_first_byte_[static_cast<unsigned char>(full[pos])]) {
-            for (const auto& token : special_token_order_) {
-                if (pos + token.size() <= full.size() &&
-                    full.compare(pos, token.size(), token) == 0) {
-                    matched = &token;
-                    break;
-                }
-            }
-        }
-        if (matched) {
-            if (pos > plain_begin) {
-                pretokenize_plain_segment(full.substr(plain_begin, pos - plain_begin), result);
-            }
-            result.push_back(*matched);
-            pos += matched->size();
-            plain_begin = pos;
-        } else {
-            ++pos;
-        }
-    }
-    if (plain_begin < full.size()) {
-        pretokenize_plain_segment(full.substr(plain_begin), result);
-    }
+    std::vector<BpeNode> nodes;
+    std::vector<HeapEntry> heap_storage;
+    std::string utf8_key;
+};
 
-    return result;
+namespace {
+
+uint64_t hash_string_view(std::string_view s) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
-void Tokenizer::pretokenize_plain_segment(std::string_view text,
-                                          std::vector<std::string>& result) const {
+class BpeWordCache {
+public:
+    static constexpr size_t kMaxWords = 4096;
+    static constexpr size_t kMaxWordBytes = 64;
+    static constexpr size_t kMaxTableSlots = kMaxWords * 2;
+
+    explicit BpeWordCache(size_t text_size) noexcept
+        : enabled_(text_size >= 32) {
+        if (!enabled_) return;
+        const size_t target = std::clamp<size_t>(text_size / 8, 64, kMaxTableSlots);
+        size_t cap = 64;
+        while (cap < target && cap < kMaxTableSlots) {
+            cap <<= 1;
+        }
+        initial_slots_ = cap;
+    }
+
+    bool enabled() const noexcept { return enabled_; }
+
+    bool append_if_hit(std::string_view key, uint64_t hash, std::vector<int>& out_ids) const {
+        if (slots_.empty()) return false;
+        size_t idx = static_cast<size_t>(hash) & mask_;
+        while (!slots_[idx].key.empty()) {
+            const Slot& slot = slots_[idx];
+            if (slot.hash == hash && slot.key == key) {
+                if (slot.length > 0) {
+                    const auto begin = token_pool_.begin() + static_cast<std::ptrdiff_t>(slot.offset);
+                    out_ids.insert(out_ids.end(), begin, begin + static_cast<std::ptrdiff_t>(slot.length));
+                }
+                return true;
+            }
+            idx = (idx + 1) & mask_;
+        }
+        return false;
+    }
+
+    void insert(std::string_view key, uint64_t hash, const int* ids, size_t len) {
+        if (!enabled_ || count_ >= kMaxWords) return;
+        if (slots_.empty()) {
+            slots_.resize(initial_slots_);
+            mask_ = initial_slots_ - 1;
+            token_pool_.reserve(initial_slots_);
+        } else if ((count_ + 1) * 2 > slots_.size() && slots_.size() < kMaxTableSlots) {
+            rehash(slots_.size() * 2);
+        }
+
+        size_t idx = static_cast<size_t>(hash) & mask_;
+        while (!slots_[idx].key.empty()) {
+            if (slots_[idx].hash == hash && slots_[idx].key == key) {
+                return;
+            }
+            idx = (idx + 1) & mask_;
+        }
+
+        const uint32_t offset = static_cast<uint32_t>(token_pool_.size());
+        if (len > 0) {
+            token_pool_.insert(token_pool_.end(), ids, ids + len);
+        }
+        slots_[idx] = Slot{key, hash, offset, static_cast<uint32_t>(len)};
+        ++count_;
+    }
+
+private:
+    struct Slot {
+        std::string_view key;
+        uint64_t hash = 0;
+        uint32_t offset = 0;
+        uint32_t length = 0;
+    };
+
+    void rehash(size_t new_size) {
+        std::vector<Slot> next(new_size);
+        const size_t new_mask = new_size - 1;
+        for (const Slot& slot : slots_) {
+            if (slot.key.empty()) continue;
+            size_t idx = static_cast<size_t>(slot.hash) & new_mask;
+            while (!next[idx].key.empty()) {
+                idx = (idx + 1) & new_mask;
+            }
+            next[idx] = slot;
+        }
+        slots_.swap(next);
+        mask_ = new_mask;
+    }
+
+    bool enabled_ = false;
+    size_t initial_slots_ = 0;
+    size_t count_ = 0;
+    size_t mask_ = 0;
+    std::vector<Slot> slots_;
+    std::vector<int> token_pool_;
+};
+
+template <typename EmitWord>
+void pretokenize_plain_segment_stream(std::string_view text, EmitWord&& emit_word) {
     size_t i = 0;
     while (i < text.size()) {
         const size_t start = i;
@@ -830,7 +917,7 @@ void Tokenizer::pretokenize_plain_segment(std::string_view text,
             for (const char* suffix : contractions) {
                 if (is_ascii_case_insensitive_match(text, i + cur.bytes, suffix)) {
                     size_t len = cur.bytes + std::strlen(suffix);
-                    result.emplace_back(text.substr(i, len));
+                    emit_word(text.substr(i, len));
                     i += len;
                     break;
                 }
@@ -839,7 +926,7 @@ void Tokenizer::pretokenize_plain_segment(std::string_view text,
                 continue;
             }
             if (is_ascii_case_insensitive_match(text, i + cur.bytes, "d")) {
-                result.emplace_back(text.substr(i, cur.bytes + 1));
+                emit_word(text.substr(i, cur.bytes + 1));
                 i += cur.bytes + 1;
                 continue;
             }
@@ -857,7 +944,7 @@ void Tokenizer::pretokenize_plain_segment(std::string_view text,
                         }
                         j += cp.bytes;
                     }
-                    result.emplace_back(text.substr(start, j - start));
+                    emit_word(text.substr(start, j - start));
                     i = j;
                     continue;
                 }
@@ -873,13 +960,13 @@ void Tokenizer::pretokenize_plain_segment(std::string_view text,
                 }
                 j += cp.bytes;
             }
-            result.emplace_back(text.substr(start, j - start));
+            emit_word(text.substr(start, j - start));
             i = j;
             continue;
         }
 
         if (is_digit_cp(cur.cp)) {
-            result.emplace_back(text.substr(i, cur.bytes));
+            emit_word(text.substr(i, cur.bytes));
             i += cur.bytes;
             continue;
         }
@@ -906,7 +993,7 @@ void Tokenizer::pretokenize_plain_segment(std::string_view text,
                         }
                         j += cp.bytes;
                     }
-                    result.emplace_back(text.substr(start, j - start));
+                    emit_word(text.substr(start, j - start));
                     i = j;
                     continue;
                 }
@@ -932,7 +1019,7 @@ void Tokenizer::pretokenize_plain_segment(std::string_view text,
                 }
                 j += cp.bytes;
             }
-            result.emplace_back(text.substr(start, j - start));
+            emit_word(text.substr(start, j - start));
             i = j;
             continue;
         }
@@ -958,7 +1045,7 @@ void Tokenizer::pretokenize_plain_segment(std::string_view text,
                         }
                         j += nl.bytes;
                     }
-                    result.emplace_back(text.substr(start, j - start));
+                    emit_word(text.substr(start, j - start));
                     i = j;
                     continue;
                 }
@@ -967,7 +1054,7 @@ void Tokenizer::pretokenize_plain_segment(std::string_view text,
                 // (`[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+`,
                 // ` ?[^\s\p{L}\p{M}\p{N}]+` or standalone `\s+`).
                 if (last_ws > start) {
-                    result.emplace_back(text.substr(start, last_ws - start));
+                    emit_word(text.substr(start, last_ws - start));
                     i = last_ws;
                     continue;
                 }
@@ -982,82 +1069,161 @@ void Tokenizer::pretokenize_plain_segment(std::string_view text,
                 }
                 j += cp.bytes;
             }
-            result.emplace_back(text.substr(start, j - start));
+            emit_word(text.substr(start, j - start));
             i = j;
             continue;
         }
 
-        result.emplace_back(text.substr(i, cur.bytes));
+        emit_word(text.substr(i, cur.bytes));
         i += cur.bytes;
     }
 }
 
-std::vector<std::string> Tokenizer::pretokenize_sentencepiece(
-    const std::string& text) const {
-    std::vector<std::string> result;
+} // namespace
+
+// ============================================================
+// Streaming pretokenize + BPE encode
+// ============================================================
+
+void Tokenizer::encode_gpt2_bpe(std::string_view full, std::vector<int>& out_ids) const {
+    if (full.empty()) return;
+
+    BpeScratch scratch;
+    BpeWordCache word_cache(full.size());
+
+    auto encode_plain_word = [&](std::string_view word) {
+        if (word.empty()) return;
+        if (word.size() == 1) {
+            const uint32_t sym = byte_to_sym_[static_cast<unsigned char>(word[0])];
+            if (sym != kUnknownSymbol) {
+                const int tok_id = sym_to_token_id_[sym];
+                if (tok_id >= 0) {
+                    out_ids.push_back(tok_id);
+                }
+            }
+            return;
+        }
+        if (word_cache.enabled() && word.size() <= BpeWordCache::kMaxWordBytes) {
+            const uint64_t h = hash_string_view(word);
+            if (word_cache.append_if_hit(word, h, out_ids)) {
+                return;
+            }
+            const size_t before = out_ids.size();
+            bpe_encode(word, out_ids, scratch);
+            const size_t emitted = out_ids.size() - before;
+            word_cache.insert(word, h, emitted > 0 ? (out_ids.data() + before) : nullptr, emitted);
+            return;
+        }
+        bpe_encode(word, out_ids, scratch);
+    };
+
+    // Split on added/special tokens before regex pretokenization (matching
+    // HuggingFace tokenizers AddedVocabulary semantics). This guarantees no
+    // regex branch (space+punct, whitespace backtracking, letters, etc.) can
+    // consume across a special-token boundary or see the start of a special
+    // token as trailing non-whitespace for `\s+(?!\S)`.
+    size_t plain_begin = 0;
+    size_t pos = 0;
+    while (pos < full.size()) {
+        const SpecialTokenEntry* matched = nullptr;
+        const unsigned char first_byte = static_cast<unsigned char>(full[pos]);
+        if (special_first_byte_[first_byte]) {
+            for (const auto& entry : special_token_buckets_[first_byte]) {
+                if (pos + entry.text.size() <= full.size() &&
+                    full.compare(pos, entry.text.size(), entry.text) == 0) {
+                    matched = &entry;
+                    break;
+                }
+            }
+        }
+        if (matched) {
+            if (pos > plain_begin) {
+                pretokenize_plain_segment_stream(
+                    full.substr(plain_begin, pos - plain_begin), encode_plain_word);
+            }
+            out_ids.push_back(matched->id);
+            pos += matched->text.size();
+            plain_begin = pos;
+        } else {
+            ++pos;
+        }
+    }
+    if (plain_begin < full.size()) {
+        pretokenize_plain_segment_stream(full.substr(plain_begin), encode_plain_word);
+    }
+}
+
+void Tokenizer::encode_sentencepiece_bpe(std::string_view text, std::vector<int>& out_ids) const {
+    if (text.empty()) return;
+
+    BpeScratch scratch;
+    std::string normalized;
     size_t i = 0;
     size_t plain_begin = 0;
 
     auto flush_plain = [&](size_t end) {
         if (end <= plain_begin) return;
-        std::string normalized;
-        normalized.reserve(end - plain_begin);
+        normalized.clear();
+        const size_t span_len = end - plain_begin;
+        if (normalized.capacity() < span_len) {
+            normalized.reserve(span_len);
+        }
         for (size_t p = plain_begin; p < end; ++p) {
             if (text[p] == ' ') {
-                normalized += "▁";
+                normalized.append("\xe2\x96\x81", 3);
             } else {
                 normalized.push_back(text[p]);
             }
         }
-        if (!normalized.empty()) result.push_back(std::move(normalized));
+        if (!normalized.empty()) {
+            bpe_encode(normalized, out_ids, scratch);
+        }
     };
 
     while (i < text.size()) {
-        const std::string* match = nullptr;
-        if (special_first_byte_[static_cast<unsigned char>(text[i])]) {
-            for (const auto& token : special_token_order_) {
-                if (i + token.size() <= text.size() &&
-                    text.compare(i, token.size(), token) == 0) {
-                    match = &token;
+        const SpecialTokenEntry* match = nullptr;
+        const unsigned char first_byte = static_cast<unsigned char>(text[i]);
+        if (special_first_byte_[first_byte]) {
+            for (const auto& entry : special_token_buckets_[first_byte]) {
+                if (i + entry.text.size() <= text.size() &&
+                    text.compare(i, entry.text.size(), entry.text) == 0) {
+                    match = &entry;
                     break;
                 }
             }
         }
         if (match) {
             flush_plain(i);
-            result.push_back(*match);
-            i += match->size();
+            out_ids.push_back(match->id);
+            i += match->text.size();
             plain_begin = i;
         } else {
             ++i;
         }
     }
     flush_plain(text.size());
-    return result;
 }
 
 // ============================================================
 // BPE encode: O(L log L) integer-indexed linked list + min-heap
 // ============================================================
 
-void Tokenizer::bpe_encode(std::string_view word, std::vector<int>& out_ids) const {
+void Tokenizer::bpe_encode(std::string_view word,
+                           std::vector<int>& out_ids,
+                           BpeScratch& scratch) const {
     if (word.empty()) return;
 
-    struct BpeNode {
-        int32_t prev = -1;
-        int32_t next = -1;
-        uint32_t sym = kUnknownSymbol;
-        uint32_t version = 0;
-        size_t byte_offset = 0;
-        uint32_t byte_len = 0;
-        bool alive = true;
-    };
+    using BpeNode = BpeScratch::BpeNode;
+    using HeapEntry = BpeScratch::HeapEntry;
 
-    std::vector<BpeNode> nodes;
-    nodes.reserve(word.size());
+    auto& nodes = scratch.nodes;
+    nodes.clear();
+    if (nodes.capacity() < word.size()) {
+        nodes.reserve(word.size());
+    }
 
     if (sentencepiece_bpe_) {
-        std::string utf8_key;
+        std::string& utf8_key = scratch.utf8_key;
         size_t i = 0;
         while (i < word.size()) {
             const Utf8Char cp = decode_utf8_char(word, i);
@@ -1108,25 +1274,19 @@ void Tokenizer::bpe_encode(std::string_view word, std::vector<int>& out_ids) con
     if (nodes.empty()) return;
 
     if (nodes.size() > 1 && !pair_merges_.empty()) {
-        struct HeapEntry {
-            int32_t rank;
-            int32_t left;
-            int32_t right;
-            uint32_t left_version;
-            uint32_t right_version;
-            uint32_t merged_sym;
-        };
         struct HeapEntryGreater {
             bool operator()(const HeapEntry& a, const HeapEntry& b) const noexcept {
                 if (a.rank != b.rank) return a.rank > b.rank;
                 return a.left > b.left;
             }
         };
+        constexpr HeapEntryGreater heap_cmp{};
 
-        std::vector<HeapEntry> heap_storage;
-        heap_storage.reserve(nodes.size());
-        std::priority_queue<HeapEntry, std::vector<HeapEntry>, HeapEntryGreater> heap(
-            HeapEntryGreater{}, std::move(heap_storage));
+        auto& heap = scratch.heap_storage;
+        heap.clear();
+        if (heap.capacity() < nodes.size()) {
+            heap.reserve(nodes.size());
+        }
 
         auto push_pair = [&](int32_t left_idx, int32_t right_idx) {
             if (left_idx < 0 || right_idx < 0) return;
@@ -1135,7 +1295,7 @@ void Tokenizer::bpe_encode(std::string_view word, std::vector<int>& out_ids) con
             if (left.sym == kUnknownSymbol || right.sym == kUnknownSymbol) return;
             auto it = pair_merges_.find(pack_pair(left.sym, right.sym));
             if (it == pair_merges_.end()) return;
-            heap.push(HeapEntry{
+            heap.push_back(HeapEntry{
                 it->second.rank,
                 left_idx,
                 right_idx,
@@ -1143,6 +1303,7 @@ void Tokenizer::bpe_encode(std::string_view word, std::vector<int>& out_ids) con
                 right.version,
                 it->second.merged_sym,
             });
+            std::push_heap(heap.begin(), heap.end(), heap_cmp);
         };
 
         for (size_t i = 0; i + 1 < nodes.size(); ++i) {
@@ -1150,8 +1311,9 @@ void Tokenizer::bpe_encode(std::string_view word, std::vector<int>& out_ids) con
         }
 
         while (!heap.empty()) {
-            const HeapEntry top = heap.top();
-            heap.pop();
+            const HeapEntry top = heap.front();
+            std::pop_heap(heap.begin(), heap.end(), heap_cmp);
+            heap.pop_back();
 
             BpeNode& left = nodes[static_cast<size_t>(top.left)];
             BpeNode& right = nodes[static_cast<size_t>(top.right)];
@@ -1210,24 +1372,20 @@ void Tokenizer::bpe_encode(std::string_view word, std::vector<int>& out_ids) con
 // ============================================================
 
 std::vector<int> Tokenizer::encode(const std::string& text) const {
+    std::vector<int> ids;
     if (tekken_bpe_) {
-        std::vector<int> ids;
         pretokenize_tekken(text, ids);
         return ids;
     }
-    std::vector<int> ids;
-    auto words = pretokenize(text);
-
-    for (const auto& word : words) {
-        auto sp_it = special_tokens_.find(word);
-        if (sp_it != special_tokens_.end()) {
-            ids.push_back(sp_it->second);
-            continue;
-        }
-
-        bpe_encode(word, ids);
+    if (text.empty()) {
+        return ids;
     }
-
+    ids.reserve(text.size() / 4 + 16);
+    if (sentencepiece_bpe_) {
+        encode_sentencepiece_bpe(text, ids);
+    } else {
+        encode_gpt2_bpe(text, ids);
+    }
     return ids;
 }
 
