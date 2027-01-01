@@ -479,16 +479,40 @@ std::optional<double> ServerTelemetryCollector::CurrentVramHitRate() const {
     return engineTelemetry_.vramHitRate;
 }
 
+bool ServerTelemetryCollector::HasActiveConsumerLeaseLocked(Clock::time_point now) const noexcept {
+    return hasTelemetryConsumerLease_ && now < telemetryLeaseUntil_;
+}
+
+void ServerTelemetryCollector::ConfigureTelemetrySamplingForTest(
+    std::chrono::milliseconds sampleInterval,
+    std::chrono::milliseconds consumerLease,
+    TelemetrySamplerHooks hooks) {
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
+    if (sampleInterval > 0ms) telemetrySampleInterval_ = sampleInterval;
+    if (consumerLease >= 0ms) telemetryConsumerLease_ = consumerLease;
+    testSamplerHooks_ = std::move(hooks);
+}
+
+bool ServerTelemetryCollector::IsTelemetrySamplingPaused() const {
+    std::lock_guard<std::mutex> lock(telemetryMutex_);
+    return telemetrySamplingPaused_;
+}
+
 void ServerTelemetryCollector::StartTelemetrySampling(
     std::function<double()> liveDecodeProvider,
     std::function<std::vector<std::string>()> workerLogSourcesProvider,
     bool installGlobalLogObserver) {
+    std::chrono::milliseconds sampleInterval = kDefaultTelemetrySampleInterval;
+    TelemetrySamplerHooks customHooks;
     {
         std::lock_guard<std::mutex> lock(telemetryMutex_);
         if (!telemetrySamplingStopped_) return;
         telemetryStopRequested_ = false;
         telemetrySamplingStopped_ = false;
+        telemetrySamplingPaused_ = false;
         logObserverInstalled_ = installGlobalLogObserver;
+        sampleInterval = telemetrySampleInterval_;
+        customHooks = testSamplerHooks_;
     }
     if (installGlobalLogObserver) {
         DefaultServerLog().SetObserver([this](const ServerLogEntry& entry) {
@@ -497,14 +521,37 @@ void ServerTelemetryCollector::StartTelemetrySampling(
     }
     // Prewarm process-global telemetry backends (Linux Level Zero Sysman) on the
     // caller thread before spawning background I/O or sampling threads.
-    PrewarmSystemTelemetry();
+    if (!customHooks.sample) {
+        PrewarmSystemTelemetry();
+    }
     telemetryThread_ = std::thread([this,
+                                    sampleInterval,
+                                    customHooks = std::move(customHooks),
                                     liveDecode = std::move(liveDecodeProvider),
                                     logSources = std::move(workerLogSourcesProvider)] {
-        SystemTelemetrySampler sampler;
+        std::unique_ptr<SystemTelemetrySampler> ownedSampler;
+        if (!customHooks.sample) {
+            ownedSampler = std::make_unique<SystemTelemetrySampler>();
+        }
+        auto doSample = [&]() -> HardwareSnapshot {
+            return customHooks.sample ? customHooks.sample() : ownedSampler->Sample();
+        };
+        auto doResetBaselines = [&]() {
+            if (customHooks.resetBaselines) {
+                customHooks.resetBaselines();
+            } else if (ownedSampler) {
+                ownedSampler->ResetBaselines();
+            }
+        };
+
         constexpr size_t kMaxHistory = 60;
+        bool needResetBeforeSample = false;
         while (true) {
-            const HardwareSnapshot hw = sampler.Sample();
+            if (needResetBeforeSample) {
+                doResetBaselines();
+                needResetBeforeSample = false;
+            }
+            const HardwareSnapshot hw = doSample();
             const double liveDecodeTps = liveDecode ? liveDecode() : 0.0;
             const std::vector<std::string> workerSources = logSources ? logSources() : std::vector<std::string>{};
             {
@@ -532,10 +579,34 @@ void ServerTelemetryCollector::StartTelemetrySampling(
                 pt.diskWriteMbs = effectiveHw.diskWriteMbS;
                 if (telemetryHistory_.size() >= kMaxHistory) telemetryHistory_.pop_front();
                 telemetryHistory_.push_back(pt);
-                if (telemetryChanged_.wait_for(lock, 1000ms, [&] { return telemetryStopRequested_; })) break;
+
+                if (!HasActiveConsumerLeaseLocked(Clock::now())) {
+                    telemetrySamplingPaused_ = true;
+                    telemetryChanged_.wait(lock, [&] {
+                        return telemetryStopRequested_ || HasActiveConsumerLeaseLocked(Clock::now());
+                    });
+                    telemetrySamplingPaused_ = false;
+                    if (telemetryStopRequested_) break;
+                    needResetBeforeSample = true;
+                    continue;
+                }
+
+                if (telemetryChanged_.wait_for(lock, sampleInterval, [&] { return telemetryStopRequested_; })) {
+                    break;
+                }
+                if (!HasActiveConsumerLeaseLocked(Clock::now())) {
+                    telemetrySamplingPaused_ = true;
+                    telemetryChanged_.wait(lock, [&] {
+                        return telemetryStopRequested_ || HasActiveConsumerLeaseLocked(Clock::now());
+                    });
+                    telemetrySamplingPaused_ = false;
+                    if (telemetryStopRequested_) break;
+                    needResetBeforeSample = true;
+                }
             }
         }
         std::lock_guard<std::mutex> lock(telemetryMutex_);
+        telemetrySamplingPaused_ = false;
         telemetrySamplingStopped_ = true;
     });
 }
@@ -691,36 +762,51 @@ void ServerTelemetryCollector::PopulateSnapshot(
 
     // Hold telemetryMutex_ strictly while copying plain C++ state; all JSON
     // construction happens in SerializeTelemetrySnapshot() after the lock is released.
-    std::lock_guard<std::mutex> lock(telemetryMutex_);
-    snap.uptimeS = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - startedAt_).count();
-    if (snap.ppEnabled) {
-        snap.ppDeviceLuids = BuildPpDeviceLuidStringsLocked(ppDevices);
-    }
-    snap.lastPrefillTokPerS = lastPrefillTokPerS_;
-    snap.lastTtftMs = lastTtftMs_;
-    snap.lastPromptTokens = lastPromptTokens_;
-    snap.lastCachedTokens = lastCachedTokens_;
-    snap.latestHardware = latestHardware_;
-    snap.effectiveL0LuidOrder = BuildEffectiveL0LuidOrderLocked(workerLogSources);
-    snap.hasUserTelemetryGpuOverride = HasUserTelemetryGpuOverride();
-    if (memoryInfo_ && memoryInfo_->usage) {
-        snap.usmDevice = memoryInfo_->usage->deviceBytes;
-    } else {
-        snap.usmDevice = fallbackUsmDeviceBytes;
-    }
-    snap.configuredCpuThreads = configuredCpuThreads_;
-    snap.engineTelemetry = engineTelemetry_;
-    snap.history.assign(telemetryHistory_.begin(), telemetryHistory_.end());
-
-    for (auto& ws : snap.workers) {
-        if (ws.index < workerLogSources.size()) {
-            const auto it = engineTelemetry_.workerSourceToLuid.find(workerLogSources[ws.index]);
-            if (it != engineTelemetry_.workerSourceToLuid.end()) {
-                ws.deviceLuid = it->second;
-                continue;
+    bool shouldNotifySampler = false;
+    {
+        std::lock_guard<std::mutex> lock(telemetryMutex_);
+        const auto now = Clock::now();
+        if (telemetryConsumerLease_ > 0ms) {
+            const auto leaseUntil = now + telemetryConsumerLease_;
+            if (!hasTelemetryConsumerLease_ || leaseUntil > telemetryLeaseUntil_) {
+                telemetryLeaseUntil_ = leaseUntil;
+                hasTelemetryConsumerLease_ = true;
             }
+            shouldNotifySampler = telemetrySamplingPaused_;
         }
-        ws.deviceLuid = ResolveLuidForSelectorLocked(ws.deviceSelector);
+        snap.uptimeS = std::chrono::duration_cast<std::chrono::seconds>(now - startedAt_).count();
+        if (snap.ppEnabled) {
+            snap.ppDeviceLuids = BuildPpDeviceLuidStringsLocked(ppDevices);
+        }
+        snap.lastPrefillTokPerS = lastPrefillTokPerS_;
+        snap.lastTtftMs = lastTtftMs_;
+        snap.lastPromptTokens = lastPromptTokens_;
+        snap.lastCachedTokens = lastCachedTokens_;
+        snap.latestHardware = latestHardware_;
+        snap.effectiveL0LuidOrder = BuildEffectiveL0LuidOrderLocked(workerLogSources);
+        snap.hasUserTelemetryGpuOverride = HasUserTelemetryGpuOverride();
+        if (memoryInfo_ && memoryInfo_->usage) {
+            snap.usmDevice = memoryInfo_->usage->deviceBytes;
+        } else {
+            snap.usmDevice = fallbackUsmDeviceBytes;
+        }
+        snap.configuredCpuThreads = configuredCpuThreads_;
+        snap.engineTelemetry = engineTelemetry_;
+        snap.history.assign(telemetryHistory_.begin(), telemetryHistory_.end());
+
+        for (auto& ws : snap.workers) {
+            if (ws.index < workerLogSources.size()) {
+                const auto it = engineTelemetry_.workerSourceToLuid.find(workerLogSources[ws.index]);
+                if (it != engineTelemetry_.workerSourceToLuid.end()) {
+                    ws.deviceLuid = it->second;
+                    continue;
+                }
+            }
+            ws.deviceLuid = ResolveLuidForSelectorLocked(ws.deviceSelector);
+        }
+    }
+    if (shouldNotifySampler) {
+        telemetryChanged_.notify_all();
     }
 }
 

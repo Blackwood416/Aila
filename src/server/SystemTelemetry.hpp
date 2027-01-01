@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -171,6 +173,121 @@ inline double ComputeDrmEngineLoadPct(const DrmClientEngineMap& prev,
     return std::clamp(load, 0.0, 100.0);
 }
 
+#ifdef __linux__
+struct DrmFdTarget {
+    std::string pid;
+    std::string fd;
+
+    bool operator==(const DrmFdTarget& other) const noexcept {
+        return pid == other.pid && fd == other.fd;
+    }
+};
+
+struct DrmFdProbeOps {
+    using EnumerateCallback = std::function<void(std::string_view pid, std::string_view fd, const struct stat& st)>;
+    std::function<bool(const EnumerateCallback&)> enumerateProcFds;
+    std::function<bool(std::string_view pid, std::string_view fd, struct stat& st)> statFd;
+    std::function<bool(std::string_view pid, std::string_view fd, DrmFdinfoSample& sample)> readFdinfo;
+};
+
+// Caches discovered Linux DRM (pid, fd) targets for a single GPU PCI address so
+// active 1 Hz sampling reads /proc/<pid>/fdinfo/<fd> directly instead of walking
+// every PID and FD in /proc on every tick. Each cached entry is validated via
+// stat() + IsTelemetryDrmDevice() before reading fdinfo so reused non-DRM FDs
+// (such as fanotify) are evicted without ever opening their fdinfo.
+class DrmFdinfoCache final {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::milliseconds kDefaultRescanInterval{20000};
+
+    explicit DrmFdinfoCache(
+        DrmFdProbeOps ops,
+        std::chrono::milliseconds rescanInterval = kDefaultRescanInterval)
+        : ops_(std::move(ops)), rescanInterval_(rescanInterval) {}
+
+    bool Sample(const std::string& gpuPci, Clock::time_point now, DrmClientEngineMap& engines) {
+        engines.clear();
+        if (gpuPci.empty() || !ops_.enumerateProcFds || !ops_.statFd || !ops_.readFdinfo) {
+            return false;
+        }
+
+        const bool rescanDue = !hasDiscovered_ ||
+            (now >= lastFullDiscovery_ && (now - lastFullDiscovery_) >= rescanInterval_);
+        if (rescanDue) {
+            return RunFullDiscovery(gpuPci, now, engines);
+        }
+
+        if (cachedTargets_.empty()) {
+            // Steady-state empty cache (no GPU clients open): wait until next periodic rescan.
+            return true;
+        }
+
+        std::vector<DrmFdTarget> retained;
+        retained.reserve(cachedTargets_.size());
+        for (const auto& target : cachedTargets_) {
+            struct stat st{};
+            if (!ops_.statFd(target.pid, target.fd, st) || !IsTelemetryDrmDevice(st)) {
+                continue;
+            }
+            ++directReadCount_;
+            DrmFdinfoSample sample;
+            if (!ops_.readFdinfo(target.pid, target.fd, sample) ||
+                !sample.isDrm || sample.pdev != gpuPci || sample.counters.empty()) {
+                continue;
+            }
+            engines[sample.clientId.empty() ? (target.pid + ":" + target.fd) : sample.clientId] =
+                std::move(sample.counters);
+            retained.push_back(target);
+        }
+        cachedTargets_ = std::move(retained);
+
+        if (cachedTargets_.empty()) {
+            // Cache became empty after evictions: rediscover immediately.
+            return RunFullDiscovery(gpuPci, now, engines);
+        }
+        return true;
+    }
+
+    size_t CachedTargetCount() const noexcept { return cachedTargets_.size(); }
+    uint64_t FullDiscoveryCount() const noexcept { return fullDiscoveryCount_; }
+    uint64_t DirectReadCount() const noexcept { return directReadCount_; }
+
+private:
+    bool RunFullDiscovery(const std::string& gpuPci, Clock::time_point now, DrmClientEngineMap& engines) {
+        engines.clear();
+        std::vector<DrmFdTarget> discovered;
+        const bool ok = ops_.enumerateProcFds(
+            [&](std::string_view pid, std::string_view fd, const struct stat& st) {
+                if (!IsTelemetryDrmDevice(st)) return;
+                DrmFdinfoSample sample;
+                if (!ops_.readFdinfo(pid, fd, sample)) return;
+                if (!sample.isDrm || sample.pdev != gpuPci || sample.counters.empty()) return;
+                discovered.push_back(DrmFdTarget{std::string(pid), std::string(fd)});
+                engines[sample.clientId.empty()
+                            ? (std::string(pid) + ":" + std::string(fd))
+                            : sample.clientId] = std::move(sample.counters);
+            });
+        if (!ok) {
+            engines.clear();
+            return false;
+        }
+        cachedTargets_ = std::move(discovered);
+        lastFullDiscovery_ = now;
+        hasDiscovered_ = true;
+        ++fullDiscoveryCount_;
+        return true;
+    }
+
+    DrmFdProbeOps ops_;
+    std::chrono::milliseconds rescanInterval_{kDefaultRescanInterval};
+    std::vector<DrmFdTarget> cachedTargets_;
+    Clock::time_point lastFullDiscovery_{};
+    bool hasDiscovered_ = false;
+    uint64_t fullDiscoveryCount_ = 0;
+    uint64_t directReadCount_ = 0;
+};
+#endif
+
 struct TelemetryGpuCandidate {
     uint32_t vendorId = 0;
     uint64_t dedicatedVramBytes = 0;
@@ -331,6 +448,7 @@ public:
     SystemTelemetrySampler& operator=(const SystemTelemetrySampler&) = delete;
 
     HardwareSnapshot Sample();
+    void ResetBaselines();
 
 private:
     struct Impl;
