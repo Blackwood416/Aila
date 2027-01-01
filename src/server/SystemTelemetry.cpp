@@ -99,6 +99,7 @@ struct SystemTelemetrySampler::Impl {
     PDH_HCOUNTER hDiskRead = nullptr;
     PDH_HCOUNTER hDiskWrite = nullptr;
     bool pdhPrimed = false;
+    bool pdhSkipNextRateDelta = false;
     std::vector<uint8_t> pdhScratch;
 
     Impl() {
@@ -261,8 +262,8 @@ struct SystemTelemetrySampler::Impl {
         prevUser = 0;
         consecutiveEngineMisses = 0;
         for (auto& prev : lastGpuLoadPct) prev.reset();
-        if (pdhQuery && pdhPrimed && pCollect) {
-            pCollect(pdhQuery);
+        if (pdhQuery && pdhPrimed) {
+            pdhSkipNextRateDelta = true;
         }
     }
 
@@ -327,6 +328,8 @@ struct SystemTelemetrySampler::Impl {
 
         // 4. PDH GPU Engine + Disk I/O
         if (pdhQuery && pdhPrimed && pCollect(pdhQuery) == ERROR_SUCCESS) {
+            const bool emitRateCounters = !pdhSkipNextRateDelta;
+            pdhSkipNextRateDelta = false;
             auto readPdhArray = [&](PDH_HCOUNTER counter, DWORD format, DWORD& itemCountOut) -> PDH_FMT_COUNTERVALUE_ITEM_W* {
                 constexpr size_t kMaxScratch = 4u << 20;
                 constexpr size_t kHeadroom = 16384u;
@@ -346,7 +349,7 @@ struct SystemTelemetrySampler::Impl {
                 }
                 return nullptr;
             };
-            if (hGpuEngine && !monitored.empty()) {
+            if (emitRateCounters && hGpuEngine && !monitored.empty()) {
                 bool engineSampled = false;
                 DWORD itemCount = 0;
                 if (auto* items = readPdhArray(hGpuEngine, PDH_FMT_DOUBLE, itemCount)) {
@@ -422,14 +425,14 @@ struct SystemTelemetrySampler::Impl {
                     }
                 }
             }
-            if (hDiskRead) {
+            if (emitRateCounters && hDiskRead) {
                 PDH_FMT_COUNTERVALUE val{};
                 if (pGetVal(hDiskRead, PDH_FMT_DOUBLE, nullptr, &val) == ERROR_SUCCESS &&
                     val.CStatus == ERROR_SUCCESS && std::isfinite(val.doubleValue)) {
                     snap.diskReadMbS = std::max(0.0, val.doubleValue / (1024.0 * 1024.0));
                 }
             }
-            if (hDiskWrite) {
+            if (emitRateCounters && hDiskWrite) {
                 PDH_FMT_COUNTERVALUE val{};
                 if (pGetVal(hDiskWrite, PDH_FMT_DOUBLE, nullptr, &val) == ERROR_SUCCESS &&
                     val.CStatus == ERROR_SUCCESS && std::isfinite(val.doubleValue)) {

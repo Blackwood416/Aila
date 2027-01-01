@@ -2726,11 +2726,12 @@ void TestTelemetryConsumerLeaseAndDeltaReset() {
     using namespace aila::server;
     using namespace std::chrono_literals;
 
-    auto waitUntil = [](auto&& pred, std::chrono::milliseconds timeout = 2000ms) {
+    const auto waitUntil = [](const std::function<bool()>& pred,
+                              std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         while (!pred()) {
             if (std::chrono::steady_clock::now() >= deadline) return false;
-            std::this_thread::sleep_for(5ms);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         return true;
     };
