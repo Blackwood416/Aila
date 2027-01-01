@@ -1,10 +1,14 @@
 #include "worker/InferenceWorker.hpp"
 #include "base/Profiling.hpp"
 #include "ipc/InferenceProtocol.hpp"
+#include "ipc/SharedMemorySegment.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <iostream>
 #include <map>
@@ -15,6 +19,12 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace aila::env {
 bool g_kv_quant_override = false;
@@ -55,6 +65,8 @@ struct Counters {
     Gate load;
     Gate context;
     Gate memory;
+    Gate exportState;
+    Gate importState;
     std::atomic<bool> memoryInitialized{false}, memoryBusy{false};
     std::atomic<int> models{0}, sessions{0};
     std::atomic<int> qwen3Loads{0}, qwen3Bf16Loads{0}, qwen35Loads{0}, qwen35Bf16Loads{0}, qwen4ExpLoads{0};
@@ -64,6 +76,7 @@ struct Counters {
     std::atomic<bool> failContext{false};
     std::atomic<bool> checkpointContext{false};
     std::atomic<int> contextCalls{0};
+    std::atomic<size_t> stateTransferBytes{4096};
 };
 
 class FakeBackend final : public core::SessionBackend {
@@ -90,6 +103,27 @@ public:
         if (sampling) result.tokenId = (ids.back() + length + 1) % 200;
         if (capture) result.logits.resize(256, 0.0f);
         return result;
+    }
+    bool SupportsStateTransfer() const noexcept override { return true; }
+    size_t EstimateStateTransferBytes() const override { return counters->stateTransferBytes.load(); }
+    size_t ExportState(void* dst, size_t capacity) override {
+        counters->exportState.Enter();
+        const size_t bytes = counters->stateTransferBytes.load();
+        if (!dst || capacity < bytes || bytes < sizeof(int)) {
+            throw std::runtime_error("ExportState buffer too small");
+        }
+        std::memset(dst, 0x5A, bytes);
+        std::memcpy(dst, &length, sizeof(int));
+        return bytes;
+    }
+    void ImportState(const void* src, size_t size) override {
+        counters->importState.Enter();
+        if (!src || size < sizeof(int)) {
+            throw std::runtime_error("ImportState buffer too small");
+        }
+        int importedLength = 0;
+        std::memcpy(&importedLength, src, sizeof(int));
+        length = importedLength;
     }
 private:
     void ContextOperation() {
@@ -180,7 +214,15 @@ public:
     explicit Harness(std::string backend = "qwen3_nf4")
         : backend(std::move(backend)), counters(std::make_shared<Counters>()),
           worker(Epoch, std::make_unique<FakeFactory>(counters)) {}
-    ~Harness() { counters->step.Open(); counters->load.Open(); counters->context.Open(); counters->memory.Open(); worker.Stop(); }
+    ~Harness() {
+        counters->step.Open();
+        counters->load.Open();
+        counters->context.Open();
+        counters->memory.Open();
+        counters->exportState.Open();
+        counters->importState.Open();
+        worker.Stop();
+    }
     uint64_t Send(wire::Command command) {
         command.rpcId = nextId + 1;
         if (command.epoch.empty()) command.epoch = Epoch;
@@ -975,6 +1017,202 @@ void TestHighRateEventPumping() {
     h.Shutdown();
 }
 
+struct ScopedEnvOverride {
+    std::string name;
+    bool hadPrevious = false;
+    std::string previous;
+
+    ScopedEnvOverride(std::string key, const char* value) : name(std::move(key)) {
+        if (const char* cur = std::getenv(name.c_str())) {
+            hadPrevious = true;
+            previous = cur;
+        }
+        Set(value);
+    }
+    ~ScopedEnvOverride() {
+        if (hadPrevious) Set(previous.c_str());
+        else Unset();
+    }
+
+    void Set(const char* value) {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), value ? value : "");
+#else
+        if (value) ::setenv(name.c_str(), value, 1);
+        else ::unsetenv(name.c_str());
+#endif
+    }
+    void Unset() {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), "");
+#else
+        ::unsetenv(name.c_str());
+#endif
+    }
+};
+
+long TestPid() noexcept {
+#ifdef _WIN32
+    return static_cast<long>(::_getpid());
+#else
+    return static_cast<long>(::getpid());
+#endif
+}
+
+void TestExportStateDoesNotBlockLifecycle() {
+    ScopedEnvOverride disablePool("AILA_PD_SHM_POOL", "0");
+    Harness h("qwen3_nf4");
+    h.Configure();
+    const auto model = h.Load(4);
+    const auto sessionA = h.Create(model);
+    const auto sessionB = h.Create(model);
+
+    // Populate session A so exported state has a non-zero context length.
+    const auto reqA = h.Submit(sessionA, 2);
+    Expect(h.Final(reqA).summary.status == wire::RequestStatus::Completed, "Initial request on session A failed");
+    h.Release(wire::ObjectType::Request, reqA);
+
+    h.counters->exportState.Block();
+    wire::Command exportCmd;
+    exportCmd.method = wire::Method::SessionExportState;
+    exportCmd.sessionId = sessionA;
+    exportCmd.transferKey = "aila_worker_hol_test_" + std::to_string(TestPid());
+    const auto exportRpc = h.Send(exportCmd);
+    h.counters->exportState.Wait();
+
+    // While session.export_state is blocked on the dedicated transfer lane,
+    // lifecycle operations on other sessions must complete promptly.
+    const auto lifecycleStart = Clock::now();
+    wire::Command resetB;
+    resetB.method = wire::Method::SessionReset;
+    resetB.sessionId = sessionB;
+    const auto resetResp = h.Call(resetB);
+    Expect(resetResp.kind == wire::ResponseKind::Result && resetResp.session.contextLength == 0,
+           "session.reset on session B failed while session A export was blocked");
+
+    const auto sessionC = h.Create(model);
+    Expect(sessionC != 0 && sessionC != sessionA && sessionC != sessionB,
+           "session.create failed while session A export was blocked");
+    const auto lifecycleMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - lifecycleStart).count();
+    Expect(lifecycleMs < 1000, "session.reset/session.create stalled behind blocked export_state");
+
+    // Per-session exclusivity must still reject concurrent reset on session A.
+    wire::Command resetA;
+    resetA.method = wire::Method::SessionReset;
+    resetA.sessionId = sessionA;
+    Expect(h.Call(resetA).errorCode == wire::ErrorCode::Busy,
+           "session.reset on exporting session A was not rejected as Busy");
+
+    // Unblock export and verify round-trip import into session B + cleanup.
+    h.counters->exportState.Open();
+    const auto exportResp = h.Wait(exportRpc);
+    Expect(exportResp.kind == wire::ResponseKind::Result &&
+           exportResp.stateTransfer.transferKey == exportCmd.transferKey &&
+           exportResp.stateTransfer.transferBytes == h.counters->stateTransferBytes.load(),
+           "gated session.export_state did not complete cleanly");
+
+    wire::Command importCmd;
+    importCmd.method = wire::Method::SessionImportState;
+    importCmd.sessionId = sessionB;
+    importCmd.transferKey = exportResp.stateTransfer.transferKey;
+    importCmd.transferBytes = exportResp.stateTransfer.transferBytes;
+    const auto importResp = h.Call(importCmd);
+    Expect(importResp.kind == wire::ResponseKind::Result &&
+           importResp.session.contextLength == exportResp.stateTransfer.session.contextLength,
+           "session.import_state did not restore exported context length");
+
+    wire::Command releaseCmd;
+    releaseCmd.method = wire::Method::SessionReleaseTransfer;
+    releaseCmd.transferKey = exportResp.stateTransfer.transferKey;
+    Expect(h.Call(releaseCmd).kind == wire::ResponseKind::Result, "session.release_transfer failed");
+    h.Shutdown();
+}
+
+void TestOneShotReleaseTransferDefersCloseToTransferLane() {
+    ScopedEnvOverride disablePool("AILA_PD_SHM_POOL", "0");
+    Harness h("qwen3_nf4");
+    h.Configure();
+    const auto model = h.Load(4);
+    const auto sessionA = h.Create(model);
+    const auto sessionB = h.Create(model);
+
+    const std::string keyA = "aila_worker_oneshot_a_" + std::to_string(TestPid());
+    const std::string keyB = "aila_worker_oneshot_b_" + std::to_string(TestPid());
+
+    wire::Command exportA;
+    exportA.method = wire::Method::SessionExportState;
+    exportA.sessionId = sessionA;
+    exportA.transferKey = keyA;
+    const auto exportRespA = h.Call(exportA);
+    Expect(exportRespA.kind == wire::ResponseKind::Result &&
+           exportRespA.stateTransfer.transferKey == keyA,
+           "one-shot export A failed");
+    const size_t bytesA = static_cast<size_t>(exportRespA.stateTransfer.transferBytes);
+
+    // Backing SHM object must be live before release.
+    {
+        auto probe = aila::ipc::SharedMemorySegment::OpenReadOnly(keyA, bytesA);
+        Expect(probe.Valid() && probe.Size() == bytesA, "one-shot SHM A was not readable before release");
+        probe.Close();
+    }
+
+    // Occupy transferThread with a gated export on session B.
+    h.counters->exportState.Block();
+    wire::Command exportB;
+    exportB.method = wire::Method::SessionExportState;
+    exportB.sessionId = sessionB;
+    exportB.transferKey = keyB;
+    const auto exportRpcB = h.Send(exportB);
+    h.counters->exportState.Wait();
+
+    // Release one-shot transfer A while transferThread is blocked:
+    // controlThread must reply immediately without running SharedMemorySegment::Close.
+    const auto relStart = Clock::now();
+    wire::Command releaseA;
+    releaseA.method = wire::Method::SessionReleaseTransfer;
+    releaseA.transferKey = keyA;
+    const auto releaseRespA = h.Call(releaseA);
+    const auto relMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - relStart).count();
+    Expect(releaseRespA.kind == wire::ResponseKind::Result, "session.release_transfer A failed");
+    Expect(relMs < 1000, "session.release_transfer blocked waiting for transfer lane");
+
+    // Because Close() was deferred to the blocked transferThread rather than run on controlThread,
+    // the backing SHM object for keyA is still present until the transfer lane drains.
+    {
+        auto stillLive = aila::ipc::SharedMemorySegment::OpenReadOnly(keyA, bytesA);
+        Expect(stillLive.Valid(), "one-shot SHM A was unexpectedly closed on controlThread");
+        stillLive.Close();
+    }
+
+    // Unblock transferThread, finish export B, release B, and drain via Shutdown().
+    h.counters->exportState.Open();
+    const auto exportRespB = h.Wait(exportRpcB);
+    Expect(exportRespB.kind == wire::ResponseKind::Result, "gated export B failed");
+    const size_t bytesB = static_cast<size_t>(exportRespB.stateTransfer.transferBytes);
+
+    wire::Command releaseB;
+    releaseB.method = wire::Method::SessionReleaseTransfer;
+    releaseB.transferKey = keyB;
+    Expect(h.Call(releaseB).kind == wire::ResponseKind::Result, "session.release_transfer B failed");
+
+    h.Shutdown();
+
+    // After Shutdown() drains transferPending == 0, both one-shot SHM objects must be unlinked.
+    auto expectUnlinked = [](const std::string& key, size_t bytes) {
+        bool opened = false;
+        try {
+            auto seg = aila::ipc::SharedMemorySegment::OpenReadOnly(key, bytes);
+            opened = seg.Valid();
+            seg.Close();
+        } catch (...) {
+            opened = false;
+        }
+        Expect(!opened, "Backing SHM object was not unlinked after transfer lane drained: " + key);
+    };
+    expectUnlinked(keyA, bytesA);
+    expectUnlinked(keyB, bytesB);
+}
+
 } // namespace
 
 int main() {
@@ -1005,6 +1243,8 @@ int main() {
         TestWorkerLogControl();
         TestRuntimeMemoryDoesNotBlockControl();
         TestHighRateEventPumping();
+        TestExportStateDoesNotBlockLifecycle();
+        TestOneShotReleaseTransferDefersCloseToTransferLane();
         std::cout << "[PASS] inference Worker lifecycle, routing, backpressure, faults and reservations\n";
         return 0;
     } catch (const std::exception& error) {

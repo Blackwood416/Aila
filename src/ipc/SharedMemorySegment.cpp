@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -273,52 +275,152 @@ SharedMemorySegment SharedMemorySegment::OpenReadOnly(std::string key, size_t by
     return seg;
 }
 
+namespace {
+
+class PrefaultPool final {
+public:
+    PrefaultPool() {
+        const auto plan = ops::cpu::CpuCorePartitionInfo();
+        const int partition_cores = plan.partitioned ? plan.count : plan.total;
+        total_threads_ = static_cast<size_t>(std::max(1, std::min(6, partition_cores)));
+        const size_t bg_workers = total_threads_ > 1 ? total_threads_ - 1 : 0;
+        workers_.reserve(bg_workers);
+        try {
+            for (size_t idx = 0; idx < bg_workers; ++idx) {
+                workers_.emplace_back([this, idx] { WorkerLoop(idx); });
+            }
+        } catch (...) {
+            // Keep whichever workers started successfully; Prefault() adapts to workers_.size().
+        }
+        total_threads_ = workers_.size() + 1;
+    }
+
+    ~PrefaultPool() {
+        {
+            std::lock_guard<std::mutex> lock(job_mutex_);
+            stopping_ = true;
+        }
+        work_cv_.notify_all();
+        for (auto& worker : workers_) {
+            if (worker.joinable()) {
+                try { worker.join(); } catch (...) {}
+            }
+        }
+    }
+
+    PrefaultPool(const PrefaultPool&) = delete;
+    PrefaultPool& operator=(const PrefaultPool&) = delete;
+
+    void Prefault(volatile uint8_t* ptr, size_t page_count) noexcept {
+        std::lock_guard<std::mutex> run_lock(run_mutex_);
+        const size_t active_threads = std::min(total_threads_, std::max<size_t>(1, page_count));
+        if (active_threads <= 1 || workers_.empty()) {
+            TouchRange(ptr, 0, page_count);
+            return;
+        }
+        const size_t pages_per_worker = (page_count + active_threads - 1) / active_threads;
+        const size_t bg_count = active_threads - 1;
+        {
+            std::lock_guard<std::mutex> lock(job_mutex_);
+            current_ptr_ = ptr;
+            current_page_count_ = page_count;
+            current_pages_per_worker_ = pages_per_worker;
+            active_workers_ = bg_count;
+            remaining_workers_ = bg_count;
+            ++generation_;
+        }
+        work_cv_.notify_all();
+        TouchRange(ptr, 0, std::min(page_count, pages_per_worker));
+        {
+            std::unique_lock<std::mutex> lock(job_mutex_);
+            done_cv_.wait(lock, [this] { return remaining_workers_ == 0; });
+            current_ptr_ = nullptr;
+            current_page_count_ = 0;
+            active_workers_ = 0;
+        }
+    }
+
+private:
+    static void TouchRange(volatile uint8_t* ptr, size_t page_begin, size_t page_end) noexcept {
+        for (size_t p = page_begin; p < page_end; ++p) {
+            ptr[p * 4096u] = 0;
+        }
+    }
+
+    void WorkerLoop(size_t worker_idx) noexcept {
+        uint64_t seen_gen = 0;
+        for (;;) {
+            volatile uint8_t* ptr = nullptr;
+            size_t begin = 0;
+            size_t end = 0;
+            bool participated = false;
+            {
+                std::unique_lock<std::mutex> lock(job_mutex_);
+                work_cv_.wait(lock, [this, seen_gen] { return stopping_ || generation_ != seen_gen; });
+                if (stopping_) return;
+                seen_gen = generation_;
+                if (worker_idx < active_workers_) {
+                    participated = true;
+                    const size_t chunk_idx = worker_idx + 1;
+                    begin = chunk_idx * current_pages_per_worker_;
+                    if (begin < current_page_count_) {
+                        end = std::min(current_page_count_, begin + current_pages_per_worker_);
+                        ptr = current_ptr_;
+                    }
+                }
+            }
+            if (ptr && begin < end) {
+                TouchRange(ptr, begin, end);
+            }
+            if (participated) {
+                std::lock_guard<std::mutex> lock(job_mutex_);
+                if (--remaining_workers_ == 0) {
+                    done_cv_.notify_one();
+                }
+            }
+        }
+    }
+
+    size_t total_threads_ = 1;
+    std::mutex run_mutex_;
+    std::mutex job_mutex_;
+    std::condition_variable work_cv_;
+    std::condition_variable done_cv_;
+    std::vector<std::thread> workers_;
+    volatile uint8_t* current_ptr_ = nullptr;
+    size_t current_page_count_ = 0;
+    size_t current_pages_per_worker_ = 0;
+    size_t active_workers_ = 0;
+    size_t remaining_workers_ = 0;
+    uint64_t generation_ = 0;
+    bool stopping_ = false;
+};
+
+PrefaultPool& GetPrefaultPool() {
+    static PrefaultPool pool;
+    return pool;
+}
+
+} // namespace
+
 void SharedMemorySegment::PrefaultPages() noexcept {
     if (!owner_ || !data_ || size_ == 0) return;
     volatile uint8_t* ptr = static_cast<volatile uint8_t*>(data_);
     constexpr size_t kPageBytes = 4096u;
     constexpr size_t kParallelThresholdBytes = 16ull << 20;
-    auto touch_range = [ptr](size_t page_begin, size_t page_end) {
-        for (size_t p = page_begin; p < page_end; ++p) {
-            ptr[p * 4096u] = 0;
-        }
-    };
     const size_t page_count = (size_ + kPageBytes - 1) / kPageBytes;
-    size_t thread_count = 1;
-    if (size_ >= kParallelThresholdBytes) {
-        const auto plan = ops::cpu::CpuCorePartitionInfo();
-        const int partition_cores = plan.partitioned ? plan.count : plan.total;
-        thread_count = static_cast<size_t>(std::max(1, std::min(6, partition_cores)));
-        thread_count = std::min(thread_count, std::max<size_t>(1, page_count));
-    }
-    if (thread_count <= 1) {
-        touch_range(0, page_count);
+    if (size_ < kParallelThresholdBytes || page_count <= 1) {
+        for (size_t p = 0; p < page_count; ++p) {
+            ptr[p * kPageBytes] = 0;
+        }
         ptr[size_ - 1] = 0;
         return;
     }
-    std::vector<std::thread> workers;
-    workers.reserve(thread_count);
-    const size_t pages_per_worker = (page_count + thread_count - 1) / thread_count;
     try {
-        for (size_t t = 0; t < thread_count; ++t) {
-            const size_t begin = t * pages_per_worker;
-            if (begin >= page_count) break;
-            const size_t end = std::min(page_count, begin + pages_per_worker);
-            workers.emplace_back([&touch_range, begin, end] { touch_range(begin, end); });
-        }
+        GetPrefaultPool().Prefault(ptr, page_count);
     } catch (...) {
-        for (auto& worker : workers) {
-            if (worker.joinable()) {
-                try { worker.join(); } catch (...) {}
-            }
-        }
-        touch_range(0, page_count);
-        ptr[size_ - 1] = 0;
-        return;
-    }
-    for (auto& worker : workers) {
-        if (worker.joinable()) {
-            try { worker.join(); } catch (...) {}
+        for (size_t p = 0; p < page_count; ++p) {
+            ptr[p * kPageBytes] = 0;
         }
     }
     ptr[size_ - 1] = 0;
