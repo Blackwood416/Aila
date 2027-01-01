@@ -93,6 +93,7 @@ private:
     bool tekken_bpe_ = false;
     int tekken_num_special_tokens_ = 0;
     std::unordered_map<std::string, int> tekken_bytes_to_rank_;
+    std::array<int, 256> tekken_byte_ranks_{};
     int bos_id_ = -1;
 
     // 词表
@@ -165,8 +166,8 @@ private:
     void pretokenize_plain_segment(std::string_view text, std::vector<std::string>& result) const;
 
     std::vector<std::string> pretokenize_sentencepiece(const std::string& text) const;
-    std::vector<std::string> pretokenize_tekken(std::string_view text) const;
-    std::vector<int> tekken_bpe_encode(const std::string& piece) const;
+    void pretokenize_tekken(std::string_view text, std::vector<int>& out_ids) const;
+    void tekken_bpe_encode(std::string_view piece, std::vector<int>& out_ids) const;
     bool load_tekken_json(const std::string& tekken_path);
 
     // Byte-to-unicode 映射 (GPT-2 / Qwen 风格)
