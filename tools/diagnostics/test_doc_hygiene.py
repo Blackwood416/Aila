@@ -33,6 +33,17 @@ SUPPORTS_DECODE_BATCH_IMPL_RE = re.compile(
 STALE_SUPPORTS_DECODE_BATCH_FALSE_RE = re.compile(
     r"SupportsDecodeBatch\s*\(\s*\)\s*==\s*false", re.IGNORECASE
 )
+REMOVED_SCRIPT_REFS: tuple[str, ...] = (
+    "convert_vae_weights.py",
+    "verify-q4e.ps1",
+    "tools/perf/ab_receipt.py",
+)
+REMOVED_SCRIPT_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:"
+    + "|".join(re.escape(ref) for ref in REMOVED_SCRIPT_REFS)
+    + r")(?![A-Za-z0-9_.-])"
+)
+BENCH_SCRIPT_SUFFIXES: frozenset[str] = frozenset({".py", ".ps1", ".sh"})
 
 
 def list_tracked_markdown_files(repo_root: Path = REPO_ROOT) -> list[Path]:
@@ -225,6 +236,53 @@ def find_stale_qwen4exp_decode_batch_claims(text: str) -> list[tuple[int, str]]:
     return findings
 
 
+def find_removed_script_references(text: str) -> list[tuple[int, str, str]]:
+    """Return (line, ref, text) tuples for removed pre-refactor script references outside fences.
+
+    Skips retired-scripts blockquote notes (such as perf/README.md) to avoid false positives.
+    """
+    findings: list[tuple[int, str, str]] = []
+    for lineno, line in iter_non_fenced_lines(text):
+        stripped = line.lstrip()
+        if stripped.startswith(">") and "retired" in stripped.lower():
+            continue
+        for match in REMOVED_SCRIPT_REF_RE.finditer(line):
+            findings.append((lineno, match.group(0), line.strip()))
+    return findings
+
+
+def list_active_bench_scripts(repo_root: Path = REPO_ROOT) -> list[Path]:
+    """Return sorted active script files (.py, .ps1, .sh) directly inside tools/bench/."""
+    bench_dir = repo_root / "tools" / "bench"
+    if not bench_dir.is_dir():
+        return []
+    return sorted(
+        path.resolve()
+        for path in bench_dir.iterdir()
+        if path.is_file() and path.suffix.lower() in BENCH_SCRIPT_SUFFIXES
+    )
+
+
+def find_unindexed_bench_scripts(
+    perf_readme_text: str,
+    perf_readme_path: Path,
+    repo_root: Path = REPO_ROOT,
+) -> list[str]:
+    """Return repo-relative POSIX paths of tools/bench/ scripts missing a valid link in perf/README.md."""
+    resolved_root = repo_root.resolve()
+    linked_targets: set[Path] = set()
+    for _, _, target in extract_markdown_links(perf_readme_text):
+        resolved = _resolve_relative_link_target(target, perf_readme_path)
+        if resolved is not None and resolved.is_file():
+            linked_targets.add(resolved)
+
+    missing: list[str] = []
+    for script_path in list_active_bench_scripts(repo_root):
+        if script_path not in linked_targets:
+            missing.append(script_path.relative_to(resolved_root).as_posix())
+    return missing
+
+
 class DocHygieneTests(unittest.TestCase):
     def test_no_hardcoded_local_paths_in_tracked_markdown(self) -> None:
         markdown_files = list_tracked_markdown_files(REPO_ROOT)
@@ -364,6 +422,38 @@ class DocHygieneTests(unittest.TestCase):
             + "\n".join(violations),
         )
 
+    def test_no_removed_script_references_in_tracked_markdown(self) -> None:
+        markdown_files = list_tracked_markdown_files(REPO_ROOT)
+        self.assertGreater(len(markdown_files), 0, "Expected tracked markdown files")
+
+        violations: list[str] = []
+        for path in markdown_files:
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            text = path.read_text(encoding="utf-8")
+            for lineno, ref, line in find_removed_script_references(text):
+                violations.append(f"{rel}:{lineno}: [{ref}] {line}")
+
+        self.assertEqual(
+            violations,
+            [],
+            "Found references to removed pre-refactor scripts in tracked markdown files:\n"
+            + "\n".join(violations),
+        )
+
+    def test_all_bench_scripts_indexed_in_perf_readme(self) -> None:
+        bench_scripts = list_active_bench_scripts(REPO_ROOT)
+        self.assertGreater(len(bench_scripts), 0, "Expected active scripts in tools/bench/")
+
+        perf_readme = REPO_ROOT / "perf" / "README.md"
+        text = perf_readme.read_text(encoding="utf-8")
+        missing = find_unindexed_bench_scripts(text, perf_readme, REPO_ROOT)
+        self.assertEqual(
+            missing,
+            [],
+            "Active scripts in tools/bench/ missing a valid relative link in perf/README.md:\n"
+            + "\n".join(missing),
+        )
+
     def test_relative_link_checker_validates_targets_and_ignores_fences_and_urls(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -435,6 +525,68 @@ class DocHygieneTests(unittest.TestCase):
         )
         findings = find_stale_qwen4exp_decode_batch_claims(sample)
         self.assertEqual([lineno for lineno, _ in findings], [5])
+
+    def test_removed_script_scanner_rejects_stale_names_and_ignores_fences_and_retired_notes(self) -> None:
+        sample = "\n".join(
+            [
+                "Use [`tools/export/convert_voxcpm2_vae.py`](../../tools/export/convert_voxcpm2_vae.py).",
+                "```bash",
+                "python tools/voxcpm2/convert_vae_weights.py",
+                "python tools/perf/ab_receipt.py",
+                "```",
+                "> Retired pre-refactor scripts (`convert_vae_weights.py`, `verify-q4e.ps1`) were removed.",
+                "Requires derived AudioVAE weights (`convert_vae_weights.py`).",
+                "Run `tools/perf/ab_receipt.py` or `verify-q4e.ps1`.",
+            ]
+        )
+        findings = find_removed_script_references(sample)
+        self.assertEqual(
+            [(lineno, ref) for lineno, ref, _ in findings],
+            [
+                (7, "convert_vae_weights.py"),
+                (8, "tools/perf/ab_receipt.py"),
+                (8, "verify-q4e.ps1"),
+            ],
+        )
+
+    def test_bench_script_index_checker_detects_omitted_scripts_and_ignores_non_scripts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            bench_dir = root / "tools" / "bench"
+            bench_dir.mkdir(parents=True)
+            (bench_dir / "prefill-bench.ps1").write_text("# prefill\n", encoding="utf-8")
+            (bench_dir / "ab_receipt.py").write_text("# ab\n", encoding="utf-8")
+            (bench_dir / "run_smoke.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (bench_dir / "README.md").write_text("# ignored\n", encoding="utf-8")
+            (bench_dir / "__pycache__").mkdir()
+            (bench_dir / "__pycache__" / "ab_receipt.cpython-312.pyc").write_bytes(b"")
+            (bench_dir / "helpers").mkdir()
+            (bench_dir / "helpers" / "helper.py").write_text("# helper\n", encoding="utf-8")
+
+            perf_dir = root / "perf"
+            perf_dir.mkdir(parents=True)
+            perf_readme = perf_dir / "README.md"
+            sample = "\n".join(
+                [
+                    "| Script | Purpose |",
+                    "| :--- | :--- |",
+                    "| [`tools/bench/prefill-bench.ps1`](../tools/bench/prefill-bench.ps1) | Prefill |",
+                    "Mentioning `tools/bench/ab_receipt.py` without a link does not count.",
+                    "```markdown",
+                    "[`tools/bench/run_smoke.sh`](../tools/bench/run_smoke.sh)",
+                    "```",
+                ]
+            )
+            perf_readme.write_text(sample, encoding="utf-8")
+
+            missing = find_unindexed_bench_scripts(sample, perf_readme, root)
+            self.assertEqual(
+                missing,
+                [
+                    "tools/bench/ab_receipt.py",
+                    "tools/bench/run_smoke.sh",
+                ],
+            )
 
 
 if __name__ == "__main__":
