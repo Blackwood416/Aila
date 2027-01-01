@@ -53,6 +53,17 @@ public:
     virtual ~InferenceTransport() = default;
     virtual bool ReadResponse(ipc::Frame& frame, std::string& error) = 0;
     virtual bool ReadEvent(ipc::Frame& frame, std::string& error) = 0;
+    virtual bool ReadEventDirect(wire::Event& event, const wire::Limits& limits, std::string& error) {
+        ipc::Frame frame;
+        if (!ReadEvent(frame, error)) return false;
+        wire::ValidationError validation;
+        if (!wire::parse_event(frame, event, validation, limits)) {
+            throw InferenceClientError(validation.code == wire::ErrorCode::UnsupportedProtocol
+                    ? ClientErrorCode::RemoteError : ClientErrorCode::ProtocolError,
+                validation.message, validation.code);
+        }
+        return true;
+    }
     virtual bool WriteCommand(const ipc::Frame& frame, std::string& error) = 0;
     virtual void SetLimits(const wire::Limits& limits) = 0;
     virtual void Stop(bool force) noexcept = 0;

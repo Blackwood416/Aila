@@ -83,6 +83,13 @@ struct InferenceWorkerOutput {
     std::function<void()> written;
 };
 
+struct InferenceWorkerEventOutput {
+    ipc::v2::Event event;
+    // The dedicated writer calls this exactly once after a successful complete
+    // frame write. Its own in-flight slot remains reserved until then.
+    std::function<void()> written;
+};
+
 // One control/bridge thread, one lifecycle executor and one Scheduler. Pipe
 // writers/readers live outside this class; no IO or user callback runs on the
 // GPU submission thread. Enqueue never waits for a GPU step or an output reader.
@@ -96,6 +103,7 @@ public:
     bool Enqueue(ipc::Frame command, std::string& error);
     bool ReadResponse(InferenceWorkerOutput& output, std::chrono::milliseconds timeout);
     bool ReadEvent(InferenceWorkerOutput& output, std::chrono::milliseconds timeout);
+    bool ReadEventDirect(InferenceWorkerEventOutput& output, std::chrono::milliseconds timeout);
     void Log(int level, std::string_view message) noexcept;
     void Telemetry(ipc::v2::EngineTelemetryEvent event) noexcept;
     void TransportFailed(std::string_view message) noexcept;

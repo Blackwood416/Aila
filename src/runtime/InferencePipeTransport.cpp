@@ -229,6 +229,32 @@ public:
         return Read(eventRead.Get(), wire::Channel::Event, false, frame, error);
     }
 
+    bool ReadEventDirect(wire::Event& event, const wire::Limits& /*limits*/, std::string& error) override {
+        std::array<std::byte, 8> prefix{};
+        if (!ReadAvailable(eventRead.Get(), prefix.data(), prefix.size(), error)) return false;
+        wire::Limits activeLimits;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            activeLimits = limits_;
+        }
+        const auto bounds = wire::frame_bounds(wire::Channel::Event, activeLimits);
+        wire::FrameSizes sizes;
+        wire::ValidationError validation;
+        if (!wire::inspect_prefix(prefix.data(), prefix.size(), sizes, validation, bounds)) {
+            throw InferenceClientError(ClientErrorCode::ProtocolError, validation.message, validation.code);
+        }
+        eventReadBuffer_.resize(sizes.totalBytes);
+        std::copy(prefix.begin(), prefix.end(), eventReadBuffer_.begin());
+        if (!ReadAvailable(eventRead.Get(), eventReadBuffer_.data() + prefix.size(),
+                           eventReadBuffer_.size() - prefix.size(), error)) return false;
+        if (!wire::decode_event_frame(eventReadBuffer_, event, validation, activeLimits)) {
+            throw InferenceClientError(validation.code == wire::ErrorCode::UnsupportedProtocol
+                    ? ClientErrorCode::RemoteError : ClientErrorCode::ProtocolError,
+                validation.message, validation.code);
+        }
+        return true;
+    }
+
     bool WriteCommand(const ipc::Frame& frame, std::string& error) override {
         wire::Limits limits;
         {
@@ -344,6 +370,7 @@ private:
     std::mutex mutex;
     std::condition_variable changed;
     wire::Limits limits_;
+    std::vector<std::byte> eventReadBuffer_;
     Handle writerThread;
     bool stopped = false;
     bool firstResponse = true;
@@ -535,6 +562,32 @@ public:
         return Read(eventRead.Get(), wire::Channel::Event, false, frame, error);
     }
 
+    bool ReadEventDirect(wire::Event& event, const wire::Limits& /*limits*/, std::string& error) override {
+        std::array<std::byte, 8> prefix{};
+        if (!ReadAvailable(eventRead.Get(), prefix.data(), prefix.size(), error)) return false;
+        wire::Limits activeLimits;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            activeLimits = limits_;
+        }
+        const auto bounds = wire::frame_bounds(wire::Channel::Event, activeLimits);
+        wire::FrameSizes sizes;
+        wire::ValidationError validation;
+        if (!wire::inspect_prefix(prefix.data(), prefix.size(), sizes, validation, bounds)) {
+            throw InferenceClientError(ClientErrorCode::ProtocolError, validation.message, validation.code);
+        }
+        eventReadBuffer_.resize(sizes.totalBytes);
+        std::copy(prefix.begin(), prefix.end(), eventReadBuffer_.begin());
+        if (!ReadAvailable(eventRead.Get(), eventReadBuffer_.data() + prefix.size(),
+                           eventReadBuffer_.size() - prefix.size(), error)) return false;
+        if (!wire::decode_event_frame(eventReadBuffer_, event, validation, activeLimits)) {
+            throw InferenceClientError(validation.code == wire::ErrorCode::UnsupportedProtocol
+                    ? ClientErrorCode::RemoteError : ClientErrorCode::ProtocolError,
+                validation.message, validation.code);
+        }
+        return true;
+    }
+
     bool WriteCommand(const ipc::Frame& frame, std::string& error) override {
         wire::Limits limits;
         {
@@ -683,6 +736,7 @@ private:
     std::mutex processMutex;
     std::condition_variable changed;
     wire::Limits limits_;
+    std::vector<std::byte> eventReadBuffer_;
     bool stopped = false;
     bool firstResponse = true;
     bool reaped = false;

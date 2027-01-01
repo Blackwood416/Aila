@@ -793,10 +793,7 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
         if (close) FinishTransport();
     }
 
-    void ProcessEvent(const ipc::Frame& frame, const wire::Limits& limitsSnapshot) {
-        wire::Event event;
-        wire::ValidationError error;
-        require(wire::parse_event(frame, event, error, limitsSnapshot), error.message);
+    void ProcessEvent(wire::Event& event) {
         bool close = false;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -920,18 +917,22 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
     }
 
     void ReaderLoop(bool event) {
+        wire::Event decodedEvent;
         for (;;) {
+            wire::Limits limitsSnapshot;
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 // A successful shutdown result is the last response. Its event
                 // fence may still be in the other reader; EOF here is normal.
                 if (!event && shutdownResponseSeen) changed.wait(lock, [&] { return dead; });
                 if (dead) return;
+                limitsSnapshot = limits;
             }
             ipc::Frame frame;
             std::string error;
-            const bool ok = event ? transport->ReadEvent(frame, error) : transport->ReadResponse(frame, error);
-            wire::Limits limitsSnapshot;
+            const bool ok = event
+                ? transport->ReadEventDirect(decodedEvent, limitsSnapshot, error)
+                : transport->ReadResponse(frame, error);
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 if (dead) return;
@@ -942,10 +943,9 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
                     if (dead) return;
                     require(lastOrdinal == shutdownOrdinal, "Event pipe closed before the shutdown fence");
                 }
-                limitsSnapshot = limits;
             }
             if (!ok) throw InferenceClientError(ClientErrorCode::Closed, "Inference reader failed: " + error);
-            if (event) ProcessEvent(frame, limitsSnapshot);
+            if (event) ProcessEvent(decodedEvent);
             else ProcessResponse(frame);
         }
     }

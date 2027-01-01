@@ -458,6 +458,9 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
 bool parse_response(const Frame& frame, Response& response, ValidationError& error, const Limits& limits = {});
 bool make_event(const Event& event, Frame& frame, ValidationError& error, const Limits& limits = {});
 bool parse_event(const Frame& frame, Event& event, ValidationError& error, const Limits& limits = {});
+bool validate_event(const Event& event, ValidationError& error, const Limits& limits = {});
+bool encode_event_frame(const Event& event, std::vector<std::byte>& bytes, ValidationError& error, const Limits& limits = {});
+bool decode_event_frame(const std::vector<std::byte>& bytes, Event& event, ValidationError& error, const Limits& limits = {});
 bool make_hello(const Hello& hello, Frame& frame, ValidationError& error);
 bool parse_hello(const Frame& frame, Hello& hello, ValidationError& error);
 
