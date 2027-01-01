@@ -1404,11 +1404,14 @@
     alignActiveIdx: -1,
     alignError: '',
     alignBusy: false,
+    alignReqSeq: 0,
+    alignAbortCtrl: null,
     ttsText: '',
     ttsVoice: '',
     ttsInstruct: '',
     ttsLang: '',
     ttsFormat: 'wav',
+    ttsOutputFormat: 'wav',
     ttsCloneMode: '0',
     ttsRefText: '',
     ttsRefFile: null,
@@ -1435,6 +1438,8 @@
     yoloDurationMs: 0,
     yoloError: '',
     yoloBusy: false,
+    yoloReqSeq: 0,
+    yoloAbortCtrl: null,
   };
 
   function captureMediaInputsBeforeRender() {
@@ -1887,10 +1892,11 @@
         html += '<div class="config-banner err">' + (typeof mediaState.ttsError === 'string' ? esc(mediaState.ttsError) : renderFriendlyErrorHtml(mediaState.ttsError)) + '</div>';
       }
       if (mediaState.ttsAudioUrl) {
+        const outputFormat = mediaState.ttsOutputFormat || 'wav';
         html += '<div class="media-result-box">' +
           '<div class="media-result-head"><span class="muted mono">' + esc(mediaState.ttsDurationMs) + ' ms</span>' +
-          '<a class="btn btn-sm" href="' + esc(mediaState.ttsAudioUrl) + '" download="aila_tts.' + esc(mediaState.ttsFormat) + '">' + esc(t('ttsDownloadWav')) + '</a></div>' +
-          (mediaState.ttsFormat === 'wav' ? '<audio controls src="' + esc(mediaState.ttsAudioUrl) + '" style="width:100%;margin-top:8px;"></audio>' : '') +
+          '<a class="btn btn-sm" href="' + esc(mediaState.ttsAudioUrl) + '" download="aila_tts.' + esc(outputFormat) + '">' + esc(t('ttsDownloadWav')) + '</a></div>' +
+          (outputFormat === 'wav' ? '<audio controls src="' + esc(mediaState.ttsAudioUrl) + '" style="width:100%;margin-top:8px;"></audio>' : '') +
           '</div>';
       }
       html += '</section></div>';
@@ -2002,7 +2008,7 @@
       mediaState.asrError = errorToInfo(err, 'asr');
     } finally {
       mediaState.asrBusy = false;
-      renderMediaLab();
+      renderMediaLab(true);
     }
   }
 
@@ -2044,8 +2050,18 @@
     }
   }
 
+  function cancelAlignRequest() {
+    mediaState.alignReqSeq += 1;
+    if (mediaState.alignAbortCtrl) {
+      try { mediaState.alignAbortCtrl.abort(); } catch { /* ignore */ }
+      mediaState.alignAbortCtrl = null;
+    }
+    mediaState.alignBusy = false;
+  }
+
   function setAlignAudioFile(file) {
     if (!file) return;
+    cancelAlignRequest();
     mediaState.alignFile = file;
     mediaState.alignError = '';
     mediaState.alignResult = null;
@@ -2097,19 +2113,34 @@
     const lang = (mediaState.alignLang || 'Chinese').trim();
     if (lang) fd.append('language', lang);
 
+    if (mediaState.alignAbortCtrl) {
+      try { mediaState.alignAbortCtrl.abort(); } catch { /* ignore */ }
+    }
+    const reqSeq = ++mediaState.alignReqSeq;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    mediaState.alignAbortCtrl = ctrl;
     mediaState.alignBusy = true;
     mediaState.alignError = '';
     mediaState.alignActiveIdx = -1;
     renderMediaLab();
     try {
-      const resp = await doFetch('/v1/audio/alignments', { method: 'POST', body: fd });
+      const fetchInit = { method: 'POST', body: fd };
+      if (ctrl) fetchInit.signal = ctrl.signal;
+      const resp = await doFetch('/v1/audio/alignments', fetchInit);
+      if (reqSeq !== mediaState.alignReqSeq) return;
       if (!resp.ok) throw await buildErrorFromResponse(resp, 'align');
-      mediaState.alignResult = await resp.json();
+      const data = await resp.json();
+      if (reqSeq !== mediaState.alignReqSeq) return;
+      mediaState.alignResult = data;
     } catch (err) {
+      if (reqSeq !== mediaState.alignReqSeq || (err && err.name === 'AbortError')) return;
       mediaState.alignError = errorToInfo(err, 'align');
     } finally {
-      mediaState.alignBusy = false;
-      renderMediaLab();
+      if (reqSeq === mediaState.alignReqSeq) {
+        mediaState.alignAbortCtrl = null;
+        mediaState.alignBusy = false;
+        renderMediaLab(true);
+      }
     }
   }
 
@@ -2151,6 +2182,7 @@
   }
 
   async function runTtsLab() {
+    if (mediaState.ttsBusy) return;
     captureMediaInputsBeforeRender();
     const text = (mediaState.ttsText || '').trim();
     if (!text) {
@@ -2197,9 +2229,6 @@
       ($('media-tts-ref-file') && $('media-tts-ref-file').files && $('media-tts-ref-file').files[0]);
     if (refFile) {
       mediaState.ttsRefFile = refFile;
-      payload.reference_audio_base64 = await readFileAsBase64(refFile);
-      const dot = refFile.name.lastIndexOf('.');
-      if (dot >= 0) payload.reference_audio_ext = refFile.name.slice(dot);
     }
 
     mediaState.ttsBusy = true;
@@ -2211,6 +2240,11 @@
     renderMediaLab();
     const t0 = performance.now();
     try {
+      if (refFile) {
+        payload.reference_audio_base64 = await readFileAsBase64(refFile);
+        const dot = (refFile.name || '').lastIndexOf('.');
+        if (dot >= 0) payload.reference_audio_ext = refFile.name.slice(dot);
+      }
       const resp = await doFetch('/v1/audio/speech', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2220,19 +2254,32 @@
         throw await buildErrorFromResponse(resp, 'tts');
       }
       const blob = await resp.blob();
+      if (mediaState.ttsAudioUrl) {
+        URL.revokeObjectURL(mediaState.ttsAudioUrl);
+      }
       mediaState.ttsAudioUrl = URL.createObjectURL(blob);
-      mediaState.ttsFormat = format;
+      mediaState.ttsOutputFormat = format;
       mediaState.ttsDurationMs = Math.round(performance.now() - t0);
     } catch (err) {
       mediaState.ttsError = errorToInfo(err, 'tts');
     } finally {
       mediaState.ttsBusy = false;
-      renderMediaLab();
+      renderMediaLab(true);
     }
+  }
+
+  function cancelYoloRequest() {
+    mediaState.yoloReqSeq += 1;
+    if (mediaState.yoloAbortCtrl) {
+      try { mediaState.yoloAbortCtrl.abort(); } catch { /* ignore */ }
+      mediaState.yoloAbortCtrl = null;
+    }
+    mediaState.yoloBusy = false;
   }
 
   function setYoloPreviewFile(file) {
     if (!file) return;
+    cancelYoloRequest();
     mediaState.yoloFile = file;
     mediaState.yoloError = '';
     mediaState.yoloDetections = null;
@@ -2258,6 +2305,12 @@
     fd.append('confidence', conf);
     fd.append('max_detections', maxDet);
 
+    if (mediaState.yoloAbortCtrl) {
+      try { mediaState.yoloAbortCtrl.abort(); } catch { /* ignore */ }
+    }
+    const reqSeq = ++mediaState.yoloReqSeq;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    mediaState.yoloAbortCtrl = ctrl;
     if (mediaState.yoloImageUrl) URL.revokeObjectURL(mediaState.yoloImageUrl);
     mediaState.yoloImageUrl = URL.createObjectURL(file);
     mediaState.yoloBusy = true;
@@ -2265,16 +2318,24 @@
     mediaState.yoloDetections = null;
     renderMediaLab();
     try {
-      const resp = await doFetch('/v1/vision/detections', { method: 'POST', body: fd });
+      const fetchInit = { method: 'POST', body: fd };
+      if (ctrl) fetchInit.signal = ctrl.signal;
+      const resp = await doFetch('/v1/vision/detections', fetchInit);
+      if (reqSeq !== mediaState.yoloReqSeq) return;
       if (!resp.ok) throw await buildErrorFromResponse(resp, 'yolo');
       const data = await resp.json();
+      if (reqSeq !== mediaState.yoloReqSeq) return;
       mediaState.yoloDetections = Array.isArray(data.detections) ? data.detections : [];
       mediaState.yoloDurationMs = Number(data.duration_ms) || 0;
     } catch (err) {
+      if (reqSeq !== mediaState.yoloReqSeq || (err && err.name === 'AbortError')) return;
       mediaState.yoloError = errorToInfo(err, 'yolo');
     } finally {
-      mediaState.yoloBusy = false;
-      renderMediaLab();
+      if (reqSeq === mediaState.yoloReqSeq) {
+        mediaState.yoloAbortCtrl = null;
+        mediaState.yoloBusy = false;
+        renderMediaLab(true);
+      }
     }
   }
 
@@ -2302,6 +2363,13 @@
     if (open) {
       renderMediaLab();
     } else {
+      if (typeof modal.querySelectorAll === 'function') {
+        for (const audio of modal.querySelectorAll('audio')) {
+          if (audio && typeof audio.pause === 'function') {
+            try { audio.pause(); } catch { /* ignore */ }
+          }
+        }
+      }
       if (mediaState.asrRecorder && mediaState.asrRecorder.isRecording()) {
         mediaState.asrRecorder.cancel();
         mediaState.asrRecording = false;
@@ -2435,6 +2503,7 @@
         }
         if (e.target.closest('#media-asr-to-align')) {
           captureMediaInputsBeforeRender();
+          cancelAlignRequest();
           if (mediaState.asrFile) {
             mediaState.alignFile = mediaState.asrFile;
             if (mediaState.alignAudioUrl) URL.revokeObjectURL(mediaState.alignAudioUrl);
