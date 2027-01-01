@@ -6,12 +6,19 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace wire = aila::ipc::v2;
 using aila::ipc::Frame;
@@ -1463,6 +1470,72 @@ void TestStateTransferExtension() {
     poolWriter.Close();
 }
 
+void TestSharedMemoryPrefaultPool() {
+#ifdef _WIN32
+    const long pid = static_cast<long>(::_getpid());
+#else
+    const long pid = static_cast<long>(::getpid());
+#endif
+    constexpr size_t kSegBytes = 16ull << 20; // 16 MiB parallel prefault threshold
+
+    auto readLinuxThreadCount = []() -> int {
+#ifdef __linux__
+        std::ifstream in("/proc/self/status");
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind("Threads:", 0) == 0) {
+                return std::stoi(line.substr(8));
+            }
+        }
+#endif
+        return -1;
+    };
+
+    int threadsAfterWarm = -1;
+    for (int iter = 0; iter < 4; ++iter) {
+        const std::string key = "aila_pd_prefault_pool_" + std::to_string(pid) + "_" + std::to_string(iter);
+        auto writer = aila::ipc::SharedMemorySegment::Create(key, kSegBytes);
+        writer.PrefaultPages();
+        if (iter == 0) {
+            // Exercise repeated PrefaultPages on the same segment as well.
+            writer.PrefaultPages();
+            threadsAfterWarm = readLinuxThreadCount();
+        } else if (threadsAfterWarm > 0) {
+            const int currentThreads = readLinuxThreadCount();
+            Expect(currentThreads <= threadsAfterWarm,
+                   "Reusable prefault pool spawned extra threads across repeated >=16 MiB calls (" +
+                   std::to_string(currentThreads) + " > " + std::to_string(threadsAfterWarm) + ")");
+        }
+
+        const auto* bytes = static_cast<const uint8_t*>(writer.Data());
+        Expect(bytes[0] == 0 && bytes[kSegBytes / 2] == 0 && bytes[kSegBytes - 1] == 0,
+               "PrefaultPages did not zero-touch start/middle/end pages");
+
+        const uint64_t magic = 0xA11A000000000000ull | static_cast<uint64_t>(iter);
+        std::memcpy(writer.Data(), &magic, sizeof(magic));
+        std::memcpy(static_cast<uint8_t*>(writer.Data()) + kSegBytes - sizeof(magic), &magic, sizeof(magic));
+
+        auto reader = aila::ipc::SharedMemorySegment::OpenReadOnlyFull(key, kSegBytes);
+        Expect(reader.Size() >= kSegBytes, "OpenReadOnlyFull size smaller than 16 MiB");
+        uint64_t head = 0, tail = 0;
+        std::memcpy(&head, reader.Data(), sizeof(head));
+        std::memcpy(&tail, static_cast<const uint8_t*>(reader.Data()) + kSegBytes - sizeof(tail), sizeof(tail));
+        Expect(head == magic && tail == magic, "16 MiB prefaulted SHM content mismatch");
+        reader.Close();
+        writer.Close();
+
+        bool leaked = false;
+        try {
+            auto probe = aila::ipc::SharedMemorySegment::OpenReadOnlyFull(key, 4096);
+            leaked = probe.Valid();
+            probe.Close();
+        } catch (...) {
+            leaked = false;
+        }
+        Expect(!leaked, "16 MiB SHM segment leaked after Close(): " + key);
+    }
+}
+
 void TestDirectValidationErrorParityAndTokenBenchmark() {
     wire::ValidationError error;
     const wire::Limits limits = wire::hard_limits();
@@ -2066,6 +2139,7 @@ int main() {
         {"optional runtime memory states, exact integers and invariants", TestRuntimeMemory},
         {"optional vision chat encode/apply protocol round-trip", TestVisionChatExtension},
         {"optional state transfer protocol and shm round-trip", TestStateTransferExtension},
+        {"shared memory reusable prefault worker pool (>=16 MiB)", TestSharedMemoryPrefaultPool},
         {"optional toolCallGuard and summary stopTokenId protocol round-trip", TestToolCallGuardAndStopTokenIdExtension},
         {"optional engine telemetry capability, model metadata and event round-trip", TestEngineTelemetryExtension},
         {"direct validation error parity and 10k token benchmark", TestDirectValidationErrorParityAndTokenBenchmark},

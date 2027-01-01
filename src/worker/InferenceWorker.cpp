@@ -241,15 +241,31 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     struct LogMessage { int level; std::string message; uint64_t bytes; };
 
     State(std::string value, std::unique_ptr<InferenceModelFactory> modelFactory)
-        : epoch(std::move(value)), factory(std::move(modelFactory)) {
+        : epoch(std::move(value)),
+          factory(std::move(modelFactory)),
+          pdShmPoolEnabled(aila::env::read_flag("AILA_PD_SHM_POOL", true)),
+          pdShmPoolMaxBytes(static_cast<size_t>(
+              std::clamp(aila::env::read_int_raw("AILA_PD_SHM_POOL_MAX_MB", 1024), 64, 4096)) << 20) {
         if (!wire::valid_epoch(epoch) || !factory) throw std::invalid_argument("Invalid inference Worker construction");
     }
 
     void Start() {
         auto self = shared_from_this();
         lifecycleThread = std::thread([self] { self->LifecycleLoop(); });
-        try { controlThread = std::thread([self] { self->ControlLoop(); }); }
-        catch (...) {
+        try {
+            transferThread = std::thread([self] { self->TransferLoop(); });
+        } catch (...) {
+            { std::lock_guard<std::mutex> lock(lifecycleMutex); lifecycleStopping = true; }
+            lifecycleChanged.notify_one();
+            lifecycleThread.join();
+            throw;
+        }
+        try {
+            controlThread = std::thread([self] { self->ControlLoop(); });
+        } catch (...) {
+            { std::lock_guard<std::mutex> lock(transferMutex); transferStopping = true; }
+            transferChanged.notify_one();
+            transferThread.join();
             { std::lock_guard<std::mutex> lock(lifecycleMutex); lifecycleStopping = true; }
             lifecycleChanged.notify_one();
             lifecycleThread.join();
@@ -364,6 +380,44 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
             try { operation(); }
             catch (const std::exception& exception) { Fail(exception.what()); }
             catch (...) { Fail("Unknown Worker lifecycle failure"); }
+        }
+    }
+
+    void Transfer(std::function<void()> operation) {
+        auto self = shared_from_this();
+        {
+            std::lock_guard<std::mutex> lock(transferMutex);
+            transferJobs.push_back([self, operation = std::move(operation)]() mutable {
+                operation();
+                self->Post([self] { --self->transferPending; });
+            });
+            ++transferPending;
+        }
+        transferChanged.notify_one();
+    }
+
+    void DeferCloseSegment(ipc::SharedMemorySegment segment) {
+        if (!segment.Valid() && !segment.IsMapped()) return;
+        auto sharedSeg = std::make_shared<ipc::SharedMemorySegment>(std::move(segment));
+        Transfer([sharedSeg = std::move(sharedSeg)]() mutable {
+            sharedSeg->Close();
+            sharedSeg.reset();
+        });
+    }
+
+    void TransferLoop() noexcept {
+        for (;;) {
+            std::function<void()> operation;
+            {
+                std::unique_lock<std::mutex> lock(transferMutex);
+                transferChanged.wait(lock, [&] { return transferStopping || !transferJobs.empty(); });
+                if (transferJobs.empty()) return;
+                operation = std::move(transferJobs.front());
+                transferJobs.pop_front();
+            }
+            try { operation(); }
+            catch (const std::exception& exception) { Fail(exception.what()); }
+            catch (...) { Fail("Unknown Worker transfer failure"); }
         }
     }
 
@@ -612,7 +666,6 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                         (record->memory && !(record->memory->limits == *options.allocationLimits))) {
                         throw core::Error(core::ErrorCode::RuntimeFault, "Model factory did not enforce allocation limits");
                     }
-                    self->PrewarmPdShmPoolIfRequested();
                 } catch (...) {
                     failure = std::current_exception();
                     record->model.reset();
@@ -626,6 +679,13 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                         self->Reject(input, self->domainFaulted.load() ? wire::ErrorCode::RuntimeFault : wire::ErrorCode::SchedulerStopped,
                                      "Worker stopped before model publication");
                         return;
+                    }
+                    if (self->PdShmPoolEnabled() && aila::env::read_flag("AILA_PD_PREWARM_SHM_POOL", false)) {
+                        try {
+                            self->Transfer([self] { self->PrewarmPdShmPoolIfRequested(); });
+                        } catch (...) {
+                            self->Log(2, "[PDTransfer] SHM pool prewarm enqueue skipped");
+                        }
                     }
                     auto response = self->ResponseFor(*input);
                     response.model = {record->id, static_cast<uint32_t>(record->model->VocabSize()),
@@ -759,17 +819,12 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     }
 
 
-    static bool PdShmPoolEnabled() {
-        static const bool enabled = aila::env::read_flag("AILA_PD_SHM_POOL", true);
-        return enabled;
+    bool PdShmPoolEnabled() const noexcept {
+        return pdShmPoolEnabled;
     }
 
-    static size_t PdShmPoolMaxBytes() {
-        static const size_t bytes = []() -> size_t {
-            const int mb = std::clamp(aila::env::read_int_raw("AILA_PD_SHM_POOL_MAX_MB", 1024), 64, 4096);
-            return static_cast<size_t>(mb) << 20;
-        }();
-        return bytes;
+    size_t PdShmPoolMaxBytes() const noexcept {
+        return pdShmPoolMaxBytes;
     }
 
     static long CurrentPid() noexcept {
@@ -800,14 +855,23 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
             const auto t1 = Clock::now();
             segment.PrefaultPages();
             const auto t2 = Clock::now();
+            bool installed = false;
+            ipc::SharedMemorySegment discardedSegment;
             {
                 std::lock_guard<std::mutex> lock(exportedTransfersMutex);
-                if (!shmPool.empty() && shmPool[0].segment.Valid() && shmPool[0].segment.IsMapped()) return;
-                if (shmPool.empty()) shmPool.emplace_back();
-                shmPool[0].segment = std::move(segment);
-                shmPool[0].generation = 1;
-                shmPool[0].inUse = false;
+                if (!shmPool.empty() && shmPool[0].segment.Valid() && shmPool[0].segment.IsMapped()) {
+                    discardedSegment = std::move(segment);
+                } else {
+                    if (shmPool.empty()) shmPool.emplace_back();
+                    discardedSegment = std::move(shmPool[0].segment);
+                    shmPool[0].segment = std::move(segment);
+                    shmPool[0].generation = 1;
+                    shmPool[0].inUse = false;
+                    installed = true;
+                }
             }
+            discardedSegment.Close();
+            if (!installed) return;
             const double createMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
             const double prefaultMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
             Log(1, "[PDTransfer] prewarmed SHM pool slot " + std::to_string(slotBytes >> 20) +
@@ -839,7 +903,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         auto self = shared_from_this();
         record->contextPending = true;
         try {
-            Lifecycle([self, input, record, transferKey = std::move(command.transferKey)]() mutable {
+            Transfer([self, input, record, transferKey = std::move(command.transferKey)]() mutable {
                 std::exception_ptr failure;
                 uint64_t transferBytes = 0;
                 uint32_t contextLength = 0;
@@ -854,10 +918,10 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     constexpr size_t kPoolGranularityBytes = 64ull << 20;
                     constexpr size_t kOversizedSlotThresholdBytes = 512ull << 20;
                     constexpr size_t kMaxPoolSlots = 4;
-                    const size_t maxPooledSlotBytes = PdShmPoolMaxBytes();
+                    const size_t maxPooledSlotBytes = self->PdShmPoolMaxBytes();
                     auto alignUp = [](size_t v, size_t g) { return ((v + g - 1) / g) * g; };
 
-                    if (PdShmPoolEnabled() && required > 0 && required <= maxPooledSlotBytes) {
+                    if (self->PdShmPoolEnabled() && required > 0 && required <= maxPooledSlotBytes) {
                         bool needCreate = false;
                         size_t allocCap = 0;
                         uint64_t newGen = 0;
@@ -924,10 +988,13 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                                     freshSeg.PrefaultPages();
                                 }
                                 const auto tPool2 = Clock::now();
+                                ipc::SharedMemorySegment replacedSeg;
                                 {
                                     std::lock_guard<std::mutex> lock(self->exportedTransfersMutex);
+                                    replacedSeg = std::move(self->shmPool[poolIdx].segment);
                                     self->shmPool[poolIdx].segment = std::move(freshSeg);
                                 }
+                                replacedSeg.Close();
                                 const double createMs = std::chrono::duration<double, std::milli>(tPool1 - tPool0).count();
                                 const double prefaultMs = std::chrono::duration<double, std::milli>(tPool2 - tPool1).count();
                                 self->Log(1, "[PDTransfer] SHM pool create slot=" + std::to_string(poolIdx) +
@@ -969,13 +1036,18 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                         contextLength = static_cast<uint32_t>(record->session->ContextLength());
                         self->CheckLifecycleFault();
                         self->RequireReady();
+                        bool stoppedBeforePublish = false;
                         {
                             std::lock_guard<std::mutex> lock(self->exportedTransfersMutex);
                             if (self->stopping.load() || self->domainFaulted.load()) {
-                                oneShotSegment.Close();
-                                self->RequireReady();
+                                stoppedBeforePublish = true;
+                            } else {
+                                self->exportedTransfers.emplace(transferKey, std::move(oneShotSegment));
                             }
-                            self->exportedTransfers.emplace(transferKey, std::move(oneShotSegment));
+                        }
+                        if (stoppedBeforePublish) {
+                            oneShotSegment.Close();
+                            self->RequireReady();
                         }
                     }
                 } catch (...) {
@@ -1003,6 +1075,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     record->contextPending = false;
                     if (failure) { self->RejectException(input, failure); return; }
                     if (self->stopping.load() || self->domainFaulted.load()) {
+                        ipc::SharedMemorySegment retiredSegment;
                         {
                             std::lock_guard<std::mutex> lock(self->exportedTransfersMutex);
                             if (usedPool) {
@@ -1012,9 +1085,14 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                                     self->activePooledTransfers.erase(it);
                                 }
                             } else {
-                                self->exportedTransfers.erase(effectiveKey);
+                                auto it = self->exportedTransfers.find(effectiveKey);
+                                if (it != self->exportedTransfers.end()) {
+                                    retiredSegment = std::move(it->second);
+                                    self->exportedTransfers.erase(it);
+                                }
                             }
                         }
+                        self->DeferCloseSegment(std::move(retiredSegment));
                         self->Reject(input, self->domainFaulted.load() ? wire::ErrorCode::RuntimeFault : wire::ErrorCode::SchedulerStopped,
                                      "Worker stopped before state export publication");
                         return;
@@ -1038,51 +1116,60 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         auto self = shared_from_this();
         record->contextPending = true;
         try {
-            Lifecycle([self, input, record, transferKey = std::move(command.transferKey),
-                       transferBytes = command.transferBytes]() mutable {
+            Transfer([self, input, record, transferKey = std::move(command.transferKey),
+                      transferBytes = command.transferBytes]() mutable {
                 std::exception_ptr failure;
                 uint32_t contextLength = 0;
                 try {
                     self->RequireReady();
                     if (self->PdShmPoolEnabled() && transferKey.rfind("aila_pd_pool_", 0) == 0) {
-                        const void* srcData = nullptr;
+                        std::shared_ptr<ipc::SharedMemorySegment> cachedSeg;
+                        std::vector<std::shared_ptr<ipc::SharedMemorySegment>> evicted;
                         {
                             std::lock_guard<std::mutex> lock(self->importedShmCacheMutex);
                             for (auto it = self->importedShmCache.begin(); it != self->importedShmCache.end(); ++it) {
-                                if (it->Key() == transferKey && it->Valid() && it->Size() >= static_cast<size_t>(transferBytes)) {
+                                if (*it && (*it)->Key() == transferKey && (*it)->Valid() &&
+                                    (*it)->Size() >= static_cast<size_t>(transferBytes)) {
                                     self->importedShmCache.splice(self->importedShmCache.begin(), self->importedShmCache, it);
-                                    srcData = self->importedShmCache.front().Data();
+                                    cachedSeg = self->importedShmCache.front();
                                     break;
                                 }
                             }
-                            if (!srcData) {
+                        }
+                        if (!cachedSeg) {
+                            const auto tMap0 = Clock::now();
+                            auto fresh = std::make_shared<ipc::SharedMemorySegment>(
+                                ipc::SharedMemorySegment::OpenReadOnlyFull(
+                                    transferKey, static_cast<size_t>(transferBytes)));
+                            const auto tMap1 = Clock::now();
+                            const double mapMs = std::chrono::duration<double, std::milli>(tMap1 - tMap0).count();
+                            {
+                                std::lock_guard<std::mutex> lock(self->importedShmCacheMutex);
                                 const size_t genPos = transferKey.rfind("_g");
                                 if (genPos != std::string::npos) {
                                     const std::string slotPrefix = transferKey.substr(0, genPos + 2);
                                     for (auto it = self->importedShmCache.begin(); it != self->importedShmCache.end(); ) {
-                                        if (it->Key().rfind(slotPrefix, 0) == 0 && it->Key() != transferKey) {
+                                        if (*it && (*it)->Key().rfind(slotPrefix, 0) == 0 && (*it)->Key() != transferKey) {
+                                            evicted.push_back(std::move(*it));
                                             it = self->importedShmCache.erase(it);
                                         } else {
                                             ++it;
                                         }
                                     }
                                 }
-                                const auto tMap0 = Clock::now();
-                                auto fresh = ipc::SharedMemorySegment::OpenReadOnlyFull(
-                                    transferKey, static_cast<size_t>(transferBytes));
-                                const auto tMap1 = Clock::now();
-                                const double mapMs = std::chrono::duration<double, std::milli>(tMap1 - tMap0).count();
-                                self->importedShmCache.push_front(std::move(fresh));
+                                self->importedShmCache.push_front(fresh);
                                 while (self->importedShmCache.size() > 4) {
+                                    evicted.push_back(std::move(self->importedShmCache.back()));
                                     self->importedShmCache.pop_back();
                                 }
-                                srcData = self->importedShmCache.front().Data();
-                                self->Log(1, "[PDTransfer] D mapped SHM key=" + transferKey +
-                                             " mb=" + std::to_string(static_cast<double>(transferBytes) / (1024.0 * 1024.0)) +
-                                             " map_ms=" + std::to_string(static_cast<int>(mapMs + 0.5)));
                             }
+                            evicted.clear();
+                            cachedSeg = std::move(fresh);
+                            self->Log(1, "[PDTransfer] D mapped SHM key=" + transferKey +
+                                         " mb=" + std::to_string(static_cast<double>(transferBytes) / (1024.0 * 1024.0)) +
+                                         " map_ms=" + std::to_string(static_cast<int>(mapMs + 0.5)));
                         }
-                        record->session->ImportState(srcData, static_cast<size_t>(transferBytes));
+                        record->session->ImportState(cachedSeg->Data(), static_cast<size_t>(transferBytes));
                     } else {
                         auto segment = ipc::SharedMemorySegment::OpenReadOnly(
                             transferKey, static_cast<size_t>(transferBytes));
@@ -1123,6 +1210,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     }
 
     void ReleaseTransfer(const std::shared_ptr<Input>& input, const wire::Command& command) {
+        ipc::SharedMemorySegment retiredSegment;
         {
             std::lock_guard<std::mutex> lock(exportedTransfersMutex);
             auto pit = activePooledTransfers.find(command.transferKey);
@@ -1132,9 +1220,14 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                 }
                 activePooledTransfers.erase(pit);
             } else {
-                exportedTransfers.erase(command.transferKey);
+                auto it = exportedTransfers.find(command.transferKey);
+                if (it != exportedTransfers.end()) {
+                    retiredSegment = std::move(it->second);
+                    exportedTransfers.erase(it);
+                }
             }
         }
+        DeferCloseSegment(std::move(retiredSegment));
         auto response = ResponseFor(*input);
         SendResponse(std::move(response), input);
     }
@@ -1703,7 +1796,8 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     void FinishShutdown() {
         if (!shutdownCommand || shutdownQueued) return;
         if (Clock::now() >= shutdownDeadline) { Fail("Worker shutdown grace period expired"); return; }
-        if (!schedulerStopped || ipcOutstanding || !requests.empty() || liveModels || liveSessions || lifecyclePending) return;
+        if (!schedulerStopped || ipcOutstanding || !requests.empty() || liveModels || liveSessions ||
+            lifecyclePending || transferPending.load()) return;
         logsAccepting.store(false);
         {
             std::lock_guard<std::mutex> lock(logMutex);
@@ -1776,8 +1870,14 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         changed.notify_all();
         if (controlThread.joinable()) controlThread.join();
         if (scheduler) scheduler->Shutdown();
+        {
+            std::lock_guard<std::mutex> lock(transferMutex);
+            transferStopping = true;
+        }
+        transferChanged.notify_one();
+        if (transferThread.joinable()) transferThread.join();
         // All remaining owners, including completion closures, are retired on
-        // the lifecycle executor after the Scheduler has drained device work.
+        // the lifecycle executor after the Scheduler and transfer lane have drained.
         {
             std::lock_guard<std::mutex> lock(lifecycleMutex);
             lifecycleJobs.push_back([this] {
@@ -1790,15 +1890,18 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                 }
                 retiredCompletions.clear();
                 {
+                    std::vector<PooledShmSlot> retiredPool;
+                    std::unordered_map<std::string, ipc::SharedMemorySegment> retiredExports;
+                    std::list<std::shared_ptr<ipc::SharedMemorySegment>> retiredImports;
                     {
                         std::lock_guard<std::mutex> lock(exportedTransfersMutex);
                         activePooledTransfers.clear();
-                        shmPool.clear();
-                        exportedTransfers.clear();
+                        retiredPool.swap(shmPool);
+                        retiredExports.swap(exportedTransfers);
                     }
                     {
                         std::lock_guard<std::mutex> lock(importedShmCacheMutex);
-                        importedShmCache.clear();
+                        retiredImports.swap(importedShmCache);
                     }
                 }
                 requests.clear(); sessions.clear(); models.clear();
@@ -1826,7 +1929,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     mutable std::mutex failureMutex, faultMutex;
     std::string failure, domainFault;
     bool faultEventQueued = false;
-    std::thread controlThread, lifecycleThread;
+    std::thread controlThread, lifecycleThread, transferThread;
     std::mutex stopMutex;
     bool joined = false;
 
@@ -1846,6 +1949,15 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     std::deque<std::function<void()>> lifecycleJobs;
     size_t lifecyclePending = 0;
     bool lifecycleStopping = false;
+
+    std::mutex transferMutex;
+    std::condition_variable transferChanged;
+    std::deque<std::function<void()>> transferJobs;
+    std::atomic<size_t> transferPending{0};
+    bool transferStopping = false;
+    const bool pdShmPoolEnabled;
+    const size_t pdShmPoolMaxBytes;
+
     std::map<uint64_t, std::shared_ptr<ModelRecord>> models;
     std::map<uint64_t, std::shared_ptr<SessionRecord>> sessions;
     std::map<uint64_t, std::shared_ptr<RequestRecord>> requests;
@@ -1859,7 +1971,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
     std::vector<PooledShmSlot> shmPool;
     std::unordered_map<std::string, size_t> activePooledTransfers;
     std::mutex importedShmCacheMutex;
-    std::list<ipc::SharedMemorySegment> importedShmCache;
+    std::list<std::shared_ptr<ipc::SharedMemorySegment>> importedShmCache;
     uint64_t nextModelId = 1, nextSessionId = 1, roundRobinAfter = 0;
     size_t liveModels = 0, liveSessions = 0;
     static constexpr uint64_t RetainedHandleBytes = 2048;
