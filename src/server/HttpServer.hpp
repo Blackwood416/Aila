@@ -120,6 +120,12 @@ struct ServerOptions {
     uint64_t maxDeviceBytes = 0;
     uint64_t maxPinnedHostBytes = 0;
     uint64_t maxSessionHostBytes = 0;
+    // Smart Cache tiers: host-RAM KV/session state cache (default 8 GiB) and
+    // disk persistence (default 16 GiB, long conversations >= 48K tokens only).
+    uint64_t cacheRamMb = 8192;
+    uint64_t cacheDiskMb = 16384;
+    uint64_t cacheDiskMinTokens = 49152;
+    std::filesystem::path cacheDir;
     std::chrono::milliseconds streamStallTimeout{30000};
     // 0 means unlimited (disabled); non-zero is the per-request inactivity timeout.
     std::chrono::milliseconds requestTimeout{0};

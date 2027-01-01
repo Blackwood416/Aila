@@ -25,6 +25,7 @@ public:
         return model->SessionReservationBytes();
     }
     bool VisionEnabled() const noexcept override { return model->VisionEnabled(); }
+    bool SupportsStateTransfer() const noexcept override { return model->SupportsStateTransfer(); }
     std::optional<ipc::v2::ModelMemoryInfo> MemoryInfo() const override { return memory; }
 
 private:

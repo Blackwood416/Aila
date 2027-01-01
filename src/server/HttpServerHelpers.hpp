@@ -132,13 +132,20 @@ struct PrefixCacheVictimCandidate {
 // Tiered-LRU eviction comparator (strict weak ordering via tuple key):
 //   Tier 0: empty slot (evict first)
 //   Tier 1: short text side request (< longPrefixProtectTokens)
-//   Tier 2: long or multimodal prefix (>= longPrefixProtectTokens or hasImages)
+//   Tier 2: medium prompt prefix (>= longPrefixProtectTokens)
+//   Tier 3: long conversation or multimodal prefix (>= longConversationProtectTokens or hasImages)
 // Within the same tier, evict the least-recently-used slot (smallest lastUsedSeq),
 // breaking ties by shorter cached length and smaller LCP with the incoming prompt.
+// The dedicated long-conversation tier prevents bursts of 1K-2K side requests
+// from evicting a cached 48K-100K conversation from the GPU slots.
+inline constexpr size_t kLongConversationProtectTokens = 4096;
+
 inline int PrefixCacheRetentionTier(const PrefixCacheVictimCandidate& cand,
-                                    size_t longPrefixProtectTokens = 128) noexcept {
+                                    size_t longPrefixProtectTokens = 128,
+                                    size_t longConversationProtectTokens = kLongConversationProtectTokens) noexcept {
     if (cand.empty) return 0;
-    if (cand.hasImages || cand.tokenLen >= longPrefixProtectTokens) return 2;
+    if (cand.hasImages || cand.tokenLen >= longConversationProtectTokens) return 3;
+    if (cand.tokenLen >= longPrefixProtectTokens) return 2;
     return 1;
 }
 

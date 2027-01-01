@@ -702,6 +702,9 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     if (record->model->VisionEnabled()) {
                         response.model.capabilities.emplace_back("vision_input_v1");
                     }
+                    if (record->model->SupportsStateTransfer()) {
+                        response.model.capabilities.emplace_back("state_transfer_v1");
+                    }
                     self->SendResponse(std::move(response), input);
                 });
             });

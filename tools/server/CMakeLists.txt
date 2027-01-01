@@ -256,6 +256,7 @@ add_library(AilaServerCore STATIC
     "${AILA_REPO_ROOT}/src/server/ServerLog.cpp"
     "${AILA_REPO_ROOT}/src/server/ServerTelemetryCollector.cpp"
     "${AILA_REPO_ROOT}/src/server/WorkerPool.cpp"
+    "${AILA_REPO_ROOT}/src/server/SessionCache.cpp"
     "${AILA_REPO_ROOT}/src/server/RequestRunner.cpp"
     "${AILA_REPO_ROOT}/src/server/HttpRouteRegistry.cpp"
     "${AILA_REPO_ROOT}/src/server/SystemTelemetry.cpp"

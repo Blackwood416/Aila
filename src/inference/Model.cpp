@@ -2045,6 +2045,11 @@ std::shared_ptr<SessionState> LoadedModel::CreateSession() {
 
 int LoadedModel::VocabSize() const noexcept { return state->vocabSize; }
 int LoadedModel::MaxSequenceLength() const noexcept { return state->options.maxSequenceLength; }
+bool LoadedModel::SupportsStateTransfer() const noexcept {
+    if (!state || !state->backend) return false;
+    auto* residencyCap = state->backend->AsResidencyCapability();
+    return residencyCap != nullptr && residencyCap->SupportsStateTransfer();
+}
 bool LoadedModel::VisionEnabled() const noexcept {
     const auto* vis = state->backend ? state->backend->AsVisionCapability() : nullptr;
     return vis != nullptr && vis->VisionEnabled();

@@ -7,6 +7,7 @@
 #include "server/HttpServerHelpers.hpp"
 #include "server/ServerLog.hpp"
 #include "server/ServerTelemetryCollector.hpp"
+#include "server/SessionCache.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -103,6 +104,8 @@ struct LlmWorkerInstance {
     uint64_t totalFailed = 0;
     uint64_t prefixHits = 0;
     uint64_t cachedPromptTokens = 0;
+    bool supportsStateTransfer = false;
+    std::string modelFingerprint;
     std::optional<ipc::v2::RuntimeMemoryInfo> memoryInfo;
     const char* memoryError = nullptr;
     uint64_t memorySamples = 0;
@@ -228,7 +231,35 @@ public:
 
     void ReleaseWorkerSlot(size_t workerIndex) noexcept;
     void RollbackWorkerSlot(size_t workerIndex) noexcept;
-    void KeepSession(size_t workerIndex, CachedSession value);
+    void KeepSession(size_t workerIndex, CachedSession value,
+                     std::chrono::milliseconds spillTimeout = std::chrono::milliseconds(30000));
+
+    // Smart Cache: host-RAM + disk session state cache behind the GPU slots.
+    void ConfigureSmartCache(SmartCacheConfig config, std::string modelKey = {});
+    SmartCacheConfig SmartCacheConfigSnapshot() const;
+    SmartCacheStats SmartCacheStatsSnapshot() const;
+    void FlushSmartCache() { smartCache_.FlushDisk(); }
+    void FlushSmartCacheForTest() { smartCache_.FlushDisk(); }
+    // Serializes an idle session through the worker's session_state_transfer_v1
+    // ExportState path and stores it in the Smart Cache tiers.
+    bool SpillSessionState(size_t workerIndex,
+                           const std::shared_ptr<runtime::InferenceSession>& session,
+                           const std::vector<int32_t>& tokens,
+                           const std::vector<VisionTokenSpan>& imageSpans,
+                           std::chrono::milliseconds timeout);
+    // Finds and takes the best complete-prefix Smart Cache entry for the prompt.
+    std::optional<SmartCacheMatch> FindAndTakeCachedState(
+        size_t workerIndex,
+        const std::vector<int32_t>& prompt,
+        const std::vector<VisionTokenSpan>& promptSpans,
+        size_t minTokens = 0);
+    // Restores a Smart Cache payload into an idle session via ImportState.
+    bool RestoreSessionState(const std::shared_ptr<runtime::InferenceSession>& session,
+                             const SmartCacheMatch& match,
+                             std::chrono::milliseconds timeout,
+                             uint32_t* outContextLength = nullptr);
+    void NoteSmartCacheRestoreFailure() { smartCache_.NoteRestoreFailure(); }
+
     bool SetCachedSessionLock(uint64_t publicSessionId, bool locked);
     bool HasUnlockedCachedSession(std::optional<size_t> workerIndex = std::nullopt) const;
     bool HasAvailableOrUnlockedSlot(std::optional<size_t> workerIndex, uint32_t defaultSessionCapacity) const;
@@ -281,6 +312,10 @@ private:
     uint64_t cacheLruSeq_ = 0;
     uint64_t prefixHits_ = 0;
     uint64_t cachedPromptTokens_ = 0;
+
+    SessionCache smartCache_;
+    std::string smartCacheModelKey_;
+    std::atomic<uint64_t> smartCacheTransferSeq_{0};
 
     std::unordered_map<std::string, uint32_t> visionTokenCountCache_;
     std::deque<std::string> visionTokenCountOrder_;

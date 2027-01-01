@@ -30,6 +30,7 @@ public:
     virtual int MaxSequenceLength() const noexcept = 0;
     virtual size_t SessionReservationBytes() const noexcept = 0;
     virtual bool VisionEnabled() const noexcept { return false; }
+    virtual bool SupportsStateTransfer() const noexcept { return false; }
     virtual std::optional<ipc::v2::ModelMemoryInfo> MemoryInfo() const { return {}; }
     virtual std::optional<ipc::v2::EngineTelemetryMetadata> TelemetryInfo() const { return {}; }
 };

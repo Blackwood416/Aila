@@ -216,6 +216,19 @@ void ValidateRestartRequiredConfig(const RestartRequiredConfig& config, bool all
     if (!IsValidMemorySampleMs(config.memorySampleMs)) {
         InvalidParam("restart_required.memory_sample_ms", "memory_sample_ms must be 0 or 100..60000");
     }
+    if (config.cacheRamMb > 1048576) {
+        InvalidParam("restart_required.cache_ram_mb", "cache_ram_mb must be in 0..1048576");
+    }
+    if (config.cacheDiskMb > 1048576) {
+        InvalidParam("restart_required.cache_disk_mb", "cache_disk_mb must be in 0..1048576");
+    }
+    if (config.cacheDiskMinTokens > 1048576) {
+        InvalidParam("restart_required.cache_disk_min_tokens",
+                     "cache_disk_min_tokens must be in 0..1048576");
+    }
+    if (config.cacheDir.size() > 4096 || config.cacheDir.find('\0') != std::string::npos) {
+        InvalidParam("restart_required.cache_dir", "cache_dir must not exceed 4096 bytes");
+    }
     if (config.env.size() > 256) {
         InvalidParam("restart_required.env", "env cannot contain more than 256 entries");
     }
@@ -344,7 +357,8 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             "asr_max_seq", "align_max_seq", "tts_max_seq",
             "context", "prefill_chunk_size", "sessions", "decode_batch_size", "reuse_sessions",
             "mtp", "mtp_max_context", "warmup", "memory_sample_ms",
-            "max_device_bytes", "max_pinned_host_bytes", "max_session_host_bytes", "env"
+            "max_device_bytes", "max_pinned_host_bytes", "max_session_host_bytes",
+            "cache_ram_mb", "cache_disk_mb", "cache_disk_min_tokens", "cache_dir", "env"
         }, "restart_required");
 
         if (rr.isMember("model")) {
@@ -549,6 +563,26 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
                 rr["max_session_host_bytes"], "restart_required.max_session_host_bytes", 0, (std::numeric_limits<uint64_t>::max)());
             if (presence) presence->maxSessionHostBytes = true;
         }
+        if (rr.isMember("cache_ram_mb")) {
+            target.restartRequired.cacheRamMb = RequireUnsignedRange(
+                rr["cache_ram_mb"], "restart_required.cache_ram_mb", 0, 1048576);
+            if (presence) presence->cacheRamMb = true;
+        }
+        if (rr.isMember("cache_disk_mb")) {
+            target.restartRequired.cacheDiskMb = RequireUnsignedRange(
+                rr["cache_disk_mb"], "restart_required.cache_disk_mb", 0, 1048576);
+            if (presence) presence->cacheDiskMb = true;
+        }
+        if (rr.isMember("cache_disk_min_tokens")) {
+            target.restartRequired.cacheDiskMinTokens = RequireUnsignedRange(
+                rr["cache_disk_min_tokens"], "restart_required.cache_disk_min_tokens", 0, 1048576);
+            if (presence) presence->cacheDiskMinTokens = true;
+        }
+        if (rr.isMember("cache_dir")) {
+            target.restartRequired.cacheDir = RequireString(
+                rr["cache_dir"], "restart_required.cache_dir", true, 4096);
+            if (presence) presence->cacheDir = true;
+        }
         if (rr.isMember("env")) {
             const auto& envObj = rr["env"];
             if (!envObj.isObject()) {
@@ -694,6 +728,10 @@ Json::Value ToJson(const RestartRequiredConfig& config) {
     value["max_device_bytes"] = Json::UInt64(config.maxDeviceBytes);
     value["max_pinned_host_bytes"] = Json::UInt64(config.maxPinnedHostBytes);
     value["max_session_host_bytes"] = Json::UInt64(config.maxSessionHostBytes);
+    value["cache_ram_mb"] = Json::UInt64(config.cacheRamMb);
+    value["cache_disk_mb"] = Json::UInt64(config.cacheDiskMb);
+    value["cache_disk_min_tokens"] = Json::UInt64(config.cacheDiskMinTokens);
+    value["cache_dir"] = config.cacheDir;
     Json::Value envObj(Json::objectValue);
     for (const auto& [k, v] : config.env) {
         envObj[k] = v;

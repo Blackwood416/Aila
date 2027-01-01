@@ -39,6 +39,8 @@ Precedence: `CLI > Config JSON (--config) > Env` (exception: `restart_required.e
 | `--context` / `--max-new-tokens` | `4096` / default | Context window and default completion cap |
 | `--sessions` / `--decode-batch-size` | `4` / `4` | Per-worker concurrent slots (CLI and `POST /api/config` `restart_required.sessions` `1..8`) and decode batch width (`1..4`, `<= --sessions`) |
 | `--reuse-sessions` | `1` | Enable LCP prefix caching and snapshot preservation across turns/cancels |
+| `--cache-ram-mb` / `--cache-disk-mb` | `8192` / `16384` | Smart Cache host-RAM and disk-persistence budgets for evicted session KV state (MiB; `0` disables a tier; config `restart_required.cache_ram_mb` / `cache_disk_mb`) |
+| `--cache-disk-min-tokens` / `--cache-dir` | `49152` / `<exe_dir>/smart-cache` | Minimum cached token count eligible for disk persistence (default: long conversations `>= 48K` tokens only) and disk cache directory |
 | `--kv-type` | `auto` | `auto`, `bf16`, or `int8` (`qwen4exp_nf4` auto-selects INT8 + streaming past 64K) |
 | `--mtp` / `--no-mtp` / `--mtp-max-context` | `auto` / `262144` | Built-in speculative MTP (`on`/`off`/`auto`) |
 | `--dflash2-model` / `--dflash2-quant` | off / `nf4` | External DFlash 2 drafter (`nf4`/`bf16`/`q0`/`q1`/`q2`/`q3`/`mlx2`/`mlx3`/`mlx4`/`mlx4-all`/`mlx4-all-linear`/`mlx5`/`mlx6`/`mlx8`); `--dflash2-gpu-codebooks` / `--no-dflash2-gpu-codebooks` |

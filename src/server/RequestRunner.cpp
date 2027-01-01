@@ -1285,6 +1285,13 @@ void RequestRun::Execute() noexcept {
                                         SetSessionLocked(false);
                                         session = dAcq.model->CreateSession(dBudget);
                                     }
+                                    if (dAcq.cachedTokens > 0 && dAcq.cachedImageSpans.empty() &&
+                                        dAcq.commonPrefix < dAcq.cachedTokens) {
+                                        (void)service->Pool().SpillSessionState(
+                                            *boundWorkerIndex, session, dAcq.cachedTokenIds,
+                                            dAcq.cachedImageSpans,
+                                            std::min(dBudget, std::chrono::milliseconds(30000)));
+                                    }
                                     const auto impInfo = session->ImportState(exportedKey, exportedBytes, RemainingBudget());
                                     if (!impInfo.contextLength || *impInfo.contextLength != pdPrefix.size()) {
                                         throw host::InferenceClientError(
@@ -1433,19 +1440,82 @@ void RequestRun::Execute() noexcept {
                     boundWorkerIndex = acquired.workerIndex;
                     service->ObserveWorkerBound(this, *boundWorkerIndex);
                     session = std::move(acquired.session);
-                    if (session) {
-                        SetSessionLocked(acquired.locked);
-                        if (!hasVisionRequest || visionMetaAllCached) {
-                            alignSessionPrefix(acquired.cachedTokens, acquired.commonPrefix, false, budget);
-                        } else if (acquired.commonPrefix == 0) {
-                            session->Reset(budget);
-                            cachedPromptTokens = 0;
-                        } else {
-                            deferredVisionCached = std::move(acquired);
+                    const bool smartCacheAllowed =
+                        configSnap->options.reuseSessions && prepared.cachePrompt && !hasVisionRequest;
+                    // A weak/forced GPU-slot eviction overwrites the recycled
+                    // session (alignSessionPrefix below); preserve its state in
+                    // the Smart Cache before it is reset.
+                    if (smartCacheAllowed && session && acquired.cachedTokens > 0 &&
+                        acquired.cachedImageSpans.empty() &&
+                        acquired.commonPrefix < acquired.cachedTokens) {
+                        (void)service->Pool().SpillSessionState(
+                            *boundWorkerIndex, session, acquired.cachedTokenIds, acquired.cachedImageSpans,
+                            std::min(budget, std::chrono::milliseconds(30000)));
+                    }
+                    const bool l1FullReuse = session && acquired.cachedTokens > 0 &&
+                        acquired.commonPrefix >= acquired.cachedTokens;
+                    bool smartRestored = false;
+                    if (smartCacheAllowed && !l1FullReuse) {
+                        const size_t minRestoreLcp = session ? acquired.commonPrefix + 1 : 0;
+                        auto match = service->Pool().FindAndTakeCachedState(
+                            *boundWorkerIndex, prepared.promptIds, {}, minRestoreLcp);
+                        if (match) {
+                            if (!session) {
+                                session = acquired.model->CreateSession(budget);
+                                SetSessionLocked(false);
+                            }
+                            bool restored = false;
+                            bool restoreFailureNoted = false;
+                            try {
+                                uint32_t restoredLen = 0;
+                                restored = service->Pool().RestoreSessionState(
+                                    session, *match, budget, &restoredLen) &&
+                                    restoredLen == match->tokens.size();
+                            } catch (const host::InferenceClientError& restoreError) {
+                                const bool restoreFault =
+                                    restoreError.Code() == host::ClientErrorCode::Closed ||
+                                    restoreError.RemoteCode() == wire::ErrorCode::RuntimeFault ||
+                                    restoreError.RemoteCode() == wire::ErrorCode::SchedulerStopped ||
+                                    restoreError.RemoteCode() == wire::ErrorCode::TransportError;
+                                if (restoreFault) throw;
+                                service->Pool().NoteSmartCacheRestoreFailure();
+                                restoreFailureNoted = true;
+                                restored = false;
+                            }
+                            if (restored) {
+                                acquired.cachedTokens = match->tokens.size();
+                                acquired.cachedTokenIds = match->tokens;
+                                acquired.cachedImageSpans = match->imageSpans;
+                                acquired.commonPrefix = match->tokens.size();
+                                smartRestored = true;
+                                DefaultServerLog().Info("http",
+                                    "[SmartCache] restore id=" + identity_.id +
+                                    " tokens=" + std::to_string(match->tokens.size()) +
+                                    " bytes=" + std::to_string(match->payloadBytes) +
+                                    " tier=" + (match->fromDisk ? "disk" : "ram"));
+                            } else {
+                                if (!restoreFailureNoted) service->Pool().NoteSmartCacheRestoreFailure();
+                                try { session->Reset(budget); } catch (...) {}
+                                acquired.cachedTokens = 0;
+                                acquired.cachedTokenIds.clear();
+                                acquired.cachedImageSpans.clear();
+                                acquired.commonPrefix = 0;
+                            }
                         }
-                    } else {
+                    }
+                    if (!session) {
                         SetSessionLocked(false);
                         session = acquired.model->CreateSession(budget);
+                    } else if (!hasVisionRequest || visionMetaAllCached) {
+                        if (!smartRestored) SetSessionLocked(acquired.locked);
+                        alignSessionPrefix(acquired.cachedTokens, acquired.commonPrefix, false, budget);
+                    } else if (acquired.commonPrefix == 0) {
+                        SetSessionLocked(acquired.locked);
+                        session->Reset(budget);
+                        cachedPromptTokens = 0;
+                    } else {
+                        SetSessionLocked(acquired.locked);
+                        deferredVisionCached = std::move(acquired);
                     }
                     break;
                 } catch (const host::InferenceClientError& error) {
@@ -1788,6 +1858,20 @@ RequestRunner::RequestRunner(ServerOptions options, uint32_t maxNewTokensCeiling
       mediaPool_(4) {
     if (options_.configFile.empty()) {
         options_.configFile = DefaultConfigPath();
+    }
+    {
+        SmartCacheConfig sc;
+        const bool hasLlm = !options_.modelDirectory.empty();
+        sc.enabled = options_.reuseSessions && hasLlm;
+        sc.ramBytes = static_cast<size_t>(std::min<uint64_t>(options_.cacheRamMb, 1048576)) << 20;
+        sc.diskBytes = static_cast<size_t>(std::min<uint64_t>(options_.cacheDiskMb, 1048576)) << 20;
+        sc.diskMinTokens = static_cast<size_t>(std::min<uint64_t>(options_.cacheDiskMinTokens, 1048576));
+        sc.diskDir = options_.cacheDir.empty()
+            ? (options_.configFile.parent_path() / "smart-cache")
+            : options_.cacheDir;
+        std::string modelKey = options_.modelDirectory.u8string() + "|" +
+                               options_.backend + "|" + options_.kvType;
+        workerPool_.ConfigureSmartCache(std::move(sc), std::move(modelKey));
     }
     plannedModalities_.llm = !options_.modelDirectory.empty();
     plannedModalities_.asr = !options_.asrModelDirectory.empty();
@@ -3559,6 +3643,25 @@ Json::Value RequestRunner::Report() const {
     value["prefix_cache"]["locked_sessions"] = Json::UInt64(healthLockedSessions);
     value["prefix_cache"]["hits"] = Json::UInt64(totalPrefixHits);
     value["prefix_cache"]["reused_tokens"] = Json::UInt64(totalCachedPromptTokens);
+
+    const auto smartCacheStats = workerPool_.SmartCacheStatsSnapshot();
+    value["smart_cache"]["enabled"] = snapOptions.reuseSessions;
+    value["smart_cache"]["ram_limit_mb"] = Json::UInt64(snapOptions.cacheRamMb);
+    value["smart_cache"]["disk_limit_mb"] = Json::UInt64(snapOptions.cacheDiskMb);
+    value["smart_cache"]["disk_min_tokens"] = Json::UInt64(snapOptions.cacheDiskMinTokens);
+    value["smart_cache"]["ram_entries"] = Json::UInt64(smartCacheStats.ramEntries);
+    value["smart_cache"]["disk_entries"] = Json::UInt64(smartCacheStats.diskEntries);
+    value["smart_cache"]["ram_bytes"] = Json::UInt64(smartCacheStats.ramBytes);
+    value["smart_cache"]["disk_bytes"] = Json::UInt64(smartCacheStats.diskBytes);
+    value["smart_cache"]["spills"] = Json::UInt64(smartCacheStats.spillsStored);
+    value["smart_cache"]["spill_rejects"] = Json::UInt64(smartCacheStats.spillsRejected);
+    value["smart_cache"]["spill_failures"] = Json::UInt64(smartCacheStats.spillsFailed);
+    value["smart_cache"]["restore_hits"] = Json::UInt64(smartCacheStats.restoreHits);
+    value["smart_cache"]["restore_misses"] = Json::UInt64(smartCacheStats.restoreMisses);
+    value["smart_cache"]["restore_failures"] = Json::UInt64(smartCacheStats.restoreFailures);
+    value["smart_cache"]["ram_evictions"] = Json::UInt64(smartCacheStats.ramEvictions);
+    value["smart_cache"]["disk_evictions"] = Json::UInt64(smartCacheStats.diskEvictions);
+    value["smart_cache"]["disk_reads"] = Json::UInt64(smartCacheStats.diskReads);
 
     if (hasLlmClients) {
         Json::Value dpArr(Json::arrayValue);

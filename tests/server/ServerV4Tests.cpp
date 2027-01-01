@@ -15,6 +15,7 @@
 #include "server/WorkerPool.hpp"
 #include "server/ServerJson.hpp"
 #include "utils/ModelSpec.hpp"
+#include "ipc/SharedMemorySegment.hpp"
 
 #ifdef _WIN32
 #include <Windows.h>
@@ -1066,6 +1067,8 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         if (flag == "--max-device-bytes" || flag == "--max-pinned-host-bytes" ||
             flag == "--max-session-host-bytes") return "0";
         if (flag == "--memory-sample-ms") return "100";
+        if (flag == "--cache-ram-mb" || flag == "--cache-disk-mb" || flag == "--cache-disk-min-tokens") return "1024";
+        if (flag == "--cache-dir") return "tmp-smart-cache";
         if (flag == "--tui-refresh-ms") return "250";
         if (flag == "--tui-seam") return "smooth";
         if (flag == "--attach") return "http://127.0.0.1:8080";
@@ -2298,6 +2301,10 @@ void TestMultiGpuCacheRetentionHelpers() {
     Expect(IsBetterPrefixCacheVictim(longOld, longNew), "two long prefixes must evict LRU (smaller seq)");
     Expect(IsBetterPrefixCacheVictim(shortNew, visionShort), "multimodal cached prefix must be protected over short text side request");
     Expect(!IsBetterPrefixCacheVictim(shortOld, shortOld), "irreflexivity");
+    const PrefixCacheVictimCandidate longConversation{false, false, 100000, 1, 0};
+    const PrefixCacheVictimCandidate freshSideRequest{false, false, 1500, 99, 0};
+    Expect(IsBetterPrefixCacheVictim(freshSideRequest, longConversation),
+           "1K-2K side requests must be evicted before a 100K conversation");
 }
 
 void TestTelemetryDrmFdinfoParsingAndLoad() {
@@ -3057,7 +3064,8 @@ namespace {
 // Minimal in-process mock InferenceTransport for direct CPU WorkerPool unit tests.
 class MockWorkerTransport final : public aila::runtime::InferenceTransport {
 public:
-    explicit MockWorkerTransport(std::string epoch) : epoch_(std::move(epoch)) {
+    explicit MockWorkerTransport(std::string epoch, bool stateTransfer = false)
+        : epoch_(std::move(epoch)), stateTransfer_(stateTransfer) {
         namespace wire = aila::ipc::v2;
         wire::Hello hello;
         hello.epoch = epoch_;
@@ -3115,9 +3123,32 @@ public:
                           {std::string(wire::model_capability(cmd.backend, cmd.kvType)),
                            "token_requests_v1", "session_lifecycle_v1"},
                           std::nullopt, std::nullopt};
+            if (stateTransfer_) resp.model.capabilities.emplace_back("state_transfer_v1");
             break;
         case wire::Method::SessionCreate:
+            sessionModelId_ = cmd.modelId;
             resp.session = {++sessionId_, cmd.modelId, lastModelMaxSeq_, 4096, false, 0};
+            break;
+        case wire::Method::SessionExportState: {
+            constexpr size_t kMockStateBytes = 256;
+            auto segment = aila::ipc::SharedMemorySegment::Create(cmd.transferKey, kMockStateBytes);
+            std::memset(segment.Data(), 0x5A, kMockStateBytes);
+            exportedStates_[cmd.transferKey] = std::move(segment);
+            resp.stateTransfer.session = {cmd.sessionId, sessionModelId_, lastModelMaxSeq_, 4096, false, 8};
+            resp.stateTransfer.transferKey = cmd.transferKey;
+            resp.stateTransfer.transferBytes = kMockStateBytes;
+            break;
+        }
+        case wire::Method::SessionImportState: {
+            auto segment = aila::ipc::SharedMemorySegment::OpenReadOnly(
+                cmd.transferKey, static_cast<size_t>(cmd.transferBytes));
+            Expect(segment.Size() == static_cast<size_t>(cmd.transferBytes),
+                   "Mock ImportState segment size mismatch");
+            resp.session = {cmd.sessionId, sessionModelId_, lastModelMaxSeq_, 4096, false, 8};
+            break;
+        }
+        case wire::Method::SessionReleaseTransfer:
+            exportedStates_.erase(cmd.transferKey);
             break;
         case wire::Method::HandleRelease:
             resp.releaseAccepted = true;
@@ -3158,20 +3189,24 @@ public:
 
 private:
     std::string epoch_;
+    bool stateTransfer_ = false;
     aila::ipc::v2::Limits limits_;
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<aila::ipc::Frame> responses_;
+    std::unordered_map<std::string, aila::ipc::SharedMemorySegment> exportedStates_;
     bool stopped_ = false;
     uint64_t modelId_ = 0;
+    uint64_t sessionModelId_ = 0;
     uint64_t sessionId_ = 0;
     uint32_t lastModelMaxSeq_ = 2048;
 };
 
 aila::server::LlmWorkerInstance MakeMockWorker(size_t index, aila::server::WorkerRole role,
-                                               uint32_t maxSessions, const std::string& epochHex) {
+                                               uint32_t maxSessions, const std::string& epochHex,
+                                               bool stateTransfer = false) {
     using namespace aila::runtime;
-    auto transport = std::make_shared<MockWorkerTransport>(epochHex);
+    auto transport = std::make_shared<MockWorkerTransport>(epochHex, stateTransfer);
     ExpectedInferenceIdentity id{"test-build", "/fake/worker", "/fake", "/fake", "/fake"};
     InferenceClientOptions opts;
     opts.commandTimeout = std::chrono::seconds(2);
@@ -3189,6 +3224,198 @@ aila::server::LlmWorkerInstance MakeMockWorker(size_t index, aila::server::Worke
     return w;
 }
 } // namespace
+
+void TestSmartCachePolicyAndPersistence() {
+    using namespace aila::server;
+    {
+        SmartCacheConfig defaults;
+        Expect(defaults.ramBytes == 8ull * 1024ull * 1024ull * 1024ull,
+               "Smart Cache default RAM budget must be 8 GiB");
+        Expect(defaults.diskBytes == 16ull * 1024ull * 1024ull * 1024ull,
+               "Smart Cache default disk budget must be 16 GiB");
+        Expect(defaults.diskMinTokens == 48u * 1024u,
+               "Smart Cache default disk threshold must be 48K tokens");
+        ServerOptions opts;
+        Expect(opts.cacheRamMb == 8192 && opts.cacheDiskMb == 16384 &&
+               opts.cacheDiskMinTokens == 49152,
+               "ServerOptions Smart Cache defaults must be 8G RAM / 16G disk / 48K threshold");
+        (void)ParseServerCliArgs(
+            std::vector<std::string>{"--cache-ram-mb=1024", "--cache-disk-mb", "2048",
+                                     "--cache-disk-min-tokens", "4096", "--cache-dir", "smart-dir"},
+            opts);
+        Expect(opts.cacheRamMb == 1024 && opts.cacheDiskMb == 2048 &&
+               opts.cacheDiskMinTokens == 4096 && opts.cacheDir == std::filesystem::path("smart-dir"),
+               "Smart Cache CLI flags must parse into ServerOptions");
+        PersistentServerConfig persisted;
+        ApplyConfigPatch(ParseStrictConfigJson(
+            R"({"restart_required":{"cache_ram_mb":512,"cache_disk_mb":1024,"cache_disk_min_tokens":2048,"cache_dir":"persist-dir"}})"),
+            persisted, 4096, true);
+        const auto persistedJson = ToJson(persisted);
+        Expect(persistedJson["restart_required"]["cache_ram_mb"].asUInt64() == 512 &&
+               persistedJson["restart_required"]["cache_disk_mb"].asUInt64() == 1024 &&
+               persistedJson["restart_required"]["cache_disk_min_tokens"].asUInt64() == 2048 &&
+               persistedJson["restart_required"]["cache_dir"].asString() == "persist-dir",
+               "Persistent server config must round-trip Smart Cache fields");
+    }
+    // 1. Basic RAM spill + strict-prefix restore + single-use take.
+    {
+        SmartCacheConfig cfg;
+        cfg.ramBytes = 4096;
+        cfg.diskBytes = 0;
+        cfg.minTokens = 4;
+        cfg.protectTokens = 100;
+        SessionCache cache(cfg);
+        Expect(!cache.ShouldSpill(4, true, true), "vision sessions must not spill");
+        Expect(!cache.ShouldSpill(4, false, false), "backends without state transfer must not spill");
+        Expect(cache.ShouldSpill(4, false, true), "eligible text session above minTokens must spill");
+        auto bytes = std::make_shared<std::vector<uint8_t>>(100, 0xAB);
+        const std::vector<int32_t> tokens(10, 5);
+        const uint64_t id = cache.Store("model-fp", tokens, {}, bytes);
+        Expect(id != 0, "RAM store must accept blob");
+        Expect(!cache.FindFullPrefixMatch("model-fp", tokens, {}, 4),
+               "non-extending prompt must not restore a cached blob");
+        Expect(!cache.FindFullPrefixMatch("other-fp", std::vector<int32_t>(12, 5), {}, 4),
+               "fingerprint mismatch must not restore");
+        auto match = cache.FindFullPrefixMatch("model-fp", std::vector<int32_t>(12, 5), {}, 4);
+        Expect(match && match->tokens == tokens && match->bytes &&
+               match->bytes->size() == 100 && (*match->bytes)[0] == 0xAB && !match->fromDisk,
+               "RAM restore must return exact payload and tokens");
+        Expect(!cache.FindFullPrefixMatch("model-fp", std::vector<int32_t>(12, 5), {}, 4),
+               "restored Smart Cache entry must be taken exactly once");
+    }
+    // 2. Admission control: short side requests must not evict a long conversation.
+    {
+        SmartCacheConfig cfg;
+        cfg.ramBytes = 1000;
+        cfg.diskBytes = 0;
+        cfg.minTokens = 1;
+        cfg.protectTokens = 100;
+        SessionCache cache(cfg);
+        const uint64_t longId = cache.Store(
+            "fp", std::vector<int32_t>(200, 1), {},
+            std::make_shared<std::vector<uint8_t>>(900, 0x11));
+        Expect(longId != 0, "long conversation must be admitted into RAM cache");
+        const uint64_t smallId = cache.Store(
+            "fp", std::vector<int32_t>(10, 2), {},
+            std::make_shared<std::vector<uint8_t>>(50, 0x22));
+        Expect(smallId != 0, "small side request fits remaining budget");
+        const uint64_t rejectedId = cache.Store(
+            "fp", std::vector<int32_t>(5, 3), {},
+            std::make_shared<std::vector<uint8_t>>(200, 0x33));
+        Expect(rejectedId == 0, "cheaper short request must be rejected instead of evicting long cache");
+        auto longMatch = cache.FindFullPrefixMatch("fp", std::vector<int32_t>(205, 1), {}, 1);
+        Expect(longMatch && longMatch->tokens.size() == 200,
+               "long conversation must survive short-request pressure");
+        auto smallMatch = cache.FindFullPrefixMatch("fp", std::vector<int32_t>(12, 2), {}, 1);
+        Expect(smallMatch && smallMatch->tokens.size() == 10,
+               "admitted small entry must remain until its own budget cycle");
+        (void)rejectedId;
+    }
+    // 3. Disk persistence: long-only threshold, background write, restart reload.
+    {
+        const std::string suffix = std::to_string(
+            static_cast<unsigned long long>(
+                std::chrono::steady_clock::now().time_since_epoch().count()) ^
+            static_cast<unsigned long long>(std::hash<std::string>{}("smart-cache")));
+        const auto dir = std::filesystem::temp_directory_path() / ("aila_smart_cache_test_" + suffix);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        SmartCacheConfig cfg;
+        cfg.ramBytes = 0;
+        cfg.diskBytes = 1 << 20;
+        cfg.minTokens = 1;
+        cfg.diskMinTokens = 4;
+        cfg.protectTokens = 4;
+        cfg.diskDir = dir;
+        std::vector<uint8_t> expected(123);
+        for (size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<uint8_t>(i * 7 + 3);
+        {
+            SessionCache cache(cfg);
+            const uint64_t shortId = cache.Store(
+                "fp", std::vector<int32_t>(3, 9), {},
+                std::make_shared<std::vector<uint8_t>>(64, 0x01));
+            Expect(shortId == 0, "disk tier must reject entries below diskMinTokens");
+            const uint64_t id = cache.Store(
+                "fp", std::vector<int32_t>(8, 7), {},
+                std::make_shared<std::vector<uint8_t>>(expected));
+            Expect(id != 0, "long entry must be accepted into disk tier");
+            cache.FlushDisk();
+            const auto stats = cache.Stats();
+            Expect(stats.diskEntries == 1 && stats.diskBytes == expected.size(),
+                   "background disk write must publish disk entry and bytes");
+            Expect(std::filesystem::exists(dir / SessionCache::EntryFileName(id)),
+                   "disk cache file must exist after flush");
+        }
+        {
+            SessionCache reloaded(cfg);
+            const auto stats = reloaded.Stats();
+            Expect(stats.diskEntries == 1 && stats.diskBytes == expected.size(),
+                   "restarted cache must reload disk entry headers");
+            auto match = reloaded.FindFullPrefixMatch(
+                "fp", std::vector<int32_t>(10, 7), {}, 1);
+            Expect(match && match->fromDisk && match->tokens.size() == 8 &&
+                   match->bytes && *match->bytes == expected,
+                   "disk restore must return persisted payload");
+            Expect(!std::filesystem::exists(dir / SessionCache::EntryFileName(match->id)),
+                   "restored disk entry file must be removed");
+        }
+        std::filesystem::remove_all(dir, ec);
+    }
+}
+
+void TestWorkerPoolSmartCacheSpillRestore() {
+    using namespace aila::server;
+    const std::string suffix = std::to_string(
+        static_cast<unsigned long long>(
+            std::chrono::steady_clock::now().time_since_epoch().count()) ^
+        static_cast<unsigned long long>(std::hash<std::string>{}("smart-cache-wp")));
+    const auto dir = std::filesystem::temp_directory_path() / ("aila_smart_cache_wp_" + suffix);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+
+    WorkerPool pool(/*reuseSessions=*/true, /*pdMode=*/false);
+    SmartCacheConfig cfg;
+    cfg.ramBytes = 1 << 20;
+    cfg.diskBytes = 1 << 20;
+    cfg.minTokens = 4;
+    cfg.diskMinTokens = 8;
+    cfg.protectTokens = 8;
+    cfg.diskDir = dir;
+    pool.ConfigureSmartCache(cfg, "test-model");
+    std::vector<LlmWorkerInstance> workers;
+    workers.push_back(MakeMockWorker(0, WorkerRole::Unified, 2,
+                                     "00000000000000000000000000000030", /*stateTransfer=*/true));
+    pool.SetWorkers(std::move(workers), 2048);
+
+    auto acquired = pool.AcquireWorkerSession({1, 2, 3, 4});
+    Expect(acquired.slotAcquired && acquired.model, "Smart Cache test slot acquisition failed");
+    auto session = acquired.model->CreateSession();
+    const std::vector<int32_t> cachedTokens(8, 42);
+    Expect(pool.SpillSessionState(acquired.workerIndex, session, cachedTokens, {},
+                                  std::chrono::seconds(2)),
+           "WorkerPool::SpillSessionState must export and store the session state");
+    const auto stats = pool.SmartCacheStatsSnapshot();
+    Expect(stats.spillsStored == 1 && stats.ramEntries == 1 && stats.ramBytes == 256,
+           "Smart Cache RAM tier must record the spilled state");
+    pool.FlushSmartCacheForTest();
+    Expect(pool.SmartCacheStatsSnapshot().diskEntries == 1,
+           "long Smart Cache entry must also be persisted to disk");
+
+    auto match = pool.FindAndTakeCachedState(acquired.workerIndex,
+                                             std::vector<int32_t>(12, 42), {}, 0);
+    Expect(match && match->tokens.size() == 8 && match->bytes && match->bytes->size() == 256,
+           "WorkerPool::FindAndTakeCachedState must return the spilled session");
+    uint32_t restoredLen = 0;
+    Expect(pool.RestoreSessionState(session, *match, std::chrono::seconds(2), &restoredLen),
+           "WorkerPool::RestoreSessionState must import the stored payload");
+    Expect(restoredLen == 8, "Restored context length must match the exported session length");
+    Expect(!pool.SpillSessionState(acquired.workerIndex, session, std::vector<int32_t>(8, 42),
+                                   {VisionTokenSpan{0, 1, "hash"}}, std::chrono::seconds(2)),
+           "Vision sessions must be skipped by Smart Cache spill");
+    pool.ReleaseWorkerSlot(acquired.workerIndex);
+    pool.ShutdownAllWorkers(std::chrono::seconds(2));
+    std::filesystem::remove_all(dir, ec);
+}
 
 void TestWorkerPoolRoutingCacheAndPdRelease() {
     using namespace aila::server;
@@ -4230,6 +4457,8 @@ int main() {
 #ifdef __linux__
         TestTelemetryDrmFdinfoCacheAndReuseGuards();
 #endif
+        TestSmartCachePolicyAndPersistence();
+        TestWorkerPoolSmartCacheSpillRestore();
         TestWorkerPoolRoutingCacheAndPdRelease();
         TestSseStreamPumpBackpressure();
         TestEnvironmentDeltaHelpers();

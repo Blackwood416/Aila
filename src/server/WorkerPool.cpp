@@ -2,9 +2,11 @@
 
 #include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"
+#include "ipc/SharedMemorySegment.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 
 #ifdef _WIN32
@@ -149,6 +151,127 @@ void WorkerPool::Configure(bool reuseSessions, bool pdMode) noexcept {
     pdMode_ = pdMode;
 }
 
+void WorkerPool::ConfigureSmartCache(SmartCacheConfig config, std::string modelKey) {
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        smartCacheModelKey_ = std::move(modelKey);
+    }
+    smartCache_.Configure(std::move(config));
+}
+
+SmartCacheConfig WorkerPool::SmartCacheConfigSnapshot() const {
+    return smartCache_.Config();
+}
+
+SmartCacheStats WorkerPool::SmartCacheStatsSnapshot() const {
+    return smartCache_.Stats();
+}
+
+bool WorkerPool::SpillSessionState(size_t workerIndex,
+                                   const std::shared_ptr<runtime::InferenceSession>& session,
+                                   const std::vector<int32_t>& tokens,
+                                   const std::vector<VisionTokenSpan>& imageSpans,
+                                   std::chrono::milliseconds timeout) {
+    if (!session || tokens.empty()) return false;
+    std::shared_ptr<runtime::InferenceClient> client;
+    std::string fingerprint;
+    bool supports = false;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        if (workerIndex >= workers_.size()) return false;
+        supports = workers_[workerIndex].supportsStateTransfer;
+        fingerprint = workers_[workerIndex].modelFingerprint;
+        client = workers_[workerIndex].client;
+    }
+    if (!supports || !client) return false;
+    const bool hasImages = !imageSpans.empty();
+    if (!smartCache_.ShouldSpill(tokens.size(), hasImages, supports)) return false;
+
+    const uint64_t seq = smartCacheTransferSeq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::string requestKey =
+        "aila_sc_exp_" + std::to_string(CurrentPid()) + "_" + std::to_string(seq);
+    wire::StateTransferInfo info;
+    try {
+        info = session->ExportState(requestKey, timeout);
+    } catch (const std::exception& error) {
+        AILA_LOG_WARN("[SmartCache] export failed worker=%zu tokens=%zu: %s",
+                      workerIndex, tokens.size(), error.what());
+        smartCache_.NoteSpillFailure();
+        return false;
+    } catch (...) {
+        AILA_LOG_WARN("[SmartCache] export failed worker=%zu tokens=%zu: unknown", workerIndex, tokens.size());
+        smartCache_.NoteSpillFailure();
+        return false;
+    }
+    if (info.transferBytes == 0 || info.transferKey.empty()) {
+        smartCache_.NoteSpillFailure();
+        return false;
+    }
+    auto bytes = std::make_shared<std::vector<uint8_t>>();
+    bool released = false;
+    try {
+        const size_t transferBytes = static_cast<size_t>(info.transferBytes);
+        auto segment = ipc::SharedMemorySegment::OpenReadOnly(info.transferKey, transferBytes);
+        bytes->resize(transferBytes);
+        std::memcpy(bytes->data(), segment.Data(), transferBytes);
+        segment.Close();
+        try {
+            client->ReleaseTransfer(info.transferKey, std::chrono::milliseconds(5000));
+        } catch (...) {}
+        released = true;
+    } catch (...) {
+        if (!released) {
+            try {
+                client->ReleaseTransfer(info.transferKey, std::chrono::milliseconds(5000));
+            } catch (...) {}
+        }
+        smartCache_.NoteSpillFailure();
+        return false;
+    }
+    const uint64_t entryId = smartCache_.Store(fingerprint, tokens, imageSpans, std::move(bytes));
+    if (entryId != 0) {
+        AILA_LOG_INFO("[SmartCache] spill worker=%zu tokens=%zu bytes=%llu id=%llu",
+                      workerIndex, tokens.size(),
+                      static_cast<unsigned long long>(info.transferBytes),
+                      static_cast<unsigned long long>(entryId));
+        return true;
+    }
+    return false;
+}
+
+std::optional<SmartCacheMatch> WorkerPool::FindAndTakeCachedState(
+    size_t workerIndex,
+    const std::vector<int32_t>& prompt,
+    const std::vector<VisionTokenSpan>& promptSpans,
+    size_t minTokens) {
+    std::string fingerprint;
+    bool supports = false;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        if (workerIndex >= workers_.size()) return std::nullopt;
+        supports = workers_[workerIndex].supportsStateTransfer;
+        fingerprint = workers_[workerIndex].modelFingerprint;
+    }
+    if (!supports || prompt.empty()) return std::nullopt;
+    return smartCache_.FindFullPrefixMatch(fingerprint, prompt, promptSpans, minTokens);
+}
+
+bool WorkerPool::RestoreSessionState(const std::shared_ptr<runtime::InferenceSession>& session,
+                                     const SmartCacheMatch& match,
+                                     std::chrono::milliseconds timeout,
+                                     uint32_t* outContextLength) {
+    if (!session || !match.bytes || match.bytes->empty()) return false;
+    const uint64_t seq = smartCacheTransferSeq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::string importKey =
+        "aila_sc_imp_" + std::to_string(CurrentPid()) + "_" + std::to_string(seq);
+    auto segment = ipc::SharedMemorySegment::Create(importKey, match.bytes->size());
+    std::memcpy(segment.Data(), match.bytes->data(), match.bytes->size());
+    const auto info = session->ImportState(importKey, match.bytes->size(), timeout);
+    segment.Close();
+    if (outContextLength) *outContextLength = info.contextLength.value_or(0);
+    return info.contextLength.has_value() && *info.contextLength > 0;
+}
+
 void WorkerPool::SetStopping(bool stopping) noexcept {
     {
         std::lock_guard<std::mutex> lock(poolMutex_);
@@ -213,12 +336,25 @@ WorkerPool::PublishSummary WorkerPool::SetWorkers(std::vector<LlmWorkerInstance>
                 }
             }
             if (workers_[i].model) {
-                const uint32_t seq = workers_[i].model->Info().maxSequenceLength;
+                const auto& info = workers_[i].model->Info();
+                const uint32_t seq = info.maxSequenceLength;
                 summary.minContext = summary.hasContext ? std::min(summary.minContext, seq) : seq;
                 summary.hasContext = true;
-                const auto& caps = workers_[i].model->Info().capabilities;
+                const auto& caps = info.capabilities;
                 const bool wVision = std::find(caps.begin(), caps.end(), "vision_input_v1") != caps.end();
                 summary.hasVision = (i == 0) ? wVision : (summary.hasVision && wVision);
+                workers_[i].supportsStateTransfer =
+                    std::find(caps.begin(), caps.end(), "state_transfer_v1") != caps.end();
+                std::string fingerprint = smartCacheModelKey_;
+                fingerprint += "|caps=";
+                for (const auto& cap : caps) {
+                    fingerprint += cap;
+                    fingerprint.push_back(',');
+                }
+                fingerprint += "|vocab=" + std::to_string(info.vocabSize);
+                fingerprint += "|ctx=" + std::to_string(info.maxSequenceLength);
+                fingerprint += "|res=" + std::to_string(info.sessionReservationBytes);
+                workers_[i].modelFingerprint = std::move(fingerprint);
             }
             if (workers_[i].client) {
                 const uint32_t wMaxVis = workers_[i].client->MaxVisionImages();
@@ -673,18 +809,21 @@ void WorkerPool::RollbackWorkerSlot(size_t workerIndex) noexcept {
     }
 }
 
-void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
+void WorkerPool::KeepSession(size_t workerIndex, CachedSession value,
+                             std::chrono::milliseconds spillTimeout) {
     if (value.blockPrefixHashes.size() != value.tokens.size() / kPrefixBlockSize) {
         value.blockPrefixHashes = ComputeBlockPrefixHashes(value.tokens);
     }
-    std::vector<std::shared_ptr<host::InferenceSession>> evicted;
+    std::vector<CachedSession> evicted;
     const bool diag = PrefixDiagEnabled();
     size_t diagTokens = 0, diagImgs = 0, diagIdleBefore = 0, diagEvicted = 0;
     bool diagLocked = false, diagStored = false;
     uint32_t diagCap = 0;
     bool notifySlot = false;
+    bool allowSpill = true;
     {
         std::lock_guard<std::mutex> lock(poolMutex_);
+        allowSpill = !stopping_.load();
         bool keep = workerIndex < workers_.size() && reuseSessions_ &&
                     !stopping_.load() && workers_[workerIndex].maxSessions > 0;
         size_t evictedCount = 0;
@@ -727,7 +866,7 @@ void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
                     break;
                 }
                 if (csList[*victim].session) {
-                    evicted.push_back(std::move(csList[*victim].session));
+                    evicted.push_back(std::move(csList[*victim]));
                 }
                 csList.erase(csList.begin() + static_cast<std::ptrdiff_t>(*victim));
                 ++evictedCount;
@@ -750,10 +889,10 @@ void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
                 }
                 notifySlot = true;
             } else if (value.session) {
-                evicted.push_back(std::move(value.session));
+                evicted.push_back(std::move(value));
             }
         } else if (value.session) {
-            evicted.push_back(std::move(value.session));
+            evicted.push_back(std::move(value));
         }
     }
     if (notifySlot) {
@@ -765,11 +904,15 @@ void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
             diagIdleBefore, diagCap, diagEvicted, diagStored ? 1 : 0);
     }
     bool releasedEvicted = false;
-    for (auto& session : evicted) {
-        if (session) {
-            session->Release();
-            releasedEvicted = true;
+    for (auto& cs : evicted) {
+        if (!cs.session) continue;
+        if (allowSpill) {
+            try {
+                (void)SpillSessionState(workerIndex, cs.session, cs.tokens, cs.imageSpans, spillTimeout);
+            } catch (...) {}
         }
+        cs.session->Release();
+        releasedEvicted = true;
     }
     if (releasedEvicted) {
         {
