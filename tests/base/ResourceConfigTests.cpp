@@ -1,5 +1,6 @@
 #include "../TestCommon.hpp"
 #include "base/ConfigTier.hpp"
+#include "base/EnvUtils.hpp"
 #include "base/ResourceConfig.hpp"
 
 #include <iostream>
@@ -181,6 +182,40 @@ void TestPrefillChunkAndHostRamAndOffload() {
     }
 }
 
+void TestReadIntRawStrict() {
+    ScopedEnv unset("AILA_TEST_INT_RAW", std::nullopt);
+    require(aila::env::read_int_raw("AILA_TEST_INT_RAW", 42) == 42, "unset returns default");
+
+    {
+        ScopedEnv empty("AILA_TEST_INT_RAW", std::string(""));
+        require(aila::env::read_int_raw("AILA_TEST_INT_RAW", 42) == 42, "empty returns default");
+    }
+    {
+        ScopedEnv bad("AILA_TEST_INT_RAW", std::string("abc"));
+        require(aila::env::read_int_raw("AILA_TEST_INT_RAW", 42) == 42, "non-numeric returns default");
+    }
+    {
+        ScopedEnv trailing("AILA_TEST_INT_RAW", std::string("12ms"));
+        require(aila::env::read_int_raw("AILA_TEST_INT_RAW", 42) == 42, "trailing garbage returns default");
+    }
+    {
+        ScopedEnv zero("AILA_TEST_INT_RAW", std::string("0"));
+        require(aila::env::read_int_raw("AILA_TEST_INT_RAW", 42) == 0, "zero honored");
+    }
+    {
+        ScopedEnv neg("AILA_TEST_INT_RAW", std::string("-7"));
+        require(aila::env::read_int_raw("AILA_TEST_INT_RAW", 42) == -7, "negative honored");
+    }
+    {
+        ScopedEnv padded("AILA_TEST_INT_RAW", std::string("  19 \t"));
+        require(aila::env::read_int_raw("AILA_TEST_INT_RAW", 42) == 19, "surrounding whitespace honored");
+    }
+    {
+        ScopedEnv overflow("AILA_TEST_INT_RAW", std::string("99999999999999999999"));
+        require(aila::env::read_int_raw("AILA_TEST_INT_RAW", 42) == 42, "overflow returns default");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -188,6 +223,7 @@ int main() {
     TestVramReservePrecedenceAndDeprecation();
     TestCpuThreadsAndCorePartitionPrecedence();
     TestPrefillChunkAndHostRamAndOffload();
+    TestReadIntRawStrict();
     std::cout << "AilaResourceConfigTests PASSED\n";
     return 0;
 }

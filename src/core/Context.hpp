@@ -682,6 +682,22 @@ public:
         }
     }
 
+    // Chunk large synchronous H2D/D2H transfers to avoid Windows WDDM urEventWait
+    // hangs on multi-GB copies (>= 2.5 GB). Zero overhead when bytes <= 256 MiB.
+    static void memcpy_chunked_sync(sycl::queue& q, void* dst, const void* src, size_t bytes) {
+        constexpr size_t kMaxChunkBytes = 256u << 20;
+        if (bytes <= kMaxChunkBytes) {
+            q.memcpy(dst, src, bytes).wait_and_throw();
+            return;
+        }
+        auto* dst_bytes = static_cast<std::uint8_t*>(dst);
+        const auto* src_bytes = static_cast<const std::uint8_t*>(src);
+        for (size_t off = 0; off < bytes; off += kMaxChunkBytes) {
+            const size_t n = (std::min)(kMaxChunkBytes, bytes - off);
+            q.memcpy(dst_bytes + off, src_bytes + off, n).wait_and_throw();
+        }
+    }
+
     // Host -> Device copy (blocking, for synchronous operations)
     void memcpy_h2d(void* dst, const void* src, size_t bytes) {
         clear_cached_device_token();
@@ -699,7 +715,7 @@ public:
                 q.memcpy(dst, stack_bounce, bytes).wait_and_throw();
             } else {
                 constexpr size_t kHeapChunk = 4u << 20;
-                const size_t buf_size = std::min(bytes, kHeapChunk);
+                const size_t buf_size = (std::min)(bytes, kHeapChunk);
                 struct AlignedDeleter {
                     void operator()(void* p) const noexcept {
                         ::operator delete(p, std::align_val_t{64});
@@ -710,7 +726,7 @@ public:
                 const auto* src_bytes = static_cast<const std::uint8_t*>(src);
                 auto* dst_bytes = static_cast<std::uint8_t*>(dst);
                 for (size_t off = 0; off < bytes; off += buf_size) {
-                    const size_t n = std::min(buf_size, bytes - off);
+                    const size_t n = (std::min)(buf_size, bytes - off);
                     std::memcpy(bounce.get(), src_bytes + off, n);
                     q.memcpy(dst_bytes + off, bounce.get(), n).wait_and_throw();
                 }
@@ -718,7 +734,7 @@ public:
         } else
 #endif
         {
-            queue().memcpy(dst, src, bytes).wait_and_throw();
+            memcpy_chunked_sync(queue(), dst, src, bytes);
         }
         async_errors_->Rethrow();
         if (bytes == sizeof(int) && dst && src) {
@@ -731,7 +747,7 @@ public:
     // Device -> Host copy (blocking, for synchronous operations)
     void memcpy_d2h(void* dst, const void* src, size_t bytes) {
         TraceScope stage(trace_, TraceStage::CopyD2HWait);
-        queue().memcpy(dst, src, bytes).wait_and_throw();
+        memcpy_chunked_sync(queue(), dst, src, bytes);
         async_errors_->Rethrow();
         stage.Complete();
         CheckTrace();
