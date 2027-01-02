@@ -25,8 +25,6 @@ std::mt19937& sampling_rng() {
     return rng;
 }
 
-constexpr int kDeviceSampleFastMaxTopK = 64;
-
 struct HostSamplingWorkspace {
     explicit HostSamplingWorkspace(Context& owner) : owner(owner) {}
     Context& owner;
@@ -355,17 +353,22 @@ bool can_use_device_sampling(int vocab_size, const GenerationConfig& gen_config)
         return false;
     }
 
+    return !gen_config.has_penalties() &&
+           gen_config.top_k >= 0 &&
+           gen_config.temperature > 0.0f &&
+           gen_config.top_p > 0.0f &&
+           vocab_size > 0;
+}
+
+bool can_use_device_sampling_topk64(int vocab_size, const GenerationConfig& gen_config) {
+    if (!can_use_device_sampling(vocab_size, gen_config)) {
+        return false;
+    }
     int top_k = gen_config.top_k;
     if (top_k <= 0 || top_k > vocab_size) {
         top_k = vocab_size;
     }
-
-    return !gen_config.has_penalties() &&
-           top_k > 0 &&
-           top_k <= kDeviceSampleFastMaxTopK &&
-           gen_config.temperature > 0.0f &&
-           gen_config.top_p > 0.0f &&
-           vocab_size > 0;
+    return top_k >= 1 && top_k <= 64;
 }
 
 void sample_with_config_device(Context& ctx, Tensor& logits, int vocab_size,
@@ -384,8 +387,10 @@ void sample_with_config_device(Context& ctx, Tensor& logits, int vocab_size,
     const bf16* l_ptr = static_cast<const bf16*>(logits.data());
     const float inv_temperature = 1.0f / std::max(gen_config.temperature, 1e-6f);
     int top_k = gen_config.top_k;
-    if (top_k <= 0 || top_k > vocab_size) {
-        top_k = vocab_size;
+    if (top_k < 0) {
+        top_k = 0;
+    } else if (top_k > vocab_size) {
+        top_k = 0;
     }
     const float top_p = std::clamp(gen_config.top_p, 1e-6f, 1.0f);
     aurex::sample_topk_topp_bf16(

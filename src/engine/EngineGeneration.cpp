@@ -982,7 +982,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
 
         if (spec_cap && spec_cap->HasDFlash2()) {
             const bool df_sample_ok = !tuned_cfg.do_sample ||
-                ops::can_use_device_sampling(impl_->config_.vocab_size, tuned_cfg);
+                ops::can_use_device_sampling_topk64(impl_->config_.vocab_size, tuned_cfg);
             const bool dflash2_eligible =
                 (total_vision_tokens == 0 && total_audio_tokens == 0) &&
                 df_sample_ok && !tuned_cfg.has_penalties() &&

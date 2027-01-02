@@ -734,8 +734,13 @@ namespace ops {
                                  int vocab_size, const std::vector<int>& banned_ids);
 
     // Check whether the current generation config can use the device-side
-    // no-penalty sampling fast path.
+    // no-penalty sampling path (including wide top_k=0 or top_k>64 when no
+    // top-k probability export is required).
     bool can_use_device_sampling(int vocab_size, const GenerationConfig& gen_config);
+
+    // Check whether the config fits the top_k in 1..64 fast path that exports
+    // normalized top-k IDs/probabilities (required by DFlash2 block verify).
+    bool can_use_device_sampling_topk64(int vocab_size, const GenerationConfig& gen_config);
 
     // Device-side sampling for the no-penalty fast path. Writes sampled token ID
     // to d_result without forcing a host synchronization.

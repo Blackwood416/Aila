@@ -108,7 +108,7 @@ const aila::DFlash2DraftSamplingParams* BuildDFlash2SamplingParams(
     const bool canSample = hasSample &&
         !sampling->config.has_penalties() &&
         !sampling->forceHost &&
-        ops::can_use_device_sampling(vocabSize, sampling->config);
+        ops::can_use_device_sampling_topk64(vocabSize, sampling->config);
     if (hasSample && !canSample) {
         if (outRejected) *outRejected = true;
         return nullptr;
@@ -132,7 +132,7 @@ const aila::DFlash2DraftSamplingParams* BuildLegacyDFlash2SamplingParams(
     aila::DFlash2DraftSamplingParams& out) {
     if (greedyFastPath || !samplingCfg || !samplingCfg->do_sample ||
         samplingCfg->has_penalties() ||
-        !ops::can_use_device_sampling(vocabSize, *samplingCfg)) {
+        !ops::can_use_device_sampling_topk64(vocabSize, *samplingCfg)) {
         return nullptr;
     }
     out = aila::DFlash2DraftSamplingParams{};

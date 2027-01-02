@@ -791,7 +791,7 @@ void RequestRun::Execute() noexcept {
         const bool canAttemptReuse = session && service && keepableSession &&
             !service->IsStopping() && (outcome == "completed" || wasCancelledOrAborted);
         if (request) {
-            if (canAttemptReuse && wasCancelledOrAborted) {
+            if (wasCancelledOrAborted) {
                 try { (void)request->Cancel(1500ms); } catch (...) {}
             }
             request->Release();
@@ -801,7 +801,7 @@ void RequestRun::Execute() noexcept {
             try {
                 auto state = session->Query(5s);
                 if (state.busy && wasCancelledOrAborted) {
-                    const auto drainDeadline = Clock::now() + 15s;
+                    const auto drainDeadline = Clock::now() + 2s;
                     while (state.busy && !service->IsStopping() && Clock::now() < drainDeadline) {
                         std::this_thread::sleep_for(25ms);
                         state = session->Query(5s);
