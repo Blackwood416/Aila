@@ -1,4 +1,5 @@
 #include "DFlash2DraftModel.hpp"
+#include "models/muse_glimmer/MuseGlimmerOneDnnPrefill.hpp"
 #include "ops/speculative/DFlash2L0Ops.hpp"
 #include "ops/speculative/DFlash2Ops.hpp"
 #include "base/EnvUtils.hpp"
@@ -341,7 +342,7 @@ bool LoadDFlash2Config(const std::string& model_dir,
         cfg.is_causal = is_causal;
     }
 
-    // Optional native quantization metadata (e.g. fractional_q4 packed INT4 drafter)
+    // Optional native quantization metadata (e.g. fractional_q4 packed INT4 drafter).
     simdjson::dom::element qc_el;
     if (root.at_key("quantization_config").get(qc_el) == simdjson::SUCCESS && qc_el.is_object()) {
         simdjson::dom::object qc;
@@ -353,8 +354,8 @@ bool LoadDFlash2Config(const std::string& model_dir,
                     int bits = 0, gs = 0;
                     read_int_field(qc, "bits", bits);
                     read_int_field(qc, "group_size", gs);
-                    if (bits != 4 || gs != 256) {
-                        return fail("DFlash2Config: fractional_q4 requires bits=4 and group_size=256");
+                    if (bits != 4 || gs <= 0 || (gs % 64) != 0) {
+                        return fail("DFlash2Config: fractional_q4 requires bits=4 and group_size multiple of 64");
                     }
                     cfg.is_fractional_q4 = true;
                     cfg.quant_bits = bits;
@@ -428,6 +429,8 @@ struct DFlash2DraftModel::DraftL0Plan {
     float* attn_partial_o = nullptr;
     float* attn_partial_m = nullptr;
     float* attn_partial_l = nullptr;
+    float* splitk_part_scratch = nullptr;
+    size_t splitk_part_bytes = 0;
     uint64_t* h_prof_ts = nullptr;
     double prof_tick_ns = 0.0;
     double prof_backbone_ms = 0.0;
@@ -482,6 +485,7 @@ struct DFlash2DraftModel::DraftL0Plan {
             if (attn_partial_o) { sycl::free(attn_partial_o, q); attn_partial_o = nullptr; }
             if (attn_partial_m) { sycl::free(attn_partial_m, q); attn_partial_m = nullptr; }
             if (attn_partial_l) { sycl::free(attn_partial_l, q); attn_partial_l = nullptr; }
+            if (splitk_part_scratch) { sycl::free(splitk_part_scratch, q); splitk_part_scratch = nullptr; splitk_part_bytes = 0; }
             if (h_prof_ts) { sycl::free(h_prof_ts, q); h_prof_ts = nullptr; }
         }
     }
@@ -851,6 +855,130 @@ bool DFlash2DraftModel::ImportPdDraftState(
     return true;
 }
 
+bool DFlash2DraftModel::ExportPrefixCacheKv(Context& ctx, const State& state, int target_end_pos,
+                                            int& out_start_pos, int& out_count,
+                                            std::vector<uint8_t>& out_bytes) {
+    out_start_pos = 0;
+    out_count = 0;
+    out_bytes.clear();
+    if (!loaded_ || state.gpu_suspended || target_end_pos <= 0 ||
+        target_end_pos > state.prefix_len || state.layers.size() != layers_.size() ||
+        state.kv_capacity <= 0) {
+        return false;
+    }
+    const int sw = (cfg_.sliding_window > 0) ? cfg_.sliding_window : state.kv_capacity;
+    const int max_keep = std::min(sw, state.kv_capacity);
+    const int keep = std::min(target_end_pos, max_keep);
+    const int start_pos = target_end_pos - keep;
+    // Ensure the requested range [start_pos, target_end_pos) has not been overwritten by later ring writes.
+    if (state.prefix_len - start_pos > state.kv_capacity) {
+        return false;
+    }
+    WaitPendingContextSync();
+    WaitPendingL0ContextSync();
+    ctx.synchronize();
+
+    const int num_layers = static_cast<int>(state.layers.size());
+    const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    const size_t row_elems = static_cast<size_t>(kv_dim);
+    const size_t layer_elems = 2u * static_cast<size_t>(keep) * row_elems;
+    const size_t total_bytes = static_cast<size_t>(num_layers) * layer_elems * sizeof(bf16);
+    out_bytes.resize(total_bytes);
+    bf16* data_out = reinterpret_cast<bf16*>(out_bytes.data());
+
+    const int cap = state.kv_capacity;
+    const int ring0 = start_pos % cap;
+    const int first = std::min(keep, cap - ring0);
+    const int second = keep - first;
+    sycl::event last_ev{};
+    bool have_ev = false;
+    for (int l = 0; l < num_layers; ++l) {
+        const auto& lk = state.layers[static_cast<size_t>(l)];
+        bf16* dst_k = data_out + static_cast<size_t>(l) * layer_elems;
+        bf16* dst_v = dst_k + static_cast<size_t>(keep) * row_elems;
+        const bf16* src_k = lk.k.data_as<bf16>();
+        const bf16* src_v = lk.v.data_as<bf16>();
+        last_ev = ctx.memcpy_d2h_async(dst_k, src_k + static_cast<size_t>(ring0) * row_elems,
+                                       static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        last_ev = ctx.memcpy_d2h_async(dst_v, src_v + static_cast<size_t>(ring0) * row_elems,
+                                       static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        have_ev = true;
+        if (second > 0) {
+            last_ev = ctx.memcpy_d2h_async(dst_k + static_cast<size_t>(first) * row_elems, src_k,
+                                           static_cast<size_t>(second) * row_elems * sizeof(bf16));
+            last_ev = ctx.memcpy_d2h_async(dst_v + static_cast<size_t>(first) * row_elems, src_v,
+                                           static_cast<size_t>(second) * row_elems * sizeof(bf16));
+        }
+    }
+    if (have_ev) last_ev.wait_and_throw();
+    out_start_pos = start_pos;
+    out_count = keep;
+    return true;
+}
+
+bool DFlash2DraftModel::ImportPrefixCacheKv(Context& ctx, State& state, int expected_prefix_len,
+                                            int start_pos, int count, const void* bytes, size_t byte_size) {
+    if (!loaded_ || state.gpu_suspended || expected_prefix_len <= 0 ||
+        state.layers.size() != layers_.size() || state.kv_capacity <= 0 ||
+        count <= 0 || count > state.kv_capacity || start_pos < 0 ||
+        start_pos + count != expected_prefix_len || !bytes) {
+        return false;
+    }
+    if (count < expected_prefix_len &&
+        !(cfg_.sliding_window > 0 && count >= cfg_.sliding_window)) {
+        return false;
+    }
+    const int num_layers = static_cast<int>(state.layers.size());
+    const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    const size_t row_elems = static_cast<size_t>(kv_dim);
+    const size_t layer_elems = 2u * static_cast<size_t>(count) * row_elems;
+    const size_t expected_bytes = static_cast<size_t>(num_layers) * layer_elems * sizeof(bf16);
+    if (byte_size != expected_bytes) {
+        return false;
+    }
+    WaitPendingContextSync();
+    WaitPendingL0ContextSync();
+    ctx.synchronize();
+
+    const bf16* data_in = reinterpret_cast<const bf16*>(bytes);
+    const int cap = state.kv_capacity;
+    const int ring0 = start_pos % cap;
+    const int first = std::min(count, cap - ring0);
+    const int second = count - first;
+    sycl::event last_ev{};
+    bool have_ev = false;
+    for (int l = 0; l < num_layers; ++l) {
+        auto& lk = state.layers[static_cast<size_t>(l)];
+        const bf16* src_k = data_in + static_cast<size_t>(l) * layer_elems;
+        const bf16* src_v = src_k + static_cast<size_t>(count) * row_elems;
+        bf16* dst_k = lk.k.data_as<bf16>();
+        bf16* dst_v = lk.v.data_as<bf16>();
+        last_ev = ctx.memcpy_h2d_async(dst_k + static_cast<size_t>(ring0) * row_elems, src_k,
+                                       static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        last_ev = ctx.memcpy_h2d_async(dst_v + static_cast<size_t>(ring0) * row_elems, src_v,
+                                       static_cast<size_t>(first) * row_elems * sizeof(bf16));
+        have_ev = true;
+        if (second > 0) {
+            last_ev = ctx.memcpy_h2d_async(dst_k, src_k + static_cast<size_t>(first) * row_elems,
+                                           static_cast<size_t>(second) * row_elems * sizeof(bf16));
+            last_ev = ctx.memcpy_h2d_async(dst_v, src_v + static_cast<size_t>(first) * row_elems,
+                                           static_cast<size_t>(second) * row_elems * sizeof(bf16));
+        }
+    }
+    if (have_ev) last_ev.wait_and_throw();
+
+    state.prefix_len = expected_prefix_len;
+    state.snapshots.clear();
+    state.suspended_kv.clear();
+    state.suspended_start_pos = 0;
+    state.suspended_count = 0;
+    state.lookup_cooldown = 0;
+    state.lookup_full_streak = 0;
+    state.ClearSpecS0();
+    ++state.alloc_gen;
+    return true;
+}
+
 void DFlash2DraftModel::SaveSnapshot(Context& ctx, State& state) {
     if (!loaded_ || state.gpu_suspended || state.prefix_len <= 0 ||
         state.layers.size() != layers_.size() || state.kv_capacity <= 0) {
@@ -981,6 +1109,326 @@ void DFlash2DraftModel::WaitPendingContextSync() {
     }
 }
 
+namespace {
+constexpr float kDf2Nf4Map[16] = {
+    -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+    -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+     0.07958029955625534f,  0.16093020141124725f,  0.24611230194568634f,  0.33791524171829224f,
+     0.44070982933044434f,  0.5626170039176941f,   0.7229568362236023f,   1.0f,
+};
+constexpr float kDf2Nf4Mid[15] = {
+    0.5f * (kDf2Nf4Map[0]  + kDf2Nf4Map[1]),  0.5f * (kDf2Nf4Map[1]  + kDf2Nf4Map[2]),
+    0.5f * (kDf2Nf4Map[2]  + kDf2Nf4Map[3]),  0.5f * (kDf2Nf4Map[3]  + kDf2Nf4Map[4]),
+    0.5f * (kDf2Nf4Map[4]  + kDf2Nf4Map[5]),  0.5f * (kDf2Nf4Map[5]  + kDf2Nf4Map[6]),
+    0.5f * (kDf2Nf4Map[6]  + kDf2Nf4Map[7]),  0.5f * (kDf2Nf4Map[7]  + kDf2Nf4Map[8]),
+    0.5f * (kDf2Nf4Map[8]  + kDf2Nf4Map[9]),  0.5f * (kDf2Nf4Map[9]  + kDf2Nf4Map[10]),
+    0.5f * (kDf2Nf4Map[10] + kDf2Nf4Map[11]), 0.5f * (kDf2Nf4Map[11] + kDf2Nf4Map[12]),
+    0.5f * (kDf2Nf4Map[12] + kDf2Nf4Map[13]), 0.5f * (kDf2Nf4Map[13] + kDf2Nf4Map[14]),
+    0.5f * (kDf2Nf4Map[14] + kDf2Nf4Map[15]),
+};
+inline float df2_bf16_to_f32(uint16_t h) noexcept {
+    uint32_t u = static_cast<uint32_t>(h) << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+inline uint8_t df2_quant_nf4_code(float v) noexcept {
+    uint8_t lo = 0, hi = 15;
+    while (lo < hi) {
+        uint8_t mid = static_cast<uint8_t>((lo + hi) >> 1);
+        if (v > kDf2Nf4Mid[mid]) lo = static_cast<uint8_t>(mid + 1);
+        else hi = mid;
+    }
+    return lo;
+}
+void df2_quantize_rows_nf4(const uint16_t* src, int N, int K,
+                           std::vector<uint8_t>& packed,
+                           std::vector<float>& absmax,
+                           int thread_cap = 32) {
+    constexpr int kGs = 64;
+    const int half_k = K / 2;
+    const int ng = K / kGs;
+    packed.resize(static_cast<size_t>(N) * static_cast<size_t>(half_k));
+    absmax.resize(static_cast<size_t>(N) * static_cast<size_t>(ng));
+    const int hw = std::max(1, std::min(thread_cap, static_cast<int>(std::thread::hardware_concurrency())));
+    const int n_threads = (static_cast<int64_t>(N) * K >= 1048576) ? std::min(hw, N) : 1;
+    auto worker = [&](int row0, int row1) {
+        for (int n = row0; n < row1; ++n) {
+            const uint16_t* row = src + static_cast<size_t>(n) * static_cast<size_t>(K);
+            uint8_t* p_row = packed.data() + static_cast<size_t>(n) * static_cast<size_t>(half_k);
+            float* s_row = absmax.data() + static_cast<size_t>(n) * static_cast<size_t>(ng);
+            for (int g = 0; g < ng; ++g) {
+                const int k0 = g * kGs;
+                float amax = 0.0f;
+                for (int i = 0; i < kGs; ++i) {
+                    const float v = std::abs(df2_bf16_to_f32(row[k0 + i]));
+                    if (v > amax) amax = v;
+                }
+                s_row[g] = amax;
+                const float inv = (amax > 0.0f) ? (1.0f / amax) : 0.0f;
+                uint8_t* pg = p_row + g * (kGs / 2);
+                for (int b = 0; b < kGs / 2; ++b) {
+                    const uint8_t c0 = (amax > 0.0f) ? df2_quant_nf4_code(df2_bf16_to_f32(row[k0 + 2 * b]) * inv) : 7u;
+                    const uint8_t c1 = (amax > 0.0f) ? df2_quant_nf4_code(df2_bf16_to_f32(row[k0 + 2 * b + 1]) * inv) : 7u;
+                    pg[b] = static_cast<uint8_t>((c0 << 4) | (c1 & 0xFu));
+                }
+            }
+        }
+    };
+    if (n_threads <= 1) worker(0, N);
+    else {
+        std::vector<std::thread> ts;
+        ts.reserve(static_cast<size_t>(n_threads));
+        const int chunk = (N + n_threads - 1) / n_threads;
+        for (int t = 0; t < n_threads; ++t) {
+            int r0 = t * chunk, r1 = std::min(N, r0 + chunk);
+            if (r0 < r1) ts.emplace_back(worker, r0, r1);
+        }
+        for (auto& th : ts) th.join();
+    }
+}
+void df2_quantize_rows_int4sym(const uint16_t* src, int N, int K,
+                               std::vector<uint8_t>& packed,
+                               std::vector<float>& scales,
+                               bool bf16_scales,
+                               int thread_cap = 32) {
+    constexpr int kGs = 64;
+    const int half_k = K / 2;
+    const int ng = K / kGs;
+    packed.resize(static_cast<size_t>(N) * static_cast<size_t>(half_k));
+    scales.resize(static_cast<size_t>(N) * static_cast<size_t>(ng));
+    const int hw = std::max(1, std::min(thread_cap, static_cast<int>(std::thread::hardware_concurrency())));
+    const int n_threads = (static_cast<int64_t>(N) * K >= 1048576) ? std::min(hw, N) : 1;
+    auto worker = [&](int row0, int row1) {
+        for (int n = row0; n < row1; ++n) {
+            const uint16_t* row = src + static_cast<size_t>(n) * static_cast<size_t>(K);
+            uint8_t* p_row = packed.data() + static_cast<size_t>(n) * static_cast<size_t>(half_k);
+            float* s_row = scales.data() + static_cast<size_t>(n) * static_cast<size_t>(ng);
+            for (int g = 0; g < ng; ++g) {
+                const int k0 = g * kGs;
+                float amax = 0.0f;
+                for (int i = 0; i < kGs; ++i) {
+                    const float v = std::abs(df2_bf16_to_f32(row[k0 + i]));
+                    if (v > amax) amax = v;
+                }
+                static constexpr float kAlphas[5] = {1.00f, 0.92f, 0.84f, 0.76f, 0.68f};
+                float best_scale = bf16_scales ? static_cast<float>(bf16(amax / 7.0f)) : (amax / 7.0f);
+                if (amax > 0.0f) {
+                    float vals[kGs];
+                    for (int i = 0; i < kGs; ++i) vals[i] = df2_bf16_to_f32(row[k0 + i]);
+                    float best_err = 1e30f;
+                    for (float alpha : kAlphas) {
+                        const float sc = bf16_scales
+                            ? static_cast<float>(bf16(amax * (alpha / 7.0f)))
+                            : (amax * (alpha / 7.0f));
+                        if (sc <= 0.0f) continue;
+                        const float inv_c = 1.0f / sc;
+                        float err = 0.0f;
+                        for (int i = 0; i < kGs; ++i) {
+                            int q = static_cast<int>(std::rint(vals[i] * inv_c));
+                            if (q < -8) q = -8;
+                            if (q > 7) q = 7;
+                            const float d = static_cast<float>(q) * sc - vals[i];
+                            err += d * d;
+                        }
+                        if (err < best_err) { best_err = err; best_scale = sc; }
+                    }
+                }
+                const float scale = best_scale;
+                s_row[g] = scale;
+                const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+                uint8_t* pg = p_row + g * (kGs / 2);
+                for (int b = 0; b < kGs / 2; ++b) {
+                    auto qnib = [&](float x) -> uint8_t {
+                        if (scale <= 0.0f) return 8u;
+                        int q = static_cast<int>(std::rint(x * inv));
+                        if (q < -8) q = -8;
+                        if (q > 7) q = 7;
+                        return static_cast<uint8_t>(q + 8);
+                    };
+                    const uint8_t c0 = qnib(df2_bf16_to_f32(row[k0 + 2 * b]));
+                    const uint8_t c1 = qnib(df2_bf16_to_f32(row[k0 + 2 * b + 1]));
+                    pg[b] = static_cast<uint8_t>((c0 << 4) | (c1 & 0xFu));
+                }
+            }
+        }
+    };
+    if (n_threads <= 1) worker(0, N);
+    else {
+        std::vector<std::thread> ts;
+        ts.reserve(static_cast<size_t>(n_threads));
+        const int chunk = (N + n_threads - 1) / n_threads;
+        for (int t = 0; t < n_threads; ++t) {
+            int r0 = t * chunk, r1 = std::min(N, r0 + chunk);
+            if (r0 < r1) ts.emplace_back(worker, r0, r1);
+        }
+        for (auto& th : ts) th.join();
+    }
+}
+} // namespace
+
+namespace {
+uint64_t df2_fnv1a_bytes(uint64_t h, const void* data, size_t n) noexcept {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+fs::path df2_prequant_cache_path(const std::string& model_dir, const DFlash2LoadOptions& opts) {
+    const char* local = std::getenv("LOCALAPPDATA");
+    if (!local || !*local) return {};
+    uint64_t h = 14695981039346656037ull;
+    h = df2_fnv1a_bytes(h, model_dir.data(), model_dir.size());
+    const int qm = static_cast<int>(opts.quant_mode);
+    const int bs = opts.nf4_bf16_scales ? 1 : 0;
+    h = df2_fnv1a_bytes(h, &qm, sizeof(qm));
+    h = df2_fnv1a_bytes(h, &bs, sizeof(bs));
+    std::error_code ec;
+    for (const char* fname : {"config.json", "model.safetensors"}) {
+        fs::path fp = fs::path(model_dir) / fname;
+        const auto fsz = fs::file_size(fp, ec);
+        if (!ec) h = df2_fnv1a_bytes(h, &fsz, sizeof(fsz));
+        ec.clear();
+        const auto fmt = fs::last_write_time(fp, ec).time_since_epoch().count();
+        if (!ec) h = df2_fnv1a_bytes(h, &fmt, sizeof(fmt));
+        ec.clear();
+    }
+    std::ostringstream oss;
+    oss << std::hex << h << ".bin";
+    return fs::path(local) / "Aila" / "df2_cache" / oss.str();
+}
+bool df2_load_prequant_disk(const fs::path& path, DFlash2CpuPreQuantCache& out) {
+    if (path.empty()) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    char magic[8]{};
+    uint32_t count = 0;
+    if (!in.read(magic, 8) || std::memcmp(magic, "AIDF2PQ1", 8) != 0) return false;
+    if (!in.read(reinterpret_cast<char*>(&count), sizeof(count)) || count == 0 || count > 2048) return false;
+    std::unordered_map<std::string, DFlash2CpuPreQuantEntry> tmp;
+    tmp.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t nlen = 0;
+        uint64_t pbytes = 0, sbytes = 0;
+        if (!in.read(reinterpret_cast<char*>(&nlen), sizeof(nlen)) || nlen == 0 || nlen > 256) return false;
+        std::string name(nlen, '\0');
+        if (!in.read(name.data(), nlen)) return false;
+        if (!in.read(reinterpret_cast<char*>(&pbytes), sizeof(pbytes)) ||
+            !in.read(reinterpret_cast<char*>(&sbytes), sizeof(sbytes))) return false;
+        if (pbytes > (2ull << 30) || sbytes > (256ull << 20) || (sbytes % sizeof(float)) != 0) return false;
+        DFlash2CpuPreQuantEntry e;
+        e.packed.resize(static_cast<size_t>(pbytes));
+        e.absmax.resize(static_cast<size_t>(sbytes / sizeof(float)));
+        if (pbytes > 0 && !in.read(reinterpret_cast<char*>(e.packed.data()), static_cast<std::streamsize>(pbytes))) return false;
+        if (sbytes > 0 && !in.read(reinterpret_cast<char*>(e.absmax.data()), static_cast<std::streamsize>(sbytes))) return false;
+        tmp.emplace(std::move(name), std::move(e));
+    }
+    out.entries = std::move(tmp);
+    out.valid = !out.entries.empty();
+    return out.valid;
+}
+void df2_save_prequant_disk(const fs::path& path, const DFlash2CpuPreQuantCache& cache) {
+    if (path.empty() || !cache.valid || cache.entries.empty()) return;
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    if (ec) return;
+    fs::path tmp = path;
+    tmp += ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) return;
+    const char magic[8] = {'A','I','D','F','2','P','Q','1'};
+    const uint32_t count = static_cast<uint32_t>(cache.entries.size());
+    out.write(magic, 8);
+    out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    for (const auto& [name, e] : cache.entries) {
+        const uint32_t nlen = static_cast<uint32_t>(name.size());
+        const uint64_t pbytes = static_cast<uint64_t>(e.packed.size());
+        const uint64_t sbytes = static_cast<uint64_t>(e.absmax.size() * sizeof(float));
+        out.write(reinterpret_cast<const char*>(&nlen), sizeof(nlen));
+        out.write(name.data(), static_cast<std::streamsize>(nlen));
+        out.write(reinterpret_cast<const char*>(&pbytes), sizeof(pbytes));
+        out.write(reinterpret_cast<const char*>(&sbytes), sizeof(sbytes));
+        if (pbytes > 0) out.write(reinterpret_cast<const char*>(e.packed.data()), static_cast<std::streamsize>(pbytes));
+        if (sbytes > 0) out.write(reinterpret_cast<const char*>(e.absmax.data()), static_cast<std::streamsize>(sbytes));
+    }
+    out.close();
+    if (!out) { fs::remove(tmp, ec); return; }
+    fs::rename(tmp, path, ec);
+    if (ec) fs::remove(tmp, ec);
+}
+} // namespace
+
+std::shared_ptr<DFlash2CpuPreQuantCache> DFlash2DraftModel::PrewarmQuantCpu(
+    const std::string& model_dir,
+    const DFlash2LoadOptions& options,
+    int max_threads) {
+    auto cache = std::make_shared<DFlash2CpuPreQuantCache>();
+    cache->model_dir = model_dir;
+    cache->quant_mode = options.quant_mode;
+    cache->bf16_scales = options.nf4_bf16_scales;
+    if (options.quant_mode == DFlash2QuantMode::BF16) return cache;
+    static const bool s_disk_cache = aila::env::read_flag("AILA_DFLASH2_DISK_CACHE", true);
+    const fs::path cache_path = s_disk_cache ? df2_prequant_cache_path(model_dir, options) : fs::path{};
+    if (s_disk_cache && !cache_path.empty() && df2_load_prequant_disk(cache_path, *cache)) {
+        AILA_LOG_INFO("[DFlash2] Loaded %zu pre-quantized tensors from disk cache %s",
+                      cache->entries.size(), cache_path.string().c_str());
+        return cache;
+    }
+    try {
+        DFlash2Config cfg{};
+        std::string err;
+        if (!LoadDFlash2Config(model_dir, cfg, &err) || cfg.is_fractional_q4) return cache;
+        ModelWeights lazy = LoadModelWeightsLazy(model_dir, nullptr, /*include_visual=*/false);
+        std::unordered_map<std::string, std::string> norm_to_raw;
+        for (const auto& raw : lazy.host_names()) {
+            norm_to_raw.emplace(normalize_dflash2_tensor_name(raw), raw);
+        }
+        const bool use_int4sym = (options.quant_mode == DFlash2QuantMode::INT4SymBackboneFc ||
+                                  options.quant_mode == DFlash2QuantMode::INT4SymAllLinear);
+        const bool q_fc = (options.quant_mode == DFlash2QuantMode::NF4BackboneFc ||
+                           options.quant_mode == DFlash2QuantMode::NF4AllLinear ||
+                           use_int4sym);
+        const int H = cfg.hidden_size;
+        const int I = cfg.intermediate_size;
+        const int q_dim = cfg.num_attention_heads * cfg.head_dim;
+        const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        const int fc_in = cfg.num_taps() * H;
+        const int tcap = std::max(1, max_threads);
+
+        auto quant_one = [&](const std::string& base, int N, int K) {
+            if ((K % 64) != 0) return;
+            auto it = norm_to_raw.find(base + ".weight");
+            if (it == norm_to_raw.end()) return;
+            const HostTensorView hv = lazy.host_view(it->second);
+            if (!hv.valid() || hv.dtype != DT_BF16 || hv.shape.size() != 2 ||
+                hv.shape[0] != N || hv.shape[1] != K) return;
+            DFlash2CpuPreQuantEntry e;
+            const auto* ptr = reinterpret_cast<const uint16_t*>(hv.ptr);
+            if (use_int4sym) df2_quantize_rows_int4sym(ptr, N, K, e.packed, e.absmax, options.nf4_bf16_scales, tcap);
+            else df2_quantize_rows_nf4(ptr, N, K, e.packed, e.absmax, tcap);
+            cache->entries.emplace(base, std::move(e));
+        };
+        if (q_fc) quant_one("fc", H, fc_in);
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            quant_one(p + "self_attn.q_proj", q_dim, H);
+            quant_one(p + "self_attn.k_proj", kv_dim, H);
+            quant_one(p + "self_attn.v_proj", kv_dim, H);
+            quant_one(p + "self_attn.o_proj", H, q_dim);
+            quant_one(p + "mlp.gate_proj", I, H);
+            quant_one(p + "mlp.up_proj", I, H);
+            quant_one(p + "mlp.down_proj", H, I);
+        }
+        cache->valid = !cache->entries.empty();
+        if (s_disk_cache && cache->valid && !cache_path.empty()) {
+            df2_save_prequant_disk(cache_path, *cache);
+        }
+    } catch (...) {
+        cache->entries.clear();
+        cache->valid = false;
+    }
+    return cache;
+}
+
 bool DFlash2DraftModel::Load(Context& ctx,
                              const std::string& model_dir,
                              const DFlash2LoadOptions& options,
@@ -1025,11 +1473,18 @@ bool DFlash2DraftModel::Load(Context& ctx,
         DataType dtype = DT_BF16;
     };
     const bool frac_q4 = cfg.is_fractional_q4;
+    if (frac_q4) {
+        if ((fc_in % cfg.quant_group_size) != 0 || (H % cfg.quant_group_size) != 0 ||
+            (q_dim % cfg.quant_group_size) != 0 || (I % cfg.quant_group_size) != 0) {
+            return fail("DFlash2 fractional_q4: linear input dims must be divisible by group_size=" +
+                        std::to_string(cfg.quant_group_size));
+        }
+    }
     auto push_linear_spec = [&](std::vector<ExpectedSpec>& list, const std::string& base,
                                 int64_t N, int64_t K, bool is_quant) {
         if (is_quant) {
             list.push_back({base + ".weight_packed", {N, K / 2}, DT_U8});
-            list.push_back({base + ".weight_scale",  {N, K / cfg.quant_group_size}, DT_F16});
+            list.push_back({base + ".weight_scale", {N, K / cfg.quant_group_size}, DT_F16});
             list.push_back({base + ".weight_offset", {N, K / cfg.quant_group_size}, DT_F16});
         } else {
             list.push_back({base + ".weight", {N, K}, DT_BF16});
@@ -1141,7 +1596,7 @@ bool DFlash2DraftModel::Load(Context& ctx,
         const int ng = K / kGs;
         packed.resize(static_cast<size_t>(N) * static_cast<size_t>(half_k));
         absmax.resize(static_cast<size_t>(N) * static_cast<size_t>(ng));
-        const int hw = std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency())));
+        const int hw = std::max(1, std::min(32, static_cast<int>(std::thread::hardware_concurrency())));
         const int n_threads = (static_cast<int64_t>(N) * K >= 1048576) ? std::min(hw, N) : 1;
         auto worker = [&](int row0, int row1) {
             for (int n = row0; n < row1; ++n) {
@@ -1181,6 +1636,90 @@ bool DFlash2DraftModel::Load(Context& ctx,
         }
     };
 
+    auto quantize_rows_int4sym = [&](const uint16_t* src, int N, int K,
+                                     std::vector<uint8_t>& packed,
+                                     std::vector<float>& scales) {
+        constexpr int kGs = 64;
+        const int half_k = K / 2;
+        const int ng = K / kGs;
+        packed.resize(static_cast<size_t>(N) * static_cast<size_t>(half_k));
+        scales.resize(static_cast<size_t>(N) * static_cast<size_t>(ng));
+        const int hw = std::max(1, std::min(32, static_cast<int>(std::thread::hardware_concurrency())));
+        const int n_threads = (static_cast<int64_t>(N) * K >= 1048576) ? std::min(hw, N) : 1;
+        auto worker = [&](int row0, int row1) {
+            for (int n = row0; n < row1; ++n) {
+                const uint16_t* row = src + static_cast<size_t>(n) * static_cast<size_t>(K);
+                uint8_t* p_row = packed.data() + static_cast<size_t>(n) * static_cast<size_t>(half_k);
+                float* s_row = scales.data() + static_cast<size_t>(n) * static_cast<size_t>(ng);
+                for (int g = 0; g < ng; ++g) {
+                    const int k0 = g * kGs;
+                    float amax = 0.0f;
+                    for (int i = 0; i < kGs; ++i) {
+                        const float v = std::abs(bf16_to_f32(row[k0 + i]));
+                        if (v > amax) amax = v;
+                    }
+                    // MSE-clipped scale search (matches convert_to_int4sym.py) so outliers
+                    // in the 5-layer drafter do not crush EAL while keeping INT4Sym speed!
+                    static constexpr float kAlphas[5] = {1.00f, 0.92f, 0.84f, 0.76f, 0.68f};
+                    float best_scale = options.nf4_bf16_scales ? static_cast<float>(bf16(amax / 7.0f)) : (amax / 7.0f);
+                    if (amax > 0.0f) {
+                        float vals[kGs];
+                        for (int i = 0; i < kGs; ++i) vals[i] = bf16_to_f32(row[k0 + i]);
+                        float best_err = 1e30f;
+                        for (float alpha : kAlphas) {
+                            const float sc = options.nf4_bf16_scales
+                                ? static_cast<float>(bf16(amax * (alpha / 7.0f)))
+                                : (amax * (alpha / 7.0f));
+                            if (sc <= 0.0f) continue;
+                            const float inv_c = 1.0f / sc;
+                            float err = 0.0f;
+                            for (int i = 0; i < kGs; ++i) {
+                                int q = static_cast<int>(std::rint(vals[i] * inv_c));
+                                if (q < -8) q = -8;
+                                if (q > 7) q = 7;
+                                const float d = static_cast<float>(q) * sc - vals[i];
+                                err += d * d;
+                            }
+                            if (err < best_err) {
+                                best_err = err;
+                                best_scale = sc;
+                            }
+                        }
+                    }
+                    const float scale = best_scale;
+                    s_row[g] = scale;
+                    const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+                    uint8_t* pg = p_row + g * (kGs / 2);
+                    for (int b = 0; b < kGs / 2; ++b) {
+                        auto qnib = [&](float x) -> uint8_t {
+                            if (scale <= 0.0f) return 8u;
+                            int q = static_cast<int>(std::rint(x * inv));
+                            if (q < -8) q = -8;
+                            if (q > 7) q = 7;
+                            return static_cast<uint8_t>(q + 8);
+                        };
+                        const uint8_t c0 = qnib(bf16_to_f32(row[k0 + 2 * b]));
+                        const uint8_t c1 = qnib(bf16_to_f32(row[k0 + 2 * b + 1]));
+                        pg[b] = static_cast<uint8_t>((c0 << 4) | (c1 & 0xFu));
+                    }
+                }
+            }
+        };
+        if (n_threads <= 1) {
+            worker(0, N);
+        } else {
+            std::vector<std::thread> ts;
+            ts.reserve(static_cast<size_t>(n_threads));
+            const int chunk = (N + n_threads - 1) / n_threads;
+            for (int t = 0; t < n_threads; ++t) {
+                int r0 = t * chunk;
+                int r1 = std::min(N, r0 + chunk);
+                if (r0 < r1) ts.emplace_back(worker, r0, r1);
+            }
+            for (auto& th : ts) th.join();
+        }
+    };
+
     // All checks passed! Upload weights to GPU (keeping codebooks on host if requested).
     size_t dev_bytes = 0;
     size_t host_bytes = 0;
@@ -1195,14 +1734,20 @@ bool DFlash2DraftModel::Load(Context& ctx,
 
     const bool q_mlx_any = DFlash2QuantModeIsMlx(options.quant_mode);
     const int mlx_bits = DFlash2QuantModeMlxBits(options.quant_mode);
+    const bool use_int4sym = (options.quant_mode == DFlash2QuantMode::INT4SymBackboneFc ||
+                              options.quant_mode == DFlash2QuantMode::INT4SymAllLinear);
+    const bool frac_q4_to_int4sym = frac_q4 && use_int4sym;
+    const bool frac_q4_to_mlx = frac_q4 && !use_int4sym;
     const bool q_mlx_backbone = q_mlx_any;
     const bool q_mlx_fc = q_mlx_any;
     const bool q_mlx_aux = (options.quant_mode == DFlash2QuantMode::Mlx4AllLinear);
 
     const bool q_backbone = !q_mlx_any && (options.quant_mode != DFlash2QuantMode::BF16);
     const bool q_fc = !q_mlx_any && (options.quant_mode == DFlash2QuantMode::NF4BackboneFc ||
-                                     options.quant_mode == DFlash2QuantMode::NF4AllLinear);
-    const bool q_aux = !q_mlx_any && (options.quant_mode == DFlash2QuantMode::NF4AllLinear);
+                                     options.quant_mode == DFlash2QuantMode::NF4AllLinear ||
+                                     use_int4sym);
+    const bool q_aux = !q_mlx_any && (options.quant_mode == DFlash2QuantMode::NF4AllLinear ||
+                                      options.quant_mode == DFlash2QuantMode::INT4SymAllLinear);
 
     auto quantize_rows_mlx = [&](const uint16_t* src, int N, int K, int bits,
                                  std::vector<uint32_t>& packed,
@@ -1268,6 +1813,85 @@ bool DFlash2DraftModel::Load(Context& ctx,
         if (n_threads <= 1) {
             worker(0, N);
         } else {
+            std::vector<std::thread> threads;
+            threads.reserve(static_cast<size_t>(n_threads));
+            const int chunk = (N + n_threads - 1) / n_threads;
+            for (int t = 0; t < n_threads; ++t) {
+                const int r0 = t * chunk;
+                const int r1 = std::min(N, r0 + chunk);
+                if (r0 < r1) threads.emplace_back(worker, r0, r1);
+            }
+            for (auto& th : threads) th.join();
+        }
+    };
+
+    auto fp16_to_f32 = [](uint16_t h) -> float {
+        const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+        uint32_t exp = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x03FFu;
+        uint32_t bits = 0;
+        if (exp == 0) {
+            if (mant == 0) {
+                bits = sign;
+            } else {
+                exp = 1;
+                while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
+                mant &= 0x03FFu;
+                bits = sign | ((exp + 112u) << 23) | (mant << 13);
+            }
+        } else if (exp == 31) {
+            bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float f;
+        std::memcpy(&f, &bits, sizeof(float));
+        return f;
+    };
+    auto f32_to_bf16_bits = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof(float));
+        const uint32_t round_bit = 0x00007FFFu + ((u >> 16) & 1u);
+        return static_cast<uint16_t>((u + round_bit) >> 16);
+    };
+    // Dequantize pre-quantized fractional_q4 (U8 low=even, F16 scale/offset, w = (q + offset) * scale)
+    // to host BF16 [N, K] so all fast INT4Sym / s4_ba / ForwardBlockBatch / tree paths work identically.
+    auto load_linear_bf16_host = [&](const std::string& base, int N, int K,
+                                     std::vector<uint16_t>& owned_out) -> const uint16_t* {
+        if (!frac_q4) {
+            return reinterpret_cast<const uint16_t*>(lazy_weights.host_view(norm_to_raw.at(base + ".weight")).ptr);
+        }
+        const HostTensorView p_hv = lazy_weights.host_view(norm_to_raw.at(base + ".weight_packed"));
+        const HostTensorView s_hv = lazy_weights.host_view(norm_to_raw.at(base + ".weight_scale"));
+        const HostTensorView o_hv = lazy_weights.host_view(norm_to_raw.at(base + ".weight_offset"));
+        const int gs = cfg.quant_group_size;
+        const int ng = K / gs;
+        const auto* p_base = static_cast<const uint8_t*>(p_hv.ptr);
+        const auto* s_base = reinterpret_cast<const uint16_t*>(s_hv.ptr);
+        const auto* o_base = reinterpret_cast<const uint16_t*>(o_hv.ptr);
+        owned_out.resize(static_cast<size_t>(N) * static_cast<size_t>(K));
+        const int n_threads = std::max(1, std::min(16, static_cast<int>(std::thread::hardware_concurrency())));
+        auto worker = [&](int r0, int r1) {
+            for (int n = r0; n < r1; ++n) {
+                const uint8_t* p_row = p_base + static_cast<size_t>(n) * static_cast<size_t>(K / 2);
+                const uint16_t* s_row = s_base + static_cast<size_t>(n) * static_cast<size_t>(ng);
+                const uint16_t* o_row = o_base + static_cast<size_t>(n) * static_cast<size_t>(ng);
+                uint16_t* dst = owned_out.data() + static_cast<size_t>(n) * static_cast<size_t>(K);
+                for (int g = 0; g < ng; ++g) {
+                    const float sc = fp16_to_f32(s_row[g]);
+                    const float bi = fp16_to_f32(o_row[g]) * sc;
+                    const int k0 = g * gs;
+                    for (int b = 0; b < gs / 2; ++b) {
+                        const uint8_t byte = p_row[k0 / 2 + b];
+                        dst[k0 + 2 * b]     = f32_to_bf16_bits(static_cast<float>(byte & 0xFu) * sc + bi);
+                        dst[k0 + 2 * b + 1] = f32_to_bf16_bits(static_cast<float>((byte >> 4) & 0xFu) * sc + bi);
+                    }
+                }
+            }
+        };
+        if (n_threads <= 1 || N < 64) {
+            worker(0, N);
+        } else {
             std::vector<std::thread> ts;
             ts.reserve(static_cast<size_t>(n_threads));
             const int chunk = (N + n_threads - 1) / n_threads;
@@ -1278,6 +1902,17 @@ bool DFlash2DraftModel::Load(Context& ctx,
             }
             for (auto& th : ts) th.join();
         }
+        return owned_out.data();
+    };
+    auto upload_linear_bf16 = [&](const std::string& base, int N, int K) -> Tensor {
+        if (!frac_q4) return upload_tensor(base + ".weight");
+        std::vector<uint16_t> tmp;
+        const uint16_t* ptr = load_linear_bf16_host(base, N, K, tmp);
+        Tensor t = Tensor::allocate(ctx, {N, K}, aila::DType::bf16);
+        const size_t bytes = static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(uint16_t);
+        ctx.memcpy_h2d(t.data(), ptr, bytes);
+        dev_bytes += bytes;
+        return t;
     };
 
     auto upload_mlx_params = [&](MlxLinearWeight& out, int N, int K,
@@ -1350,14 +1985,38 @@ bool DFlash2DraftModel::Load(Context& ctx,
         return out;
     };
 
-    auto upload_nf4 = [&](const std::string& norm_name, int N, int K) -> Nf4LinearWeight {
-        const HostTensorView hv = lazy_weights.host_view(norm_to_raw.at(norm_name));
+    const bool use_prequant = options.cpu_prequant && options.cpu_prequant->valid &&
+                              !cfg.is_fractional_q4 &&
+                              options.cpu_prequant->model_dir == model_dir &&
+                              options.cpu_prequant->quant_mode == options.quant_mode &&
+                              options.cpu_prequant->bf16_scales == options.nf4_bf16_scales;
+    auto take_prequant = [&](const std::string& base,
+                             std::vector<uint8_t>& packed,
+                             std::vector<float>& scales) -> bool {
+        if (!use_prequant) return false;
+        auto it = options.cpu_prequant->entries.find(base);
+        if (it == options.cpu_prequant->entries.end()) return false;
+        packed = std::move(it->second.packed);
+        scales = std::move(it->second.absmax);
+        return true;
+    };
+
+    auto upload_nf4 = [&](const std::string& base, int N, int K) -> Nf4LinearWeight {
         std::vector<uint8_t> packed;
         std::vector<float> absmax_f32;
-        quantize_rows_nf4(reinterpret_cast<const uint16_t*>(hv.ptr), N, K, packed, absmax_f32);
+        if (!take_prequant(base, packed, absmax_f32)) {
+            std::vector<uint16_t> bf16_owned;
+            const uint16_t* src_ptr = load_linear_bf16_host(base, N, K, bf16_owned);
+            if (use_int4sym) {
+                quantize_rows_int4sym(src_ptr, N, K, packed, absmax_f32);
+            } else {
+                quantize_rows_nf4(src_ptr, N, K, packed, absmax_f32);
+            }
+        }
         Nf4LinearWeight out;
         out.out_features = N;
         out.in_features = K;
+        out.is_int4sym = use_int4sym;
         out.packed = Tensor::allocate(ctx, {N, K / 2}, aila::DType::u8);
         ctx.memcpy_h2d(out.packed.data(), packed.data(), packed.size());
         dev_bytes += packed.size();
@@ -1375,19 +2034,28 @@ bool DFlash2DraftModel::Load(Context& ctx,
         return out;
     };
 
-    auto upload_gate_up_nf4 = [&](const std::string& gate_name, const std::string& up_name,
+    auto upload_gate_up_nf4 = [&](const std::string& gate_base, const std::string& up_base,
                                   int inter, int hidden) -> Nf4LinearWeight {
-        const HostTensorView g_hv = lazy_weights.host_view(norm_to_raw.at(gate_name));
-        const HostTensorView u_hv = lazy_weights.host_view(norm_to_raw.at(up_name));
         std::vector<uint8_t> g_p, u_p;
         std::vector<float> g_s, u_s;
-        quantize_rows_nf4(reinterpret_cast<const uint16_t*>(g_hv.ptr), inter, hidden, g_p, g_s);
-        quantize_rows_nf4(reinterpret_cast<const uint16_t*>(u_hv.ptr), inter, hidden, u_p, u_s);
+        if (!take_prequant(gate_base, g_p, g_s)) {
+            std::vector<uint16_t> g_owned;
+            const uint16_t* g_ptr = load_linear_bf16_host(gate_base, inter, hidden, g_owned);
+            if (use_int4sym) quantize_rows_int4sym(g_ptr, inter, hidden, g_p, g_s);
+            else quantize_rows_nf4(g_ptr, inter, hidden, g_p, g_s);
+        }
+        if (!take_prequant(up_base, u_p, u_s)) {
+            std::vector<uint16_t> u_owned;
+            const uint16_t* u_ptr = load_linear_bf16_host(up_base, inter, hidden, u_owned);
+            if (use_int4sym) quantize_rows_int4sym(u_ptr, inter, hidden, u_p, u_s);
+            else quantize_rows_nf4(u_ptr, inter, hidden, u_p, u_s);
+        }
         const size_t half_p = g_p.size();
         const size_t half_s = g_s.size();
         Nf4LinearWeight out;
         out.out_features = 2 * inter;
         out.in_features = hidden;
+        out.is_int4sym = use_int4sym;
         out.packed = Tensor::allocate(ctx, {2 * inter, hidden / 2}, aila::DType::u8);
         ctx.memcpy_h2d(out.packed.data(), g_p.data(), half_p);
         ctx.memcpy_h2d(static_cast<uint8_t*>(out.packed.data()) + half_p, u_p.data(), half_p);
@@ -1526,23 +2194,42 @@ bool DFlash2DraftModel::Load(Context& ctx,
     ctx_ = &ctx;
     cfg_ = cfg;
     codebooks_on_host_ = options.codebooks_on_host;
-    quant_mode_ = frac_q4 ? DFlash2QuantMode::Mlx4BackboneFc : options.quant_mode;
+    quant_mode_ = frac_q4_to_mlx ? DFlash2QuantMode::Mlx4BackboneFc : options.quant_mode;
+
+    if (frac_q4_to_mlx) {
+        AILA_LOG_INFO("[DFlash2] Detected fractional_q4 checkpoint (bits=%d, group_size=%d); loading native MLX4 (scales=%s)",
+                      cfg.quant_bits, cfg.quant_group_size, fracq4_bf16_scales ? "bf16" : "f32");
+    } else if (frac_q4_to_int4sym) {
+        AILA_LOG_INFO("[DFlash2] Detected fractional_q4 checkpoint (bits=%d, group_size=%d); dequantizing linear weights to BF16 -> %s",
+                      cfg.quant_bits, cfg.quant_group_size, DFlash2QuantModeName(options.quant_mode));
+    }
 
     fc_w_ = Tensor{};
     fc_nf4_ = Nf4LinearWeight{};
     fc_mlx_ = MlxLinearWeight{};
-    if (frac_q4) {
+    if (frac_q4_to_mlx) {
         fc_mlx_ = upload_fracq4_as_mlx("fc", H, fc_in);
+    } else if (frac_q4_to_int4sym && (fc_in % 64 == 0)) {
+        fc_nf4_ = upload_nf4("fc", H, fc_in);
     } else if (q_mlx_fc && (fc_in % 64 == 0) && (((static_cast<int64_t>(fc_in) * mlx_bits) % 32) == 0)) {
         fc_mlx_ = upload_mlx("fc.weight", H, fc_in, mlx_bits);
     } else if (q_fc && (fc_in % 64 == 0)) {
-        fc_nf4_ = upload_nf4("fc.weight", H, fc_in);
+        fc_nf4_ = upload_nf4("fc", H, fc_in);
     } else {
-        fc_w_ = upload_tensor("fc.weight");
+        fc_w_ = upload_linear_bf16("fc", H, fc_in);
         fc_.init(ctx, fc_w_, fc_in, H, /*preprocessed=*/false, /*prepare_gemv=*/false);
     }
     hidden_norm_w_ = upload_tensor("hidden_norm.weight");
     final_norm_w_ = upload_tensor("norm.weight");
+
+    auto maybe_repack_s4_ba = [&](Nf4LinearWeight& w) {
+        if (!use_int4sym || !options.nf4_bf16_scales || !w.valid() || !w.is_int4sym) return;
+        if (!aila::muse::onednn_s4_inplace_enabled()) return;
+        if ((w.in_features % 64) != 0 || (w.out_features % 16) != 0) return;
+        if (aila::muse::repack_aurex_to_onednn_s4_inplace(ctx, w.packed, w.out_features, w.in_features)) {
+            w.s4_ba = true;
+        }
+    };
 
     layers_.clear();
     layers_.resize(static_cast<size_t>(cfg.num_hidden_layers));
@@ -1553,30 +2240,73 @@ bool DFlash2DraftModel::Load(Context& ctx,
         lw.post_attn_ln_w = upload_tensor(p + "post_attention_layernorm.weight");
 
         lw.attn_conv.base_kernel = upload_tensor(p + "attention_conv.base_kernel");
-        if (fracq4_conv_bits == 4 && (H % 64 == 0)) {
+        if (frac_q4_to_mlx && fracq4_conv_bits == 4 && (H % 64 == 0)) {
             lw.attn_conv.kernel_proj_mlx = upload_mlx(p + "attention_conv.kernel_projection.weight", conv_proj_out, H, fracq4_conv_bits);
         } else if (q_mlx_aux && (H % 64 == 0) && (((static_cast<int64_t>(H) * mlx_bits) % 32) == 0)) {
             lw.attn_conv.kernel_proj_mlx = upload_mlx(p + "attention_conv.kernel_projection.weight", conv_proj_out, H, mlx_bits);
         } else if (q_aux && (H % 64 == 0)) {
-            lw.attn_conv.kernel_proj_nf4 = upload_nf4(p + "attention_conv.kernel_projection.weight", conv_proj_out, H);
+            // Conv kernel projections are always BF16 even in fractional_q4 checkpoints.
+            const HostTensorView hv = lazy_weights.host_view(norm_to_raw.at(p + "attention_conv.kernel_projection.weight"));
+            std::vector<uint8_t> pk; std::vector<float> am;
+            if (use_int4sym) quantize_rows_int4sym(reinterpret_cast<const uint16_t*>(hv.ptr), conv_proj_out, H, pk, am);
+            else quantize_rows_nf4(reinterpret_cast<const uint16_t*>(hv.ptr), conv_proj_out, H, pk, am);
+            lw.attn_conv.kernel_proj_nf4.out_features = conv_proj_out;
+            lw.attn_conv.kernel_proj_nf4.in_features = H;
+            lw.attn_conv.kernel_proj_nf4.is_int4sym = use_int4sym;
+            lw.attn_conv.kernel_proj_nf4.packed = Tensor::allocate(ctx, {conv_proj_out, H / 2}, aila::DType::u8);
+            ctx.memcpy_h2d(lw.attn_conv.kernel_proj_nf4.packed.data(), pk.data(), pk.size());
+            dev_bytes += pk.size();
+            if (options.nf4_bf16_scales) {
+                std::vector<bf16> ab(am.size());
+                for (size_t i = 0; i < am.size(); ++i) ab[i] = bf16(am[i]);
+                lw.attn_conv.kernel_proj_nf4.absmax = Tensor::allocate(ctx, {conv_proj_out, H / 64}, aila::DType::bf16);
+                ctx.memcpy_h2d(lw.attn_conv.kernel_proj_nf4.absmax.data(), ab.data(), ab.size() * sizeof(bf16));
+                dev_bytes += ab.size() * sizeof(bf16);
+            } else {
+                lw.attn_conv.kernel_proj_nf4.absmax = Tensor::allocate(ctx, {conv_proj_out, H / 64}, aila::DType::f32);
+                ctx.memcpy_h2d(lw.attn_conv.kernel_proj_nf4.absmax.data(), am.data(), am.size() * sizeof(float));
+                dev_bytes += am.size() * sizeof(float);
+            }
+            maybe_repack_s4_ba(lw.attn_conv.kernel_proj_nf4);
         } else {
             lw.attn_conv.kernel_proj_w = upload_tensor(p + "attention_conv.kernel_projection.weight");
             lw.attn_conv.kernel_proj.init(ctx, lw.attn_conv.kernel_proj_w, H, conv_proj_out, false, false);
         }
 
         lw.mlp_conv.base_kernel = upload_tensor(p + "mlp_conv.base_kernel");
-        if (fracq4_conv_bits == 4 && (H % 64 == 0)) {
+        if (frac_q4_to_mlx && fracq4_conv_bits == 4 && (H % 64 == 0)) {
             lw.mlp_conv.kernel_proj_mlx = upload_mlx(p + "mlp_conv.kernel_projection.weight", conv_proj_out, H, fracq4_conv_bits);
         } else if (q_mlx_aux && (H % 64 == 0) && (((static_cast<int64_t>(H) * mlx_bits) % 32) == 0)) {
             lw.mlp_conv.kernel_proj_mlx = upload_mlx(p + "mlp_conv.kernel_projection.weight", conv_proj_out, H, mlx_bits);
         } else if (q_aux && (H % 64 == 0)) {
-            lw.mlp_conv.kernel_proj_nf4 = upload_nf4(p + "mlp_conv.kernel_projection.weight", conv_proj_out, H);
+            const HostTensorView hv = lazy_weights.host_view(norm_to_raw.at(p + "mlp_conv.kernel_projection.weight"));
+            std::vector<uint8_t> pk; std::vector<float> am;
+            if (use_int4sym) quantize_rows_int4sym(reinterpret_cast<const uint16_t*>(hv.ptr), conv_proj_out, H, pk, am);
+            else quantize_rows_nf4(reinterpret_cast<const uint16_t*>(hv.ptr), conv_proj_out, H, pk, am);
+            lw.mlp_conv.kernel_proj_nf4.out_features = conv_proj_out;
+            lw.mlp_conv.kernel_proj_nf4.in_features = H;
+            lw.mlp_conv.kernel_proj_nf4.is_int4sym = use_int4sym;
+            lw.mlp_conv.kernel_proj_nf4.packed = Tensor::allocate(ctx, {conv_proj_out, H / 2}, aila::DType::u8);
+            ctx.memcpy_h2d(lw.mlp_conv.kernel_proj_nf4.packed.data(), pk.data(), pk.size());
+            dev_bytes += pk.size();
+            if (options.nf4_bf16_scales) {
+                std::vector<bf16> ab(am.size());
+                for (size_t i = 0; i < am.size(); ++i) ab[i] = bf16(am[i]);
+                lw.mlp_conv.kernel_proj_nf4.absmax = Tensor::allocate(ctx, {conv_proj_out, H / 64}, aila::DType::bf16);
+                ctx.memcpy_h2d(lw.mlp_conv.kernel_proj_nf4.absmax.data(), ab.data(), ab.size() * sizeof(bf16));
+                dev_bytes += ab.size() * sizeof(bf16);
+            } else {
+                lw.mlp_conv.kernel_proj_nf4.absmax = Tensor::allocate(ctx, {conv_proj_out, H / 64}, aila::DType::f32);
+                ctx.memcpy_h2d(lw.mlp_conv.kernel_proj_nf4.absmax.data(), am.data(), am.size() * sizeof(float));
+                dev_bytes += am.size() * sizeof(float);
+            }
+            maybe_repack_s4_ba(lw.mlp_conv.kernel_proj_nf4);
         } else {
             lw.mlp_conv.kernel_proj_w = upload_tensor(p + "mlp_conv.kernel_projection.weight");
             lw.mlp_conv.kernel_proj.init(ctx, lw.mlp_conv.kernel_proj_w, H, conv_proj_out, false, false);
         }
 
-        if (frac_q4) {
+        if (frac_q4_to_mlx) {
             lw.q_proj_mlx = upload_fracq4_as_mlx(p + "self_attn.q_proj", q_dim, H);
             lw.k_proj_mlx = upload_fracq4_as_mlx(p + "self_attn.k_proj", kv_dim, H);
             lw.v_proj_mlx = upload_fracq4_as_mlx(p + "self_attn.v_proj", kv_dim, H);
@@ -1587,15 +2317,44 @@ bool DFlash2DraftModel::Load(Context& ctx,
             lw.v_proj_mlx = upload_mlx(p + "self_attn.v_proj.weight", kv_dim, H, mlx_bits);
             lw.o_proj_mlx = upload_mlx(p + "self_attn.o_proj.weight", H, q_dim, mlx_bits);
         } else if (q_backbone && (H % 64 == 0) && (q_dim % 64 == 0)) {
-            lw.q_proj_nf4 = upload_nf4(p + "self_attn.q_proj.weight", q_dim, H);
-            lw.k_proj_nf4 = upload_nf4(p + "self_attn.k_proj.weight", kv_dim, H);
-            lw.v_proj_nf4 = upload_nf4(p + "self_attn.v_proj.weight", kv_dim, H);
-            lw.o_proj_nf4 = upload_nf4(p + "self_attn.o_proj.weight", H, q_dim);
+            lw.q_proj_nf4 = upload_nf4(p + "self_attn.q_proj", q_dim, H);
+            lw.k_proj_nf4 = upload_nf4(p + "self_attn.k_proj", kv_dim, H);
+            lw.v_proj_nf4 = upload_nf4(p + "self_attn.v_proj", kv_dim, H);
+            lw.o_proj_nf4 = upload_nf4(p + "self_attn.o_proj", H, q_dim);
+            static const bool s_fused_qkv = aila::env::read_flag("AILA_DFLASH2_FUSED_QKV", true);
+            if (s_fused_qkv && use_int4sym && options.nf4_bf16_scales &&
+                (kv_dim % 64 == 0) && lw.q_proj_nf4.is_int4sym) {
+                const int qkv_dim = q_dim + 2 * kv_dim;
+                auto& qkv = lw.qkv_nf4;
+                qkv.out_features = qkv_dim;
+                qkv.in_features = H;
+                qkv.is_int4sym = true;
+                qkv.packed = Tensor::allocate(ctx, {qkv_dim, H / 2}, aila::DType::u8);
+                qkv.absmax = Tensor::allocate(ctx, {qkv_dim, H / 64}, aila::DType::bf16);
+                const size_t qp_b = static_cast<size_t>(q_dim) * static_cast<size_t>(H / 2);
+                const size_t kp_b = static_cast<size_t>(kv_dim) * static_cast<size_t>(H / 2);
+                const size_t qs_b = static_cast<size_t>(q_dim) * static_cast<size_t>(H / 64) * sizeof(bf16);
+                const size_t ks_b = static_cast<size_t>(kv_dim) * static_cast<size_t>(H / 64) * sizeof(bf16);
+                auto* pk_dst = static_cast<uint8_t*>(qkv.packed.data());
+                auto* sc_dst = static_cast<uint8_t*>(qkv.absmax.data());
+                ctx.queue().memcpy(pk_dst, lw.q_proj_nf4.packed.data(), qp_b);
+                ctx.queue().memcpy(pk_dst + qp_b, lw.k_proj_nf4.packed.data(), kp_b);
+                ctx.queue().memcpy(pk_dst + qp_b + kp_b, lw.v_proj_nf4.packed.data(), kp_b);
+                ctx.queue().memcpy(sc_dst, lw.q_proj_nf4.absmax.data(), qs_b);
+                ctx.queue().memcpy(sc_dst + qs_b, lw.k_proj_nf4.absmax.data(), ks_b);
+                ctx.queue().memcpy(sc_dst + qs_b + ks_b, lw.v_proj_nf4.absmax.data(), ks_b);
+                dev_bytes += qp_b + 2 * kp_b + qs_b + 2 * ks_b;
+                maybe_repack_s4_ba(qkv);
+            }
+            maybe_repack_s4_ba(lw.q_proj_nf4);
+            maybe_repack_s4_ba(lw.k_proj_nf4);
+            maybe_repack_s4_ba(lw.v_proj_nf4);
+            maybe_repack_s4_ba(lw.o_proj_nf4);
         } else {
-            lw.q_proj_w = upload_tensor(p + "self_attn.q_proj.weight");
-            lw.k_proj_w = upload_tensor(p + "self_attn.k_proj.weight");
-            lw.v_proj_w = upload_tensor(p + "self_attn.v_proj.weight");
-            lw.o_proj_w = upload_tensor(p + "self_attn.o_proj.weight");
+            lw.q_proj_w = upload_linear_bf16(p + "self_attn.q_proj", q_dim, H);
+            lw.k_proj_w = upload_linear_bf16(p + "self_attn.k_proj", kv_dim, H);
+            lw.v_proj_w = upload_linear_bf16(p + "self_attn.v_proj", kv_dim, H);
+            lw.o_proj_w = upload_linear_bf16(p + "self_attn.o_proj", H, q_dim);
             lw.q_proj.init(ctx, lw.q_proj_w, H, q_dim, false, false);
             lw.k_proj.init(ctx, lw.k_proj_w, H, kv_dim, false, false);
             lw.v_proj.init(ctx, lw.v_proj_w, H, kv_dim, false, false);
@@ -1604,19 +2363,21 @@ bool DFlash2DraftModel::Load(Context& ctx,
         lw.q_norm_w = upload_tensor(p + "self_attn.q_norm.weight");
         lw.k_norm_w = upload_tensor(p + "self_attn.k_norm.weight");
 
-        if (frac_q4) {
+        if (frac_q4_to_mlx) {
             lw.gate_up_mlx = upload_gate_up_fracq4_as_mlx(p + "mlp.gate_proj", p + "mlp.up_proj", I, H);
             lw.down_proj_mlx = upload_fracq4_as_mlx(p + "mlp.down_proj", H, I);
         } else if (q_mlx_backbone && (H % 64 == 0) && (I % 128 == 0)) {
             lw.gate_up_mlx = upload_gate_up_mlx(p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight", I, H, mlx_bits);
             lw.down_proj_mlx = upload_mlx(p + "mlp.down_proj.weight", H, I, mlx_bits);
         } else if (q_backbone && (H % 64 == 0) && (I % 128 == 0)) {
-            lw.gate_up_nf4 = upload_gate_up_nf4(p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight", I, H);
-            lw.down_proj_nf4 = upload_nf4(p + "mlp.down_proj.weight", H, I);
+            lw.gate_up_nf4 = upload_gate_up_nf4(p + "mlp.gate_proj", p + "mlp.up_proj", I, H);
+            lw.down_proj_nf4 = upload_nf4(p + "mlp.down_proj", H, I);
+            maybe_repack_s4_ba(lw.gate_up_nf4);
+            maybe_repack_s4_ba(lw.down_proj_nf4);
         } else {
-            lw.gate_proj_w = upload_tensor(p + "mlp.gate_proj.weight");
-            lw.up_proj_w = upload_tensor(p + "mlp.up_proj.weight");
-            lw.down_proj_w = upload_tensor(p + "mlp.down_proj.weight");
+            lw.gate_proj_w = upload_linear_bf16(p + "mlp.gate_proj", I, H);
+            lw.up_proj_w = upload_linear_bf16(p + "mlp.up_proj", I, H);
+            lw.down_proj_w = upload_linear_bf16(p + "mlp.down_proj", H, I);
             lw.gate_proj.init(ctx, lw.gate_proj_w, H, I, false, false);
             lw.up_proj.init(ctx, lw.up_proj_w, H, I, false, false);
             lw.down_proj.init(ctx, lw.down_proj_w, I, H, false, false);
@@ -1629,7 +2390,28 @@ bool DFlash2DraftModel::Load(Context& ctx,
     if (q_mlx_aux && (H % 64 == 0)) {
         selector_hidden_proj_mlx_ = upload_mlx("candidate_selector.hidden_projection.weight", cfg.selector_rank, H, mlx_bits);
     } else if (q_aux && (H % 64 == 0)) {
-        selector_hidden_proj_nf4_ = upload_nf4("candidate_selector.hidden_projection.weight", cfg.selector_rank, H);
+        // candidate_selector.hidden_projection.weight is always BF16 even in fractional_q4.
+        const HostTensorView hv = lazy_weights.host_view(norm_to_raw.at("candidate_selector.hidden_projection.weight"));
+        std::vector<uint8_t> pk; std::vector<float> am;
+        if (use_int4sym) quantize_rows_int4sym(reinterpret_cast<const uint16_t*>(hv.ptr), cfg.selector_rank, H, pk, am);
+        else quantize_rows_nf4(reinterpret_cast<const uint16_t*>(hv.ptr), cfg.selector_rank, H, pk, am);
+        selector_hidden_proj_nf4_.out_features = cfg.selector_rank;
+        selector_hidden_proj_nf4_.in_features = H;
+        selector_hidden_proj_nf4_.is_int4sym = use_int4sym;
+        selector_hidden_proj_nf4_.packed = Tensor::allocate(ctx, {cfg.selector_rank, H / 2}, aila::DType::u8);
+        ctx.memcpy_h2d(selector_hidden_proj_nf4_.packed.data(), pk.data(), pk.size());
+        dev_bytes += pk.size();
+        if (options.nf4_bf16_scales) {
+            std::vector<bf16> ab(am.size());
+            for (size_t i = 0; i < am.size(); ++i) ab[i] = bf16(am[i]);
+            selector_hidden_proj_nf4_.absmax = Tensor::allocate(ctx, {cfg.selector_rank, H / 64}, aila::DType::bf16);
+            ctx.memcpy_h2d(selector_hidden_proj_nf4_.absmax.data(), ab.data(), ab.size() * sizeof(bf16));
+            dev_bytes += ab.size() * sizeof(bf16);
+        } else {
+            selector_hidden_proj_nf4_.absmax = Tensor::allocate(ctx, {cfg.selector_rank, H / 64}, aila::DType::f32);
+            ctx.memcpy_h2d(selector_hidden_proj_nf4_.absmax.data(), am.data(), am.size() * sizeof(float));
+            dev_bytes += am.size() * sizeof(float);
+        }
     } else {
         selector_hidden_proj_w_ = upload_tensor("candidate_selector.hidden_projection.weight");
         selector_hidden_proj_.init(ctx, selector_hidden_proj_w_, H, cfg.selector_rank, false, false);
@@ -1646,6 +2428,15 @@ bool DFlash2DraftModel::Load(Context& ctx,
     pred_codebook_host_ = pred_codebook_owned_.data();
     succ_codebook_host_ = succ_codebook_owned_.data();
     if (codebooks_on_host_) {
+        // Pre-touch 1 byte per 4 KB page during load so step 1 does not stall on cold mmap faults.
+        volatile uint8_t sink = 0;
+        for (const HostTensorView* hv : {&pred_hv, &succ_hv}) {
+            const auto* p = static_cast<const uint8_t*>(hv->ptr);
+            for (size_t off = 0; off < hv->bytes; off += 4096) {
+                sink = static_cast<uint8_t>(sink ^ p[off]);
+            }
+        }
+        (void)sink;
         host_bytes += pred_hv.bytes + succ_hv.bytes;
     } else {
         pred_codebook_dev_ = upload_tensor("candidate_selector.predecessor_codebook");
@@ -1655,15 +2446,22 @@ bool DFlash2DraftModel::Load(Context& ctx,
 
     weight_device_bytes_ = dev_bytes;
     weight_host_bytes_ = host_bytes;
-    EnsureScratch(ctx, std::max(cfg.block_size, 256));
+    // The drafter context prefill only ever needs the sliding window plus one block
+    // (BeginAuxCapture caps capture_rows by exactly that). Sizing the scratch to it
+    // turns the 2K-row context commit into a single GEMM pass instead of nine
+    // 256-row ones, which is what the first token waits for.
+    const int ctx_scratch_rows = (cfg.sliding_window >= 256)
+        ? std::min(cfg.sliding_window + cfg.block_size, 4096)
+        : std::max(cfg.block_size, 256);
+    EnsureScratch(ctx, ctx_scratch_rows);
     ctx.synchronize();
     loaded_ = true;
 
     AILA_LOG_INFO("[DFlash2] Loaded %zu tensors (quant=%s, scales=%s): layers=%d hidden=%d inter=%d heads=%d/%d head_dim=%d "
                   "block=%d causal=%d sw=%d taps=%d selector=(rank=%d,topk=%d) vram=%.1fMB host=%.1fMB",
                   expected.size(),
-                  frac_q4 ? "fractional_q4->mlx4" : DFlash2QuantModeName(quant_mode_),
-                  frac_q4 ? (fracq4_bf16_scales ? "bf16" : "f32") : (options.nf4_bf16_scales ? "bf16" : "f32"),
+                  frac_q4_to_mlx ? "fractional_q4->mlx4" : (frac_q4_to_int4sym ? "fractional_q4->int4sym" : DFlash2QuantModeName(quant_mode_)),
+                  frac_q4_to_mlx ? (fracq4_bf16_scales ? "bf16" : "f32") : (options.nf4_bf16_scales ? "bf16" : "f32"),
                   cfg.num_hidden_layers, H, I,
                   cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
                   cfg.block_size, cfg.is_causal ? 1 : 0, cfg.sliding_window, cfg.num_taps(),
@@ -1694,6 +2492,7 @@ void DFlash2DraftModel::EnsureScratch(Context& ctx, int max_ctx_chunk) {
         o_out_buf_ = Tensor::allocate(ctx, {B, H}, aila::DType::bf16);
         gate_buf_ = Tensor::allocate(ctx, {B, I}, aila::DType::bf16);
         up_buf_ = Tensor::allocate(ctx, {B, I}, aila::DType::bf16);
+        gu_scratch_buf_ = Tensor::allocate(ctx, {B, 2 * I}, aila::DType::bf16);
         mlp_out_buf_ = Tensor::allocate(ctx, {B, H}, aila::DType::bf16);
         draft_hidden_out_ = Tensor::allocate(ctx, {B, H}, aila::DType::bf16);
 
@@ -1704,6 +2503,7 @@ void DFlash2DraftModel::EnsureScratch(Context& ctx, int max_ctx_chunk) {
         topk_ids_dev_ = Tensor::allocate(ctx, {proposals, cfg_.selector_top_k}, aila::DType::s32);
         topk_vals_dev_ = Tensor::allocate(ctx, {proposals, cfg_.selector_top_k}, aila::DType::f32);
         selected_toks_dev_ = Tensor::allocate(ctx, {proposals}, aila::DType::s32);
+        selected_margins_dev_ = Tensor::allocate(ctx, {proposals}, aila::DType::f32);
     }
     if (max_ctx_chunk > scratch_ctx_cap_) {
         scratch_ctx_cap_ = max_ctx_chunk;
@@ -1772,6 +2572,22 @@ void DFlash2DraftModel::RunLinear(Context& ctx, Linear& lin, const Tensor&,
             const_cast<void*>(nf4_w.packed.data()), out_dim, in_dim / 2, aurex::DType::U8);
         const auto s_v = aurex::TensorView::make_2d(
             const_cast<void*>(nf4_w.absmax.data()), out_dim, in_dim / 64, sc_dt);
+        if (nf4_w.is_int4sym) {
+            if (!s_force_gemm && rows <= 4 && (in_dim % 256 == 0)) {
+                const auto x_v = (rows == 1)
+                    ? aurex::TensorView::make_1d(in.data_as<bf16>(), in_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(in.data_as<bf16>(), rows, in_dim, aurex::DType::BF16);
+                const auto y_v = (rows == 1)
+                    ? aurex::TensorView::make_1d(out.data_as<bf16>(), out_dim, aurex::DType::BF16)
+                    : aurex::TensorView::make_2d(out.data_as<bf16>(), rows, out_dim, aurex::DType::BF16);
+                aurex::gemv_int4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, 64, nf4_w.s4_ba);
+            } else {
+                const auto x_v = aurex::TensorView::make_2d(in.data(), rows, in_dim, aurex::DType::BF16);
+                const auto y_v = aurex::TensorView::make_2d(out.data(), rows, out_dim, aurex::DType::BF16);
+                aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, nf4_w.s4_ba);
+            }
+            return;
+        }
         if (!s_force_gemm && rows <= 8 && (in_dim % 256 == 0)) {
             for (int off = 0; off < rows; off += 4) {
                 const int chunk = std::min(4, rows - off);
@@ -1808,8 +2624,13 @@ std::unique_ptr<DFlash2DraftModel::State> DFlash2DraftModel::CreateState(
     }
     int kv_cap = std::max(max_seq_len, cfg_.block_size);
     if (cfg_.sliding_window > 0) {
-        // Ring capacity only needs sliding_window + block_size (bounded VRAM for long contexts!)
-        kv_cap = std::min(kv_cap, cfg_.sliding_window + cfg_.block_size);
+        // For real models (sw >= 256), keep >= 4096 ring capacity (pow2, ~80 MB for 5L Muse draft)
+        // so repeated prompts near sliding_window (e.g. p=2120 + gen=128) keep ring_intact on
+        // RestoreSnapshot instead of falling back to slow non-speculative decode.
+        const int target_cap = (cfg_.sliding_window >= 256)
+            ? std::max(4096, cfg_.sliding_window + cfg_.block_size)
+            : (cfg_.sliding_window + cfg_.block_size);
+        kv_cap = std::min(kv_cap, target_cap);
     }
     static std::atomic<uint64_t> s_next_state_id{1};
     auto state = std::make_unique<State>();
@@ -2286,6 +3107,454 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
     return draft_hidden_out_;
 }
 
+bool DFlash2DraftModel::SupportsBatchDraft() const noexcept {
+    static const bool s_en = aila::env::read_flag("AILA_MUSE_DFLASH2_BATCH", true);
+    if (!s_en || !loaded_ || !aila::muse::onednn_int4sym_prefill_enabled()) return false;
+    if (cfg_.block_size < 8 || cfg_.block_size > 16) return false;
+    for (const auto& lw : layers_) {
+        if (!lw.q_proj_nf4.valid() || !lw.q_proj_nf4.is_int4sym || !lw.q_proj_nf4.s4_ba ||
+            !lw.k_proj_nf4.valid() || !lw.k_proj_nf4.s4_ba ||
+            !lw.v_proj_nf4.valid() || !lw.v_proj_nf4.s4_ba ||
+            !lw.o_proj_nf4.valid() || !lw.o_proj_nf4.s4_ba ||
+            !lw.gate_up_nf4.valid() || !lw.gate_up_nf4.s4_ba ||
+            !lw.down_proj_nf4.valid() || !lw.down_proj_nf4.s4_ba) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
+                                          const std::vector<const State*>& states,
+                                          const std::vector<const bf16*>& anchor_embeds_host,
+                                          const bf16* mask_embeds_dev,
+                                          const std::vector<int>& start_positions,
+                                          bf16* out_pred_hidden_dev) {
+    if (!SupportsBatchDraft()) return false;
+    const int c = static_cast<int>(states.size());
+    if (c < 2 || c > 4 || static_cast<int>(anchor_embeds_host.size()) != c ||
+        static_cast<int>(start_positions.size()) != c || !mask_embeds_dev || !out_pred_hidden_dev) {
+        return false;
+    }
+    WaitPendingL0ContextSync();
+
+    const int B = cfg_.block_size;
+    const int M = c * B;
+    const int H = cfg_.hidden_size;
+    const int I = cfg_.intermediate_size;
+    const int q_dim = cfg_.num_attention_heads * cfg_.head_dim;
+    const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+    const int conv_out = cfg_.conv_proj_out_dim();
+    const int proposals = B - 1;
+
+    if (batch_cap_rows_ < M) {
+        ctx.synchronize();
+        const int cap = std::max(M, 64);
+        batch_h_buf_          = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
+        batch_normed_buf_     = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
+        batch_conv_delta_buf_ = Tensor::allocate(ctx, {cap, conv_out}, aila::DType::bf16);
+        batch_conv_out_buf_   = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
+        batch_q_buf_          = Tensor::allocate(ctx, {cap, q_dim}, aila::DType::bf16);
+        batch_k_cur_buf_      = Tensor::allocate(ctx, {cap, kv_dim}, aila::DType::bf16);
+        batch_v_cur_buf_      = Tensor::allocate(ctx, {cap, kv_dim}, aila::DType::bf16);
+        if (layers_[0].qkv_nf4.valid()) {
+            batch_qkv_buf_ = Tensor::allocate(ctx, {cap, q_dim + 2 * kv_dim}, aila::DType::bf16);
+        }
+        batch_attn_out_buf_   = Tensor::allocate(ctx, {cap, q_dim}, aila::DType::bf16);
+        batch_o_out_buf_      = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
+        batch_gate_buf_       = Tensor::allocate(ctx, {cap, I}, aila::DType::bf16);
+        batch_up_buf_         = Tensor::allocate(ctx, {cap, I}, aila::DType::bf16);
+        batch_gu_buf_         = Tensor::allocate(ctx, {cap, 2 * I}, aila::DType::bf16);
+        batch_mlp_out_buf_    = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
+        batch_hidden_out_     = Tensor::allocate(ctx, {cap, H}, aila::DType::bf16);
+        const int64_t part_qh = static_cast<int64_t>(cap) * static_cast<int64_t>(cfg_.num_attention_heads) *
+                                static_cast<int64_t>(::ops::kDFlash2AttnSplitK);
+        batch_attn_partial_o_ = Tensor::allocate(ctx, {part_qh * cfg_.head_dim}, aila::DType::f32);
+        batch_attn_partial_m_ = Tensor::allocate(ctx, {part_qh}, aila::DType::f32);
+        batch_attn_partial_l_ = Tensor::allocate(ctx, {part_qh}, aila::DType::f32);
+        batch_prefix_lens_dev_ = Tensor::allocate(ctx, {4}, aila::DType::s32);
+        batch_cap_rows_ = cap;
+    }
+
+    // Copy session prefix lengths by value (never async memcpy from a stack buffer, which
+    // becomes dangling once ForwardBlockBatch returns while prior kernels are still queued).
+    const int32_t pl0 = (c > 0) ? static_cast<int32_t>(start_positions[0]) : 0;
+    const int32_t pl1 = (c > 1) ? static_cast<int32_t>(start_positions[1]) : 0;
+    const int32_t pl2 = (c > 2) ? static_cast<int32_t>(start_positions[2]) : 0;
+    const int32_t pl3 = (c > 3) ? static_cast<int32_t>(start_positions[3]) : 0;
+    int32_t* pl_dev = batch_prefix_lens_dev_.data_as<int32_t>();
+    // Populate [c * B, H]: for each session, [anchor_embed, mask_embeds[0..B-2]].
+    const size_t row_bytes = static_cast<size_t>(H) * sizeof(bf16);
+    const size_t mask_bytes = static_cast<size_t>(proposals) * row_bytes;
+    auto& q = ctx.queue();
+    q.single_task([=]() {
+        pl_dev[0] = pl0;
+        pl_dev[1] = pl1;
+        pl_dev[2] = pl2;
+        pl_dev[3] = pl3;
+    });
+    for (int s = 0; s < c; ++s) {
+        bf16* dst = batch_h_buf_.data_as<bf16>() + static_cast<size_t>(s * B) * static_cast<size_t>(H);
+        q.memcpy(dst, anchor_embeds_host[static_cast<size_t>(s)], row_bytes);
+        q.memcpy(dst + H, mask_embeds_dev, mask_bytes);
+    }
+
+    auto run_onednn_proj = [&](const Nf4LinearWeight& w, Tensor& in, Tensor& out,
+                               int forced_mode, bool reuse_q_src = false) {
+        if (!aila::muse::try_onednn_int4sym_verify_batch(
+                ctx, in, w.packed, w.absmax, out,
+                M, w.out_features, w.in_features, 64,
+                w.s4_ba, forced_mode, reuse_q_src)) {
+            const aurex::DType sc_dt = (w.absmax.dtype() == aila::DType::bf16)
+                ? aurex::DType::BF16 : aurex::DType::F32;
+            const auto w_v = aurex::TensorView::make_2d(
+                const_cast<void*>(w.packed.data()), w.out_features, w.in_features / 2, aurex::DType::U8);
+            const auto s_v = aurex::TensorView::make_2d(
+                const_cast<void*>(w.absmax.data()), w.out_features, w.in_features / 64, sc_dt);
+            const auto x_v = aurex::TensorView::make_2d(in.data(), M, w.in_features, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(out.data(), M, w.out_features, aurex::DType::BF16);
+            aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, w.s4_ba);
+        }
+    };
+
+    const size_t mh = static_cast<size_t>(M) * static_cast<size_t>(H);
+    static const bool s_lp = aila::env::read_flag("AILA_DF2_LPROF", false);
+    double dp[8]{}; // 0:norm 1:conv_p 2:conv_op 3:qkv 4:attn 5:o 6:gu 7:dn
+    using DClk = std::chrono::steady_clock;
+    DClk::time_point dt0{}, dt1{};
+    auto dmark = [&](int k) {
+        if (!s_lp) return;
+        ctx.synchronize();
+        dt1 = DClk::now();
+        if (k >= 0) dp[k] += std::chrono::duration<double, std::milli>(dt1 - dt0).count();
+        dt0 = dt1;
+    };
+    if (s_lp) { ctx.synchronize(); dt0 = DClk::now(); }
+
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        auto& lw = layers_[static_cast<size_t>(l)];
+
+        // 1. Input RMSNorm -> Attention Grouped Conv prepare (1 batched launch: pos = row % B!)
+        ::ops::rms_norm(ctx, batch_h_buf_, lw.input_ln_w, cfg_.rms_norm_eps, batch_normed_buf_, M, H);
+        dmark(0);
+        if (lw.attn_conv.kernel_proj_nf4.valid() && lw.attn_conv.kernel_proj_nf4.s4_ba) {
+            run_onednn_proj(lw.attn_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, /*forced_mode=*/0);
+        } else {
+            RunLinear(ctx, lw.attn_conv.kernel_proj, lw.attn_conv.kernel_proj_w,
+                      lw.attn_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, M, conv_out, H);
+        }
+        dmark(1);
+        ::ops::dflash2_grouped_conv_bf16(
+            ctx,
+            batch_normed_buf_.data_as<bf16>(),
+            batch_conv_delta_buf_.data_as<bf16>(),
+            lw.attn_conv.base_kernel.data_as<bf16>(),
+            batch_conv_out_buf_.data_as<bf16>(),
+            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
+        dmark(2);
+
+        // 2. Q, K, V projections (oneDNN m1, reusing dynamic INT8 quant across all 3 — or fused df_qkv when enabled!)
+        const bool use_fused_qkv_layer =
+            (cfg_.head_dim == 128 && B >= 4 && c >= 1 && c <= 4 &&
+             lw.qkv_nf4.valid() && lw.qkv_nf4.s4_ba && batch_qkv_buf_.valid());
+        const int qkv_dim = q_dim + 2 * kv_dim;
+        bf16* q_ptr_b = use_fused_qkv_layer ? batch_qkv_buf_.data_as<bf16>() : batch_q_buf_.data_as<bf16>();
+        bf16* k_ptr_b = use_fused_qkv_layer ? (q_ptr_b + q_dim) : batch_k_cur_buf_.data_as<bf16>();
+        bf16* v_ptr_b = use_fused_qkv_layer ? (k_ptr_b + kv_dim) : batch_v_cur_buf_.data_as<bf16>();
+        const int q_ld_b = use_fused_qkv_layer ? qkv_dim : 0;
+        const int kv_ld_b = use_fused_qkv_layer ? qkv_dim : 0;
+        if (use_fused_qkv_layer) {
+            run_onednn_proj(lw.qkv_nf4, batch_conv_out_buf_, batch_qkv_buf_, /*forced_mode=*/1, /*reuse=*/false);
+        } else {
+            run_onednn_proj(lw.q_proj_nf4, batch_conv_out_buf_, batch_q_buf_, /*forced_mode=*/1, /*reuse=*/false);
+            run_onednn_proj(lw.k_proj_nf4, batch_conv_out_buf_, batch_k_cur_buf_, /*forced_mode=*/1, /*reuse=*/true);
+            run_onednn_proj(lw.v_proj_nf4, batch_conv_out_buf_, batch_v_cur_buf_, /*forced_mode=*/1, /*reuse=*/true);
+        }
+        dmark(3);
+
+        // 3. Batched Q/K RMSNorm + RoPE + GQA Block Attention (Stage 2H: 80->15 launches across 5L!).
+        bool df2_batch_attn_done = false;
+        if (cfg_.head_dim == 128 && B >= 4 && c >= 1 && c <= 4) {
+            ::ops::DFlash2BatchRopeSlots r_slots{};
+            ::ops::DFlash2BatchAttnSlots a_slots{};
+            for (int s = 0; s < c; ++s) {
+                const auto& kv = states[static_cast<size_t>(s)]->layers[static_cast<size_t>(l)];
+                r_slots.start_pos[s] = start_positions[static_cast<size_t>(s)];
+                a_slots.k_cache[s] = kv.k.data_as<bf16>();
+                a_slots.v_cache[s] = kv.v.data_as<bf16>();
+                a_slots.kv_capacity[s] = states[static_cast<size_t>(s)]->kv_capacity;
+            }
+            if (::ops::dflash2_head_rmsnorm_rope_qk_batch_d128_bf16(
+                    ctx, q_ptr_b, lw.q_norm_w.data_as<bf16>(),
+                    k_ptr_b, lw.k_norm_w.data_as<bf16>(),
+                    c, B, cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                    r_slots, cfg_.rope_theta, cfg_.rms_norm_eps,
+                    q_ld_b, kv_ld_b)) {
+                ::ops::dflash2_block_attention_splitk_batch_sycl(
+                    q, q_ptr_b,
+                    k_ptr_b, v_ptr_b,
+                    a_slots, batch_attn_out_buf_.data_as<bf16>(),
+                    batch_prefix_lens_dev_.data_as<int32_t>(),
+                    batch_attn_partial_o_.data_as<float>(),
+                    batch_attn_partial_m_.data_as<float>(),
+                    batch_attn_partial_l_.data_as<float>(),
+                    c, B, cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                    cfg_.is_causal ? 1 : 0, cfg_.sliding_window,
+                    q_ld_b, kv_ld_b);
+                df2_batch_attn_done = true;
+            }
+        }
+        for (int s = 0; !df2_batch_attn_done && s < c; ++s) {
+            const size_t off = static_cast<size_t>(s * B);
+            const auto& kv = states[static_cast<size_t>(s)]->layers[static_cast<size_t>(l)];
+            const int sp = start_positions[static_cast<size_t>(s)];
+            bf16* qp = batch_q_buf_.data_as<bf16>() + off * static_cast<size_t>(q_dim);
+            bf16* kp = batch_k_cur_buf_.data_as<bf16>() + off * static_cast<size_t>(kv_dim);
+            bf16* vp = batch_v_cur_buf_.data_as<bf16>() + off * static_cast<size_t>(kv_dim);
+            bf16* op = batch_attn_out_buf_.data_as<bf16>() + off * static_cast<size_t>(q_dim);
+
+            ::ops::dflash2_head_rmsnorm_rope_bf16(
+                ctx, qp, lw.q_norm_w.data_as<bf16>(), qp,
+                B, cfg_.num_attention_heads, cfg_.head_dim, sp, cfg_.rope_theta, cfg_.rms_norm_eps);
+            ::ops::dflash2_head_rmsnorm_rope_bf16(
+                ctx, kp, lw.k_norm_w.data_as<bf16>(), kp,
+                B, cfg_.num_key_value_heads, cfg_.head_dim, sp, cfg_.rope_theta, cfg_.rms_norm_eps);
+            if (cfg_.head_dim == 128 && B >= 4) {
+                ::ops::dflash2_block_attention_splitk_sycl(
+                    q, qp, kp, vp, kv.k.data_as<bf16>(), kv.v.data_as<bf16>(), op,
+                    batch_prefix_lens_dev_.data_as<int32_t>() + s,
+                    batch_attn_partial_o_.data_as<float>(),
+                    batch_attn_partial_m_.data_as<float>(),
+                    batch_attn_partial_l_.data_as<float>(),
+                    B, states[static_cast<size_t>(s)]->kv_capacity,
+                    cfg_.num_attention_heads, cfg_.num_key_value_heads,
+                    cfg_.is_causal ? 1 : 0, cfg_.sliding_window);
+            } else {
+                ::ops::dflash2_block_attention_bf16(
+                    ctx, qp, kp, vp, kv.k.data_as<bf16>(), kv.v.data_as<bf16>(), op,
+                    B, sp, states[static_cast<size_t>(s)]->kv_capacity,
+                    cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
+                    cfg_.is_causal, cfg_.sliding_window);
+            }
+        }
+        dmark(4);
+
+        // 4. O projection (oneDNN m1) -> Attn Grouped Conv finish (1 batched launch!) -> Residual Add
+        static const bool s_fuse_conv_res = aila::env::read_flag("AILA_DF2_FUSE_CONV_RES", true);
+        run_onednn_proj(lw.o_proj_nf4, batch_attn_out_buf_, batch_o_out_buf_, /*forced_mode=*/1);
+        dmark(5);
+        ::ops::dflash2_grouped_conv_bf16(
+            ctx,
+            batch_o_out_buf_.data_as<bf16>(),
+            batch_conv_delta_buf_.data_as<bf16>(),
+            lw.attn_conv.base_kernel.data_as<bf16>(),
+            batch_conv_out_buf_.data_as<bf16>(),
+            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1,
+            /*add_residual=*/s_fuse_conv_res ? batch_h_buf_.data_as<bf16>() : nullptr);
+        if (!s_fuse_conv_res) {
+            ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
+                                  batch_h_buf_.data_as<bf16>(), mh);
+        }
+        dmark(2);
+
+        // 5. Post-Attention RMSNorm -> MLP Grouped Conv prepare (1 batched launch!)
+        ::ops::rms_norm(ctx, batch_h_buf_, lw.post_attn_ln_w, cfg_.rms_norm_eps, batch_normed_buf_, M, H);
+        dmark(0);
+        if (lw.mlp_conv.kernel_proj_nf4.valid() && lw.mlp_conv.kernel_proj_nf4.s4_ba) {
+            run_onednn_proj(lw.mlp_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, /*forced_mode=*/0);
+        } else {
+            RunLinear(ctx, lw.mlp_conv.kernel_proj, lw.mlp_conv.kernel_proj_w,
+                      lw.mlp_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, M, conv_out, H);
+        }
+        dmark(1);
+        ::ops::dflash2_grouped_conv_bf16(
+            ctx,
+            batch_normed_buf_.data_as<bf16>(),
+            batch_conv_delta_buf_.data_as<bf16>(),
+            lw.mlp_conv.base_kernel.data_as<bf16>(),
+            batch_conv_out_buf_.data_as<bf16>(),
+            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
+        dmark(2);
+
+        // 6. MLP gate_up (oneDNN m0: bf16 x s4) -> fused SwiGLU+quant+down (oneDNN m1)
+        run_onednn_proj(lw.gate_up_nf4, batch_conv_out_buf_, batch_gu_buf_, /*forced_mode=*/0);
+        dmark(6);
+        if (!aila::muse::try_onednn_int4sym_swiglu_down_prefill(
+                ctx, batch_gu_buf_, lw.down_proj_nf4.packed, lw.down_proj_nf4.absmax,
+                batch_mlp_out_buf_, M, H, I, 64, lw.down_proj_nf4.s4_ba, /*allow_small_m=*/true)) {
+            ::ops::split_gate_up(ctx, batch_gu_buf_, batch_gate_buf_, batch_up_buf_, M, I);
+            ::ops::swiglu(ctx, batch_gate_buf_, batch_up_buf_, batch_gate_buf_, M * I);
+            run_onednn_proj(lw.down_proj_nf4, batch_gate_buf_, batch_mlp_out_buf_, /*forced_mode=*/1);
+        }
+        dmark(7);
+
+        ::ops::dflash2_grouped_conv_bf16(
+            ctx,
+            batch_mlp_out_buf_.data_as<bf16>(),
+            batch_conv_delta_buf_.data_as<bf16>(),
+            lw.mlp_conv.base_kernel.data_as<bf16>(),
+            batch_conv_out_buf_.data_as<bf16>(),
+            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1,
+            /*add_residual=*/s_fuse_conv_res ? batch_h_buf_.data_as<bf16>() : nullptr);
+        if (!s_fuse_conv_res) {
+            ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
+                                  batch_h_buf_.data_as<bf16>(), mh);
+        }
+        dmark(2);
+    }
+    if (s_lp) {
+        static int s_dfn = 0;
+        if (++s_dfn == 5 || s_dfn % 25 == 0) {
+            const double tot = dp[0]+dp[1]+dp[2]+dp[3]+dp[4]+dp[5]+dp[6]+dp[7];
+            AILA_LOG_INFO("[DF2 LProf] c=%d M=%d norm=%.2f conv_p=%.2f conv_op=%.2f qkv=%.2f attn=%.2f o=%.2f gu=%.2f dn=%.2f sum=%.2f ms",
+                          c, M, dp[0], dp[1], dp[2], dp[3], dp[4], dp[5], dp[6], dp[7], tot);
+        }
+    }
+
+    ::ops::rms_norm(ctx, batch_h_buf_, final_norm_w_, cfg_.rms_norm_eps, batch_hidden_out_, M, H);
+    // Pack the c * (B - 1) prediction rows contiguously in 1 vectorized launch.
+    static const bool s_pack_kernel = aila::env::read_flag("AILA_DF2_PACK_KERNEL", true);
+    if (s_pack_kernel && ((H & 7) == 0) &&
+        ((reinterpret_cast<std::uintptr_t>(batch_hidden_out_.data_as<bf16>()) |
+          reinterpret_cast<std::uintptr_t>(out_pred_hidden_dev)) & 15u) == 0) {
+        ::ops::dflash2_pack_pred_rows_bf16(
+            ctx, batch_hidden_out_.data_as<bf16>(), out_pred_hidden_dev, c, B, H);
+    } else {
+        const size_t pred_bytes = static_cast<size_t>(proposals) * row_bytes;
+        for (int s = 0; s < c; ++s) {
+            const bf16* src = batch_hidden_out_.data_as<bf16>() + static_cast<size_t>(s * B + 1) * static_cast<size_t>(H);
+            bf16* dst = out_pred_hidden_dev + static_cast<size_t>(s * proposals) * static_cast<size_t>(H);
+            q.memcpy(dst, src, pred_bytes);
+        }
+    }
+    return true;
+}
+
+void DFlash2DraftModel::BatchSelectTokensFromLogits(
+    Context& ctx,
+    const bf16* pred_hidden_dev,
+    const bf16* unary_logits_dev,
+    const std::vector<int32_t>& anchor_token_ids,
+    std::vector<std::vector<int32_t>>& out_tokens,
+    const std::vector<const DFlash2DraftSamplingParams*>& sample_params,
+    std::vector<DFlash2DraftDist*>& out_dists,
+    std::vector<std::vector<float>*>& out_margins,
+    std::vector<::ops::DFlash2DraftTree*>* out_trees,
+    int tree_max_children) {
+    const int cd = static_cast<int>(anchor_token_ids.size());
+    const int prop = cfg_.num_proposals();
+    const int total_rows = cd * prop;
+    const int K = cfg_.selector_top_k;
+    const int R = cfg_.selector_rank;
+    const int num_chunks = ::ops::dflash2_topk_num_chunks(cfg_.vocab_size);
+    if (batch_topk_cap_rows_ < total_rows) {
+        ctx.synchronize();
+        const int cap = std::max(total_rows, 4 * prop);
+        batch_sel_proj_h_        = Tensor::allocate(ctx, {cap, R}, aila::DType::bf16);
+        batch_topk_scratch_vals_ = Tensor::allocate(ctx, {static_cast<int64_t>(cap) * num_chunks * K}, aila::DType::f32);
+        batch_topk_scratch_ids_  = Tensor::allocate(ctx, {static_cast<int64_t>(cap) * num_chunks * K}, aila::DType::s32);
+        batch_topk_ids_dev_      = Tensor::allocate(ctx, {cap, K}, aila::DType::s32);
+        batch_topk_vals_dev_     = Tensor::allocate(ctx, {cap, K}, aila::DType::f32);
+        batch_topk_cap_rows_ = cap;
+    }
+
+    // 1 single batched top-k launch + 1 single selector projection launch over all cd * prop rows!
+    ::ops::dflash2_row_topk_bf16(
+        ctx, unary_logits_dev, total_rows, cfg_.vocab_size, K,
+        cfg_.output_multiplier, cfg_.final_logit_softcapping,
+        batch_topk_scratch_vals_.data_as<float>(),
+        batch_topk_scratch_ids_.data_as<int32_t>(),
+        batch_topk_ids_dev_.data_as<int32_t>(),
+        batch_topk_vals_dev_.data_as<float>());
+    auto pred_view = Tensor::view(ctx, const_cast<bf16*>(pred_hidden_dev), {total_rows, cfg_.hidden_size}, aila::DType::bf16);
+    RunLinear(ctx, selector_hidden_proj_, selector_hidden_proj_w_,
+              selector_hidden_proj_nf4_, pred_view, batch_sel_proj_h_, total_rows, R, cfg_.hidden_size);
+
+    out_tokens.resize(static_cast<size_t>(cd));
+    const bool host_ready = (pred_codebook_host_ != nullptr);
+    if (host_ready) {
+        std::vector<bf16> proj_h_host(static_cast<size_t>(total_rows) * static_cast<size_t>(R));
+        std::vector<int32_t> cand_ids_host(static_cast<size_t>(total_rows) * static_cast<size_t>(K));
+        std::vector<float> unary_vals_host(static_cast<size_t>(total_rows) * static_cast<size_t>(K));
+        // 3 single D2H transfers instead of 3 * cd!
+        ctx.memcpy_d2h(proj_h_host.data(), batch_sel_proj_h_.data(), proj_h_host.size() * sizeof(bf16));
+        ctx.memcpy_d2h(cand_ids_host.data(), batch_topk_ids_dev_.data(), cand_ids_host.size() * sizeof(int32_t));
+        ctx.memcpy_d2h(unary_vals_host.data(), batch_topk_vals_dev_.data(), unary_vals_host.size() * sizeof(float));
+
+        for (int i = 0; i < cd; ++i) {
+            const auto* sp = sample_params[static_cast<size_t>(i)];
+            const bool do_sample = (sp != nullptr && sp->do_sample && sp->rng != nullptr);
+            auto* dist = out_dists[static_cast<size_t>(i)];
+            auto* marg = out_margins[static_cast<size_t>(i)];
+            auto& toks = out_tokens[static_cast<size_t>(i)];
+            toks.resize(static_cast<size_t>(prop));
+            const size_t r_off = static_cast<size_t>(i) * static_cast<size_t>(prop);
+            const bf16* ph = proj_h_host.data() + r_off * static_cast<size_t>(R);
+            const int32_t* cid = cand_ids_host.data() + r_off * static_cast<size_t>(K);
+            const float* uval = unary_vals_host.data() + r_off * static_cast<size_t>(K);
+            if (do_sample) {
+                if (dist) {
+                    dist->top_k = K;
+                    dist->ids.assign(static_cast<size_t>(prop) * static_cast<size_t>(K), -1);
+                    dist->probs.assign(static_cast<size_t>(prop) * static_cast<size_t>(K), 0.0f);
+                    dist->counts.assign(static_cast<size_t>(prop), 0);
+                    dist->confidences.assign(static_cast<size_t>(prop), 0.0f);
+                }
+                ::ops::dflash2_selector_sample_host(
+                    ph, cid, uval, pred_codebook_host_, succ_codebook_host_,
+                    prop, K, R, cfg_.vocab_size, anchor_token_ids[static_cast<size_t>(i)],
+                    sp->inv_temperature, sp->top_k, sp->top_p, sp->banned_tokens, *sp->rng,
+                    toks.data(),
+                    dist ? dist->ids.data() : nullptr,
+                    dist ? dist->probs.data() : nullptr,
+                    dist ? dist->counts.data() : nullptr,
+                    dist ? dist->confidences.data() : nullptr);
+                if (marg) {
+                    if (dist) *marg = dist->confidences;
+                    else marg->clear();
+                }
+            } else if (out_trees && static_cast<size_t>(i) < out_trees->size() &&
+                       (*out_trees)[static_cast<size_t>(i)] != nullptr) {
+                auto& tree = *(*out_trees)[static_cast<size_t>(i)];
+                ::ops::dflash2_selector_tree_host(
+                    ph, cid, uval, pred_codebook_host_, succ_codebook_host_,
+                    prop, K, R, cfg_.vocab_size, anchor_token_ids[static_cast<size_t>(i)],
+                    cfg_.block_size, tree,
+                    sp ? sp->banned_tokens : nullptr, tree_max_children);
+                if (tree.num_nodes > 1) {
+                    const int copy_n = std::min(prop, tree.num_nodes - 1);
+                    for (int j = 0; j < copy_n; ++j) {
+                        toks[static_cast<size_t>(j)] = tree.tokens[static_cast<size_t>(j + 1)];
+                    }
+                    if (marg) {
+                        marg->resize(static_cast<size_t>(prop));
+                        for (int j = 0; j < copy_n; ++j) {
+                            (*marg)[static_cast<size_t>(j)] = tree.margins[static_cast<size_t>(j + 1)];
+                        }
+                    }
+                }
+            } else {
+                if (marg) marg->resize(static_cast<size_t>(prop));
+                ::ops::dflash2_selector_greedy_host(
+                    ph, cid, uval, pred_codebook_host_, succ_codebook_host_,
+                    prop, K, R, cfg_.vocab_size, anchor_token_ids[static_cast<size_t>(i)],
+                    toks.data(), marg ? marg->data() : nullptr,
+                    sp ? sp->banned_tokens : nullptr);
+            }
+        }
+    } else {
+        for (int i = 0; i < cd; ++i) {
+            const size_t r_off = static_cast<size_t>(i) * static_cast<size_t>(prop);
+            SelectTokensFromLogits(
+                ctx, pred_hidden_dev + r_off * static_cast<size_t>(cfg_.hidden_size),
+                unary_logits_dev + r_off * static_cast<size_t>(cfg_.vocab_size),
+                anchor_token_ids[static_cast<size_t>(i)], out_tokens[static_cast<size_t>(i)],
+                sample_params[static_cast<size_t>(i)], out_dists[static_cast<size_t>(i)],
+                out_margins[static_cast<size_t>(i)]);
+        }
+    }
+}
+
 void DFlash2DraftModel::SelectTokensFromTopK(Context& ctx,
                                              const bf16* pred_hidden_dev,
                                              const int32_t* cand_ids_dev,
@@ -2366,10 +3635,15 @@ void DFlash2DraftModel::SelectTokensFromTopK(Context& ctx,
             pred_codebook_dev_.data_as<bf16>(),
             succ_codebook_dev_.data_as<bf16>(),
             proposals, K, R, cfg_.vocab_size, anchor_token_id,
-            selected_toks_dev_.data_as<int32_t>());
+            selected_toks_dev_.data_as<int32_t>(),
+            out_margins ? selected_margins_dev_.data_as<float>() : nullptr);
         ctx.memcpy_d2h(out_tokens.data(), selected_toks_dev_.data(),
                        static_cast<size_t>(proposals) * sizeof(int32_t));
-        if (out_margins) out_margins->clear();
+        if (out_margins) {
+            out_margins->resize(static_cast<size_t>(proposals));
+            ctx.memcpy_d2h(out_margins->data(), selected_margins_dev_.data(),
+                           static_cast<size_t>(proposals) * sizeof(float));
+        }
     }
 }
 
@@ -2380,7 +3654,9 @@ void DFlash2DraftModel::SelectTokensFromLogits(Context& ctx,
                                                std::vector<int32_t>& out_tokens,
                                                const DFlash2DraftSamplingParams* sample_params,
                                                DFlash2DraftDist* out_dist,
-                                               std::vector<float>* out_margins) {
+                                               std::vector<float>* out_margins,
+                                               ::ops::DFlash2DraftTree* out_tree,
+                                               int tree_max_children) {
     const int proposals = cfg_.num_proposals();
     ::ops::dflash2_row_topk_bf16(
         ctx,
@@ -2419,7 +3695,9 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                                                std::vector<int32_t>& out_tokens,
                                                std::vector<float>* out_margins,
                                                const DFlash2DraftSamplingParams* sample_params,
-                                               DFlash2DraftDist* out_dist) {
+                                               DFlash2DraftDist* out_dist,
+                                               ::ops::DFlash2DraftTree* out_tree,
+                                               int tree_max_children) {
     static const bool s_l0_draft = aila::env::read_flag("AILA_DFLASH2_L0_DRAFT", true);
     if (!s_l0_draft || !loaded_) return false;
     if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::None || !lm_head.weight_ptr || !logits_dev) return false;
@@ -2460,6 +3738,10 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
         l0_plan_->attn_partial_o = sycl::malloc_device<float>(sk_ml * static_cast<size_t>(cfg_.head_dim), q);
         l0_plan_->attn_partial_m = sycl::malloc_device<float>(sk_ml, q);
         l0_plan_->attn_partial_l = sycl::malloc_device<float>(sk_ml, q);
+        const int sk_max_n = std::max(H, std::max(q_dim, kv_dim));
+        const size_t sk_elems = static_cast<size_t>(4) * static_cast<size_t>(B) * static_cast<size_t>(sk_max_n);
+        l0_plan_->splitk_part_scratch = sycl::malloc_device<float>(sk_elems, q);
+        l0_plan_->splitk_part_bytes = l0_plan_->splitk_part_scratch ? sk_elems * sizeof(float) : 0;
         if (aila::env::read_flag("AILA_DFLASH2_PROFILE_L0", false)) {
             l0_plan_->h_prof_ts = sycl::malloc_host<uint64_t>(8, q);
             ze_device_properties_t dp{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES, nullptr};
@@ -2586,17 +3868,46 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                 }
             } else if (nf4_w.valid()) {
                 const bool sc_bf16 = (nf4_w.absmax.dtype() == aila::DType::bf16);
+                const aurex::DType sc_dt = sc_bf16 ? aurex::DType::BF16 : aurex::DType::F32;
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4_w.packed.data()), out_dim, in_dim / 2, aurex::DType::U8);
+                const auto s_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(nf4_w.absmax.data()), out_dim, in_dim / 64, sc_dt);
+                if (nf4_w.is_int4sym) {
+                    if (rows >= 5 && rows <= 16) {
+                        const auto x_v = aurex::TensorView::make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
+                        const auto y_v = aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+                        if (aurex::detail::append_gemm_int4_16x128_splitk_l0(
+                                actx, cl, w_v, s_v, x_v, y_v,
+                                plan.splitk_part_scratch, plan.splitk_part_bytes, 64, nf4_w.s4_ba)) {
+                            return;
+                        }
+                    }
+                    for (int off = 0; off < rows; off += 4) {
+                        const int chunk = std::min(4, rows - off);
+                        const auto x_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(in_ptr + static_cast<size_t>(off) * in_dim, in_dim, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(in_ptr + static_cast<size_t>(off) * in_dim, chunk, in_dim, aurex::DType::BF16);
+                        const auto y_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
+                        aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nf4_w.s4_ba);
+                    }
+                    return;
+                }
                 if (s_l0_nf4_r8 && rows == 8 &&
                     ::ops::append_dflash2_nf4_gemv_r8_l0(
                         actx, cl, nf4_w.packed.data_as<uint8_t>(), nf4_w.absmax.data(), sc_bf16,
                         in_ptr, out_ptr, rows, out_dim, in_dim, 64)) {
                     return;
                 }
-                const aurex::DType sc_dt = sc_bf16 ? aurex::DType::BF16 : aurex::DType::F32;
-                const auto w_v = aurex::TensorView::make_2d(
-                    const_cast<void*>(nf4_w.packed.data()), out_dim, in_dim / 2, aurex::DType::U8);
-                const auto s_v = aurex::TensorView::make_2d(
-                    const_cast<void*>(nf4_w.absmax.data()), out_dim, in_dim / 64, sc_dt);
+                if (rows >= 5 && rows <= 16) {
+                    const auto x_v = aurex::TensorView::make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
+                    const auto y_v = aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+                    if (aurex::detail::append_gemm_nf4_16x128_l0(actx, cl, w_v, s_v, x_v, y_v, 64)) {
+                        return;
+                    }
+                }
                 // Launch 4-row chunks back-to-back WITHOUT an inter-chunk barrier for L3 weight reuse!
                 for (int off = 0; off < rows; off += 4) {
                     const int chunk = std::min(4, rows - off);
@@ -2611,6 +3922,18 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
             } else {
                 const auto w_v = aurex::TensorView::make_2d(
                     const_cast<void*>(raw_w.data()), out_dim, in_dim, aurex::DType::BF16);
+                static const bool s_l0_bf16_gemm =
+                    aila::env::read_flag("AILA_DFLASH2_L0_BF16_GEMM", true);
+                if (s_l0_bf16_gemm && rows >= 5 && rows <= 64 &&
+                    (out_dim % 64 == 0) && (in_dim % 64 == 0) &&
+                    ((reinterpret_cast<std::uintptr_t>(in_ptr) & 63u) == 0) &&
+                    ((reinterpret_cast<std::uintptr_t>(raw_w.data()) & 63u) == 0) &&
+                    ((reinterpret_cast<std::uintptr_t>(out_ptr) & 15u) == 0)) {
+                    const auto x_v = aurex::TensorView::make_2d(in_ptr, rows, in_dim, aurex::DType::BF16);
+                    const auto y_v = aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16);
+                    aurex::detail::append_gemm_bf16_nt_l0(actx, cl, x_v, w_v, y_v);
+                    return;
+                }
                 for (int off = 0; off < rows; off += 4) {
                     const int chunk = std::min(4, rows - off);
                     const auto x_v = (chunk == 1)
@@ -2671,9 +3994,34 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                     B, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
                 barrier();
 
-                // 2. Q, K, V projections in PARALLEL (all read conv_out_buf_, disjoint outputs)
-                append_linear(lw.q_proj_w, lw.q_proj_nf4, lw.q_proj_mlx, conv_out_buf_.data_as<bf16>(), q_buf_.data_as<bf16>(), B, q_dim, H);
-                append_linear(lw.k_proj_w, lw.k_proj_nf4, lw.k_proj_mlx, conv_out_buf_.data_as<bf16>(), k_cur_buf_.data_as<bf16>(), B, kv_dim, H);
+                // 2. Q, K, V projections: fuse (Q, K) via dual BK=256 launch when eligible
+                //    (saves 1 launch/layer and shares input A across 32+8=40 WGs on DG2).
+                bool used_qk_dual = false;
+                if (B >= 5 && B <= 16 && lw.q_proj_nf4.valid() && lw.k_proj_nf4.valid() &&
+                    lw.q_proj_nf4.is_int4sym && lw.k_proj_nf4.is_int4sym) {
+                    const aurex::DType qsc_dt = (lw.q_proj_nf4.absmax.dtype() == aila::DType::bf16)
+                        ? aurex::DType::BF16 : aurex::DType::F32;
+                    const aurex::DType ksc_dt = (lw.k_proj_nf4.absmax.dtype() == aila::DType::bf16)
+                        ? aurex::DType::BF16 : aurex::DType::F32;
+                    const auto wq_v = aurex::TensorView::make_2d(
+                        const_cast<void*>(lw.q_proj_nf4.packed.data()), q_dim, H / 2, aurex::DType::U8);
+                    const auto sq_v = aurex::TensorView::make_2d(
+                        const_cast<void*>(lw.q_proj_nf4.absmax.data()), q_dim, H / 64, qsc_dt);
+                    const auto cq_v = aurex::TensorView::make_2d(q_buf_.data_as<bf16>(), B, q_dim, aurex::DType::BF16);
+                    const auto wk_v = aurex::TensorView::make_2d(
+                        const_cast<void*>(lw.k_proj_nf4.packed.data()), kv_dim, H / 2, aurex::DType::U8);
+                    const auto sk_v = aurex::TensorView::make_2d(
+                        const_cast<void*>(lw.k_proj_nf4.absmax.data()), kv_dim, H / 64, ksc_dt);
+                    const auto ck_v = aurex::TensorView::make_2d(k_cur_buf_.data_as<bf16>(), B, kv_dim, aurex::DType::BF16);
+                    const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
+                    used_qk_dual = (lw.q_proj_nf4.s4_ba == lw.k_proj_nf4.s4_ba) &&
+                        aurex::detail::append_gemm_int4_dual_16x256_l0(
+                            actx, cl, wq_v, sq_v, cq_v, wk_v, sk_v, ck_v, x_v, 64, lw.q_proj_nf4.s4_ba);
+                }
+                if (!used_qk_dual) {
+                    append_linear(lw.q_proj_w, lw.q_proj_nf4, lw.q_proj_mlx, conv_out_buf_.data_as<bf16>(), q_buf_.data_as<bf16>(), B, q_dim, H);
+                    append_linear(lw.k_proj_w, lw.k_proj_nf4, lw.k_proj_mlx, conv_out_buf_.data_as<bf16>(), k_cur_buf_.data_as<bf16>(), B, kv_dim, H);
+                }
                 append_linear(lw.v_proj_w, lw.v_proj_nf4, lw.v_proj_mlx, conv_out_buf_.data_as<bf16>(), v_cur_buf_.data_as<bf16>(), B, kv_dim, H);
                 barrier();
 
@@ -2773,12 +4121,40 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         const_cast<void*>(lw.gate_up_nf4.packed.data()), 2 * I, H / 2, aurex::DType::U8);
                     const auto s_v = aurex::TensorView::make_2d(
                         const_cast<void*>(lw.gate_up_nf4.absmax.data()), 2 * I, H / 64, sc_dt);
-                    if (s_l0_nf4_r8 && B == 8 &&
+                    bool used_gu_fast = false;
+                    if (B >= 5 && B <= 16) {
+                        const auto x_v = aurex::TensorView::make_2d(conv_out_buf_.data_as<bf16>(), B, H, aurex::DType::BF16);
+                        const auto y_v = aurex::TensorView::make_2d(gate_buf_.data_as<bf16>(), B, I, aurex::DType::BF16);
+                        if (lw.gate_up_nf4.is_int4sym) {
+                            // Unfused BK=256 (342 GB/s) + SwigluRows beats fused BK=128 (238 GB/s).
+                            if (gu_scratch_buf_.valid() && (I % 16) == 0 && (H % 256) == 0) {
+                                const auto gu_v = aurex::TensorView::make_2d(
+                                    gu_scratch_buf_.data_as<bf16>(), B, 2 * I, aurex::DType::BF16);
+                                if (aurex::detail::append_gemm_int4_16x128_l0(actx, cl, w_v, s_v, x_v, gu_v, 64, lw.gate_up_nf4.s4_ba)) {
+                                    barrier();
+                                    used_gu_fast = aurex::detail::append_swiglu_rows_bf16_l0(actx, cl, gu_v, y_v);
+                                    if (!used_gu_fast) {
+                                        throw std::runtime_error("DFlash2 L0: append_swiglu_rows_bf16_l0 failed");
+                                    }
+                                }
+                            }
+                            if (!used_gu_fast) {
+                                used_gu_fast = aurex::detail::append_gemm_int4_gate_up_swiglu_16x128_l0(
+                                    actx, cl, w_v, s_v, x_v, y_v, 64, lw.gate_up_nf4.s4_ba);
+                            }
+                        } else {
+                            used_gu_fast = aurex::detail::append_gemm_nf4_gate_up_swiglu_16x128_l0(
+                                actx, cl, w_v, s_v, x_v, y_v, 64);
+                        }
+                    }
+                    if (!used_gu_fast && !lw.gate_up_nf4.is_int4sym && s_l0_nf4_r8 && B == 8 &&
                         ::ops::append_dflash2_nf4_gate_up_swiglu_r8_l0(
                             actx, cl, lw.gate_up_nf4.packed.data_as<uint8_t>(), lw.gate_up_nf4.absmax.data(),
                             lw.gate_up_nf4.absmax.dtype() == aila::DType::bf16,
                             conv_out_buf_.data_as<bf16>(), gate_buf_.data_as<bf16>(), B, I, H, 64)) {
-                    } else {
+                        used_gu_fast = true;
+                    }
+                    if (!used_gu_fast) {
                         for (int off = 0; off < B; off += 4) {
                             const int chunk = std::min(4, B - off);
                             const auto x_v = (chunk == 1)
@@ -2787,7 +4163,11 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                             const auto y_v = (chunk == 1)
                                 ? aurex::TensorView::make_1d(gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, I, aurex::DType::BF16)
                                 : aurex::TensorView::make_2d(gate_buf_.data_as<bf16>() + static_cast<size_t>(off) * I, chunk, I, aurex::DType::BF16);
-                            aurex::l0::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                            if (lw.gate_up_nf4.is_int4sym) {
+                                aurex::l0::append_gemv_int4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, lw.gate_up_nf4.s4_ba);
+                            } else {
+                                aurex::l0::append_gemv_nf4_gate_up_swiglu_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                            }
                         }
                     }
                     barrier();
@@ -2895,21 +4275,53 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                         aurex::l0::append_gemv_w8a16_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, lm_head.group_size);
                     }
                 }
+            } else if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::INT4Sym) {
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(lm_head.weight_ptr), V, H / 2, aurex::DType::U8);
+                const auto s_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(lm_head.scale_ptr), V, H / lm_head.group_size,
+                    lm_head.scale_is_bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                const bool used_lm_16 = (proposals >= 2 && proposals <= 16) &&
+                    aurex::detail::append_gemm_int4_16x128_l0(
+                        actx, cl, w_v, s_v,
+                        aurex::TensorView::make_2d(pred_hidden, proposals, H, aurex::DType::BF16),
+                        aurex::TensorView::make_2d(logits_dev, proposals, V, aurex::DType::BF16),
+                        lm_head.group_size, lm_head.s4_ba);
+                if (!used_lm_16) {
+                    for (int off = 0; off < proposals; off += 4) {
+                        const int chunk = std::min(4, proposals - off);
+                        const auto x_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(pred_hidden + static_cast<size_t>(off) * H, H, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(pred_hidden + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
+                        const auto y_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(logits_dev + static_cast<size_t>(off) * V, V, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(logits_dev + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
+                        aurex::detail::append_gemv_int4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, lm_head.group_size, lm_head.s4_ba);
+                    }
+                }
             } else if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::NF4) {
                 const auto w_v = aurex::TensorView::make_2d(
                     const_cast<void*>(lm_head.weight_ptr), V, H / 2, aurex::DType::U8);
                 const auto s_v = aurex::TensorView::make_2d(
                     const_cast<void*>(lm_head.scale_ptr), V, H / lm_head.group_size,
                     lm_head.scale_is_bf16 ? aurex::DType::BF16 : aurex::DType::F32);
-                for (int off = 0; off < proposals; off += 4) {
-                    const int chunk = std::min(4, proposals - off);
-                    const auto x_v = (chunk == 1)
-                        ? aurex::TensorView::make_1d(pred_hidden + static_cast<size_t>(off) * H, H, aurex::DType::BF16)
-                        : aurex::TensorView::make_2d(pred_hidden + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
-                    const auto y_v = (chunk == 1)
-                        ? aurex::TensorView::make_1d(logits_dev + static_cast<size_t>(off) * V, V, aurex::DType::BF16)
-                        : aurex::TensorView::make_2d(logits_dev + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
-                    aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, lm_head.group_size, nullptr);
+                const bool used_lm_16 = (proposals >= 5 && proposals <= 16) &&
+                    aurex::l0::append_gemm_nf4_16x128_l0(
+                        actx, cl, w_v, s_v,
+                        aurex::TensorView::make_2d(pred_hidden, proposals, H, aurex::DType::BF16),
+                        aurex::TensorView::make_2d(logits_dev, proposals, V, aurex::DType::BF16),
+                        lm_head.group_size);
+                if (!used_lm_16) {
+                    for (int off = 0; off < proposals; off += 4) {
+                        const int chunk = std::min(4, proposals - off);
+                        const auto x_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(pred_hidden + static_cast<size_t>(off) * H, H, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(pred_hidden + static_cast<size_t>(off) * H, chunk, H, aurex::DType::BF16);
+                        const auto y_v = (chunk == 1)
+                            ? aurex::TensorView::make_1d(logits_dev + static_cast<size_t>(off) * V, V, aurex::DType::BF16)
+                            : aurex::TensorView::make_2d(logits_dev + static_cast<size_t>(off) * V, chunk, V, aurex::DType::BF16);
+                        aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, lm_head.group_size, nullptr);
+                    }
                 }
             } else if (lm_head.kind == DFlash2LmHeadL0Desc::Kind::BF16_NT) {
                 const auto a_v = aurex::TensorView::make_2d(pred_hidden, proposals, H, aurex::DType::BF16);
@@ -3028,6 +4440,27 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
                 if (out_dist) *out_margins = out_dist->confidences;
                 else out_margins->clear();
             }
+        } else if (out_tree != nullptr) {
+            ::ops::dflash2_selector_tree_host(
+                plan.h_selector_proj,
+                plan.h_topk_ids,
+                plan.h_topk_vals,
+                pred_codebook_host_,
+                succ_codebook_host_,
+                proposals, K, R, V, anchor_token_id,
+                cfg_.block_size, *out_tree,
+                sample_params ? sample_params->banned_tokens : nullptr,
+                tree_max_children);
+            const int copy_n = std::min(proposals, std::max(0, out_tree->num_nodes - 1));
+            for (int j = 0; j < copy_n; ++j) {
+                out_tokens[static_cast<size_t>(j)] = out_tree->tokens[static_cast<size_t>(j + 1)];
+            }
+            if (out_margins) {
+                out_margins->resize(static_cast<size_t>(proposals));
+                for (int j = 0; j < copy_n; ++j) {
+                    (*out_margins)[static_cast<size_t>(j)] = out_tree->margins[static_cast<size_t>(j + 1)];
+                }
+            }
         } else {
             if (out_margins) out_margins->resize(static_cast<size_t>(proposals));
             ::ops::dflash2_selector_greedy_host(
@@ -3050,10 +4483,15 @@ bool DFlash2DraftModel::TryRunDraftAndSelectL0(Context& ctx,
             pred_codebook_dev_.data_as<bf16>(),
             succ_codebook_dev_.data_as<bf16>(),
             proposals, K, R, V, anchor_token_id,
-            selected_toks_dev_.data_as<int32_t>());
+            selected_toks_dev_.data_as<int32_t>(),
+            out_margins ? selected_margins_dev_.data_as<float>() : nullptr);
         ctx.memcpy_d2h(out_tokens.data(), selected_toks_dev_.data(),
                        static_cast<size_t>(proposals) * sizeof(int32_t));
-        if (out_margins) out_margins->clear();
+        if (out_margins) {
+            out_margins->resize(static_cast<size_t>(proposals));
+            ctx.memcpy_d2h(out_margins->data(), selected_margins_dev_.data(),
+                           static_cast<size_t>(proposals) * sizeof(float));
+        }
     }
     if (plan.h_prof_ts && plan.prof_tick_ns > 0.0) {
         const double sel_ms = std::chrono::duration<double, std::milli>(

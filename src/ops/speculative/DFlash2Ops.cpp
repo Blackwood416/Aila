@@ -30,7 +30,8 @@ void dflash2_grouped_conv_bf16(
     int block_size,
     int taps,
     int group_size,
-    int side) {
+    int side,
+    bf16* add_residual) {
     if (rows <= 0 || hidden_size <= 0) return;
     if (group_size <= 0 || (hidden_size % group_size) != 0) {
         throw std::invalid_argument("dflash2_grouped_conv_bf16: invalid group_size");
@@ -39,6 +40,71 @@ void dflash2_grouped_conv_bf16(
         throw std::invalid_argument("dflash2_grouped_conv_bf16: invalid conv parameters");
     }
     const int num_groups = hidden_size / group_size;
+    const bool vec_ok =
+        ((hidden_size & 7) == 0) && ((group_size & 7) == 0) &&
+        ((reinterpret_cast<std::uintptr_t>(hidden) |
+          reinterpret_cast<std::uintptr_t>(base) |
+          reinterpret_cast<std::uintptr_t>(out) |
+          reinterpret_cast<std::uintptr_t>(add_residual)) & 15u) == 0;
+    if (vec_ok) {
+        const int h8 = hidden_size >> 3;
+        const int gs8 = group_size >> 3;
+        const size_t wg_c = 128;
+        const size_t g_c = ((static_cast<size_t>(h8) + wg_c - 1) / wg_c) * wg_c;
+        const size_t base_side_offset =
+            static_cast<size_t>(side) * static_cast<size_t>(taps) * static_cast<size_t>(h8);
+        const auto* hv = reinterpret_cast<const sycl::vec<bf16, 8>*>(hidden);
+        const auto* bv = reinterpret_cast<const sycl::vec<bf16, 8>*>(base);
+        auto* ov = reinterpret_cast<sycl::vec<bf16, 8>*>(out);
+        auto* rv = reinterpret_cast<sycl::vec<bf16, 8>*>(add_residual);
+        ctx.queue().parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(rows), g_c),
+                              sycl::range<2>(1, wg_c)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                const int row = static_cast<int>(item.get_global_id(0));
+                const int col8 = static_cast<int>(item.get_global_id(1));
+                if (col8 >= h8) return;
+                const int g = col8 / gs8;
+                const int pos = row % block_size;
+                const size_t delta_side_base =
+                    (static_cast<size_t>(row) * 2u + static_cast<size_t>(side)) *
+                    static_cast<size_t>(taps) * static_cast<size_t>(num_groups);
+                float acc[8]{};
+                const auto h0 = hv[static_cast<size_t>(row) * h8 + col8];
+                for (int tap = 0; tap < taps; ++tap) {
+                    const float d = static_cast<float>(
+                        delta[delta_side_base + static_cast<size_t>(tap) * num_groups + g]);
+                    const auto b = bv[base_side_offset + static_cast<size_t>(tap) * h8 + col8];
+                    if (tap == 0) {
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            acc[e] += (static_cast<float>(b[e]) + d) * static_cast<float>(h0[e]);
+                        }
+                    } else if (pos >= tap) {
+                        const auto hp = hv[static_cast<size_t>(row - tap) * h8 + col8];
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            acc[e] += (static_cast<float>(b[e]) + d) * static_cast<float>(hp[e]);
+                        }
+                    }
+                }
+                const size_t oidx = static_cast<size_t>(row) * h8 + col8;
+                if (rv) {
+                    const auto r0 = rv[oidx];
+                    sycl::vec<bf16, 8> res;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) res[e] = bf16(static_cast<float>(r0[e]) + static_cast<float>(bf16(acc[e])));
+                    rv[oidx] = res;
+                } else {
+                    sycl::vec<bf16, 8> res;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) res[e] = bf16(acc[e]);
+                    ov[oidx] = res;
+                }
+            });
+        return;
+    }
+
     const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(hidden_size);
     const size_t wg = 256;
     const size_t global = ((total + wg - 1) / wg) * wg;
@@ -78,7 +144,11 @@ void dflash2_grouped_conv_bf16(
                         acc += coef * x_prev;
                     }
                 }
-                out[idx] = bf16(acc);
+                if (add_residual) {
+                    add_residual[idx] = bf16(static_cast<float>(add_residual[idx]) + static_cast<float>(bf16(acc)));
+                } else {
+                    out[idx] = bf16(acc);
+                }
             });
     });
 }
@@ -355,6 +425,86 @@ int dflash2_topk_num_chunks(int vocab_size) {
     return (vocab_size + kTopkChunkSize - 1) / kTopkChunkSize;
 }
 
+bool dflash2_head_rmsnorm_rope_qk_batch_d128_bf16(
+    Context& ctx,
+    bf16* q_all, const bf16* q_norm_weight,
+    bf16* k_all, const bf16* k_norm_weight,
+    int c, int block_size,
+    int num_heads_q, int num_kv_heads,
+    const DFlash2BatchRopeSlots& slots,
+    float rope_theta, float eps,
+    int q_ld, int k_ld) {
+    if (!q_all || !k_all || !q_norm_weight || !k_norm_weight) return false;
+    if (c < 1 || c > DFlash2BatchRopeSlots::kMaxSlots || block_size <= 0 ||
+        num_heads_q <= 0 || num_kv_heads <= 0) {
+        return false;
+    }
+    if (((reinterpret_cast<std::uintptr_t>(q_all) |
+          reinterpret_cast<std::uintptr_t>(k_all) |
+          reinterpret_cast<std::uintptr_t>(q_norm_weight) |
+          reinterpret_cast<std::uintptr_t>(k_norm_weight)) & 7u) != 0) {
+        return false;
+    }
+    const float log2_theta_over_64 = std::log2(rope_theta) * 0.015625f;
+    const size_t q_stride = static_cast<size_t>(q_ld > 0 ? q_ld : (num_heads_q * 128));
+    const size_t k_stride = static_cast<size_t>(k_ld > 0 ? k_ld : (num_kv_heads * 128));
+    const int per_row_heads = num_heads_q + num_kv_heads;
+    const size_t total_rows = static_cast<size_t>(c) * static_cast<size_t>(block_size);
+    const size_t total_groups = total_rows * static_cast<size_t>(per_row_heads);
+    ctx.queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(total_groups * 16u), sycl::range<1>(16u)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            using vec4 = sycl::vec<bf16, 4>;
+            constexpr int kD = 128;
+            constexpr int kHalf = 64;
+            const auto sg = item.get_sub_group();
+            const int lid = static_cast<int>(sg.get_local_linear_id());
+            const int gid = static_cast<int>(item.get_group(0));
+            const int global_row = gid / per_row_heads;
+            const int local_h = gid - global_row * per_row_heads;
+            const int s = global_row / block_size;
+            const int row_in_blk = global_row - s * block_size;
+            const float pos = static_cast<float>(slots.start_pos[s] + row_in_blk);
+
+            const bool is_k = (local_h >= num_heads_q);
+            const int head = is_k ? (local_h - num_heads_q) : local_h;
+            bf16* ptr = is_k
+                ? (k_all + static_cast<size_t>(global_row) * k_stride + static_cast<size_t>(head) * kD)
+                : (q_all + static_cast<size_t>(global_row) * q_stride + static_cast<size_t>(head) * kD);
+            const bf16* nw = is_k ? k_norm_weight : q_norm_weight;
+
+            vec4 x0 = reinterpret_cast<const vec4*>(ptr)[lid];
+            vec4 x1 = reinterpret_cast<const vec4*>(ptr + kHalf)[lid];
+            float sum_sq = 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const float v0 = static_cast<float>(x0[kk]);
+                const float v1 = static_cast<float>(x1[kk]);
+                sum_sq = sycl::fma(v0, v0, sum_sq);
+                sum_sq = sycl::fma(v1, v1, sum_sq);
+            }
+            const float inv_rms = sycl::rsqrt(
+                sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>{}) * (1.0f / static_cast<float>(kD)) + eps);
+            const vec4 w0 = reinterpret_cast<const vec4*>(nw)[lid];
+            const vec4 w1 = reinterpret_cast<const vec4*>(nw + kHalf)[lid];
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int d = lid * 4 + kk;
+                const float a = static_cast<float>(x0[kk]) * inv_rms * static_cast<float>(w0[kk]);
+                const float b = static_cast<float>(x1[kk]) * inv_rms * static_cast<float>(w1[kk]);
+                const float freq = sycl::native::exp2(-static_cast<float>(d) * log2_theta_over_64);
+                const float ang = pos * freq;
+                const float cs = sycl::native::cos(ang);
+                const float sn = sycl::native::sin(ang);
+                x0[kk] = bf16(a * cs - b * sn);
+                x1[kk] = bf16(b * cs + a * sn);
+            }
+            reinterpret_cast<vec4*>(ptr)[lid] = x0;
+            reinterpret_cast<vec4*>(ptr + kHalf)[lid] = x1;
+        });
+    return true;
+}
+
 void dflash2_row_topk_bf16(
     Context& ctx,
     const bf16* logits,
@@ -373,15 +523,22 @@ void dflash2_row_topk_bf16(
     }
     const int num_chunks = dflash2_topk_num_chunks(vocab_size);
     constexpr int kWg = 256;
+    constexpr int kNumSg = kWg / 16; // 16 subgroups
 
-    // Stage 1: Per-(row, chunk) top-k over up to 1024 columns
+    // Stage 1: Per-(row, chunk) top-k over up to 1024 columns.
+    // Subgroup-first register reduction cuts barriers 5x vs 8-step SLM tree!
     const size_t total_chunks = static_cast<size_t>(rows) * static_cast<size_t>(num_chunks);
     ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> sm_val(sycl::range<1>(kWg), cgh);
-        sycl::local_accessor<int32_t, 1> sm_id(sycl::range<1>(kWg), cgh);
+        sycl::local_accessor<float, 1> sm_val(sycl::range<1>(kNumSg), cgh);
+        sycl::local_accessor<int32_t, 1> sm_id(sycl::range<1>(kNumSg), cgh);
+        sycl::local_accessor<float, 1> win_val_sm(sycl::range<1>(1), cgh);
+        sycl::local_accessor<int32_t, 1> win_id_sm(sycl::range<1>(1), cgh);
         cgh.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(total_chunks * kWg), sycl::range<1>(kWg)),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const auto sg = item.get_sub_group();
+                const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                const int lane = static_cast<int>(sg.get_local_linear_id());
                 const size_t grp = item.get_group(0);
                 const int lid = static_cast<int>(item.get_local_id(0));
                 const int row = static_cast<int>(grp / static_cast<size_t>(num_chunks));
@@ -389,17 +546,28 @@ void dflash2_row_topk_bf16(
                 const int col_base = chunk * kTopkChunkSize;
                 const bf16* row_ptr = logits + static_cast<size_t>(row) * static_cast<size_t>(vocab_size);
 
-                // Each thread holds 4 elements (256 * 4 = 1024)
+                // Each thread holds 4 elements (coalesced vec4 when aligned).
                 float v[4];
                 int32_t id[4];
-                for (int j = 0; j < 4; ++j) {
-                    const int col = col_base + lid + j * kWg;
-                    if (col < vocab_size) {
-                        v[j] = static_cast<float>(row_ptr[col]);
-                        id[j] = col;
-                    } else {
-                        v[j] = -std::numeric_limits<float>::infinity();
-                        id[j] = vocab_size;
+                const int col0 = col_base + lid * 4;
+                if (col0 + 3 < vocab_size && ((vocab_size & 3) == 0)) {
+                    const auto qv = *reinterpret_cast<const sycl::vec<bf16, 4>*>(row_ptr + col0);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        v[j] = static_cast<float>(qv[j]);
+                        id[j] = col0 + j;
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int col = col0 + j;
+                        if (col < vocab_size) {
+                            v[j] = static_cast<float>(row_ptr[col]);
+                            id[j] = col;
+                        } else {
+                            v[j] = -std::numeric_limits<float>::infinity();
+                            id[j] = vocab_size;
+                        }
                     }
                 }
 
@@ -407,50 +575,61 @@ void dflash2_row_topk_bf16(
                 for (int t = 0; t < k; ++t) {
                     float best_v = -std::numeric_limits<float>::infinity();
                     int32_t best_id = vocab_size;
+#pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         if (v[j] > best_v || (v[j] == best_v && id[j] < best_id)) {
                             best_v = v[j];
                             best_id = id[j];
                         }
                     }
-                    sm_val[lid] = best_v;
-                    sm_id[lid] = best_id;
-                    item.barrier(sycl::access::fence_space::local_space);
-                    for (int stride = kWg / 2; stride > 0; stride >>= 1) {
-                        if (lid < stride) {
-                            const float ov = sm_val[lid + stride];
-                            const int32_t oi = sm_id[lid + stride];
-                            if (ov > sm_val[lid] || (ov == sm_val[lid] && oi < sm_id[lid])) {
-                                sm_val[lid] = ov;
-                                sm_id[lid] = oi;
-                            }
+                    // Register-only subgroup argmax with lowest-ID tie-break.
+                    const float sg_max = sycl::reduce_over_group(sg, best_v, sycl::maximum<float>{});
+                    const int32_t sg_best_id = sycl::reduce_over_group(
+                        sg, (best_v == sg_max) ? best_id : vocab_size, sycl::minimum<int32_t>{});
+                    if (lane == 0) {
+                        sm_val[sg_id] = sg_max;
+                        sm_id[sg_id] = sg_best_id;
+                    }
+                    sycl::group_barrier(item.get_group(), sycl::memory_scope::work_group);
+                    if (sg_id == 0) {
+                        const float sv = sm_val[lane];
+                        const int32_t si = sm_id[lane];
+                        const float g_max = sycl::reduce_over_group(sg, sv, sycl::maximum<float>{});
+                        const int32_t g_id = sycl::reduce_over_group(
+                            sg, (sv == g_max) ? si : vocab_size, sycl::minimum<int32_t>{});
+                        if (lane == 0) {
+                            win_val_sm[0] = g_max;
+                            win_id_sm[0] = g_id;
+                            scratch_vals[out_off + t] = g_max;
+                            scratch_ids[out_off + t] = g_id;
                         }
-                        item.barrier(sycl::access::fence_space::local_space);
                     }
-                    const float win_v = sm_val[0];
-                    const int32_t win_id = sm_id[0];
-                    if (lid == 0) {
-                        scratch_vals[out_off + t] = win_v;
-                        scratch_ids[out_off + t] = win_id;
-                    }
+                    sycl::group_barrier(item.get_group(), sycl::memory_scope::work_group);
+                    const int32_t win_id = win_id_sm[0];
+#pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         if (id[j] == win_id) {
                             v[j] = -std::numeric_limits<float>::infinity();
                         }
                     }
-                    item.barrier(sycl::access::fence_space::local_space);
                 }
             });
     });
 
-    // Stage 2: Merge all num_chunks * k candidates per row -> final top-k with optional transform
+    // Stage 2: Merge all num_chunks * k candidates per row -> final top-k with optional transform.
+    // Subgroup-first register reduction cuts barriers 5x here too!
     const int n_cand = num_chunks * k;
     ctx.queue().submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> sm_val(sycl::range<1>(kWg), cgh);
-        sycl::local_accessor<int32_t, 1> sm_id(sycl::range<1>(kWg), cgh);
+        sycl::local_accessor<float, 1> sm_val(sycl::range<1>(kNumSg), cgh);
+        sycl::local_accessor<int32_t, 1> sm_id(sycl::range<1>(kNumSg), cgh);
+        sycl::local_accessor<float, 1> win_val_sm(sycl::range<1>(1), cgh);
+        sycl::local_accessor<int32_t, 1> win_id_sm(sycl::range<1>(1), cgh);
         cgh.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kWg), sycl::range<1>(kWg)),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const auto sg = item.get_sub_group();
+                const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                const int lane = static_cast<int>(sg.get_local_linear_id());
                 const int row = static_cast<int>(item.get_group(0));
                 const int lid = static_cast<int>(item.get_local_id(0));
                 float* rv = scratch_vals + static_cast<size_t>(row) * static_cast<size_t>(n_cand);
@@ -469,34 +648,36 @@ void dflash2_row_topk_bf16(
                             best_pos = idx;
                         }
                     }
-                    sm_val[lid] = best_v;
-                    sm_id[lid] = best_id;
-                    item.barrier(sycl::access::fence_space::local_space);
-                    for (int stride = kWg / 2; stride > 0; stride >>= 1) {
-                        if (lid < stride) {
-                            const float ov = sm_val[lid + stride];
-                            const int32_t oi = sm_id[lid + stride];
-                            if (ov > sm_val[lid] || (ov == sm_val[lid] && oi < sm_id[lid])) {
-                                sm_val[lid] = ov;
-                                sm_id[lid] = oi;
-                            }
-                        }
-                        item.barrier(sycl::access::fence_space::local_space);
+                    const float sg_max = sycl::reduce_over_group(sg, best_v, sycl::maximum<float>{});
+                    const int32_t sg_best_id = sycl::reduce_over_group(
+                        sg, (best_v == sg_max) ? best_id : vocab_size, sycl::minimum<int32_t>{});
+                    if (lane == 0) {
+                        sm_val[sg_id] = sg_max;
+                        sm_id[sg_id] = sg_best_id;
                     }
-                    const float win_v = sm_val[0];
-                    const int32_t win_id = sm_id[0];
+                    sycl::group_barrier(item.get_group(), sycl::memory_scope::work_group);
+                    if (sg_id == 0) {
+                        const float sv = sm_val[lane];
+                        const int32_t si = sm_id[lane];
+                        const float g_max = sycl::reduce_over_group(sg, sv, sycl::maximum<float>{});
+                        const int32_t g_id = sycl::reduce_over_group(
+                            sg, (sv == g_max) ? si : vocab_size, sycl::minimum<int32_t>{});
+                        if (lane == 0) {
+                            win_val_sm[0] = g_max;
+                            win_id_sm[0] = g_id;
+                            float x = g_max * output_multiplier;
+                            if (softcap > 0.0f) {
+                                x = sycl::tanh(x / softcap) * softcap;
+                            }
+                            out_ids_dev[static_cast<size_t>(row) * k + t] = g_id;
+                            out_vals_dev[static_cast<size_t>(row) * k + t] = x;
+                        }
+                    }
+                    sycl::group_barrier(item.get_group(), sycl::memory_scope::work_group);
+                    const int32_t win_id = win_id_sm[0];
                     if (best_pos >= 0 && best_id == win_id) {
                         rv[best_pos] = -std::numeric_limits<float>::infinity();
                     }
-                    if (lid == 0) {
-                        float x = win_v * output_multiplier;
-                        if (softcap > 0.0f) {
-                            x = sycl::tanh(x / softcap) * softcap;
-                        }
-                        out_ids_dev[static_cast<size_t>(row) * k + t] = win_id;
-                        out_vals_dev[static_cast<size_t>(row) * k + t] = x;
-                    }
-                    item.barrier(sycl::access::fence_space::local_space);
                 }
             });
     });
@@ -659,6 +840,151 @@ void dflash2_selector_greedy_host(
     }
 }
 
+void dflash2_selector_tree_host(
+    const bf16* proj_h_host,
+    const int32_t* cand_ids_host,
+    const float* unary_vals_host,
+    const bf16* pred_codebook_host,
+    const bf16* succ_codebook_host,
+    int slots,
+    int top_k,
+    int rank,
+    int vocab_size,
+    int anchor_token_id,
+    int max_nodes,
+    DFlash2DraftTree& out_tree,
+    const std::vector<int>* banned_tokens,
+    int max_children_per_node) {
+    out_tree = {};
+    if (slots <= 0 || top_k <= 0 || rank <= 0 || max_nodes < 1) return;
+    if (anchor_token_id < 0 || anchor_token_id >= vocab_size) {
+        throw std::out_of_range("dflash2_selector_tree_host: anchor_token_id out of vocab range");
+    }
+    const int target_nodes = std::min({max_nodes, DFlash2DraftTree::kMaxNodes, slots + 1});
+    const int child_cap = std::clamp(max_children_per_node, 1, top_k);
+
+    auto is_banned = [&](int32_t cid) -> bool {
+        if (!banned_tokens || banned_tokens->empty()) return false;
+        return std::find(banned_tokens->begin(), banned_tokens->end(), static_cast<int>(cid)) != banned_tokens->end();
+    };
+
+    out_tree.num_nodes = 1;
+    out_tree.tokens[0] = anchor_token_id;
+    out_tree.parent[0] = -1;
+    out_tree.depth[0] = 0;
+    out_tree.anc_mask[0] = 1u;
+    out_tree.cum_logp[0] = 0.0f;
+    out_tree.margins[0] = 0.0f;
+    if (target_nodes == 1) return;
+
+    alignas(32) float ctx_stack[512];
+    std::vector<float> ctx_heap;
+    float* ctx_vec = (rank <= 512) ? ctx_stack : (ctx_heap.resize(static_cast<size_t>(rank)), ctx_heap.data());
+    std::vector<float> scores(static_cast<size_t>(top_k));
+    std::vector<int> order(static_cast<size_t>(top_k));
+
+    struct FrontierCand {
+        float cum_logp;
+        float margin;
+        int32_t token;
+        int8_t parent;
+        int8_t depth;
+    };
+    std::vector<FrontierCand> frontier;
+    frontier.reserve(static_cast<size_t>(target_nodes) * static_cast<size_t>(child_cap));
+
+    auto expand_node = [&](int node_idx) {
+        const int e = static_cast<int>(out_tree.depth[node_idx]);
+        if (e >= slots) return;
+        const int32_t prev_id = out_tree.tokens[node_idx];
+        const float parent_logp = out_tree.cum_logp[node_idx];
+        const int32_t* c_ids = cand_ids_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
+        const float* u_vals = unary_vals_host + static_cast<size_t>(e) * static_cast<size_t>(top_k);
+
+        for (int c = 0; c < top_k; ++c) {
+            const int32_t cid = c_ids[c];
+            if (cid < 0 || cid >= vocab_size) {
+                throw std::out_of_range("dflash2_selector_tree_host: candidate_id out of vocab range");
+            }
+            prefetch_bf16_row(succ_codebook_host + static_cast<size_t>(cid) * static_cast<size_t>(rank), rank);
+        }
+        const bf16* pred_row = pred_codebook_host + static_cast<size_t>(prev_id) * static_cast<size_t>(rank);
+        const bf16* h_row = proj_h_host + static_cast<size_t>(e) * static_cast<size_t>(rank);
+        for (int r = 0; r < rank; ++r) {
+            const bf16 prod = bf16(static_cast<float>(pred_row[r]) * static_cast<float>(h_row[r]));
+            ctx_vec[static_cast<size_t>(r)] = static_cast<float>(prod);
+        }
+
+        float max_s = -std::numeric_limits<float>::infinity();
+        int valid_cnt = 0;
+        for (int c = 0; c < top_k; ++c) {
+            const int32_t cid = c_ids[c];
+            const bf16* succ_row = succ_codebook_host + static_cast<size_t>(cid) * static_cast<size_t>(rank);
+            const float s = u_vals[c] + dot_f32_bf16_host(ctx_vec, succ_row, rank);
+            scores[static_cast<size_t>(c)] = s;
+            if (!is_banned(cid)) {
+                order[static_cast<size_t>(valid_cnt++)] = c;
+                if (s > max_s) max_s = s;
+            }
+        }
+        if (valid_cnt == 0) {
+            for (int c = 0; c < top_k; ++c) {
+                order[static_cast<size_t>(c)] = c;
+                if (scores[static_cast<size_t>(c)] > max_s) max_s = scores[static_cast<size_t>(c)];
+            }
+            valid_cnt = top_k;
+        }
+        double sum_exp = 0.0;
+        for (int i = 0; i < valid_cnt; ++i) {
+            sum_exp += std::exp(static_cast<double>(scores[static_cast<size_t>(order[static_cast<size_t>(i)])] - max_s));
+        }
+        const float log_z = max_s + static_cast<float>(std::log(sum_exp > 0.0 ? sum_exp : 1.0));
+
+        const int keep = std::min(child_cap, valid_cnt);
+        std::partial_sort(
+            order.begin(), order.begin() + keep, order.begin() + valid_cnt,
+            [&](int a, int b) {
+                return scores[static_cast<size_t>(a)] > scores[static_cast<size_t>(b)];
+            });
+        const float top_margin = (valid_cnt >= 2)
+            ? (scores[static_cast<size_t>(order[0])] - scores[static_cast<size_t>(order[1])])
+            : 100.0f;
+        for (int i = 0; i < keep; ++i) {
+            const int c = order[static_cast<size_t>(i)];
+            const float logp = scores[static_cast<size_t>(c)] - log_z;
+            const float m = (i == 0) ? top_margin : 0.0f;
+            frontier.push_back(FrontierCand{
+                parent_logp + logp, m, c_ids[c],
+                static_cast<int8_t>(node_idx), static_cast<int8_t>(e + 1)});
+        }
+    };
+
+    expand_node(0);
+    while (out_tree.num_nodes < target_nodes && !frontier.empty()) {
+        size_t best_i = 0;
+        for (size_t i = 1; i < frontier.size(); ++i) {
+            if (frontier[i].cum_logp > frontier[best_i].cum_logp) {
+                best_i = i;
+            }
+        }
+        const FrontierCand chosen = frontier[best_i];
+        frontier[best_i] = frontier.back();
+        frontier.pop_back();
+
+        const int nid = out_tree.num_nodes++;
+        out_tree.tokens[nid] = chosen.token;
+        out_tree.parent[nid] = chosen.parent;
+        out_tree.depth[nid] = chosen.depth;
+        out_tree.anc_mask[nid] = static_cast<uint16_t>(
+            out_tree.anc_mask[chosen.parent] | (1u << nid));
+        out_tree.cum_logp[nid] = chosen.cum_logp;
+        out_tree.margins[nid] = chosen.margin;
+        if (out_tree.num_nodes < target_nodes && chosen.depth < slots) {
+            expand_node(nid);
+        }
+    }
+}
+
 void dflash2_selector_sample_host(
     const bf16* proj_h_host,
     const int32_t* cand_ids_host,
@@ -813,7 +1139,8 @@ void dflash2_selector_greedy_device(
     int rank,
     int vocab_size,
     int anchor_token_id,
-    int32_t* out_tokens_dev) {
+    int32_t* out_tokens_dev,
+    float* out_margins_dev) {
     if (slots <= 0 || top_k <= 0 || rank <= 0) return;
     if (top_k > kTopkMaxK || rank > 512) {
         throw std::invalid_argument("dflash2_selector_greedy_device: top_k or rank exceeds limits");
@@ -841,6 +1168,7 @@ void dflash2_selector_greedy_device(
                     item.barrier(sycl::access::fence_space::local_space);
 
                     float best_score = -std::numeric_limits<float>::infinity();
+                    float second_score = -std::numeric_limits<float>::infinity();
                     int32_t best_tok = 0;
                     const int32_t* c_ids = cand_ids_dev + static_cast<size_t>(e) * static_cast<size_t>(top_k);
                     const float* u_vals = unary_vals_dev + static_cast<size_t>(e) * static_cast<size_t>(top_k);
@@ -861,14 +1189,20 @@ void dflash2_selector_greedy_device(
                         if (lid == 0) {
                             const float sc = u_vals[c] + sm_red[0];
                             if (sc > best_score) {
+                                second_score = best_score;
                                 best_score = sc;
                                 best_tok = cid;
+                            } else if (sc > second_score) {
+                                second_score = sc;
                             }
                         }
                         item.barrier(sycl::access::fence_space::local_space);
                     }
                     if (lid == 0) {
                         out_tokens_dev[e] = best_tok;
+                        if (out_margins_dev) {
+                            out_margins_dev[e] = (second_score > -1e30f) ? (best_score - second_score) : 100.0f;
+                        }
                         sm_prev[0] = best_tok;
                     }
                     item.barrier(sycl::access::fence_space::local_space);
@@ -887,6 +1221,27 @@ void dflash2_scatter_tap_bf16(
     int num_taps,
     int tap_idx) {
     if (rows <= 0 || hidden_size <= 0 || tap_idx < 0 || tap_idx >= num_taps) return;
+    if (((hidden_size & 7) == 0) &&
+        ((reinterpret_cast<std::uintptr_t>(src_hidden) |
+          reinterpret_cast<std::uintptr_t>(dst_concat)) & 15u) == 0) {
+        const int h8 = hidden_size >> 3;
+        const size_t dst_stride8 = static_cast<size_t>(num_taps) * static_cast<size_t>(h8);
+        const size_t tap_off8 = static_cast<size_t>(tap_idx) * static_cast<size_t>(h8);
+        const size_t wg_c = 128;
+        const size_t g_c = ((static_cast<size_t>(h8) + wg_c - 1) / wg_c) * wg_c;
+        const auto* sv = reinterpret_cast<const sycl::vec<bf16, 8>*>(src_hidden);
+        auto* dv = reinterpret_cast<sycl::vec<bf16, 8>*>(dst_concat);
+        ctx.queue().parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(rows), g_c),
+                              sycl::range<2>(1, wg_c)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                const size_t row = item.get_global_id(0);
+                const size_t col8 = item.get_global_id(1);
+                if (col8 >= static_cast<size_t>(h8)) return;
+                dv[row * dst_stride8 + tap_off8 + col8] = sv[row * static_cast<size_t>(h8) + col8];
+            });
+        return;
+    }
     const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(hidden_size);
     const size_t wg = 256;
     const size_t global = ((total + wg - 1) / wg) * wg;
@@ -903,6 +1258,34 @@ void dflash2_scatter_tap_bf16(
                 dst_concat[row * dst_stride + tap_off + col] = src_hidden[idx];
             });
     });
+}
+
+void dflash2_pack_pred_rows_bf16(
+    Context& ctx,
+    const bf16* src_hidden,
+    bf16* dst_pred,
+    int c,
+    int block_size,
+    int hidden_size) {
+    const int prop = block_size - 1;
+    if (c <= 0 || prop <= 0 || hidden_size <= 0) return;
+    const int h8 = hidden_size >> 3;
+    const size_t wg_c = 128;
+    const size_t g_c = ((static_cast<size_t>(h8) + wg_c - 1) / wg_c) * wg_c;
+    const auto* sv = reinterpret_cast<const sycl::vec<bf16, 8>*>(src_hidden);
+    auto* dv = reinterpret_cast<sycl::vec<bf16, 8>*>(dst_pred);
+    ctx.queue().parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(c * prop), g_c),
+                          sycl::range<2>(1, wg_c)),
+        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+            const int dst_r = static_cast<int>(item.get_global_id(0));
+            const int col8 = static_cast<int>(item.get_global_id(1));
+            if (col8 >= h8) return;
+            const int s = dst_r / prop;
+            const int j = dst_r - s * prop;
+            const int src_r = s * block_size + 1 + j;
+            dv[static_cast<size_t>(dst_r) * h8 + col8] = sv[static_cast<size_t>(src_r) * h8 + col8];
+        });
 }
 
 } // namespace ops

@@ -32,15 +32,19 @@ struct CachedL0Kernel {
 
 struct KernelCacheKey {
     ze_context_handle_t zctx = nullptr;
+    ze_device_handle_t zdev = nullptr;
     std::string name;
     bool operator==(const KernelCacheKey& o) const {
-        return zctx == o.zctx && name == o.name;
+        return zctx == o.zctx && zdev == o.zdev && name == o.name;
     }
 };
 
 struct KernelCacheHash {
     size_t operator()(const KernelCacheKey& k) const {
-        return std::hash<void*>{}(k.zctx) ^ (std::hash<std::string>{}(k.name) << 1);
+        size_t h = std::hash<void*>{}(k.zctx);
+        h ^= std::hash<void*>{}(k.zdev) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string>{}(k.name) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
     }
 };
 
@@ -48,7 +52,7 @@ template <typename KernelT>
 ze_kernel_handle_t get_or_load_l0_kernel(aurex::Context& actx, const char* name, uint32_t expected_args) {
     static std::mutex s_mu;
     static std::unordered_map<KernelCacheKey, std::unique_ptr<CachedL0Kernel>, KernelCacheHash> s_cache;
-    KernelCacheKey key{actx.ze_context(), name};
+    KernelCacheKey key{actx.ze_context(), actx.ze_device(), name};
     std::lock_guard<std::mutex> lock(s_mu);
     auto it = s_cache.find(key);
     if (it != s_cache.end()) return it->second->zk;
@@ -1061,7 +1065,7 @@ void launch_lmhead_w8_esimd_l0(aurex::Context& actx, ze_command_list_handle_t cl
 // --- 10. Zero-Barrier Subgroup-16 Split-K FlashDecoding (HeadDim = 128 or 256) ---
 constexpr int kDf2AttnSplitKWgSgs = 8; // 8 subgroups x 16 lanes = 128 threads/WG
 
-template <int HeadDim>
+template <int HeadDim, int QTile = 1>
 struct DFlash2BlockAttnSplitKStage1Kernel {
     const bf16* q;
     const bf16* k_cur;
@@ -1085,121 +1089,228 @@ struct DFlash2BlockAttnSplitKStage1Kernel {
         const int sg_id = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
         const int global_sg = static_cast<int>(item.get_group(0)) * kDf2AttnSplitKWgSgs + sg_id;
-        const int total_qh = block_size * num_heads;
-        if (global_sg >= total_qh * kDFlash2AttnSplitK) return;
+        const int q_tiles = (block_size + QTile - 1) / QTile;
+        const int total_qth = q_tiles * num_heads;
+        if (global_sg >= total_qth * kDFlash2AttnSplitK) return;
 
         // Map consecutive subgroups within the same WG (8 subgroups/WG) to GQA heads
-        // sharing the SAME (q_idx, kv_head, split) so all 8 subgroups read the exact
-        // same KV cache lines in lockstep (100% L1 hit, up to 8x less L2/VRAM KV traffic!).
+        // sharing the SAME (qt_idx, kv_head, split) so all subgroups read the exact
+        // same KV cache lines in lockstep (L1 hit), while each subgroup reuses every
+        // loaded K/V vector across QTile consecutive query rows (QTile x less traffic).
         const int gqa_rep = num_heads / num_kv_heads;
         const int gqa_idx = global_sg % gqa_rep;
         const int rest0 = global_sg / gqa_rep;
         const int split = rest0 % kDFlash2AttnSplitK;
         const int rest1 = rest0 / kDFlash2AttnSplitK;
         const int kh = rest1 % num_kv_heads;
-        const int q_idx = rest1 / num_kv_heads;
+        const int qt_idx = rest1 / num_kv_heads;
         const int h = kh * gqa_rep + gqa_idx;
-        const int qh = q_idx * num_heads + h;
+        const int q_base = qt_idx * QTile;
+        const int qt_rem = block_size - q_base;
+        const int qt_count = (qt_rem < QTile) ? qt_rem : QTile;
         const int prefix_len = d_prefix_len[0];
-        const int q_pos = prefix_len + q_idx;
 
-        int kv_start = 0;
-        if (sliding_window > 0) {
-            const int win_min = q_pos - sliding_window + 1;
-            if (win_min > kv_start) kv_start = win_min;
+        int win_start[QTile];
+        int block_end[QTile];
+#pragma unroll
+        for (int t = 0; t < QTile; ++t) {
+            const int qi = (t < qt_count) ? (q_base + t) : (q_base + qt_count - 1);
+            const int q_pos = prefix_len + qi;
+            int ws = 0;
+            if (sliding_window > 0) {
+                const int win_min = q_pos - sliding_window + 1;
+                if (win_min > ws) ws = win_min;
+            }
+            win_start[t] = ws;
+            block_end[t] = is_causal ? (qi + 1) : block_size;
         }
-        const int block_end = is_causal ? (q_idx + 1) : block_size;
+        const int kv_start = win_start[0];
+        const int win_start_max = win_start[QTile - 1];
         const int prefix_count = (prefix_len > kv_start) ? (prefix_len - kv_start) : 0;
-        const int total_steps = prefix_count + block_end;
+        const int max_block_end = block_end[QTile - 1];
+        const int total_steps = prefix_count + max_block_end;
 
         const int chunk = (total_steps + kDFlash2AttnSplitK - 1) / kDFlash2AttnSplitK;
         const int s_beg = split * chunk;
         const int s_end = (s_beg + chunk < total_steps) ? (s_beg + chunk) : total_steps;
-        const size_t ml_idx = static_cast<size_t>(qh) * kDFlash2AttnSplitK + static_cast<size_t>(split);
 
         if (s_beg >= s_end) {
             if (lane == 0) {
-                partial_m[ml_idx] = -1e30f;
-                partial_l[ml_idx] = 0.0f;
+#pragma unroll
+                for (int t = 0; t < QTile; ++t) {
+                    if (t < qt_count) {
+                        const int qh = (q_base + t) * num_heads + h;
+                        const size_t ml_idx = static_cast<size_t>(qh) * kDFlash2AttnSplitK + static_cast<size_t>(split);
+                        partial_m[ml_idx] = -1e30f;
+                        partial_l[ml_idx] = 0.0f;
+                    }
+                }
             }
             return;
         }
 
         constexpr float kLog2E = 1.4426950408889634f;
         const float scale_log2e = sycl::rsqrt(static_cast<float>(HeadDim)) * kLog2E;
-        const bf16* q_ptr = q + static_cast<size_t>(qh) * HeadDim;
         const int d_lane = lane * kElems;
-        float q_reg[kElems];
-        float acc[kElems];
-        {
-            const auto qv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(q_ptr + d_lane);
+        float q_reg[QTile][kElems];
+        float acc[QTile][kElems];
+        float m_val[QTile];
+        float l_val[QTile];
 #pragma unroll
-            for (int e = 0; e < kElems; ++e) {
-                q_reg[e] = static_cast<float>(qv[e]) * scale_log2e;
-                acc[e] = 0.0f;
-            }
-        }
-        float m_val = -1e30f; // stored in log2 space; converted back to ln at end
-        float l_val = 0.0f;
-
-        for (int step = s_beg; step < s_end; ++step) {
-            const bf16* k_ptr = nullptr;
-            const bf16* v_ptr = nullptr;
-            if (step < prefix_count) {
-                const int kv_pos = kv_start + step;
-                const int slot = kv_pos % kv_capacity;
-                const size_t off = (static_cast<size_t>(slot) * static_cast<size_t>(num_kv_heads) + kh) *
-                                   static_cast<size_t>(HeadDim);
-                k_ptr = k_cache + off;
-                v_ptr = v_cache + off;
-            } else {
-                const int b_idx = step - prefix_count;
-                const size_t off = (static_cast<size_t>(b_idx) * static_cast<size_t>(num_kv_heads) + kh) *
-                                   static_cast<size_t>(HeadDim);
-                k_ptr = k_cur + off;
-                v_ptr = v_cur + off;
-            }
-
-            const auto kv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(k_ptr + d_lane);
-            float dot = 0.0f;
-#pragma unroll
-            for (int e = 0; e < kElems; ++e) {
-                dot = sycl::fma(q_reg[e], static_cast<float>(kv[e]), dot);
-            }
-            const float score2 = sycl::reduce_over_group(sg, dot, sycl::plus<float>{});
-            const auto vv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(v_ptr + d_lane);
-            if (score2 > m_val) {
-                const float exp_old = (m_val <= -1e20f) ? 0.0f : sycl::native::exp2(m_val - score2);
-                l_val = l_val * exp_old + 1.0f;
+        for (int t = 0; t < QTile; ++t) {
+            m_val[t] = -1e30f; // stored in log2 space; converted back to ln at end
+            l_val[t] = 0.0f;
+            if (t < qt_count) {
+                const int qh = (q_base + t) * num_heads + h;
+                const bf16* q_ptr = q + static_cast<size_t>(qh) * HeadDim;
+                const auto qv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(q_ptr + d_lane);
 #pragma unroll
                 for (int e = 0; e < kElems; ++e) {
-                    acc[e] = sycl::fma(acc[e], exp_old, static_cast<float>(vv[e]));
+                    q_reg[t][e] = static_cast<float>(qv[e]) * scale_log2e;
+                    acc[t][e] = 0.0f;
                 }
-                m_val = score2;
             } else {
-                const float exp_cur = sycl::native::exp2(score2 - m_val);
-                l_val += exp_cur;
 #pragma unroll
                 for (int e = 0; e < kElems; ++e) {
-                    acc[e] = sycl::fma(exp_cur, static_cast<float>(vv[e]), acc[e]);
+                    q_reg[t][e] = 0.0f;
+                    acc[t][e] = 0.0f;
                 }
             }
         }
-        if (m_val > -1e20f) {
-            m_val *= 0.6931471805599453f; // convert log2 max back to natural-log for Stage2
+
+        const size_t kv_stride = static_cast<size_t>(num_kv_heads) * static_cast<size_t>(HeadDim);
+        const size_t kh_off = static_cast<size_t>(kh) * static_cast<size_t>(HeadDim) + static_cast<size_t>(d_lane);
+
+        const int prefix_end = (s_end < prefix_count) ? s_end : prefix_count;
+        if (s_beg < prefix_end) {
+            int kv_pos = kv_start + s_beg;
+            int slot = kv_pos % kv_capacity;
+            size_t kv_off = static_cast<size_t>(slot) * kv_stride + kh_off;
+            const size_t kv_wrap_off = static_cast<size_t>(kv_capacity) * kv_stride;
+            for (int step = s_beg; step < prefix_end; ++step) {
+                const auto kv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(k_cache + kv_off);
+                float kf[kElems];
+#pragma unroll
+                for (int e = 0; e < kElems; ++e) kf[e] = static_cast<float>(kv[e]);
+                float dot[QTile];
+#pragma unroll
+                for (int t = 0; t < QTile; ++t) {
+                    float d = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < kElems; ++e) d = sycl::fma(q_reg[t][e], kf[e], d);
+                    dot[t] = d;
+                }
+                const auto vv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(v_cache + kv_off);
+                float vf[kElems];
+#pragma unroll
+                for (int e = 0; e < kElems; ++e) vf[e] = static_cast<float>(vv[e]);
+
+                if (kv_pos >= win_start_max) {
+#pragma unroll
+                    for (int t = 0; t < QTile; ++t) {
+                        const float score2 = sycl::reduce_over_group(sg, dot[t], sycl::plus<float>{});
+                        if (score2 > m_val[t]) {
+                            const float exp_old = (m_val[t] <= -1e20f) ? 0.0f : sycl::native::exp2(m_val[t] - score2);
+                            l_val[t] = l_val[t] * exp_old + 1.0f;
+#pragma unroll
+                            for (int e = 0; e < kElems; ++e) acc[t][e] = sycl::fma(acc[t][e], exp_old, vf[e]);
+                            m_val[t] = score2;
+                        } else {
+                            const float exp_cur = sycl::native::exp2(score2 - m_val[t]);
+                            l_val[t] += exp_cur;
+#pragma unroll
+                            for (int e = 0; e < kElems; ++e) acc[t][e] = sycl::fma(exp_cur, vf[e], acc[t][e]);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int t = 0; t < QTile; ++t) {
+                        const float score2 = sycl::reduce_over_group(sg, dot[t], sycl::plus<float>{});
+                        if (kv_pos >= win_start[t]) {
+                            if (score2 > m_val[t]) {
+                                const float exp_old = (m_val[t] <= -1e20f) ? 0.0f : sycl::native::exp2(m_val[t] - score2);
+                                l_val[t] = l_val[t] * exp_old + 1.0f;
+#pragma unroll
+                                for (int e = 0; e < kElems; ++e) acc[t][e] = sycl::fma(acc[t][e], exp_old, vf[e]);
+                                m_val[t] = score2;
+                            } else {
+                                const float exp_cur = sycl::native::exp2(score2 - m_val[t]);
+                                l_val[t] += exp_cur;
+#pragma unroll
+                                for (int e = 0; e < kElems; ++e) acc[t][e] = sycl::fma(exp_cur, vf[e], acc[t][e]);
+                            }
+                        }
+                    }
+                }
+                ++kv_pos;
+                kv_off += kv_stride;
+                if (++slot == kv_capacity) {
+                    slot = 0;
+                    kv_off -= kv_wrap_off;
+                }
+            }
         }
 
-        if (lane == 0) {
-            partial_m[ml_idx] = m_val;
-            partial_l[ml_idx] = l_val;
-        }
-        float* po = partial_o + ml_idx * static_cast<size_t>(HeadDim);
-        sycl::vec<float, kElems> out_v;
+        const int cur_beg = (s_beg > prefix_count) ? (s_beg - prefix_count) : 0;
+        const int cur_end = (s_end > prefix_count) ? (s_end - prefix_count) : 0;
+        if (cur_beg < cur_end) {
+            size_t cur_off = static_cast<size_t>(cur_beg) * kv_stride + kh_off;
+            for (int b_idx = cur_beg; b_idx < cur_end; ++b_idx) {
+                const auto kv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(k_cur + cur_off);
+                float kf[kElems];
 #pragma unroll
-        for (int e = 0; e < kElems; ++e) {
-            out_v[e] = acc[e];
+                for (int e = 0; e < kElems; ++e) kf[e] = static_cast<float>(kv[e]);
+                float dot[QTile];
+#pragma unroll
+                for (int t = 0; t < QTile; ++t) {
+                    float d = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < kElems; ++e) d = sycl::fma(q_reg[t][e], kf[e], d);
+                    dot[t] = d;
+                }
+                const auto vv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(v_cur + cur_off);
+                float vf[kElems];
+#pragma unroll
+                for (int e = 0; e < kElems; ++e) vf[e] = static_cast<float>(vv[e]);
+#pragma unroll
+                for (int t = 0; t < QTile; ++t) {
+                    const float score2 = sycl::reduce_over_group(sg, dot[t], sycl::plus<float>{});
+                    if (!is_causal || b_idx < block_end[t]) {
+                        if (score2 > m_val[t]) {
+                            const float exp_old = (m_val[t] <= -1e20f) ? 0.0f : sycl::native::exp2(m_val[t] - score2);
+                            l_val[t] = l_val[t] * exp_old + 1.0f;
+#pragma unroll
+                            for (int e = 0; e < kElems; ++e) acc[t][e] = sycl::fma(acc[t][e], exp_old, vf[e]);
+                            m_val[t] = score2;
+                        } else {
+                            const float exp_cur = sycl::native::exp2(score2 - m_val[t]);
+                            l_val[t] += exp_cur;
+#pragma unroll
+                            for (int e = 0; e < kElems; ++e) acc[t][e] = sycl::fma(exp_cur, vf[e], acc[t][e]);
+                        }
+                    }
+                }
+                cur_off += kv_stride;
+            }
         }
-        *reinterpret_cast<sycl::vec<float, kElems>*>(po + d_lane) = out_v;
+
+#pragma unroll
+        for (int t = 0; t < QTile; ++t) {
+            if (t >= qt_count) continue;
+            float mv = m_val[t];
+            if (mv > -1e20f) mv *= 0.6931471805599453f; // convert log2 max back to natural-log for Stage2
+            const int qh = (q_base + t) * num_heads + h;
+            const size_t ml_idx = static_cast<size_t>(qh) * kDFlash2AttnSplitK + static_cast<size_t>(split);
+            if (lane == 0) {
+                partial_m[ml_idx] = mv;
+                partial_l[ml_idx] = l_val[t];
+            }
+            float* po = partial_o + ml_idx * static_cast<size_t>(HeadDim);
+            sycl::vec<float, kElems> out_v;
+#pragma unroll
+            for (int e = 0; e < kElems; ++e) out_v[e] = acc[t][e];
+            *reinterpret_cast<sycl::vec<float, kElems>*>(po + d_lane) = out_v;
+        }
     }
 };
 
@@ -1253,7 +1364,7 @@ struct DFlash2BlockAttnSplitKStage2Kernel {
     }
 };
 
-template <int HeadDim>
+template <int HeadDim, int QTile = 1>
 void launch_block_attn_splitk_l0(
     aurex::Context& actx, ze_command_list_handle_t cl,
     const bf16* q, const bf16* k_cur, const bf16* v_cur,
@@ -1266,7 +1377,7 @@ void launch_block_attn_splitk_l0(
     if (false) {
         actx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
-            DFlash2BlockAttnSplitKStage1Kernel<HeadDim>{
+            DFlash2BlockAttnSplitKStage1Kernel<HeadDim, QTile>{
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                 nullptr, nullptr, nullptr, 0, 0, 0, 0, 0, 0});
         actx.sycl_queue().parallel_for(
@@ -1275,7 +1386,9 @@ void launch_block_attn_splitk_l0(
                 nullptr, nullptr, nullptr, nullptr, 0});
     }
     const int total_qh = block_size * num_heads;
-    ze_kernel_handle_t zk1 = get_or_load_l0_kernel<DFlash2BlockAttnSplitKStage1Kernel<HeadDim>>(actx, name1, 15);
+    const int q_tiles = (block_size + QTile - 1) / QTile;
+    const int total_qth = q_tiles * num_heads;
+    ze_kernel_handle_t zk1 = get_or_load_l0_kernel<DFlash2BlockAttnSplitKStage1Kernel<HeadDim, QTile>>(actx, name1, 15);
     l0_check(zeKernelSetArgumentValue(zk1, 0, sizeof(q), &q), "df2_sk1 arg0");
     l0_check(zeKernelSetArgumentValue(zk1, 1, sizeof(k_cur), &k_cur), "df2_sk1 arg1");
     l0_check(zeKernelSetArgumentValue(zk1, 2, sizeof(v_cur), &v_cur), "df2_sk1 arg2");
@@ -1292,7 +1405,7 @@ void launch_block_attn_splitk_l0(
     l0_check(zeKernelSetArgumentValue(zk1, 13, sizeof(is_causal), &is_causal), "df2_sk1 arg13");
     l0_check(zeKernelSetArgumentValue(zk1, 14, sizeof(sliding_window), &sliding_window), "df2_sk1 arg14");
     l0_check(zeKernelSetGroupSize(zk1, 128, 1, 1), "df2_sk1 setGroupSize");
-    const uint32_t wgs1 = static_cast<uint32_t>((total_qh * kDFlash2AttnSplitK + kDf2AttnSplitKWgSgs - 1) / kDf2AttnSplitKWgSgs);
+    const uint32_t wgs1 = static_cast<uint32_t>((total_qth * kDFlash2AttnSplitK + kDf2AttnSplitKWgSgs - 1) / kDf2AttnSplitKWgSgs);
     ze_group_count_t d1{wgs1, 1, 1};
     l0_check(zeCommandListAppendLaunchKernel(cl, zk1, &d1, nullptr, 0, nullptr), "df2_sk1 launch");
 
@@ -1586,25 +1699,349 @@ void append_dflash2_block_attention_splitk_ctrl_bf16_l0(
     int head_dim, int is_causal, int sliding_window) {
     if (partial_o && partial_m && partial_l) {
         if (head_dim == 128) {
-            launch_block_attn_splitk_l0<128>(
-                actx, cl, q, k_cur, v_cur, k_cache, v_cache, out, d_prefix_len,
-                partial_o, partial_m, partial_l,
-                block_size, kv_capacity, num_heads, num_kv_heads, is_causal, sliding_window,
-                "df2_attn_sk1_d128", "df2_attn_sk2_d128");
+            if (block_size >= 4) {
+                launch_block_attn_splitk_l0<128, 4>(
+                    actx, cl, q, k_cur, v_cur, k_cache, v_cache, out, d_prefix_len,
+                    partial_o, partial_m, partial_l,
+                    block_size, kv_capacity, num_heads, num_kv_heads, is_causal, sliding_window,
+                    "df2_attn_sk1_d128_q4", "df2_attn_sk2_d128");
+            } else {
+                launch_block_attn_splitk_l0<128, 1>(
+                    actx, cl, q, k_cur, v_cur, k_cache, v_cache, out, d_prefix_len,
+                    partial_o, partial_m, partial_l,
+                    block_size, kv_capacity, num_heads, num_kv_heads, is_causal, sliding_window,
+                    "df2_attn_sk1_d128", "df2_attn_sk2_d128");
+            }
             return;
         }
         if (head_dim == 256) {
-            launch_block_attn_splitk_l0<256>(
-                actx, cl, q, k_cur, v_cur, k_cache, v_cache, out, d_prefix_len,
-                partial_o, partial_m, partial_l,
-                block_size, kv_capacity, num_heads, num_kv_heads, is_causal, sliding_window,
-                "df2_attn_sk1_d256", "df2_attn_sk2_d256");
+            if (block_size >= 2) {
+                launch_block_attn_splitk_l0<256, 2>(
+                    actx, cl, q, k_cur, v_cur, k_cache, v_cache, out, d_prefix_len,
+                    partial_o, partial_m, partial_l,
+                    block_size, kv_capacity, num_heads, num_kv_heads, is_causal, sliding_window,
+                    "df2_attn_sk1_d256_q2", "df2_attn_sk2_d256");
+            } else {
+                launch_block_attn_splitk_l0<256, 1>(
+                    actx, cl, q, k_cur, v_cur, k_cache, v_cache, out, d_prefix_len,
+                    partial_o, partial_m, partial_l,
+                    block_size, kv_capacity, num_heads, num_kv_heads, is_causal, sliding_window,
+                    "df2_attn_sk1_d256", "df2_attn_sk2_d256");
+            }
             return;
         }
     }
     append_dflash2_block_attention_ctrl_bf16_l0(
         actx, cl, q, k_cur, v_cur, k_cache, v_cache, out, d_prefix_len,
         block_size, kv_capacity, num_heads, num_kv_heads, head_dim, is_causal, sliding_window);
+}
+
+void dflash2_block_attention_splitk_sycl(
+    sycl::queue& q,
+    const bf16* q_buf, const bf16* k_cur, const bf16* v_cur,
+    const bf16* k_cache, const bf16* v_cache, bf16* out,
+    const int32_t* d_prefix_len,
+    float* partial_o, float* partial_m, float* partial_l,
+    int block_size, int kv_capacity, int num_heads, int num_kv_heads,
+    int is_causal, int sliding_window) {
+    constexpr int kHeadDim = 128;
+    constexpr int kQTile = 4;
+    const int total_qh = block_size * num_heads;
+    const int q_tiles = (block_size + kQTile - 1) / kQTile;
+    const int total_qth = q_tiles * num_heads;
+    const size_t wgs1 = static_cast<size_t>((total_qth * kDFlash2AttnSplitK + kDf2AttnSplitKWgSgs - 1) / kDf2AttnSplitKWgSgs);
+    const size_t wgs2 = static_cast<size_t>((total_qh + kDf2AttnSplitKWgSgs - 1) / kDf2AttnSplitKWgSgs);
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs1 * 128u), sycl::range<1>(128u)),
+        DFlash2BlockAttnSplitKStage1Kernel<kHeadDim, kQTile>{
+            q_buf, k_cur, v_cur, k_cache, v_cache, d_prefix_len,
+            partial_o, partial_m, partial_l,
+            block_size, kv_capacity, num_heads, num_kv_heads, is_causal, sliding_window});
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs2 * 128u), sycl::range<1>(128u)),
+        DFlash2BlockAttnSplitKStage2Kernel<kHeadDim>{
+            partial_o, partial_m, partial_l, out, total_qh});
+}
+
+namespace {
+
+template <int HeadDim, int QTile>
+struct DFlash2BlockAttnSplitKBatchStage1Kernel {
+    const bf16* q_all;
+    const bf16* k_cur_all;
+    const bf16* v_cur_all;
+    DFlash2BatchAttnSlots slots;
+    const int32_t* d_prefix_lens;
+    float* partial_o_all;
+    float* partial_m_all;
+    float* partial_l_all;
+    int block_size;
+    int num_heads;
+    int num_kv_heads;
+    int is_causal;
+    int sliding_window;
+    int q_ld;
+    int kv_ld;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<2> item) const {
+        constexpr int kElems = HeadDim / 16;
+        auto sg = item.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int s = static_cast<int>(item.get_group(0));
+        const int global_sg = static_cast<int>(item.get_group(1)) * kDf2AttnSplitKWgSgs + sg_id;
+        const int q_tiles = (block_size + QTile - 1) / QTile;
+        const int total_qth = q_tiles * num_heads;
+        if (global_sg >= total_qth * kDFlash2AttnSplitK) return;
+
+        const size_t q_row_stride = static_cast<size_t>(q_ld > 0 ? q_ld : (num_heads * HeadDim));
+        const size_t kv_row_stride = static_cast<size_t>(kv_ld > 0 ? kv_ld : (num_kv_heads * HeadDim));
+        const size_t blk_q_off = static_cast<size_t>(s * block_size) * static_cast<size_t>(num_heads);
+        const bf16* q = q_all + static_cast<size_t>(s * block_size) * q_row_stride;
+        const bf16* k_cur = k_cur_all + static_cast<size_t>(s * block_size) * kv_row_stride;
+        const bf16* v_cur = v_cur_all + static_cast<size_t>(s * block_size) * kv_row_stride;
+        const bf16* k_cache = slots.k_cache[s];
+        const bf16* v_cache = slots.v_cache[s];
+        const int kv_capacity = slots.kv_capacity[s];
+        float* partial_o = partial_o_all + blk_q_off * kDFlash2AttnSplitK * HeadDim;
+        float* partial_m = partial_m_all + blk_q_off * kDFlash2AttnSplitK;
+        float* partial_l = partial_l_all + blk_q_off * kDFlash2AttnSplitK;
+
+        const int gqa_rep = num_heads / num_kv_heads;
+        const int gqa_idx = global_sg % gqa_rep;
+        const int rest0 = global_sg / gqa_rep;
+        const int split = rest0 % kDFlash2AttnSplitK;
+        const int rest1 = rest0 / kDFlash2AttnSplitK;
+        const int kh = rest1 % num_kv_heads;
+        const int qt_idx = rest1 / num_kv_heads;
+        const int h = kh * gqa_rep + gqa_idx;
+        const int q_base = qt_idx * QTile;
+        const int qt_rem = block_size - q_base;
+        const int qt_count = (qt_rem < QTile) ? qt_rem : QTile;
+        const int prefix_len = d_prefix_lens[s];
+
+        int win_start[QTile];
+        int block_end[QTile];
+#pragma unroll
+        for (int t = 0; t < QTile; ++t) {
+            const int qi = (t < qt_count) ? (q_base + t) : (q_base + qt_count - 1);
+            const int q_pos = prefix_len + qi;
+            int ws = 0;
+            if (sliding_window > 0) {
+                const int win_min = q_pos - sliding_window + 1;
+                if (win_min > ws) ws = win_min;
+            }
+            win_start[t] = ws;
+            block_end[t] = is_causal ? (qi + 1) : block_size;
+        }
+        const int kv_start = win_start[0];
+        const int win_start_max = win_start[QTile - 1];
+        const int prefix_count = (prefix_len > kv_start) ? (prefix_len - kv_start) : 0;
+        const int max_block_end = block_end[QTile - 1];
+        const int total_steps = prefix_count + max_block_end;
+
+        const int chunk = (total_steps + kDFlash2AttnSplitK - 1) / kDFlash2AttnSplitK;
+        const int s_beg = split * chunk;
+        const int s_end = (s_beg + chunk < total_steps) ? (s_beg + chunk) : total_steps;
+
+        if (s_beg >= s_end) {
+            if (lane == 0) {
+#pragma unroll
+                for (int t = 0; t < QTile; ++t) {
+                    if (t < qt_count) {
+                        const int qh = (q_base + t) * num_heads + h;
+                        const size_t ml_idx = static_cast<size_t>(qh) * kDFlash2AttnSplitK + static_cast<size_t>(split);
+                        partial_m[ml_idx] = -1e30f;
+                        partial_l[ml_idx] = 0.0f;
+                    }
+                }
+            }
+            return;
+        }
+
+        constexpr float kLog2E = 1.4426950408889634f;
+        const float scale_log2e = sycl::rsqrt(static_cast<float>(HeadDim)) * kLog2E;
+        const int d_lane = lane * kElems;
+        float q_reg[QTile][kElems];
+        float acc[QTile][kElems];
+        float m_val[QTile];
+        float l_val[QTile];
+#pragma unroll
+        for (int t = 0; t < QTile; ++t) {
+            m_val[t] = -1e30f;
+            l_val[t] = 0.0f;
+            if (t < qt_count) {
+                const auto qv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(
+                    q + static_cast<size_t>(q_base + t) * q_row_stride + static_cast<size_t>(h) * HeadDim + d_lane);
+#pragma unroll
+                for (int e = 0; e < kElems; ++e) {
+                    q_reg[t][e] = static_cast<float>(qv[e]) * scale_log2e;
+                    acc[t][e] = 0.0f;
+                }
+            } else {
+#pragma unroll
+                for (int e = 0; e < kElems; ++e) { q_reg[t][e] = 0.0f; acc[t][e] = 0.0f; }
+            }
+        }
+
+        const size_t kv_stride = static_cast<size_t>(num_kv_heads) * static_cast<size_t>(HeadDim);
+        const size_t kh_off = static_cast<size_t>(kh) * static_cast<size_t>(HeadDim) + static_cast<size_t>(d_lane);
+        const int prefix_end = (s_end < prefix_count) ? s_end : prefix_count;
+        if (s_beg < prefix_end) {
+            int kv_pos = kv_start + s_beg;
+            int slot = kv_pos % kv_capacity;
+            size_t kv_off = static_cast<size_t>(slot) * kv_stride + kh_off;
+            const size_t kv_wrap_off = static_cast<size_t>(kv_capacity) * kv_stride;
+            for (int step = s_beg; step < prefix_end; ++step) {
+                const auto kv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(k_cache + kv_off);
+                float kf[kElems];
+#pragma unroll
+                for (int e = 0; e < kElems; ++e) kf[e] = static_cast<float>(kv[e]);
+                float dot[QTile];
+#pragma unroll
+                for (int t = 0; t < QTile; ++t) {
+                    float d = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < kElems; ++e) d = sycl::fma(q_reg[t][e], kf[e], d);
+                    dot[t] = d;
+                }
+                const auto vv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(v_cache + kv_off);
+                float vf[kElems];
+#pragma unroll
+                for (int e = 0; e < kElems; ++e) vf[e] = static_cast<float>(vv[e]);
+                if (kv_pos >= win_start_max) {
+#pragma unroll
+                    for (int t = 0; t < QTile; ++t) {
+                        const float score2 = sycl::reduce_over_group(sg, dot[t], sycl::plus<float>{});
+                        if (score2 > m_val[t]) {
+                            const float exp_old = (m_val[t] <= -1e20f) ? 0.0f : sycl::native::exp2(m_val[t] - score2);
+                            l_val[t] = l_val[t] * exp_old + 1.0f;
+#pragma unroll
+                            for (int e = 0; e < kElems; ++e) acc[t][e] = sycl::fma(acc[t][e], exp_old, vf[e]);
+                            m_val[t] = score2;
+                        } else {
+                            const float exp_cur = sycl::native::exp2(score2 - m_val[t]);
+                            l_val[t] += exp_cur;
+#pragma unroll
+                            for (int e = 0; e < kElems; ++e) acc[t][e] = sycl::fma(exp_cur, vf[e], acc[t][e]);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int t = 0; t < QTile; ++t) {
+                        const float score2 = sycl::reduce_over_group(sg, dot[t], sycl::plus<float>{});
+                        if (kv_pos >= win_start[t]) {
+                            if (score2 > m_val[t]) {
+                                const float exp_old = (m_val[t] <= -1e20f) ? 0.0f : sycl::native::exp2(m_val[t] - score2);
+                                l_val[t] = l_val[t] * exp_old + 1.0f;
+#pragma unroll
+                                for (int e = 0; e < kElems; ++e) acc[t][e] = sycl::fma(acc[t][e], exp_old, vf[e]);
+                                m_val[t] = score2;
+                            } else {
+                                const float exp_cur = sycl::native::exp2(score2 - m_val[t]);
+                                l_val[t] += exp_cur;
+#pragma unroll
+                                for (int e = 0; e < kElems; ++e) acc[t][e] = sycl::fma(exp_cur, vf[e], acc[t][e]);
+                            }
+                        }
+                    }
+                }
+                ++kv_pos;
+                kv_off += kv_stride;
+                if (++slot == kv_capacity) { slot = 0; kv_off -= kv_wrap_off; }
+            }
+        }
+        const int cur_beg = (s_beg > prefix_count) ? (s_beg - prefix_count) : 0;
+        const int cur_end = (s_end > prefix_count) ? (s_end - prefix_count) : 0;
+        if (cur_beg < cur_end) {
+            size_t cur_off = static_cast<size_t>(cur_beg) * kv_row_stride + kh_off;
+            for (int b_idx = cur_beg; b_idx < cur_end; ++b_idx) {
+                const auto kv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(k_cur + cur_off);
+                float kf[kElems];
+#pragma unroll
+                for (int e = 0; e < kElems; ++e) kf[e] = static_cast<float>(kv[e]);
+                float dot[QTile];
+#pragma unroll
+                for (int t = 0; t < QTile; ++t) {
+                    float d = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < kElems; ++e) d = sycl::fma(q_reg[t][e], kf[e], d);
+                    dot[t] = d;
+                }
+                const auto vv = *reinterpret_cast<const sycl::vec<bf16, kElems>*>(v_cur + cur_off);
+                float vf[kElems];
+#pragma unroll
+                for (int e = 0; e < kElems; ++e) vf[e] = static_cast<float>(vv[e]);
+#pragma unroll
+                for (int t = 0; t < QTile; ++t) {
+                    const float score2 = sycl::reduce_over_group(sg, dot[t], sycl::plus<float>{});
+                    if (!is_causal || b_idx < block_end[t]) {
+                        if (score2 > m_val[t]) {
+                            const float exp_old = (m_val[t] <= -1e20f) ? 0.0f : sycl::native::exp2(m_val[t] - score2);
+                            l_val[t] = l_val[t] * exp_old + 1.0f;
+#pragma unroll
+                            for (int e = 0; e < kElems; ++e) acc[t][e] = sycl::fma(acc[t][e], exp_old, vf[e]);
+                            m_val[t] = score2;
+                        } else {
+                            const float exp_cur = sycl::native::exp2(score2 - m_val[t]);
+                            l_val[t] += exp_cur;
+#pragma unroll
+                            for (int e = 0; e < kElems; ++e) acc[t][e] = sycl::fma(exp_cur, vf[e], acc[t][e]);
+                        }
+                    }
+                }
+                cur_off += kv_row_stride;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < QTile; ++t) {
+            if (t >= qt_count) continue;
+            float mv = m_val[t];
+            if (mv > -1e20f) mv *= 0.6931471805599453f;
+            const int qh = (q_base + t) * num_heads + h;
+            const size_t ml_idx = static_cast<size_t>(qh) * kDFlash2AttnSplitK + static_cast<size_t>(split);
+            if (lane == 0) {
+                partial_m[ml_idx] = mv;
+                partial_l[ml_idx] = l_val[t];
+            }
+            float* po = partial_o + ml_idx * static_cast<size_t>(HeadDim);
+            sycl::vec<float, kElems> out_v;
+#pragma unroll
+            for (int e = 0; e < kElems; ++e) out_v[e] = acc[t][e];
+            *reinterpret_cast<sycl::vec<float, kElems>*>(po + d_lane) = out_v;
+        }
+    }
+};
+
+} // namespace
+
+void dflash2_block_attention_splitk_batch_sycl(
+    sycl::queue& q,
+    const bf16* q_all, const bf16* k_cur_all, const bf16* v_cur_all,
+    const DFlash2BatchAttnSlots& slots, bf16* out_all,
+    const int32_t* d_prefix_lens,
+    float* partial_o, float* partial_m, float* partial_l,
+    int c, int block_size, int num_heads, int num_kv_heads,
+    int is_causal, int sliding_window,
+    int q_ld, int kv_ld) {
+    constexpr int kHeadDim = 128;
+    constexpr int kQTile = 4;
+    const int total_qh = c * block_size * num_heads;
+    const int q_tiles = (block_size + kQTile - 1) / kQTile;
+    const int total_qth = q_tiles * num_heads;
+    const size_t wgs1 = static_cast<size_t>((total_qth * kDFlash2AttnSplitK + kDf2AttnSplitKWgSgs - 1) / kDf2AttnSplitKWgSgs);
+    const size_t wgs2 = static_cast<size_t>((total_qh + kDf2AttnSplitKWgSgs - 1) / kDf2AttnSplitKWgSgs);
+    q.parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(c), wgs1 * 128u),
+                          sycl::range<2>(1, 128u)),
+        DFlash2BlockAttnSplitKBatchStage1Kernel<kHeadDim, kQTile>{
+            q_all, k_cur_all, v_cur_all, slots, d_prefix_lens,
+            partial_o, partial_m, partial_l,
+            block_size, num_heads, num_kv_heads, is_causal, sliding_window, q_ld, kv_ld});
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs2 * 128u), sycl::range<1>(128u)),
+        DFlash2BlockAttnSplitKStage2Kernel<kHeadDim>{
+            partial_o, partial_m, partial_l, out_all, total_qh});
 }
 
 
