@@ -2382,6 +2382,21 @@ struct PdMtpDraftHeader {
 static_assert(sizeof(PdMtpDraftHeader) == 48, "PdMtpDraftHeader layout must stay stable");
 constexpr char kPdMtpMagic[8] = {'A', 'I', 'L', 'A', 'M', 'T', 'P', '1'};
 constexpr uint32_t kPdMtpVersion = 1;
+constexpr char kPdMtpSnapshotsMagic[4] = {'S', 'N', 'P', 'S'};
+constexpr uint32_t kPdMtpMaxSerializedSnapshots = 8;
+
+struct PdMtpSnapshotsTailHeader {
+    char magic[4];
+    uint32_t count;
+};
+struct PdMtpSnapshotRecordHeader {
+    int32_t length;
+    uint32_t hidden_elems;
+    uint32_t idx_tail_elems;
+    uint32_t reserved;
+};
+static_assert(sizeof(PdMtpSnapshotsTailHeader) == 8, "PdMtpSnapshotsTailHeader size");
+static_assert(sizeof(PdMtpSnapshotRecordHeader) == 16, "PdMtpSnapshotRecordHeader size");
 
 size_t CheckedAddMtp(size_t a, size_t b) {
     if (b > (std::numeric_limits<size_t>::max)() - a) {
@@ -2417,6 +2432,23 @@ size_t Qwen4ExpMtpRuntime::EstimatePdDraftBytes(const State& state) const {
         if (state.draft->kv_host_int8) {
             total = CheckedAddMtp(total, 2u * 2u * static_cast<size_t>(kv_tokens) * sizeof(float));
         }
+    }
+    uint32_t extraSnaps = 0;
+    size_t extraSnapBytes = 0;
+    for (const auto& snap : state.snapshots) {
+        if (extraSnaps >= kPdMtpMaxSerializedSnapshots) break;
+        if (snap.length <= 0 || snap.length >= state.length) continue;
+        if (snap.lastHidden.size() != static_cast<size_t>(hcHidden_)) continue;
+        const size_t idxElems = snap.indexerKTail.size();
+        if (idxElems != 0 && idxElems != 8u * 128u) continue;
+        extraSnapBytes = CheckedAddMtp(extraSnapBytes, sizeof(PdMtpSnapshotRecordHeader));
+        extraSnapBytes = CheckedAddMtp(extraSnapBytes, snap.lastHidden.size() * sizeof(bf16));
+        extraSnapBytes = CheckedAddMtp(extraSnapBytes, idxElems * sizeof(bf16));
+        ++extraSnaps;
+    }
+    if (extraSnaps > 0) {
+        total = CheckedAddMtp(total, sizeof(PdMtpSnapshotsTailHeader));
+        total = CheckedAddMtp(total, extraSnapBytes);
     }
     return total;
 }
@@ -2535,10 +2567,50 @@ size_t Qwen4ExpMtpRuntime::ExportPdDraftState(State& state, void* dst, size_t ca
         }
     }
 
+    // Append lightweight intermediate MTP snapshots (~10 KiB each) so partial checkpoint restore
+    // across Worker restart / VRAM Yield preserves MTP speculative decoding without falling back to T1.
+    std::vector<const State::Snapshot*> extraSnaps;
+    extraSnaps.reserve(kPdMtpMaxSerializedSnapshots);
+    for (const auto& snap : state.snapshots) {
+        if (extraSnaps.size() >= kPdMtpMaxSerializedSnapshots) break;
+        if (snap.length <= 0 || snap.length >= state.length) continue;
+        if (snap.lastHidden.size() != static_cast<size_t>(hcHidden_)) continue;
+        if (!snap.indexerKTail.empty() && snap.indexerKTail.size() != 8u * 128u) continue;
+        extraSnaps.push_back(&snap);
+    }
+    if (!extraSnaps.empty()) {
+        PdMtpSnapshotsTailHeader th{};
+        std::memcpy(th.magic, kPdMtpSnapshotsMagic, sizeof(kPdMtpSnapshotsMagic));
+        th.count = static_cast<uint32_t>(extraSnaps.size());
+        if (pos + sizeof(th) <= capacity) {
+            std::memcpy(out + pos, &th, sizeof(th));
+            pos += sizeof(th);
+            for (const auto* snap : extraSnaps) {
+                PdMtpSnapshotRecordHeader rh{};
+                rh.length = snap->length;
+                rh.hidden_elems = static_cast<uint32_t>(snap->lastHidden.size());
+                rh.idx_tail_elems = static_cast<uint32_t>(snap->indexerKTail.size());
+                const size_t hBytes = snap->lastHidden.size() * sizeof(bf16);
+                const size_t iBytes = snap->indexerKTail.size() * sizeof(bf16);
+                if (pos + sizeof(rh) + hBytes + iBytes > capacity) return 0;
+                std::memcpy(out + pos, &rh, sizeof(rh));
+                pos += sizeof(rh);
+                std::memcpy(out + pos, snap->lastHidden.data(), hBytes);
+                pos += hBytes;
+                if (iBytes > 0) {
+                    std::memcpy(out + pos, snap->indexerKTail.data(), iBytes);
+                    pos += iBytes;
+                }
+            }
+        }
+    }
+    hdr.payload_bytes = static_cast<uint64_t>(pos);
+    std::memcpy(out, &hdr, sizeof(hdr));
+
     const double ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
-    AILA_LOG_INFO("[Q4E PDTransfer] export_mtp len=%d kv=%d mb=%.2f ms=%.2f",
-                  state.length, kv_tokens, static_cast<double>(pos) / (1024.0 * 1024.0), ms);
+    AILA_LOG_INFO("[Q4E PDTransfer] export_mtp len=%d kv=%d snaps=%zu mb=%.2f ms=%.2f",
+                  state.length, kv_tokens, extraSnaps.size(), static_cast<double>(pos) / (1024.0 * 1024.0), ms);
     return pos;
 }
 
@@ -2711,6 +2783,52 @@ bool Qwen4ExpMtpRuntime::ImportPdDraftState(
     state.valid = true;
     state.syclQueueIdleAfterTail = false;
     state.snapshots.clear();
+
+    // Restore optional intermediate MTP checkpoint snapshots appended after the main KV body.
+    if (pos + sizeof(PdMtpSnapshotsTailHeader) <= hdr.payload_bytes) {
+        PdMtpSnapshotsTailHeader th{};
+        std::memcpy(&th, in + pos, sizeof(th));
+        if (std::memcmp(th.magic, kPdMtpSnapshotsMagic, sizeof(kPdMtpSnapshotsMagic)) == 0) {
+            pos += sizeof(th);
+            if (th.count > kPdMtpMaxSerializedSnapshots) {
+                AILA_LOG_WARN("[Q4E PDTransfer] import_mtp rejected: snapshot count %u exceeds max", th.count);
+                return false;
+            }
+            for (uint32_t si = 0; si < th.count; ++si) {
+                if (pos + sizeof(PdMtpSnapshotRecordHeader) > hdr.payload_bytes) {
+                    AILA_LOG_WARN("[Q4E PDTransfer] import_mtp rejected: truncated snapshot record header");
+                    return false;
+                }
+                PdMtpSnapshotRecordHeader rh{};
+                std::memcpy(&rh, in + pos, sizeof(rh));
+                pos += sizeof(rh);
+                if (rh.length <= 0 || rh.length >= hdr.length ||
+                    rh.hidden_elems != static_cast<uint32_t>(hcHidden_) ||
+                    (rh.idx_tail_elems != 0 && rh.idx_tail_elems != 8u * 128u)) {
+                    AILA_LOG_WARN("[Q4E PDTransfer] import_mtp rejected: invalid snapshot record geometry");
+                    return false;
+                }
+                const size_t hBytes = static_cast<size_t>(rh.hidden_elems) * sizeof(bf16);
+                const size_t iBytes = static_cast<size_t>(rh.idx_tail_elems) * sizeof(bf16);
+                if (hBytes > hdr.payload_bytes - pos || iBytes > hdr.payload_bytes - pos - hBytes) {
+                    AILA_LOG_WARN("[Q4E PDTransfer] import_mtp rejected: truncated snapshot payload");
+                    return false;
+                }
+                State::Snapshot snap;
+                snap.length = rh.length;
+                snap.lastHidden.resize(rh.hidden_elems);
+                std::memcpy(snap.lastHidden.data(), in + pos, hBytes);
+                pos += hBytes;
+                if (iBytes > 0) {
+                    snap.indexerKTail.resize(rh.idx_tail_elems);
+                    std::memcpy(snap.indexerKTail.data(), in + pos, iBytes);
+                    pos += iBytes;
+                }
+                state.snapshots.push_back(std::move(snap));
+            }
+        }
+    }
+
     for (auto& st : stages_) st->syclQueueIdle = false;
     ++state.draft->buffer_gen;
     draft->InvalidateState(state.draft->state_id);

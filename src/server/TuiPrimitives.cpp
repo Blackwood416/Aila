@@ -589,11 +589,12 @@ std::string MakeSectionRuleRow(std::string_view title,
 std::string BuildMonochromeNavPills(const TuiViewState& state, bool shortNames, bool hollowInactive, bool plain) {
     const SeamGlyphs seam = GetSeamGlyphs(state.seamMode, plain);
     struct TabDef { TuiTab tab; const char* key; const char* full; const char* brief; };
-    static constexpr TabDef kTabs[4] = {
+    static constexpr TabDef kTabs[5] = {
         {TuiTab::Overview, "1", "OVERVIEW", "OVR"},
         {TuiTab::Requests, "2", "REQUESTS", "REQ"},
         {TuiTab::Logs, "3", "LOGS", "LOG"},
         {TuiTab::Config, "4", "CONFIG", "CFG"},
+        {TuiTab::Cache, "5", "CACHE", "CCH"},
     };
     std::string out;
     for (const auto& td : kTabs) {

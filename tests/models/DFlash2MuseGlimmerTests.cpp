@@ -5,7 +5,7 @@
 //  - real Muse Glimmer 1.5 draft load (81 BF16 tensors -> NF4) + forward smoke
 //
 // The tiny fixture + golden are generated deterministically by
-//   C:\aila\_research\mg15_dflash\make_fixture.py (via ref_dflash2.py).
+//   _research/mg15_dflash/make_fixture.py (via ref_dflash2.py).
 // The test skips (exit 77) when the fixture (or the optional real draft) is absent.
 //
 // CLI modes:
@@ -371,7 +371,8 @@ bool config_rejected(const std::string& base_text,
 void test_config_parse(const std::string& tiny_dir) {
     std::cout << "\n=== Test: DFlash2 config parse (tiny Muse-like) ===\n";
     const fs::path cfg_path = fs::path(tiny_dir) / "config.json";
-    if (!fs::exists(cfg_path)) {
+    std::error_code ec;
+    if (!fs::exists(cfg_path, ec)) {
         std::cout << "[SKIP] tiny fixture config missing: " << cfg_path.string() << "\n";
         g_skipped = true;
         return;
@@ -428,13 +429,19 @@ std::string resolve_muse_dir() {
     if (const char* env = std::getenv("AILA_MUSE_DFLASH2_MODEL_DIR")) {
         if (*env) return env;
     }
-    return "T:\\models\\meta-models\\Muse-Glimmer-1.5-30B-assistant";
+    return {};
 }
 
 void test_real_muse_draft(Context& ctx, const std::string& dir) {
     std::cout << "\n=== Test: Real Muse Glimmer 1.5 DFlash2 draft load ===\n";
-    if (!fs::exists(fs::path(dir) / "config.json") ||
-        !fs::exists(fs::path(dir) / "model.safetensors")) {
+    if (dir.empty()) {
+        std::cout << "[SKIP] Real Muse draft not configured (set AILA_MUSE_DFLASH2_MODEL_DIR or --muse-dir)\n";
+        g_skipped = true;
+        return;
+    }
+    std::error_code ec;
+    if (!fs::exists(fs::path(dir) / "config.json", ec) ||
+        !fs::exists(fs::path(dir) / "model.safetensors", ec)) {
         std::cout << "[SKIP] Real Muse draft not found: " << dir << "\n";
         g_skipped = true;
         return;
@@ -582,7 +589,6 @@ std::string resolve_tiny_dir() {
     if (const char* env = std::getenv("AILA_DFLASH2_RESEARCH_DIR")) {
         if (*env) cands.emplace_back(fs::path(env) / "tiny_muse");
     }
-    cands.emplace_back("C:/aila/_research/mg15_dflash/tiny_muse");
     cands.emplace_back("../../_research/mg15_dflash/tiny_muse");
     cands.emplace_back("../_research/mg15_dflash/tiny_muse");
     cands.emplace_back("_research/mg15_dflash/tiny_muse");
@@ -650,7 +656,8 @@ int main(int argc, char** argv) {
     const std::string tiny_dir = resolve_tiny_dir();
     test_config_parse(tiny_dir);
     const std::string tiny_golden = (fs::path(tiny_dir) / "golden_io.safetensors").string();
-    if (fs::exists(tiny_golden)) {
+    std::error_code ec;
+    if (fs::exists(tiny_golden, ec)) {
         GoldenOptions tiny_opt;
         tiny_opt.quant = aila::DFlash2QuantMode::BF16;
         tiny_opt.codebooks_on_host = true;

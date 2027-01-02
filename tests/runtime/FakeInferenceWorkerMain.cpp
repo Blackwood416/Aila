@@ -109,6 +109,7 @@ struct Handles {
     HANDLE command = nullptr;
     HANDLE response = nullptr;
     HANDLE event = nullptr;
+    std::string stateCacheDir;
     Handles() = default;
     Handles(const Handles&) = delete;
     Handles& operator=(const Handles&) = delete;
@@ -120,11 +121,17 @@ struct Handles {
 };
 
 void ParseArguments(int argc, wchar_t** argv, Handles& handles) {
-    if (argc != 8 || !argv || !argv[1] || std::wstring_view(argv[1]) != L"--ffi-worker-v2")
+    if ((argc != 8 && argc != 10) || !argv || !argv[1] || std::wstring_view(argv[1]) != L"--ffi-worker-v2")
         throw std::runtime_error("Expected --ffi-worker-v2 and three inherited pipe handles");
     for (int index = 2; index < argc; index += 2) {
         if (!argv[index] || !argv[index + 1]) throw std::runtime_error("Missing pipe argument");
         const std::wstring_view option(argv[index]);
+        if (option == L"--state-cache-dir") {
+            if (!handles.stateCacheDir.empty()) throw std::runtime_error("Repeated --state-cache-dir argument");
+            handles.stateCacheDir = Utf8(argv[index + 1]);
+            if (handles.stateCacheDir.empty()) throw std::runtime_error("Empty --state-cache-dir argument");
+            continue;
+        }
         HANDLE* destination = nullptr;
         if (option == L"--command-read-handle") destination = &handles.command;
         else if (option == L"--response-write-handle") destination = &handles.response;
@@ -161,6 +168,7 @@ struct Handles {
     int command = -1;
     int response = -1;
     int event = -1;
+    std::string stateCacheDir;
     Handles() = default;
     Handles(const Handles&) = delete;
     Handles& operator=(const Handles&) = delete;
@@ -172,11 +180,17 @@ struct Handles {
 };
 
 void ParseArguments(int argc, char** argv, Handles& handles) {
-    if (argc != 8 || !argv || !argv[1] || std::string_view(argv[1]) != "--ffi-worker-v2")
+    if ((argc != 8 && argc != 10) || !argv || !argv[1] || std::string_view(argv[1]) != "--ffi-worker-v2")
         throw std::runtime_error("Expected --ffi-worker-v2 and three inherited pipe descriptors");
     for (int index = 2; index < argc; index += 2) {
         if (!argv[index] || !argv[index + 1]) throw std::runtime_error("Missing pipe argument");
         const std::string_view option(argv[index]);
+        if (option == "--state-cache-dir") {
+            if (!handles.stateCacheDir.empty()) throw std::runtime_error("Repeated --state-cache-dir argument");
+            handles.stateCacheDir = argv[index + 1];
+            if (handles.stateCacheDir.empty()) throw std::runtime_error("Empty --state-cache-dir argument");
+            continue;
+        }
         int* destination = nullptr;
         if (option == "--command-read-handle") destination = &handles.command;
         else if (option == "--response-write-handle") destination = &handles.response;
@@ -497,6 +511,9 @@ int wmain(int argc, wchar_t** argv) {
     try {
         Handles handles;
         ParseArguments(argc, argv, handles);
+        if (!handles.stateCacheDir.empty()) {
+            worker::SetAllowedStateCacheDir(handles.stateCacheDir);
+        }
         const auto executable = ModulePath();
         aila::ipc::v2::Hello identity;
         identity.buildId = AILA_BUILD_ID;
@@ -516,6 +533,9 @@ int main(int argc, char** argv) {
     try {
         Handles handles;
         ParseArguments(argc, argv, handles);
+        if (!handles.stateCacheDir.empty()) {
+            worker::SetAllowedStateCacheDir(handles.stateCacheDir);
+        }
         const auto executable = ModulePath();
         aila::ipc::v2::Hello identity;
         identity.buildId = AILA_BUILD_ID;

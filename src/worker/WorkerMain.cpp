@@ -84,6 +84,7 @@ struct Handles {
     UniqueHandle response_write;
     UniqueHandle event_write;
     bool inference_v2 = false;
+    std::string state_cache_dir;
 };
 
 std::string utf8(const std::wstring& value) {
@@ -223,7 +224,7 @@ HANDLE parse_handle(const wchar_t* value) {
 }
 
 Handles parse_arguments(int argc, wchar_t** argv) {
-    if (argc != 8 || argv == nullptr || argv[1] == nullptr ||
+    if ((argc != 8 && argc != 10) || argv == nullptr || argv[1] == nullptr ||
         (std::wstring_view(argv[1]) != L"--ffi-worker" &&
          std::wstring_view(argv[1]) != L"--ffi-worker-v2")) {
         throw std::runtime_error("invalid worker command line");
@@ -248,6 +249,12 @@ Handles parse_arguments(int argc, wchar_t** argv) {
             if (handles.event_write) {
                 throw std::runtime_error("duplicate --event-write-handle option");
             }
+        } else if (option == L"--state-cache-dir") {
+            if (!handles.state_cache_dir.empty()) {
+                throw std::runtime_error("duplicate --state-cache-dir option");
+            }
+            handles.state_cache_dir = utf8(argv[index + 1]);
+            continue;
         } else {
             throw std::runtime_error("unknown worker option");
         }
@@ -584,6 +591,9 @@ int wmain(int argc, wchar_t** argv) {
             hello.runtimeDirectory = utf8(executable.parent_path().wstring());
             hello.currentDirectory = utf8(fs::absolute(current_directory()).lexically_normal().wstring());
             hello.path = utf8(environment_value(L"PATH"));
+            if (!handles.state_cache_dir.empty()) {
+                aila::worker::SetAllowedStateCacheDir(handles.state_cache_dir);
+            }
             return aila::worker::RunInferenceWorker(handles.command_read.get(), handles.response_write.get(),
                                                      handles.event_write.get(), std::move(hello),
                                                      aila::worker::MakeSharedInferenceModelFactory());
@@ -628,10 +638,11 @@ struct Descriptors {
     int command_read = -1;
     int response_write = -1;
     int event_write = -1;
+    std::string state_cache_dir;
 };
 
 Descriptors parse_arguments(int argc, char** argv) {
-    if (argc != 8 || argv == nullptr || argv[1] == nullptr) {
+    if ((argc != 8 && argc != 10) || argv == nullptr || argv[1] == nullptr) {
         throw std::runtime_error("invalid worker command line");
     }
     if (std::string_view(argv[1]) == "--ffi-worker") {
@@ -647,6 +658,11 @@ Descriptors parse_arguments(int argc, char** argv) {
         if (option == "--command-read-handle") target = &fds.command_read;
         else if (option == "--response-write-handle") target = &fds.response_write;
         else if (option == "--event-write-handle") target = &fds.event_write;
+        else if (option == "--state-cache-dir") {
+            if (!fds.state_cache_dir.empty()) throw std::runtime_error("duplicate --state-cache-dir option");
+            fds.state_cache_dir = argv[index + 1];
+            continue;
+        }
         else throw std::runtime_error("unknown worker option");
         if (*target >= 0) throw std::runtime_error("duplicate worker descriptor option");
         *target = parse_fd(argv[index + 1]);
@@ -686,6 +702,9 @@ int main(int argc, char** argv) {
         hello.currentDirectory = fs::current_path().lexically_normal().string();
         const char* path = std::getenv("PATH");
         hello.path = path ? path : "";
+        if (!fds.state_cache_dir.empty()) {
+            aila::worker::SetAllowedStateCacheDir(fds.state_cache_dir);
+        }
         return aila::worker::RunInferenceWorker(fds.command_read, fds.response_write, fds.event_write,
                                                  std::move(hello),
                                                  aila::worker::MakeSharedInferenceModelFactory());

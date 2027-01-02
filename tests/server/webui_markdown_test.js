@@ -188,6 +188,67 @@ function testBlockContextsUseProtectedInlineLinks() {
   assert.ok(html.includes('<td><a href="https://example.com/~~draft~~" target="_blank" rel="noopener noreferrer">Cell</a> <em>end</em></td>'));
 }
 
+function testLinkUrlsUnescapeHtmlEntitiesOnce() {
+  const md = loadMarkdownApi();
+
+  const wikiApostrophe = md.renderBlocksHtml(
+    "[O'Reilly](https://en.wikipedia.org/wiki/O'Reilly_Media)"
+  );
+  assert.equal(
+    wikiApostrophe,
+    '<p><a href="https://en.wikipedia.org/wiki/O&#39;Reilly_Media" target="_blank" rel="noopener noreferrer">O&#39;Reilly</a></p>'
+  );
+
+  const queryApostrophe = md.renderBlocksHtml(
+    "[Search](https://example.com/search?q=l'homme&lang=fr&ref=O'Connor_(author))"
+  );
+  assert.equal(
+    queryApostrophe,
+    '<p><a href="https://example.com/search?q=l&#39;homme&amp;lang=fr&amp;ref=O&#39;Connor_(author)" target="_blank" rel="noopener noreferrer">Search</a></p>'
+  );
+
+  const quoteBreakout = md.renderBlocksHtml(
+    '[Break](https://example.com/a"onclick="alert(1))'
+  );
+  assert.equal(
+    quoteBreakout,
+    '<p><a href="https://example.com/a%22onclick=%22alert(1)" target="_blank" rel="noopener noreferrer">Break</a></p>'
+  );
+
+  const angleBracketsAndEscapedGt = md.renderBlocksHtml(
+    '[Angles](https://example.com/a<b>c\\>d)'
+  );
+  assert.equal(
+    angleBracketsAndEscapedGt,
+    '<p><a href="https://example.com/a&lt;b&gt;c&gt;d" target="_blank" rel="noopener noreferrer">Angles</a></p>'
+  );
+
+  const literalEntities = md.renderBlocksHtml(
+    '[Literal](https://example.com/echo?raw=&#39;&q=&quot;&e=&amp;#39;)'
+  );
+  assert.equal(
+    literalEntities,
+    '<p><a href="https://example.com/echo?raw=&amp;#39;&amp;q=&amp;quot;&amp;e=&amp;amp;#39;" target="_blank" rel="noopener noreferrer">Literal</a></p>'
+  );
+
+  const unsafeWithApostrophe = md.renderBlocksHtml(
+    "[**Bad** _link_](javascript:alert('xss')) and _after_"
+  );
+  assert.equal(
+    unsafeWithApostrophe,
+    '<p><strong>Bad</strong> <em>link</em> and <em>after</em></p>'
+  );
+  assert.ok(!unsafeWithApostrophe.includes('<a '));
+
+  const apostropheWithEmphasisAndParens = md.renderBlocksHtml(
+    "[Author](https://example.com/O'Connor/__init__(v1)) and _tail_"
+  );
+  assert.equal(
+    apostropheWithEmphasisAndParens,
+    '<p><a href="https://example.com/O&#39;Connor/__init__(v1)" target="_blank" rel="noopener noreferrer">Author</a> and <em>tail</em></p>'
+  );
+}
+
 function makeKatexDomSandbox({ useParentRemoveChild = false } = {}) {
   const code = fs.readFileSync(markdownPath, 'utf8');
   const headChildren = [];
@@ -351,6 +412,7 @@ async function main() {
   testFormattedLinkLabelsAndInlinePlaceholders();
   testUnsafeUrlsReturnFormattedLabelOnly();
   testBlockContextsUseProtectedInlineLinks();
+  testLinkUrlsUnescapeHtmlEntitiesOnce();
   await testKatexScriptAndStylesheetErrorCleanupAndRetry();
   await testKatexLoadWithoutWindowKatexRemovesScriptAndAllowsRetry();
   console.log('All webui markdown link tests passed.');

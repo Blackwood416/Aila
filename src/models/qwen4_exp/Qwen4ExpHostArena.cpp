@@ -250,30 +250,106 @@ void Qwen4ExpHostArena::LoadLayerDirect(int layer, const Bnb4BitHostWeightRef& g
     double nested_ms = 0.0, drain_ms = 0.0, trim_ms = 0.0;
     size_t stage_experts = 0;
     arena_.WaitPendingDma();
-    uint8_t* staging = arena_.LoadStagingPtr();
-    sycl::event stage_ev{};
-    bool stage_pending = false;
+    std::vector<size_t> gpu_experts;
+    gpu_experts.reserve(experts);
     for (size_t e = 0; e < experts; ++e) {
-        auto* dst = GetExpertPointer(layer, int(e));
-        if (dst) continue;
-        if (initial_gpu_owners_.empty()) throw std::logic_error("Missing Qwen4Exp expert owner while loading");
-        uint8_t* gpu = initial_gpu_owners_[size_t(layer) * experts + e];
-        if (!gpu) throw std::logic_error("Missing Qwen4Exp initial GPU owner");
-        const auto stage_t0 = mark();
-        if (stage_pending) stage_ev.wait_and_throw();
-        const auto stage_t1 = mark();
-        std::memcpy(staging + geom_.gu_packed_offset, gu.packed_weight.ptr + e * geom_.gu_packed_bytes, geom_.gu_packed_bytes);
-        std::memcpy(staging + geom_.gu_absmax_offset, gu.absmax.ptr + e * geom_.gu_absmax_count, geom_.gu_absmax_bytes);
-        std::memcpy(staging + geom_.dn_packed_offset, dn.packed_weight.ptr + e * geom_.dn_packed_bytes, geom_.dn_packed_bytes);
-        std::memcpy(staging + geom_.dn_absmax_offset, dn.absmax.ptr + e * geom_.dn_absmax_count, geom_.dn_absmax_bytes);
-        const auto stage_t2 = mark();
-        stage_ev = Queue().memcpy(gpu, staging, geom_.slot_bytes);
-        stage_pending = true;
-        if (s_residual_timing) {
-            stage_wait_ms += std::chrono::duration<double, std::milli>(stage_t1 - stage_t0).count();
-            stage_memcpy_ms += std::chrono::duration<double, std::milli>(stage_t2 - stage_t1).count();
-            stage_enqueue_ms += std::chrono::duration<double, std::milli>(mark() - stage_t2).count();
-            ++stage_experts;
+        if (!GetExpertPointer(layer, int(e))) {
+            if (initial_gpu_owners_.empty()) throw std::logic_error("Missing Qwen4Exp expert owner while loading");
+            if (!initial_gpu_owners_[size_t(layer) * experts + e]) {
+                throw std::logic_error("Missing Qwen4Exp initial GPU owner");
+            }
+            gpu_experts.push_back(e);
+        }
+    }
+
+    auto copy_one_to_stage = [&](uint8_t* dst_slot, size_t e) {
+        std::memcpy(dst_slot + geom_.gu_packed_offset, gu.packed_weight.ptr + e * geom_.gu_packed_bytes, geom_.gu_packed_bytes);
+        std::memcpy(dst_slot + geom_.gu_absmax_offset, gu.absmax.ptr + e * geom_.gu_absmax_count, geom_.gu_absmax_bytes);
+        std::memcpy(dst_slot + geom_.dn_packed_offset, dn.packed_weight.ptr + e * geom_.dn_packed_bytes, geom_.dn_packed_bytes);
+        std::memcpy(dst_slot + geom_.dn_absmax_offset, dn.absmax.ptr + e * geom_.dn_absmax_count, geom_.dn_absmax_bytes);
+    };
+
+    if (gpu_batch_staging_[0] && gpu_batch_staging_[1] && gpu_batch_slots_ > 0 && !gpu_experts.empty()) {
+        std::array<sycl::event, 2> buf_ev{};
+        std::array<bool, 2> buf_pending{false, false};
+        int buf_idx = 0;
+        const size_t total_gpu = gpu_experts.size();
+        for (size_t base = 0; base < total_gpu; base += gpu_batch_slots_) {
+            const size_t count = std::min(gpu_batch_slots_, total_gpu - base);
+            const auto stage_t0 = mark();
+            if (buf_pending[buf_idx]) {
+                buf_ev[buf_idx].wait_and_throw();
+                buf_pending[buf_idx] = false;
+            }
+            const auto stage_t1 = mark();
+            uint8_t* stage_base = gpu_batch_staging_[buf_idx];
+            if (s_fill_threads > 1 && count > 1) {
+                const size_t n_threads = std::min<size_t>(static_cast<size_t>(s_fill_threads), count);
+                std::vector<std::thread> pool;
+                pool.reserve(n_threads);
+                const size_t per = (count + n_threads - 1) / n_threads;
+                for (size_t t = 0; t < n_threads; ++t) {
+                    const size_t b = t * per;
+                    const size_t end_i = std::min(count, b + per);
+                    if (b < end_i) {
+                        pool.emplace_back([&, b, end_i, stage_base, base] {
+                            for (size_t k = b; k < end_i; ++k) {
+                                copy_one_to_stage(stage_base + k * geom_.slot_bytes, gpu_experts[base + k]);
+                            }
+                        });
+                    }
+                }
+                for (auto& th : pool) th.join();
+            } else {
+                for (size_t k = 0; k < count; ++k) {
+                    copy_one_to_stage(stage_base + k * geom_.slot_bytes, gpu_experts[base + k]);
+                }
+            }
+            const auto stage_t2 = mark();
+            sycl::event last_ev{};
+            for (size_t k = 0; k < count; ++k) {
+                const size_t e = gpu_experts[base + k];
+                uint8_t* gpu = initial_gpu_owners_[size_t(layer) * experts + e];
+                last_ev = Queue().memcpy(gpu, stage_base + k * geom_.slot_bytes, geom_.slot_bytes);
+            }
+            buf_ev[buf_idx] = last_ev;
+            buf_pending[buf_idx] = true;
+            if (s_residual_timing) {
+                stage_wait_ms += std::chrono::duration<double, std::milli>(stage_t1 - stage_t0).count();
+                stage_memcpy_ms += std::chrono::duration<double, std::milli>(stage_t2 - stage_t1).count();
+                stage_enqueue_ms += std::chrono::duration<double, std::milli>(mark() - stage_t2).count();
+                stage_experts += count;
+            }
+            buf_idx ^= 1;
+        }
+        // Wait for both ping-pong DMA slots before leaving LoadLayerDirect (the caller will also drain at layer end).
+        for (int b = 0; b < 2; ++b) {
+            if (buf_pending[b]) {
+                buf_ev[b].wait_and_throw();
+            }
+        }
+    } else {
+        uint8_t* staging = arena_.LoadStagingPtr();
+        sycl::event stage_ev{};
+        bool stage_pending = false;
+        for (size_t e : gpu_experts) {
+            uint8_t* gpu = initial_gpu_owners_[size_t(layer) * experts + e];
+            const auto stage_t0 = mark();
+            if (stage_pending) stage_ev.wait_and_throw();
+            const auto stage_t1 = mark();
+            copy_one_to_stage(staging, e);
+            const auto stage_t2 = mark();
+            stage_ev = Queue().memcpy(gpu, staging, geom_.slot_bytes);
+            stage_pending = true;
+            if (s_residual_timing) {
+                stage_wait_ms += std::chrono::duration<double, std::milli>(stage_t1 - stage_t0).count();
+                stage_memcpy_ms += std::chrono::duration<double, std::milli>(stage_t2 - stage_t1).count();
+                stage_enqueue_ms += std::chrono::duration<double, std::milli>(mark() - stage_t2).count();
+                ++stage_experts;
+            }
+        }
+        if (stage_pending) {
+            stage_ev.wait_and_throw();
         }
     }
     const auto nested_t0 = mark();
@@ -311,8 +387,17 @@ void Qwen4ExpHostArena::LoadLayerDirect(int layer, const Bnb4BitHostWeightRef& g
     moe_cache::ProcessMemorySample trim_before, trim_after;
     if (s_trim_audit) trim_before = moe_cache::SampleProcessMemory();
     const auto trim_t0 = mark();
-    if (s_working_set_trim) {
-        moe_cache::TrimProcessWorkingSet();
+    const int eff_begin = config_.eff_layer_begin();
+    const int eff_end = config_.eff_layer_end();
+    const bool trim_cadence =
+        (((layer - eff_begin + 1) % 4) == 0) || (layer + 1 >= eff_end);
+    if (s_working_set_trim && trim_cadence) {
+        const uint64_t avail_ram = moe_cache::QueryHostAvailableRamBytes();
+        // Skip expensive working-set flush when the host has >= 8 GiB free physical RAM;
+        // still trim under memory pressure (e.g. 16 GiB hosts).
+        if (avail_ram == 0 || avail_ram < (8ULL << 30)) {
+            moe_cache::TrimProcessWorkingSet();
+        }
     }
     if (s_residual_timing) {
         trim_ms += std::chrono::duration<double, std::milli>(mark() - trim_t0).count();
@@ -480,7 +565,49 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
         static const size_t s_prefetch_chunk_bytes = static_cast<size_t>(std::clamp(
             aila::env::read_int("AILA_Q4E_HOST_ARENA_PREFETCH_CHUNK_KB", 1024), 64, 16384)) * 1024;
         static const int s_prefetch_lookahead = std::clamp(
-            aila::env::read_int("AILA_Q4E_HOST_ARENA_PREFETCH_LOOKAHEAD", 1), 1, 2);
+            aila::env::read_int("AILA_Q4E_HOST_ARENA_PREFETCH_LOOKAHEAD", 2), 1, 4);
+        // Allocate temporary double-buffered batched pinned host staging (2 x 8 slots)
+        // for overlapping 4-thread CPU memcpy with PCIe H2D DMA during initial load.
+        struct BatchStagingGuard {
+            Qwen4ExpHostArena* self;
+            BatchStagingGuard(Qwen4ExpHostArena* s) : self(s) {
+                constexpr size_t kBatchSlots = 8;
+                const size_t bytes = kBatchSlots * self->geom_.slot_bytes;
+                if (bytes == 0) return;
+                try {
+                    auto alloc = [&]() -> uint8_t* {
+                        return self->ctx_
+                            ? static_cast<uint8_t*>(self->ctx_->alloc_host(bytes))
+                            : (self->standalone_queue_ ? sycl::malloc_host<uint8_t>(bytes, *self->standalone_queue_) : nullptr);
+                    };
+                    self->gpu_batch_staging_[0] = alloc();
+                    self->gpu_batch_staging_[1] = self->gpu_batch_staging_[0] ? alloc() : nullptr;
+                    if (self->gpu_batch_staging_[0] && self->gpu_batch_staging_[1]) {
+                        self->gpu_batch_slots_ = kBatchSlots;
+                    } else {
+                        Release();
+                    }
+                } catch (...) {
+                    Release();
+                }
+            }
+            void Release() noexcept {
+                for (int i = 0; i < 2; ++i) {
+                    if (self->gpu_batch_staging_[i]) {
+                        try {
+                            if (self->ctx_) self->ctx_->free_host(self->gpu_batch_staging_[i]);
+                            else if (self->standalone_queue_) sycl::free(self->gpu_batch_staging_[i], *self->standalone_queue_);
+                        } catch (...) {}
+                        self->gpu_batch_staging_[i] = nullptr;
+                    }
+                }
+                self->gpu_batch_slots_ = 0;
+            }
+            ~BatchStagingGuard() {
+                try { self->Queue().wait_and_throw(); } catch (...) {}
+                Release();
+            }
+        } batch_staging_guard{this};
         const bool async_prefetch =
             s_prefetch_async && s_host_arena_prefetch && s_read_threads == 0;
         const auto& shard_paths = weights.shard_paths();

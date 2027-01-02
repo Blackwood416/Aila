@@ -10,6 +10,18 @@
       .replace(/'/g, '&#39;');
   }
 
+  const HTML_UNESCAPE_MAP = {
+    '&amp;': '&',
+    '&lt;': '<',
+    '&gt;': '>',
+    '&quot;': '"',
+    '&#39;': "'",
+  };
+
+  function unescapeHtml(text) {
+    return String(text).replace(/&(?:amp|lt|gt|quot|#39);/g, (entity) => HTML_UNESCAPE_MAP[entity]);
+  }
+
   const KW_SET = new Set([
     'const', 'let', 'var', 'function', 'return', 'if', 'else', 'for', 'while', 'do',
     'switch', 'case', 'break', 'continue', 'default', 'try', 'catch', 'finally', 'throw',
@@ -401,9 +413,9 @@
           if (destEnd > destStart) {
             const label = s.slice(pos + 1, closeBracket);
             const href = s.slice(destStart, destEnd);
-            const resolvedHref = href
-              .replace(/\x00E(\d+)\x00/g, (_, idx) => escapes[Number(idx)])
-              .replace(/&amp;/g, '&');
+            const resolvedHref = unescapeHtml(
+              href.replace(/\x00E(\d+)\x00/g, (_, idx) => escapes[Number(idx)])
+            );
             const clean = safeUrl(resolvedHref);
             const formattedLabel = applyEmphasis(label);
             const linkIdx = links.length;

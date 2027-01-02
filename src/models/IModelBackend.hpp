@@ -40,6 +40,9 @@ public:
     virtual IResidencyCapability* AsResidencyCapability() noexcept { return nullptr; }
     virtual const IResidencyCapability* AsResidencyCapability() const noexcept { return nullptr; }
 
+    virtual IStateSnapshotCapability* AsStateSnapshotCapability() noexcept { return nullptr; }
+    virtual const IStateSnapshotCapability* AsStateSnapshotCapability() const noexcept { return nullptr; }
+
     virtual IVisionCapability* AsVisionCapability() noexcept { return nullptr; }
     virtual const IVisionCapability* AsVisionCapability() const noexcept { return nullptr; }
 
