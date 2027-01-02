@@ -4466,8 +4466,10 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
             ops::swiglu(ctx, buf_.gate, buf_.up, buf_.gate, total_rows * FF);
         }
         lp_mark(5);
-        // For M<=64 and huge K (FF=19968), W4A16 avoids BF16->S8 quant overhead (~5% faster).
-        if (total_rows <= 64 && layer.int4_down_proj.in_features >= 16384) {
+        // W4A8 64x128 Split-K=4 beats W4A16 by >2x on FF=19968 for M>=17 (keep W4A16 for M<=16).
+        static const int s_w4a8_down_min_m = std::max(
+            1, aila::env::read_int_raw("AILA_MUSE_W4A8_DOWN_MIN_M", 17));
+        if (total_rows < s_w4a8_down_min_m && layer.int4_down_proj.in_features >= 16384) {
             auto& dn = layer.int4_down_proj;
             const auto w_v = aurex::TensorView::make_2d(
                 dn.packed.data(), dn.out_features, dn.in_features / 2, aurex::DType::U8);

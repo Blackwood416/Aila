@@ -672,6 +672,7 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_MG_PROFILE` | bool | `0` | Print per-forward timing breakdown (`embed`, `d2h`, `cpu_mlp`, `copy_wait`, `slot_wait`, `lmhead`, `total` ms) in `MuseGlimmerBackend::Forward`, plus `[MG DynVlen]` bucket info when DFlash 2 is active. |
 | `AILA_MUSE_W4A8_PREFILL` | bool | `1` | Enable Aurex native W4A8 (`s8 x s4`) ESIMD XMX prefill and batched verify/draft GEMM for MuseGlimmer INT4Sym. |
 | `AILA_MUSE_W4A8_SWIGLU_MIN_M` | int | `33` | Minimum row count `M` to route fused Gate+Up+SwiGLU through Aurex W4A8 (default `33` with `128×128` tile; `81` = legacy W4A16 `VerifyBatch`). |
+| `AILA_MUSE_W4A8_DOWN_MIN_M` | int | `17` | Minimum row count `M` to route wide-K `down_proj` (`in_features>=16384`) through Aurex W4A8 (default `17` with `64×128 Split-K=4`; `65` = legacy W4A16). |
 | `AILA_DFLASH2_FUSED_QKV` | bool | `1` | Fuse DFlash2 INT4Sym Q/K/V weights into one matrix for `ForwardBlockBatch`. |
 | `AILA_MUSE_DFLASH2_BATCH` | bool | `1` | Enable batched DFlash2 draft forward path (`ForwardBlockBatch`) for INT4Sym drafters. |
 | `AILA_DF2_FUSE_CONV_RES` | bool | `1` | Fuse residual add into DFlash2 grouped convolution kernel in `ForwardBlockBatch`. |

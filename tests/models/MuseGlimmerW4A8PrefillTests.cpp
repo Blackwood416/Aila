@@ -281,6 +281,11 @@ int main() {
         test_gemm_case(ctx, scratch, 48, 1024, 1024, false, 103);
         test_gemm_case(ctx, scratch, 259, 1024, 1024, true, 104);
         test_gemm_case(ctx, scratch, 512, 1024, 2048, true, 105);
+        // Narrow-N large-K Split-K=2 and Split-K=4 parity (s4_ba=false, bf16 & f32 scales)
+        test_gemm_case(ctx, scratch, 24, 2048, 6144, true, 106);
+        test_gemm_case(ctx, scratch, 48, 2048, 6144, false, 107);
+        test_gemm_case(ctx, scratch, 48, 2048, 12288, true, 108);
+        test_gemm_case(ctx, scratch, 24, 2048, 12288, false, 109);
 
         // 3. Quantized activation reuse (bit-exact)
         test_reuse_quantized_src(ctx, scratch);
