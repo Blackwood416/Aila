@@ -3128,7 +3128,13 @@ bool append_muse_attention_verify_gqa16_ctrl_l0(
     const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
     const bool pow2 = is_ring && ((cache_rows & (cache_rows - 1)) == 0);
 
-    if (true) {
+    static const bool s_xmx_verify = aila::env::read_flag("AILA_MUSE_VERIFY_SLIDING_XMX", true);
+    const bool used_xmx = s_xmx_verify && (rows >= 4) &&
+        append_muse_attention_verify_gqa16_xmx_stage1_ctrl_l0(
+            actx, cl, q_ptr, k_cache, v_cache,
+            partial_o, partial_m, partial_l, d_ctrl,
+            rows, num_heads, num_kv_heads, cache_rows, window, is_ring, scale_log2e, d_tree);
+    if (!used_xmx) {
         if (is_ring) {
             if (pow2) {
                 append_verify_attn_stage1_ctrl_impl<true, true>(
@@ -3367,6 +3373,13 @@ bool attention_prefill_gqa16_bf16(
     if (cache_rows <= 0 || start_pos < 0) return false;
     if (!is_ring && start_pos + rows > cache_rows) return false;
     if (is_ring && window > 0 && window + rows > cache_rows) return false;
+
+    if (attention_prefill_gqa16_xmx_bf16(
+            q, q_ptr, k_cache, v_cache, gate_ptr, out_ptr,
+            rows, start_pos, num_heads, num_kv_heads, head_dim,
+            cache_rows, window, is_ring)) {
+        return true;
+    }
 
     constexpr float kLog2e = 1.4426950408889634f;
     const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;

@@ -1,5 +1,6 @@
 #include "MuseGlimmerBnb4Backend.hpp"
 #include "ops/muse_glimmer/MuseGlimmerBnb4L0Ops.hpp"
+#include "ops/muse_glimmer/MuseGlobalKvInt8.hpp"
 #include "base/EnvUtils.hpp"
 
 #include <aurex/aurex.hpp>
@@ -433,7 +434,43 @@ bool MuseGlimmerBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session,
         l0_barrier(cl);
 
         // Weightless QK norm (q_norm already folds 3.87) + optional RoPE + KV cache write.
-        if (false) {
+        if (kvLayer.int8_kv && !layer.sliding && layer.ropeTheta == 0.0f &&
+            headDim == 128 && plan->attn_partials != nullptr) {
+            ops::append_muse_decode_prepare_qkv_global_int8_d128_ctrl_l0(
+                actx, cl, q_ptr, k_ptr, v_ptr,
+                layer.q_norm_weight->data_as<bf16>(),
+                layer.k_norm_weight->data_as<bf16>(),
+                kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
+                kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                plan->d_ctrl, nHeads, nKv, ring_rows, cfg_.rms_norm_eps);
+            l0_barrier(cl);
+
+            const int gi = kvqsa_ ? kvqsa_->GlobalIndex(i) : -1;
+            if (gi >= 0) {
+                if (!session.kvqsa_state_) {
+                    session.kvqsa_state_ = kvqsa_->CreateSessionState(ctx.queue(), session.capacity_);
+                }
+                if (!kvqsa_->AppendDecodeL0(
+                        actx, cl, *session.kvqsa_state_, gi,
+                        normed_ptr, q_ptr,
+                        kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
+                        kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                        plan->attn_partials, plan->d_ctrl,
+                        nHeads, nKv, ring_rows)) {
+                    throw std::runtime_error("MuseKvqsa13Global::AppendDecodeL0 returned false");
+                }
+                l0_barrier(cl);
+                ops::append_muse_gi8_stage2_l0(
+                    actx, cl, plan->attn_partials, attn_gate_ptr, attn_out_ptr, 1, nHeads);
+            } else if (!ops::append_muse_attention_decode_global_int8_d128_ctrl_l0(
+                    actx, cl, q_ptr,
+                    kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
+                    kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                    attn_out_ptr, attn_gate_ptr, plan->attn_partials, plan->d_ctrl,
+                    nHeads, nKv, ring_rows)) {
+                throw std::runtime_error("append_muse_attention_decode_global_int8_d128_ctrl_l0 returned false");
+            }
+            l0_barrier(cl);
         } else {
             ops::append_muse_decode_prepare_qkv_ctrl_l0(
                 actx, cl, q_ptr, k_ptr, v_ptr,
@@ -1037,7 +1074,44 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
                 l0_barrier(cl);
                 if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 1, nullptr, 0, nullptr);
 
-                if (false) {
+                if (kvLayer.int8_kv && !layer.sliding && layer.ropeTheta == 0.0f) {
+                    ops::append_muse_verify_prepare_qkv_global_int8_d128_ctrl_l0(
+                        actx, cl, qkv_ptr, q_ptr,
+                        layer.q_norm_weight->data_as<bf16>(),
+                        layer.k_norm_weight->data_as<bf16>(),
+                        kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
+                        kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                        plan.d_ctrl, rows, nHeads, nKv, kvLayer.rows, cfg_.rms_norm_eps);
+                    l0_barrier(cl);
+                    if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 2, nullptr, 0, nullptr);
+
+                    const int gi = kvqsa_ ? kvqsa_->GlobalIndex(i) : -1;
+                    if (gi >= 0) {
+                        if (!session.kvqsa_state_) {
+                            session.kvqsa_state_ = kvqsa_->CreateSessionState(ctx.queue(), session.capacity_);
+                        }
+                        if (!kvqsa_->AppendVerifyL0(
+                                actx, cl, *session.kvqsa_state_, gi,
+                                normed_ptr, q_ptr,
+                                kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
+                                kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                                plan.attn_partials, plan.d_ctrl,
+                                rows, nHeads, nKv, kvLayer.rows, plan.d_tree)) {
+                            throw std::runtime_error("MuseKvqsa13Global::AppendVerifyL0 returned false");
+                        }
+                        l0_barrier(cl);
+                        ops::append_muse_gi8_stage2_l0(
+                            actx, cl, plan.attn_partials, attn_gate_ptr, attn_out_ptr, rows, nHeads);
+                    } else if (!ops::append_muse_attention_verify_global_int8_d128_ctrl_l0(
+                            actx, cl, q_ptr,
+                            kvLayer.k.data_as<int8_t>(), kvLayer.v.data_as<int8_t>(),
+                            kvLayer.k_scale.data_as<float>(), kvLayer.v_scale.data_as<float>(),
+                            attn_gate_ptr, attn_out_ptr, plan.attn_partials, plan.d_ctrl,
+                            rows, nHeads, nKv, kvLayer.rows, plan.d_tree)) {
+                        throw std::runtime_error("append_muse_attention_verify_global_int8_d128_ctrl_l0 returned false");
+                    }
+                    l0_barrier(cl);
+                    if (ts_l) (void)zeCommandListAppendWriteGlobalTimestamp(cl, plan.h_prof_ts + 3, nullptr, 0, nullptr);
                 } else {
                     ops::append_muse_verify_prepare_qkv_d128_ctrl_l0(
                         actx, cl, qkv_ptr, q_ptr,
@@ -1602,7 +1676,27 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
                 const size_t ptr_base = static_cast<size_t>(local_idx) * L0BatchPlan::kMaxBatch;
                 bf16** k_ptrs_l = plan.d_k_ptrs + ptr_base;
                 bf16** v_ptrs_l = plan.d_v_ptrs + ptr_base;
-                if (false) {
+                if (!layer.sliding && full_int8 && layer.ropeTheta == 0.0f) {
+                    int8_t* const* k_i8_ptrs = reinterpret_cast<int8_t* const*>(k_ptrs_l);
+                    int8_t* const* v_i8_ptrs = reinterpret_cast<int8_t* const*>(v_ptrs_l);
+                    float* const* ks_ptrs_l = plan.d_ks_ptrs + ptr_base;
+                    float* const* vs_ptrs_l = plan.d_vs_ptrs + ptr_base;
+                    ops::append_muse_decode_prepare_qkv_global_int8_batch_ctrl_l0(
+                        actx, cl, qkv_ptr, fused_qkv_dim_,
+                        layer.q_norm_weight->data_as<bf16>(),
+                        layer.k_norm_weight->data_as<bf16>(),
+                        k_i8_ptrs, v_i8_ptrs, ks_ptrs_l, vs_ptrs_l,
+                        plan.d_ctrl, B, nHeads, nKv, l_rows, cfg_.rms_norm_eps);
+                    l0_barrier(cl);
+
+                    if (!ops::append_muse_attention_decode_global_int8_batch_ctrl_l0(
+                            actx, cl, qkv_ptr, fused_qkv_dim_,
+                            k_i8_ptrs, v_i8_ptrs, ks_ptrs_l, vs_ptrs_l,
+                            attn_out_ptr, attn_gate_ptr, plan.attn_partials,
+                            plan.d_ctrl, B, nHeads, nKv, l_rows)) {
+                        throw std::runtime_error("L0Batch append global_int8 attention failed");
+                    }
+                    l0_barrier(cl);
                 } else {
                     ops::append_muse_decode_prepare_qkv_batch_ctrl_l0(
                         actx, cl, qkv_ptr, fused_qkv_dim_,

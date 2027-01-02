@@ -721,6 +721,27 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_MUSE_WIRE_I8` | bool | `0` | Opt-in symmetric INT8 activation relay for MuseGlimmer PP prefill. |
 | `AILA_PP_COPY_ENGINE` | bool | `0` | Use ordinal-1 L0 Copy Engine for InterGpuTransport pinned-host transfers (default 0). |
 | `AILA_PP_TEST_FAIL_CHUNK` | int | `-1` | Fault-injection hook: fail MuseGlimmer PP prefill at this micro-chunk index (-1=off). |
+| `AILA_MUSE_GLOBAL_KV_INT8` | bool | `1` | Enable symmetric INT8 KV cache on MuseGlimmer 13 global layers (paired with Stage 6 DPAS). |
+| `AILA_MUSE_GLOBAL_KV_INT8_DPAS` | bool | `1` | Enable Stage 6 INT8-XMX prefill DPAS kernels (required for Stage 4b INT8 KV). |
+| `AILA_MUSE_GLOBAL_KV_HOST` | bool | `0` | Place MuseGlimmer INT8 global KV cache in pinned host RAM. |
+| `AILA_MUSE_GI8_DECODE_DP4A` | bool | `1` | Use dp4a INT8 dot-product kernel for MuseGlimmer global KV decode attention. |
+| `AILA_MUSE_I8_DPAS_1BAR` | int | `2` | Barrier mode for MuseGlimmer INT8-XMX prefill DPAS kernel. |
+| `AILA_MUSE_I8_DPAS_G16` | bool | `1` | Use G16 tiling in MuseGlimmer INT8-XMX prefill DPAS kernel. |
+| `AILA_MUSE_I8_DPAS_8ROW` | bool | `1` | Use 8-row Q tiling in MuseGlimmer INT8-XMX prefill DPAS kernel. |
+| `AILA_MUSE_I8_DPAS_STREAM` | int | `2` | Streaming cache hint mode for MuseGlimmer INT8-XMX prefill DPAS. |
+| `AILA_MUSE_RING_PREFILL_INT8` | bool | `0` | Closed NO-GO: disabled by default; INT8 sliding-window ring KV prefill. |
+| `AILA_MUSE_KVQSA_MODEL` | string | `` | Opt-in path to KVQSA-13Global sparse attention adapter weights. |
+| `AILA_MUSE_KVQSA_TOPK` | int | `512` | Top-K pages retained per query in KVQSA-13Global sparse attention. |
+| `AILA_MUSE_KVQSA_MIN_POS` | int | `4096` | Minimum context position before KVQSA-13Global sparse decode activates. |
+| `AILA_MUSE_KVQSA_PREFILL` | bool | `0` | Enable opt-in KVQSA-13Global sparse attention during long prefill. |
+| `AILA_MUSE_KVQSA_PREFILL_MIN_POS` | int | `16384` | Minimum context position before KVQSA-13Global sparse prefill activates. |
+| `AILA_MUSE_KVQSA_SINK_PAGES` | int | `2` | Initial sink pages always retained by KVQSA-13Global. |
+| `AILA_MUSE_KVQSA_RECENT_PAGES` | int | `4` | Trailing recent pages always retained by KVQSA-13Global. |
+| `AILA_MUSE_VERIFY_SLIDING_XMX` | bool | `1` | Use XMX dpas stage-1 kernel for MuseGlimmer sliding verify attention (M>=4). |
+| `AILA_MUSE_XMX_PREFILL_ATTN` | bool | `1` | Enable XMX dpas GQA16 BF16 prefill attention kernel on MuseGlimmer. |
+| `AILA_MUSE_XMX_PREFILL_32KEY` | bool | `1` | Use 32-key tile variant in MuseGlimmer XMX prefill attention. |
+| `AILA_MUSE_XMX_PREFILL_4ROW` | bool | `1` | Use 4-row Q variant in MuseGlimmer XMX prefill attention. |
+| `AILA_MUSE_XMX_SINGLE_P` | bool | `1` | Use single-pass softmax scaling in MuseGlimmer XMX prefill attention. |
 
 ---
 

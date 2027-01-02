@@ -6,6 +6,7 @@
 #include "core/Tensor.hpp"
 #include "memory/KVCache.hpp"
 #include "ops/Ops.hpp"
+#include "ops/muse_glimmer/MuseKvqsa13Global.hpp"
 #include "MusePrefixCache.hpp"
 #include "ops/Projection.hpp"
 #include "utils/SafeTensors.hpp"
@@ -212,6 +213,7 @@ public:
         std::vector<KvLayer> kvLayers_;
         std::unique_ptr<L0DecodePlan, L0DecodePlanDeleter> l0_plan_;
         std::unique_ptr<L0VerifyPlan, L0VerifyPlanDeleter> l0_verify_plan_;
+        std::unique_ptr<ops::MuseKvqsa13Global::SessionState> kvqsa_state_;
         uint64_t l0PlanCompileCount_ = 0;
         int capacity_ = 0;
         int currentLen_ = 0;
@@ -637,6 +639,7 @@ private:
     Tensor host_kv_stage_ks_;
     Tensor host_kv_stage_vs_;
     int host_kv_stage_rows_ = 0;
+    std::unique_ptr<ops::MuseKvqsa13Global> kvqsa_;
     std::unique_ptr<aila::muse::MusePrefixCache> prefix_cache_;
     std::vector<aila::muse::MusePrefixCache::StageKvView> BuildPrefixCacheViews(Session& session) const;
 
