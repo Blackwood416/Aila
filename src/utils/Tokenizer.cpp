@@ -1,4 +1,5 @@
 #include "Tokenizer.hpp"
+#include "TokenizerUnicodeTables.hpp"
 #include "base/EnvUtils.hpp"
 #include "simdjson.h"
 #include <fstream>
@@ -60,38 +61,20 @@ bool is_newline_cp(uint32_t cp) {
     return cp == '\n' || cp == '\r';
 }
 
+// Character classes below follow the Unicode general categories of the
+// reference `tokenizers` regexes exactly (see TokenizerUnicodeTables.hpp):
+//   \s   = White_Space
+//   \p{L} = Lu|Ll|Lt|Lm|Lo        \p{N} = Nd|Nl|No        \p{M} = Mn|Mc|Me
 bool is_whitespace_cp(uint32_t cp) {
-    switch (cp) {
-    case '\t':
-    case '\n':
-    case '\v':
-    case '\f':
-    case '\r':
-    case ' ':
-        return true;
-    default:
-        break;
-    }
-
-    return cp == 0x0085 || cp == 0x00A0 || cp == 0x1680 ||
-           cp == 0x2028 || cp == 0x2029 || cp == 0x202F ||
-           cp == 0x205F || cp == 0x3000;
+    return aila::tokenizer_unicode::is_white_space(cp);
 }
 
 bool is_mark_cp(uint32_t cp) {
-    return (cp >= 0x0300 && cp <= 0x036F) ||
-           (cp >= 0x1AB0 && cp <= 0x1AFF) ||
-           (cp >= 0x1DC0 && cp <= 0x1DFF) ||
-           (cp >= 0x20D0 && cp <= 0x20FF) ||
-           (cp >= 0xFE20 && cp <= 0xFE2F);
+    return aila::tokenizer_unicode::is_mark(cp);
 }
 
 bool is_digit_cp(uint32_t cp) {
-    return (cp >= '0' && cp <= '9') ||
-           (cp >= 0x0660 && cp <= 0x0669) ||
-           (cp >= 0x06F0 && cp <= 0x06F9) ||
-           (cp >= 0x0966 && cp <= 0x096F) ||
-           (cp >= 0xFF10 && cp <= 0xFF19);
+    return aila::tokenizer_unicode::is_number(cp);
 }
 
 bool is_ascii_punct_cp(uint32_t cp) {
@@ -117,18 +100,44 @@ bool is_punctuation_or_symbol_cp(uint32_t cp) {
 }
 
 bool is_letter_cp(uint32_t cp) {
-    if (cp < 0x80) {
-        return std::isalpha(static_cast<unsigned char>(cp)) != 0;
-    }
-    if (is_whitespace_cp(cp) || is_newline_cp(cp) || is_digit_cp(cp) ||
-        is_mark_cp(cp) || is_punctuation_or_symbol_cp(cp)) {
-        return false;
-    }
-    return cp >= 0x80;
+    return aila::tokenizer_unicode::is_letter(cp);
 }
 
 bool is_letter_or_mark_cp(uint32_t cp) {
     return is_letter_cp(cp) || is_mark_cp(cp);
+}
+
+// Membership of the two o200k letter-run classes:
+//   U = \p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}, L = \p{Ll}\p{Lm}\p{Lo}\p{M}.
+// Caseless letters (\p{Lm}, \p{Lo}) and marks belong to both, titlecase
+// letters only to U, uppercase only to U and lowercase only to L.
+bool o200k_upper_class_cp(uint32_t cp) {
+    return aila::tokenizer_unicode::is_o200k_upper_class(cp);
+}
+
+bool o200k_lower_class_cp(uint32_t cp) {
+    return aila::tokenizer_unicode::is_o200k_lower_class(cp);
+}
+
+// Length in bytes of `(?i:'s|'t|'re|'ve|'m|'ll|'d)` starting at `pos`, or 0.
+size_t o200k_contraction_len(std::string_view text, size_t pos) {
+    if (pos >= text.size() || text[pos] != '\'') {
+        return 0;
+    }
+    auto lower = [&](size_t idx) -> char {
+        if (idx >= text.size()) return '\0';
+        const char c = text[idx];
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    const char c0 = lower(pos + 1);
+    const char c1 = lower(pos + 2);
+    if ((c0 == 'r' && c1 == 'e') || (c0 == 'v' && c1 == 'e') || (c0 == 'l' && c1 == 'l')) {
+        return 3;
+    }
+    if (c0 == 's' || c0 == 't' || c0 == 'm' || c0 == 'd') {
+        return 2;
+    }
+    return 0;
 }
 
 bool is_ascii_case_insensitive_match(std::string_view text,
@@ -352,13 +361,17 @@ bool Tokenizer::load(const std::string& model_dir) {
     chat_template_.clear();
     bos_token_.clear();
     eos_token_.clear();
+    pad_token_.clear();
     extra_eos_ids_.clear();
     sentencepiece_bpe_ = false;
+    o200k_pretokenize_ = false;
+    ignore_merges_ = false;
     tekken_bpe_ = false;
     tekken_num_special_tokens_ = 0;
     tekken_bytes_to_rank_.clear();
     tekken_byte_ranks_.fill(-1);
     bos_id_ = -1;
+    pad_id_ = -1;
 
     if (!file_exists(vocab_path) && !file_exists(tokenizer_json_path) &&
         file_exists(effective_dir + "/tekken.json")) {
@@ -465,12 +478,107 @@ bool Tokenizer::load(const std::string& model_dir) {
                                 BufferedAddedToken{std::move(tok_str), static_cast<int>(id), is_special});
                         }
                     }
-                } else if (load_model && top_key == "model") {
+                } else if (top_key == "pre_tokenizer") {
+                    simdjson::ondemand::value pt_val;
+                    simdjson::ondemand::object pt_obj;
+                    if (top_field.value().get(pt_val) == simdjson::SUCCESS &&
+                        !pt_val.is_null() &&
+                        pt_val.get_object().get(pt_obj) == simdjson::SUCCESS) {
+                        std::string pt_type;
+                        bool has_o200k_split = false;
+                        bool has_byte_level = false;
+                        for (auto pt_field : pt_obj) {
+                            std::string_view pt_key = pt_field.unescaped_key();
+                            if (pt_key == "type") {
+                                std::string_view sv;
+                                if (pt_field.value().get_string().get(sv) == simdjson::SUCCESS) {
+                                    pt_type.assign(sv.data(), sv.size());
+                                }
+                            } else if (pt_key == "pretokenizers") {
+                                simdjson::ondemand::array steps;
+                                if (pt_field.value().get_array().get(steps) == simdjson::SUCCESS) {
+                                    for (auto step_res : steps) {
+                                        simdjson::ondemand::object step_obj;
+                                        if (step_res.get_object().get(step_obj) != simdjson::SUCCESS) {
+                                            continue;
+                                        }
+                                        std::string step_type;
+                                        bool use_regex = false;
+                                        bool add_prefix_space = false;
+                                        bool invert = false;
+                                        bool pattern_has_o200k = false;
+                                        for (auto sf : step_obj) {
+                                            std::string_view sk = sf.unescaped_key();
+                                            if (sk == "type") {
+                                                std::string_view sv;
+                                                if (sf.value().get_string().get(sv) == simdjson::SUCCESS) {
+                                                    step_type.assign(sv.data(), sv.size());
+                                                }
+                                            } else if (sk == "use_regex") {
+                                                bool b = false;
+                                                if (sf.value().get_bool().get(b) == simdjson::SUCCESS) use_regex = b;
+                                            } else if (sk == "add_prefix_space") {
+                                                bool b = false;
+                                                if (sf.value().get_bool().get(b) == simdjson::SUCCESS) add_prefix_space = b;
+                                            } else if (sk == "invert") {
+                                                bool b = false;
+                                                if (sf.value().get_bool().get(b) == simdjson::SUCCESS) invert = b;
+                                            } else if (sk == "pattern") {
+                                                simdjson::ondemand::value pat_v;
+                                                simdjson::ondemand::json_type pat_t;
+                                                if (sf.value().get(pat_v) == simdjson::SUCCESS &&
+                                                    pat_v.type().get(pat_t) == simdjson::SUCCESS) {
+                                                    std::string_view regex_sv;
+                                                    if (pat_t == simdjson::ondemand::json_type::string) {
+                                                        if (pat_v.get_string().get(regex_sv) == simdjson::SUCCESS &&
+                                                            regex_sv.find("\\p{N}{1,3}") != std::string_view::npos) {
+                                                            pattern_has_o200k = true;
+                                                        }
+                                                    } else if (pat_t == simdjson::ondemand::json_type::object) {
+                                                        simdjson::ondemand::object pat_obj;
+                                                        if (pat_v.get_object().get(pat_obj) == simdjson::SUCCESS) {
+                                                            for (auto pf : pat_obj) {
+                                                                std::string_view pfk = pf.unescaped_key();
+                                                                if (pfk == "Regex" &&
+                                                                    pf.value().get_string().get(regex_sv) == simdjson::SUCCESS &&
+                                                                    regex_sv.find("\\p{N}{1,3}") != std::string_view::npos) {
+                                                                    pattern_has_o200k = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (step_type == "ByteLevel") {
+                                            if (add_prefix_space) {
+                                                AILA_LOG_WARN("[Tokenizer] ByteLevel pre-tokenizer has "
+                                                              "add_prefix_space=true; the tokenizer emulation "
+                                                              "does not prepend a prefix space");
+                                            }
+                                            has_byte_level = !use_regex;
+                                        } else if (step_type == "Split" && !invert && pattern_has_o200k) {
+                                            has_o200k_split = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (pt_type == "Sequence") {
+                            o200k_pretokenize_ = has_o200k_split && has_byte_level;
+                        }
+                    }
+                } else if (top_key == "model") {
                     found_model = true;
                     simdjson::ondemand::object model = top_field.value().get_object();
                     for (auto model_field : model) {
                         std::string_view model_key = model_field.unescaped_key();
-                        if (model_key == "vocab") {
+                        if (model_key == "ignore_merges") {
+                            bool ignore_merges = false;
+                            if (model_field.value().get_bool().get(ignore_merges) == simdjson::SUCCESS) {
+                                ignore_merges_ = ignore_merges;
+                            }
+                        } else if (load_model && model_key == "vocab") {
                             has_vocab = true;
                             std::vector<std::pair<std::string, int>> vocab_entries;
                             vocab_entries.reserve(tj_padded.size() / 64);
@@ -495,7 +603,7 @@ bool Tokenizer::load(const std::string& model_dir) {
                                     id_to_token_[static_cast<size_t>(id)] = std::move(token);
                                 }
                             }
-                        } else if (model_key == "merges") {
+                        } else if (load_model && model_key == "merges") {
                             const size_t merge_reserve =
                                 token_to_id_.empty() ? (tj_padded.size() / 64) : token_to_id_.size();
                             if (merge_reserve > 0) {
@@ -577,7 +685,15 @@ bool Tokenizer::load(const std::string& model_dir) {
                 if (max_added_id >= static_cast<int>(id_to_token_.size())) {
                     id_to_token_.resize(static_cast<size_t>(max_added_id) + 1);
                 }
+                bool has_begin_of_text = false;
+                bool has_eot = false;
+                bool has_start = false;
+                bool has_message = false;
                 for (const auto& entry : buffered_added_tokens) {
+                    if (entry.content == "<|begin_of_text|>") has_begin_of_text = true;
+                    else if (entry.content == "<|eot|>") has_eot = true;
+                    else if (entry.content == "<|start|>") has_start = true;
+                    else if (entry.content == "<|message|>") has_message = true;
                     token_to_id_[entry.content] = entry.id;
                     id_to_token_[static_cast<size_t>(entry.id)] = entry.content;
                     special_tokens_[entry.content] = entry.id;
@@ -586,8 +702,16 @@ bool Tokenizer::load(const std::string& model_dir) {
                         true_special_token_ids_.insert(entry.id);
                     }
                 }
+                if ((has_start && has_message) || (has_begin_of_text && has_eot)) {
+                    o200k_pretokenize_ = true;
+                }
                 AILA_LOG_INFO("[Tokenizer] Loaded %zu added tokens from tokenizer.json (%zu special)",
                               added_token_ids_.size(), true_special_token_ids_.size());
+            }
+            if (ignore_merges_ && !o200k_pretokenize_) {
+                AILA_LOG_WARN("[Tokenizer] model.ignore_merges=true without a recognised "
+                              "o200k pre-tokenizer; pre-tokenized pieces will be emitted "
+                              "verbatim when present in the vocabulary");
             }
             return true;
         } catch (const std::exception& e) {
@@ -687,6 +811,23 @@ bool Tokenizer::load(const std::string& model_dir) {
                         std::string_view content_sv;
                         if (eos_obj.at_key("content").get_string().get(content_sv) == simdjson::SUCCESS) {
                             eos_token_ = std::string(content_sv);
+                        }
+                    }
+                }
+            }
+
+            // 3b. Read pad_token (e.g. <|finetune_right_pad|>)
+            simdjson::dom::element pad_token_val;
+            if (tc_root.at_key("pad_token").get(pad_token_val) == simdjson::SUCCESS) {
+                std::string_view pad_sv;
+                if (pad_token_val.get_string().get(pad_sv) == simdjson::SUCCESS) {
+                    pad_token_ = std::string(pad_sv);
+                } else {
+                    simdjson::dom::object pad_obj;
+                    if (pad_token_val.get_object().get(pad_obj) == simdjson::SUCCESS) {
+                        std::string_view content_sv;
+                        if (pad_obj.at_key("content").get_string().get(content_sv) == simdjson::SUCCESS) {
+                            pad_token_ = std::string(content_sv);
                         }
                     }
                 }
@@ -905,6 +1046,7 @@ bool Tokenizer::load(const std::string& model_dir) {
     im_end_id_ = find_special("<|im_end|>");
     eot_id_ = find_special("<|endoftext|>");
     if (eot_id_ < 0) eot_id_ = find_special("<|end_of_text|>");
+    if (eot_id_ < 0) eot_id_ = find_special("<|eot|>");
     eos_id_ = im_end_id_;
     if (eos_id_ < 0 && !eos_token_.empty()) {
         auto it = token_to_id_.find(eos_token_);
@@ -921,6 +1063,8 @@ bool Tokenizer::load(const std::string& model_dir) {
     if (eot_short_id >= 0 && im_end_id_ < 0) {
         extra_eos_ids_.insert(eot_short_id);
     }
+    bos_id_ = bos_token_.empty() ? -1 : find_special(bos_token_);
+    pad_id_ = pad_token_.empty() ? -1 : find_special(pad_token_);
 
     if (eos_token_.empty() && eos_id_ >= 0) {
         eos_token_ = raw_token(eos_id_);
@@ -928,8 +1072,11 @@ bool Tokenizer::load(const std::string& model_dir) {
 
     rebuild_decoded_table();
 
-    AILA_LOG_INFO("[Tokenizer] Special tokens: im_start=%d im_end=%d eot=%d total_special=%zu",
-                  im_start_id_, im_end_id_, eot_id_, special_tokens_.size());
+    AILA_LOG_INFO("[Tokenizer] Special tokens: im_start=%d im_end=%d eot=%d total_special=%zu "
+                  "eos=%d bos=%d pad=%d o200k_pretokenize=%d ignore_merges=%d",
+                  im_start_id_, im_end_id_, eot_id_, special_tokens_.size(),
+                  eos_id_, bos_id_, pad_id_,
+                  o200k_pretokenize_ ? 1 : 0, ignore_merges_ ? 1 : 0);
 
     return true;
 }
@@ -962,6 +1109,7 @@ struct Tokenizer::BpeScratch {
     std::vector<BpeNode> nodes;
     std::vector<HeapEntry> heap_storage;
     std::string utf8_key;
+    std::string ignore_merges_buf;
 };
 
 namespace {
@@ -1244,6 +1392,148 @@ void pretokenize_plain_segment_stream(std::string_view text, EmitWord&& emit_wor
     }
 }
 
+template <typename EmitWord>
+void pretokenize_plain_segment_o200k_stream(std::string_view text, EmitWord&& emit_word) {
+    // Emulates the o200k Split pattern declared in tokenizer.json
+    // (pre_tokenizer.pretokenizers[0]), alternatives in regex order:
+    //   1|2  [^\r\n\p{L}\p{N}]? U* L+ (?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    //        [^\r\n\p{L}\p{N}]? U+ L* (?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    //   3    \p{N}{1,3}
+    //   4     ?[^\s\p{L}\p{N}]+[\r\n/]*
+    //   5-7  \s*[\r\n]+ | \s+(?!\S) | \s+
+    size_t i = 0;
+    while (i < text.size()) {
+        const size_t start = i;
+        const Utf8Char cur = decode_utf8_char(text, i);
+
+        size_t word_end = 0;
+        for (int with_prefix = 1; with_prefix >= 0 && word_end == 0; --with_prefix) {
+            size_t p = i;
+            if (with_prefix != 0) {
+                if (is_newline_cp(cur.cp) || is_letter_cp(cur.cp) || is_digit_cp(cur.cp)) {
+                    continue;
+                }
+                p = i + cur.bytes;
+                if (p >= text.size()) continue;
+            }
+            size_t run_end = p;
+            while (run_end < text.size()) {
+                const Utf8Char cp = decode_utf8_char(text, run_end);
+                if (!is_letter_or_mark_cp(cp.cp)) break;
+                run_end += cp.bytes;
+            }
+            if (run_end == p) continue;
+
+            size_t upper_end = p;
+            size_t last_caseless_end = 0;
+            while (upper_end < run_end) {
+                const Utf8Char cp = decode_utf8_char(text, upper_end);
+                if (!o200k_upper_class_cp(cp.cp)) break;
+                if (o200k_lower_class_cp(cp.cp)) last_caseless_end = upper_end + cp.bytes;
+                upper_end += cp.bytes;
+            }
+            if (upper_end < run_end) {
+                word_end = upper_end;
+                while (word_end < run_end) {
+                    const Utf8Char cp = decode_utf8_char(text, word_end);
+                    if (!o200k_lower_class_cp(cp.cp)) break;
+                    word_end += cp.bytes;
+                }
+            } else if (last_caseless_end != 0) {
+                word_end = last_caseless_end;
+            } else if (upper_end > p) {
+                word_end = run_end;
+            }
+            if (word_end == 0) continue;
+            word_end += o200k_contraction_len(text, word_end);
+        }
+        if (word_end != 0) {
+            emit_word(text.substr(start, word_end - start));
+            i = word_end;
+            continue;
+        }
+
+        // Alternative 3: \p{N}{1,3}
+        if (is_digit_cp(cur.cp)) {
+            size_t j = i;
+            size_t digits = 0;
+            while (j < text.size() && digits < 3) {
+                const Utf8Char cp = decode_utf8_char(text, j);
+                if (!is_digit_cp(cp.cp)) break;
+                j += cp.bytes;
+                ++digits;
+            }
+            emit_word(text.substr(start, j - start));
+            i = j;
+            continue;
+        }
+
+        // Alternative 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+        // Marks (\p{M}) are not letters, so they belong to this symbol class.
+        {
+            auto is_symbol_class = [](uint32_t cp) {
+                return !is_whitespace_cp(cp) && !is_letter_cp(cp) && !is_digit_cp(cp);
+            };
+            size_t j = i;
+            uint32_t next_cp = cur.cp;
+            if (cur.cp == ' ' && i + cur.bytes < text.size()) {
+                j = i + cur.bytes;
+                next_cp = decode_utf8_char(text, j).cp;
+            }
+            if (is_symbol_class(next_cp)) {
+                while (j < text.size()) {
+                    const Utf8Char cp = decode_utf8_char(text, j);
+                    if (!is_symbol_class(cp.cp)) break;
+                    j += cp.bytes;
+                }
+                while (j < text.size()) {
+                    const Utf8Char cp = decode_utf8_char(text, j);
+                    if (!is_newline_cp(cp.cp) && cp.cp != '/') break;
+                    j += cp.bytes;
+                }
+                emit_word(text.substr(start, j - start));
+                i = j;
+                continue;
+            }
+        }
+
+        // Alternatives 5-7 (whitespace): \s*[\r\n]+ then \s+(?!\S) then \s+.
+        if (is_whitespace_cp(cur.cp)) {
+            size_t j = i;
+            size_t prev_boundary = i;
+            size_t run_cps = 0;
+            size_t last_nl_end = 0;
+            while (j < text.size()) {
+                const Utf8Char cp = decode_utf8_char(text, j);
+                if (!is_whitespace_cp(cp.cp)) break;
+                if (is_newline_cp(cp.cp)) {
+                    last_nl_end = j + cp.bytes;
+                }
+                prev_boundary = j;
+                ++run_cps;
+                j += cp.bytes;
+            }
+            if (last_nl_end != 0) {
+                emit_word(text.substr(start, last_nl_end - start));
+                i = last_nl_end;
+                continue;
+            }
+            if (j < text.size() && run_cps >= 2) {
+                emit_word(text.substr(start, prev_boundary - start));
+                i = prev_boundary;
+                continue;
+            }
+            emit_word(text.substr(start, j - start));
+            i = j;
+            continue;
+        }
+
+        emit_word(text.substr(start, cur.bytes));
+        i += cur.bytes;
+    }
+}
+
+
 } // namespace
 
 // ============================================================
@@ -1268,18 +1558,44 @@ void Tokenizer::encode_gpt2_bpe(std::string_view full, std::vector<int>& out_ids
             }
             return;
         }
+        auto encode_uncached = [&](std::string_view piece) {
+            if (ignore_merges_ && !sentencepiece_bpe_ && !piece.empty()) {
+                static const std::array<std::string, 256> kByteToUnicode = [] {
+                    std::array<std::string, 256> table{};
+                    const auto b2u = byte_to_unicode();
+                    for (int b = 0; b < 256; ++b) {
+                        auto it = b2u.find(static_cast<uint8_t>(b));
+                        table[static_cast<size_t>(b)] = (it != b2u.end())
+                            ? it->second
+                            : std::string(1, static_cast<char>(b));
+                    }
+                    return table;
+                }();
+                scratch.ignore_merges_buf.clear();
+                scratch.ignore_merges_buf.reserve(piece.size() * 2);
+                for (unsigned char b : piece) {
+                    scratch.ignore_merges_buf += kByteToUnicode[b];
+                }
+                auto direct = token_to_id_.find(scratch.ignore_merges_buf);
+                if (direct != token_to_id_.end()) {
+                    out_ids.push_back(direct->second);
+                    return;
+                }
+            }
+            bpe_encode(piece, out_ids, scratch);
+        };
         if (word_cache.enabled() && word.size() <= BpeWordCache::kMaxWordBytes) {
             const uint64_t h = hash_string_view(word);
             if (word_cache.append_if_hit(word, h, out_ids)) {
                 return;
             }
             const size_t before = out_ids.size();
-            bpe_encode(word, out_ids, scratch);
+            encode_uncached(word);
             const size_t emitted = out_ids.size() - before;
             word_cache.insert(word, h, emitted > 0 ? (out_ids.data() + before) : nullptr, emitted);
             return;
         }
-        bpe_encode(word, out_ids, scratch);
+        encode_uncached(word);
     };
 
     // Split on added/special tokens before regex pretokenization (matching
@@ -1303,8 +1619,12 @@ void Tokenizer::encode_gpt2_bpe(std::string_view full, std::vector<int>& out_ids
         }
         if (matched) {
             if (pos > plain_begin) {
-                pretokenize_plain_segment_stream(
-                    full.substr(plain_begin, pos - plain_begin), encode_plain_word);
+                const std::string_view seg = full.substr(plain_begin, pos - plain_begin);
+                if (o200k_pretokenize_) {
+                    pretokenize_plain_segment_o200k_stream(seg, encode_plain_word);
+                } else {
+                    pretokenize_plain_segment_stream(seg, encode_plain_word);
+                }
             }
             out_ids.push_back(matched->id);
             pos += matched->text.size();
@@ -1314,7 +1634,12 @@ void Tokenizer::encode_gpt2_bpe(std::string_view full, std::vector<int>& out_ids
         }
     }
     if (plain_begin < full.size()) {
-        pretokenize_plain_segment_stream(full.substr(plain_begin), encode_plain_word);
+        const std::string_view seg = full.substr(plain_begin);
+        if (o200k_pretokenize_) {
+            pretokenize_plain_segment_o200k_stream(seg, encode_plain_word);
+        } else {
+            pretokenize_plain_segment_stream(seg, encode_plain_word);
+        }
     }
 }
 
@@ -2095,23 +2420,21 @@ void Tokenizer::pretokenize_tekken(std::string_view text, std::vector<int>& out_
     size_t i = 0;
     size_t plain_begin = 0;
     while (i < text.size()) {
-        const std::string* match = nullptr;
-        if (special_first_byte_[static_cast<unsigned char>(text[i])]) {
-            for (const auto& tok : special_token_order_) {
-                if (i + tok.size() <= text.size() &&
-                    text.compare(i, tok.size(), tok) == 0) {
-                    match = &tok;
+        const SpecialTokenEntry* match = nullptr;
+        const unsigned char first_byte = static_cast<unsigned char>(text[i]);
+        if (special_first_byte_[first_byte]) {
+            for (const auto& entry : special_token_buckets_[first_byte]) {
+                if (i + entry.text.size() <= text.size() &&
+                    text.compare(i, entry.text.size(), entry.text) == 0) {
+                    match = &entry;
                     break;
                 }
             }
         }
         if (match) {
             if (i > plain_begin) split_plain(text.substr(plain_begin, i - plain_begin));
-            auto sp_it = special_tokens_.find(*match);
-            if (sp_it != special_tokens_.end()) {
-                out_ids.push_back(sp_it->second);
-            }
-            i += match->size();
+            out_ids.push_back(match->id);
+            i += match->text.size();
             plain_begin = i;
         } else {
             ++i;

@@ -77,6 +77,9 @@ public:
     int im_start_id() const { return im_start_id_; }
     int im_end_id() const { return im_end_id_; }
     int eos_id() const { return eos_id_; }
+    int eot_id() const { return eot_id_; }
+    int bos_id() const { return bos_id_; }
+    int pad_id() const { return pad_id_; }
     const std::string& chat_template() const { return chat_template_; }
     const std::string& bos_token() const { return bos_token_; }
     const std::string& eos_token() const { return eos_token_; }
@@ -91,10 +94,20 @@ private:
     // Mistral v15 uses Tekken byte-level rank BPE (tekken.json).
     bool sentencepiece_bpe_ = false;
     bool tekken_bpe_ = false;
+    // o200k-shaped Split pre-tokenizer (Muse Glimmer / o200k_base): case-aware
+    // letter runs, digit runs of up to three, contractions attached to the
+    // word. Emulated by pretokenize_plain_segment_o200k. Detected from the
+    // Split regex signature or the Muse marker vocabulary; it only selects the
+    // pre-tokenizer, never the eos/eot resolution.
+    bool o200k_pretokenize_ = false;
+    // tokenizer.json model.ignore_merges: a pre-tokenized piece that already
+    // is a vocabulary entry is emitted without running the merges.
+    bool ignore_merges_ = false;
     int tekken_num_special_tokens_ = 0;
     std::unordered_map<std::string, int> tekken_bytes_to_rank_;
     std::array<int, 256> tekken_byte_ranks_{};
     int bos_id_ = -1;
+    int pad_id_ = -1;
 
     // 词表
     std::unordered_map<std::string, int> token_to_id_;
@@ -127,6 +140,7 @@ private:
     std::string chat_template_;
     std::string bos_token_;
     std::string eos_token_;
+    std::string pad_token_;
 
     // Added/special token maps (special_tokens_ holds all added tokens for atomic
     // encode/lookup; true_special_token_ids_ tracks tokens with "special": true
