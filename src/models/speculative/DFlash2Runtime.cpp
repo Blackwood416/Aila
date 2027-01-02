@@ -433,8 +433,10 @@ struct DFlash2Runtime::MuseStageState {
     std::vector<int> stage_tap_layer_indices;
     std::vector<int> stage_tap_global_slots;
     Tensor stage_aux_buf;
+    Tensor stage_aux_buf_s1;
     Tensor stage_aux_tmp;
     Tensor tail_aux_recv_buf;
+    Tensor tail_aux_recv_buf_s1;
     Tensor tail_aux_recv_tmp;
 };
 
@@ -3962,8 +3964,11 @@ void DFlash2Runtime::EnsureMuseBuffers(Context& head_ctx, MuseGlimmerBnb4Backend
             if (!st->stage_tap_layer_indices.empty()) {
                 const int nt = static_cast<int>(st->stage_tap_layer_indices.size());
                 st->stage_aux_buf = Tensor::allocate(sctx, {cap_rows, nt * H}, aila::DType::bf16);
+                st->stage_aux_buf_s1 = Tensor::allocate(sctx, {cap_rows, nt * H}, aila::DType::bf16);
                 st->tail_aux_recv_buf = Tensor::allocate(*ctx_, {cap_rows, nt * H}, aila::DType::bf16);
-                runtime_device_bytes_ += st->stage_aux_buf.size_bytes() + st->tail_aux_recv_buf.size_bytes();
+                st->tail_aux_recv_buf_s1 = Tensor::allocate(*ctx_, {cap_rows, nt * H}, aila::DType::bf16);
+                runtime_device_bytes_ += st->stage_aux_buf.size_bytes() + st->stage_aux_buf_s1.size_bytes() +
+                                         st->tail_aux_recv_buf.size_bytes() + st->tail_aux_recv_buf_s1.size_bytes();
             }
         }
         muse_stages_.push_back(std::move(st));
@@ -5312,8 +5317,113 @@ DFlash2StepResult DFlash2Runtime::RunMuseSpecStageTailAndDraft(
     return res;
 }
 
-std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
+namespace {
+void build_muse_vb_tree_meta(
+    const std::vector<DFlash2SpecSessionCtx*>& ctxs,
+    const std::vector<int>& chunks,
+    bool draft_trees_enabled,
+    MuseGlimmerBnb4Backend::MuseVerifyTreeMeta& out_meta,
+    std::vector<int32_t>* out_host_ids,
+    int& out_total_rows) {
+    out_meta = {};
+    if (out_host_ids) out_host_ids->clear();
+    bool any_tree = false;
+    int total_rows = 0;
+    const size_t c = ctxs.size();
+    for (size_t s = 0; s < c; ++s) {
+        const auto* sctx = ctxs[s];
+        const int ch = chunks[s];
+        const bool use_tree_s = draft_trees_enabled && sctx->has_tree &&
+                                sctx->draft_tree.num_nodes >= ch;
+        if (use_tree_s) {
+            any_tree = true;
+            for (int j = 0; j < ch; ++j) {
+                if (out_host_ids) out_host_ids->push_back(sctx->draft_tree.tokens[static_cast<size_t>(j)]);
+                out_meta.depth[s][j] = sctx->draft_tree.depth[static_cast<size_t>(j)];
+                out_meta.anc_mask[s][j] = sctx->draft_tree.anc_mask[static_cast<size_t>(j)];
+            }
+        } else {
+            for (int j = 0; j < ch; ++j) {
+                if (out_host_ids) out_host_ids->push_back(sctx->verify_ids[static_cast<size_t>(j)]);
+                out_meta.depth[s][j] = static_cast<int8_t>(j);
+                out_meta.anc_mask[s][j] = static_cast<uint16_t>((1u << (j + 1)) - 1u);
+            }
+        }
+        total_rows += ch;
+    }
+    out_meta.active = any_tree;
+    out_total_rows = total_rows;
+}
+} // namespace
+
+void DFlash2Runtime::RunMuseVerifyBatchStage0(
     Context& head_ctx,
+    MuseGlimmerBnb4Backend& head_target,
+    std::vector<DFlash2SpecSessionCtx*>& ctxs,
+    const std::vector<int>& chunks,
+    uint32_t slot,
+    const std::vector<DFlash2PendingStage0Rollback>* prev_rbs) {
+    if (prev_rbs) {
+        for (const auto& rb : *prev_rbs) {
+            if (rb.valid && rb.muse_session) {
+                DFlash2PendingStage0Rollback rbCopy = rb;
+                FlushMuseSpecStage0Rollback(head_target, rbCopy);
+            }
+        }
+    }
+    const size_t c = ctxs.size();
+    if (c < 2 || c > 4 || chunks.size() != c) {
+        throw std::invalid_argument("DFlash2Runtime::RunMuseVerifyBatchStage0: invalid batch size");
+    }
+    if (muse_stages_.size() != 2) {
+        throw std::runtime_error("DFlash2Runtime::RunMuseVerifyBatchStage0 requires PP=2");
+    }
+    const auto& cfg = draft_.Config();
+    const int H = cfg.hidden_size;
+    auto& st0 = *muse_stages_[0];
+    const int local_taps = static_cast<int>(st0.stage_tap_layer_indices.size());
+    static const bool s_draft_trees = aila::env::read_flag("AILA_MUSE_DRAFT_TREES", true);
+
+    std::vector<MuseGlimmerBnb4Backend::Session*> head_sessions(c, nullptr);
+    for (size_t s = 0; s < c; ++s) {
+        auto* sctx = ctxs[s];
+        if (!sctx || !sctx->has_draft || !sctx->muse_session || !sctx->state) {
+            throw std::runtime_error("DFlash2Runtime::RunMuseVerifyBatchStage0: session missing draft");
+        }
+        const int ch = chunks[s];
+        if (ch < 2 || ch > static_cast<int>(sctx->verify_ids.size()) || ch > 16) {
+            throw std::invalid_argument("DFlash2Runtime::RunMuseVerifyBatchStage0: invalid chunk");
+        }
+        head_sessions[s] = sctx->muse_session;
+    }
+
+    std::vector<int32_t> batch_host_ids;
+    MuseGlimmerBnb4Backend::MuseVerifyTreeMeta tree_meta{};
+    int total_rows = 0;
+    build_muse_vb_tree_meta(ctxs, chunks, s_draft_trees, tree_meta, &batch_host_ids, total_rows);
+    const auto* tree_meta_ptr = tree_meta.active ? &tree_meta : nullptr;
+
+    Tensor& s0_aux = (slot == 1u && st0.stage_aux_buf_s1.valid()) ? st0.stage_aux_buf_s1 : st0.stage_aux_buf;
+    struct Stage0Guard {
+        MuseGlimmerBnb4Backend* b;
+        ~Stage0Guard() { b->dflash2_capture_ = {}; }
+    } guard{st0.backend};
+    const void* aux_src = nullptr;
+    size_t aux_bytes = 0;
+    if (local_taps > 0) {
+        st0.backend->dflash2_capture_.capture_layer_indices = &st0.stage_tap_layer_indices;
+        st0.backend->dflash2_capture_.aux_hidden_concat_dev = s0_aux.data_as<bf16>();
+        st0.backend->dflash2_capture_.aux_max_rows = static_cast<int>(s0_aux.shape(0));
+        st0.backend->dflash2_capture_.aux_row_offset = 0;
+        aux_src = s0_aux.data();
+        aux_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(local_taps) *
+                    static_cast<size_t>(H) * sizeof(bf16);
+    }
+    head_target.ForwardVerifyBatchStage0(
+        head_ctx, head_sessions, chunks, batch_host_ids.data(), slot, aux_src, aux_bytes, tree_meta_ptr);
+}
+
+std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchStageTailAndDraft(
     MuseGlimmerBnb4Backend& head_target,
     std::vector<DFlash2SpecSessionCtx*>& ctxs,
     const std::vector<int>& chunks,
@@ -5322,15 +5432,18 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
     const std::vector<const DFlash2DraftSamplingParams*>& samplings,
     const std::vector<bool>& draft_next_flags,
     const std::vector<const DFlash2DraftSamplingParams*>& next_samplings,
+    std::vector<DFlash2PendingStage0Rollback>* out_stage0_rbs,
+    bool defer_stage0_rollback,
     uint32_t slot) {
+    if (out_stage0_rbs) out_stage0_rbs->clear();
     const size_t c = ctxs.size();
     if (c < 2 || c > 4 || chunks.size() != c || max_emit_tokens.size() != c ||
         is_eos_fns.size() != c || samplings.size() != c ||
         draft_next_flags.size() != c || next_samplings.size() != c) {
-        throw std::invalid_argument("DFlash2Runtime::RunMuseVerifyBatchRound: invalid batch size");
+        throw std::invalid_argument("DFlash2Runtime::RunMuseVerifyBatchStageTailAndDraft: invalid batch size");
     }
     if (muse_stages_.size() != 2) {
-        throw std::runtime_error("DFlash2Runtime::RunMuseVerifyBatchRound requires PP=2");
+        throw std::runtime_error("DFlash2Runtime::RunMuseVerifyBatchStageTailAndDraft requires PP=2");
     }
 
     const auto& cfg = draft_.Config();
@@ -5351,71 +5464,28 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
     std::vector<MuseGlimmerBnb4Backend::Session*> head_sessions(c, nullptr);
     std::vector<int> start_pos(c, 0);
     std::vector<int> row_offs(c, 0);
-    std::vector<int32_t> batch_host_ids;
-    MuseGlimmerBnb4Backend::MuseVerifyTreeMeta tree_meta{};
-    bool any_tree = false;
     int total_rows = 0;
     for (size_t s = 0; s < c; ++s) {
         auto* sctx = ctxs[s];
-        if (!sctx || !sctx->has_draft || !sctx->muse_session || !sctx->state) {
-            throw std::runtime_error("DFlash2Runtime::RunMuseVerifyBatchRound: session missing draft");
-        }
         const int ch = chunks[s];
-        if (ch < 2 || ch > static_cast<int>(sctx->verify_ids.size()) || ch > 16) {
-            throw std::invalid_argument("DFlash2Runtime::RunMuseVerifyBatchRound: invalid chunk");
-        }
         head_sessions[s] = sctx->muse_session;
-        start_pos[s] = sctx->muse_session->CurrentLength();
+        start_pos[s] = sctx->muse_session->PipelineTailLength();
         row_offs[s] = total_rows;
-        const bool use_tree_s = s_draft_trees && sctx->has_tree &&
-                                sctx->draft_tree.num_nodes >= ch;
-        if (use_tree_s) {
-            any_tree = true;
-            for (int j = 0; j < ch; ++j) {
-                batch_host_ids.push_back(sctx->draft_tree.tokens[static_cast<size_t>(j)]);
-                tree_meta.depth[s][j] = sctx->draft_tree.depth[static_cast<size_t>(j)];
-                tree_meta.anc_mask[s][j] = sctx->draft_tree.anc_mask[static_cast<size_t>(j)];
-            }
-        } else {
-            for (int j = 0; j < ch; ++j) {
-                batch_host_ids.push_back(sctx->verify_ids[static_cast<size_t>(j)]);
-                tree_meta.depth[s][j] = static_cast<int8_t>(j);
-                tree_meta.anc_mask[s][j] = static_cast<uint16_t>((1u << (j + 1)) - 1u);
-            }
-        }
         total_rows += ch;
     }
-    tree_meta.active = any_tree;
+
+    MuseGlimmerBnb4Backend::MuseVerifyTreeMeta tree_meta{};
+    build_muse_vb_tree_meta(ctxs, chunks, s_draft_trees, tree_meta, nullptr, total_rows);
     const auto* tree_meta_ptr = tree_meta.active ? &tree_meta : nullptr;
 
     const bool run_prof = aila::env::read_flag("AILA_MUSE_VB_PROF", false);
-    const auto t0 = run_prof ? Clock::now() : Clock::time_point{};
-
-    // Stage 0 (GPU 0): run batched forward + capture local taps + Send hidden & aux.
-    {
-        struct Stage0Guard {
-            MuseGlimmerBnb4Backend* b;
-            ~Stage0Guard() { b->dflash2_capture_ = {}; }
-        } guard{st0.backend};
-        const void* aux_src = nullptr;
-        size_t aux_bytes = 0;
-        if (local_taps > 0) {
-            st0.backend->dflash2_capture_.capture_layer_indices = &st0.stage_tap_layer_indices;
-            st0.backend->dflash2_capture_.aux_hidden_concat_dev = st0.stage_aux_buf.data_as<bf16>();
-            st0.backend->dflash2_capture_.aux_max_rows = static_cast<int>(st0.stage_aux_buf.shape(0));
-            st0.backend->dflash2_capture_.aux_row_offset = 0;
-            aux_src = st0.stage_aux_buf.data();
-            aux_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(local_taps) *
-                        static_cast<size_t>(H) * sizeof(bf16);
-        }
-        head_target.ForwardVerifyBatchStage0(
-            head_ctx, head_sessions, chunks, batch_host_ids.data(), slot, aux_src, aux_bytes, tree_meta_ptr);
-    }
     const auto t1 = run_prof ? Clock::now() : Clock::time_point{};
 
     // Stage 1 (GPU 1): Recv hidden & aux + run batched forward + lm_head + epilogue.
-    void* tail_aux_dst = (local_taps > 0) ? st0.tail_aux_recv_buf.data() : nullptr;
-    const size_t tail_aux_cap = (local_taps > 0) ? st0.tail_aux_recv_buf.size_bytes() : 0u;
+    Tensor& tail_aux_buf = (slot == 1u && st0.tail_aux_recv_buf_s1.valid())
+        ? st0.tail_aux_recv_buf_s1 : st0.tail_aux_recv_buf;
+    void* tail_aux_dst = (local_taps > 0) ? tail_aux_buf.data() : nullptr;
+    const size_t tail_aux_cap = (local_taps > 0) ? tail_aux_buf.size_bytes() : 0u;
     Tensor* verify_logits = nullptr;
     {
         struct TailGuard {
@@ -5594,11 +5664,26 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
         }
         if (need_compact) {
             st_tail.backend->CompactTreeKvLocalStage(peer_sess, sp, res.commit_len, accept_path.data());
-            st0.backend->CompactTreeKvLocalStage(*sctx.muse_session, sp, res.commit_len, accept_path.data());
+            if (!defer_stage0_rollback) {
+                st0.backend->CompactTreeKvLocalStage(*sctx.muse_session, sp, res.commit_len, accept_path.data());
+            }
         }
         if (res.commit_len < ch) {
             (void)st_tail.backend->TruncateLocalStage(peer_sess, sp + res.commit_len);
-            (void)st0.backend->TruncateLocalStage(*sctx.muse_session, sp + res.commit_len);
+            if (!defer_stage0_rollback) {
+                (void)st0.backend->TruncateLocalStage(*sctx.muse_session, sp + res.commit_len);
+            }
+        }
+        if (defer_stage0_rollback && (need_compact || res.commit_len < ch) && out_stage0_rbs) {
+            DFlash2PendingStage0Rollback rb{};
+            rb.valid = true;
+            rb.muse_session = sctx.muse_session;
+            rb.chunk_start_pos = sp;
+            rb.chunk = ch;
+            rb.commit_len = res.commit_len;
+            rb.need_tree_compact = need_compact;
+            if (need_compact) rb.accept_path = accept_path;
+            out_stage0_rbs->push_back(rb);
         }
 
         if (res.commit_len > 0) {
@@ -5634,7 +5719,7 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
                 }
                 const size_t total_items = static_cast<size_t>(res.commit_len) *
                                            static_cast<size_t>(local_taps) * static_cast<size_t>(h_vec8);
-                const vec8* src8 = reinterpret_cast<const vec8*>(st0.tail_aux_recv_buf.data_as<bf16>()) +
+                const vec8* src8 = reinterpret_cast<const vec8*>(tail_aux_buf.data_as<bf16>()) +
                     static_cast<size_t>(ro) * static_cast<size_t>(local_taps) * static_cast<size_t>(h_vec8);
                 vec8* dst8 = reinterpret_cast<vec8*>(aux_capture_buf_.data_as<bf16>()) +
                     static_cast<size_t>(ro) * static_cast<size_t>(total_taps) * static_cast<size_t>(h_vec8);
@@ -5673,6 +5758,7 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
         stats_.verify_steps += 1;
         stats_.total_emitted += static_cast<uint64_t>(res.emitted_tokens.size());
         stats_.total_accepted_draft += static_cast<uint64_t>(res.accept_len);
+        sctx.ema_accept = 0.7f * sctx.ema_accept + 0.3f * static_cast<float>(res.accept_len);
         for (int j = 0; j < res.accept_len && j < static_cast<int>(stats_.pos_accepts.size()); ++j) {
             stats_.pos_accepts[static_cast<size_t>(j)] += 1;
         }
@@ -5849,23 +5935,40 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
         const auto t3 = Clock::now();
         static double s_vb[6]{};
         static int s_vbn = 0;
-        s_vb[0] += elapsed_ms(t0, t1);
+        s_vb[0] += 0.0;
         s_vb[1] += elapsed_ms(t1, t2);
         s_vb[2] += acc_verify;
         s_vb[3] += acc_ctx;
         s_vb[4] += acc_draft;
-        s_vb[5] += elapsed_ms(t0, t3);
+        s_vb[5] += elapsed_ms(t1, t3);
         s_vbn += 1;
         if (s_vbn == 10 || s_vbn % 30 == 0) {
             const double inv = 1.0 / s_vbn;
-            AILA_LOG_INFO("[MuseVerifyBatch] c=%zu M=%d n=%d avg_ms(s0=%.2f s1=%.2f verify=%.2f ctx=%.2f draft=%.2f tot=%.2f) eal=%.2f compact=%d",
-                          c, total_rows, s_vbn,
-                          s_vb[0]*inv, s_vb[1]*inv, s_vb[2]*inv, s_vb[3]*inv, s_vb[4]*inv, s_vb[5]*inv,
+            AILA_LOG_INFO("[MuseVerifyBatchTail] c=%zu M=%d slot=%u n=%d avg_ms(s1=%.2f verify=%.2f ctx=%.2f draft=%.2f tot=%.2f) eal=%.2f compact=%d",
+                          c, total_rows, slot, s_vbn,
+                          s_vb[1]*inv, s_vb[2]*inv, s_vb[3]*inv, s_vb[4]*inv, s_vb[5]*inv,
                           (s_vb_acc_slots > 0) ? (s_vb_acc_tok / s_vb_acc_slots) : 0.0,
                           s_vb_compact_cnt);
         }
     }
     return results;
+}
+
+std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchRound(
+    Context& head_ctx,
+    MuseGlimmerBnb4Backend& head_target,
+    std::vector<DFlash2SpecSessionCtx*>& ctxs,
+    const std::vector<int>& chunks,
+    const std::vector<int>& max_emit_tokens,
+    const std::vector<std::function<bool(int32_t)>>& is_eos_fns,
+    const std::vector<const DFlash2DraftSamplingParams*>& samplings,
+    const std::vector<bool>& draft_next_flags,
+    const std::vector<const DFlash2DraftSamplingParams*>& next_samplings,
+    uint32_t slot) {
+    RunMuseVerifyBatchStage0(head_ctx, head_target, ctxs, chunks, slot, nullptr);
+    return RunMuseVerifyBatchStageTailAndDraft(
+        head_target, ctxs, chunks, max_emit_tokens, is_eos_fns, samplings,
+        draft_next_flags, next_samplings, nullptr, /*defer_stage0_rollback=*/false, slot);
 }
 
 

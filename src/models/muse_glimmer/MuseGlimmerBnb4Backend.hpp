@@ -16,6 +16,7 @@
 
 #include <aurex/ops_hc_moe.hpp>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -437,7 +438,8 @@ public:
     void SetTreeVerifyCtrlAllStages(const ops::MuseTreeVerifyCtrl* ctrl) noexcept;
     int TruncateLocalStage(Session& session, int newLength);
     // Optional cooperative intra-prefill yield checked between PP micro-chunks.
-    void SetPrefillYieldFlag(const std::atomic<bool>* flag) noexcept { prefill_yield_flag_ = flag; }
+    void SetPrefillYieldFlag(const std::atomic<bool>* flag) noexcept override { prefill_yield_flag_ = flag; }
+    size_t LastPrefillProcessed(size_t /*fallbackCount*/) const noexcept override { return last_prefill_processed_; }
     size_t LastPrefillProcessed() const noexcept { return last_prefill_processed_; }
     void Reset(Session& session);
     // Returns the restored length. Invalid lengths leave the Session intact.

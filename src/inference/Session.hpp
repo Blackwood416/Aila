@@ -39,7 +39,16 @@ private:
 struct ExecutionResult {
     int tokenId = -1; // No sample was requested.
     std::vector<float> logits; // Populated only when explicitly requested.
+    // Non-zero when a backend yielded mid-prefill before consuming all tokenIds.
+    size_t processedTokens = 0;
 };
+
+// Shared intra-prefill yield signal toggled by Scheduler when a short request
+// arrives while a long prefill is executing across PP micro-chunks.
+inline std::atomic<bool>& GlobalPrefillYieldSignal() noexcept {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
 
 struct VisionSegmentMeta {
     int tokenCount = 0;
@@ -156,6 +165,15 @@ public:
         (void)poolHandle; (void)rows; (void)slot;
         throw Error(ErrorCode::UnsupportedModel, "Session backend does not support PP spec batch verify");
     }
+    virtual std::vector<std::optional<DecodeWindowResult>> ExecutePipelineSpecBatchPairBeat(
+        void* poolHandle,
+        const std::vector<BackendSpecPingPongInput>& stage0Inputs, uint32_t stage0Slot,
+        const std::vector<BackendSpecPingPongInput>& tailInputs, uint32_t tailSlot,
+        const std::vector<BackendSpecPingPongInput>& preludeDrafts) {
+        (void)poolHandle; (void)stage0Inputs; (void)stage0Slot;
+        (void)tailInputs; (void)tailSlot; (void)preludeDrafts;
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support PP spec batch pair ping-pong");
+    }
     virtual VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths);
     virtual void ApplyVisionPrompt(const std::vector<int>& promptIds);
     virtual void OnLeaseAcquired() noexcept {}
@@ -268,6 +286,11 @@ private:
         SessionState* anchor, void* poolHandle,
         const std::vector<SessionSpecPingPongInput>& rows,
         uint32_t slot);
+    static std::vector<std::optional<DecodeWindowResult>> ExecutePipelineSpecBatchPairBeat(
+        SessionState* anchor, void* poolHandle,
+        const std::vector<SessionSpecPingPongInput>& stage0Inputs, uint32_t stage0Slot,
+        const std::vector<SessionSpecPingPongInput>& tailInputs, uint32_t tailSlot,
+        const std::vector<SessionSpecPingPongInput>& preludeDrafts);
 
     std::unique_ptr<SessionBackend> backend;
     const int capacity;

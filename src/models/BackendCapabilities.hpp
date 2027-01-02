@@ -145,6 +145,10 @@ public:
     // Optional decode runtime buffer trim after final prefill chunk.
     virtual void TrimDecodeRuntimeBuffers(Context& ctx) { (void)ctx; }
 
+    // Optional cooperative intra-prefill yield hooks (checked between PP micro-chunks).
+    virtual void SetPrefillYieldFlag(const std::atomic<bool>* flag) noexcept { (void)flag; }
+    virtual size_t LastPrefillProcessed(size_t fallbackCount) const noexcept { return fallbackCount; }
+
     // Optional cleanup hook when a session is destroyed (under device lock).
     virtual void OnSessionDestroy(uint64_t sessionId) noexcept { (void)sessionId; }
 
@@ -261,7 +265,8 @@ public:
         int count,
         int startPos,
         bool visionActive,
-        bool legacyPrefillLogits) = 0;
+        bool legacyPrefillLogits,
+        int prefillRemaining = -1) = 0;
 
     virtual void EndForwardHook() noexcept = 0;
 
@@ -406,6 +411,21 @@ public:
         (void)maxSeqLen;
         (void)vocabSize;
         throw std::runtime_error("Backend does not support pipeline spec batch verify");
+    }
+
+    virtual std::vector<std::optional<aila::inference::DecodeWindowResult>> ExecutePipelineSpecBatchPairBeat(
+        Context& headCtx,
+        void* poolHandle,
+        const std::vector<SpecPingPongRowInput>& stage0Rows, uint32_t stage0Slot,
+        const std::vector<SpecPingPongRowInput>& tailRows, uint32_t tailSlot,
+        const std::vector<SpecPingPongRowInput>& preludeDrafts,
+        int maxSeqLen,
+        int vocabSize) {
+        (void)headCtx; (void)poolHandle;
+        (void)stage0Rows; (void)stage0Slot;
+        (void)tailRows; (void)tailSlot; (void)preludeDrafts;
+        (void)maxSeqLen; (void)vocabSize;
+        throw std::runtime_error("Backend does not support pipeline spec batch pair ping-pong");
     }
 
     virtual void ResetStats() {}
