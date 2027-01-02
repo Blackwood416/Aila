@@ -210,6 +210,12 @@ public:
 
     bool has_host(const std::string& name) const;
     HostTensorView host_view(const std::string& name) const;
+    // Registers a generated host tensor that is not backed by a safetensors shard.
+    // The buffer is owned by ModelWeights and survives release_unused_shards().
+    void put_host(const std::string& name,
+                  std::vector<uint8_t> data,
+                  std::vector<int64_t> shape,
+                  DataType dtype);
     std::vector<std::string> host_names() const;
     size_t host_size() const;
     // Unmaps shard files that hold no host tensor matching any keep_prefix.
@@ -246,6 +252,7 @@ private:
     std::vector<std::unique_ptr<MemoryMappedFile>> mmaps_;
     std::vector<std::string> shard_paths_;
     std::unordered_map<std::string, HostTensorEntry> host_index_;
+    std::vector<std::shared_ptr<std::vector<uint8_t>>> owned_host_;
     Context* ctx_ = nullptr;
 
     friend ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx, bool include_visual);

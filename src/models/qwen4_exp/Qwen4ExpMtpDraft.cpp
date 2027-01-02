@@ -209,20 +209,84 @@ Qwen4ExpMtpDraft::Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, Mo
         normHidden_ = Norm("mtp.pre_fc_norm_hidden.weight");
         Quant("mtp.fc_embedding.weight", fcEmbedding_);
         Quant("mtp.fc_hidden.weight", fcHidden_);
-        Require(fcEmbedding_.in_features() == hidden_ && fcEmbedding_.out_features() == hidden_ &&
-                fcHidden_.in_features() == hidden_ && fcHidden_.out_features() == hidden_,
+        auto projection_dims = [](const Projection& proj, int* in_f, int* out_f) {
+            if (proj.IsBf16()) {
+                const auto* l = proj.AsBf16();
+                if (!l) return false;
+                *in_f = l->in_features();
+                *out_f = l->out_features();
+                return true;
+            }
+            if (proj.IsNf4()) {
+                const auto* l = proj.AsNf4();
+                if (!l) return false;
+                *in_f = l->in_features();
+                *out_f = l->out_features();
+                return true;
+            }
+            if (proj.IsMlxAffine()) {
+                const auto* l = proj.AsMlxAffine();
+                if (!l) return false;
+                *in_f = l->in_features();
+                *out_f = l->out_features();
+                return true;
+            }
+            return false;
+        };
+        int fc_embed_in = 0, fc_embed_out = 0, fc_hidden_in = 0, fc_hidden_out = 0;
+        Require(projection_dims(fcEmbedding_, &fc_embed_in, &fc_embed_out) &&
+                    projection_dims(fcHidden_, &fc_hidden_in, &fc_hidden_out) &&
+                    fc_embed_in == hidden_ && fc_embed_out == hidden_ &&
+                    fc_hidden_in == hidden_ && fc_hidden_out == hidden_,
                 "Unexpected MTP FC geometry");
         Hc("mtp.layers.0.attn_hyper_connection.", layer_.attn_hc, true);
         Hc("mtp.layers.0.mlp_hyper_connection.", layer_.mlp_hc, true);
         Hc("mtp.hyper_connection_mixer.", mixer_, false);
-        Projection q, k, v, g, u;
-        Quant("mtp.layers.0.self_attn.q_proj.weight", q);
-        Quant("mtp.layers.0.self_attn.k_proj.weight", k);
-        Quant("mtp.layers.0.self_attn.v_proj.weight", v);
+        auto is_bf16_weight = [&](const std::string& name) {
+            if (!weights_.has_host(name)) return false;
+            const HostTensorView hv = weights_.host_view(name);
+            return hv.dtype == DT_BF16 && !weights_.has_host(name + ".absmax");
+        };
+        auto init_bf16_fused = [&](Projection& dst,
+                                   const std::vector<std::string>& names,
+                                   int total_out, const std::string& keep_key) {
+            Tensor fused = Allocate(total_out, hidden_);
+            int64_t row = 0;
+            for (const auto& n : names) {
+                Tensor& t = weights_.upload(n, ctx_);
+                Require(t.dtype() == aila::DType::bf16 && t.ndim() == 2 &&
+                            t.shape(1) == hidden_,
+                        "Unexpected BF16 MTP fused source: " + n);
+                const int64_t r = t.shape(0);
+                Require(row + r <= total_out, "MTP BF16 fused rows overflow");
+                ctx_.queue().memcpy(static_cast<bf16*>(fused.data()) + row * hidden_,
+                                    t.data(), static_cast<size_t>(r) * hidden_ * sizeof(bf16));
+                row += r;
+            }
+            ctx_.synchronize();
+            Require(row == total_out, "MTP BF16 fused rows underflow");
+            for (const auto& n : names) weights_.erase(n);
+            weights_.replace(keep_key, std::move(fused));
+            Require(dst.InitBf16(ctx_, weights_.get(keep_key), hidden_, total_out,
+                                 /*preprocessed=*/false, /*prepare_gemv=*/false),
+                    "MTP BF16 fused init failed: " + keep_key);
+        };
         std::string error;
-        Require(layer_.qkv_proj.InitNf4FusedRows(ctx_, q, k, v, &error), error);
-        for (const auto* name : {"q_proj", "k_proj", "v_proj"})
-            EraseFusedSource(std::string("mtp.layers.0.self_attn.") + name + ".weight");
+        if (is_bf16_weight("mtp.layers.0.self_attn.q_proj.weight")) {
+            init_bf16_fused(layer_.qkv_proj,
+                            {"mtp.layers.0.self_attn.q_proj.weight",
+                             "mtp.layers.0.self_attn.k_proj.weight",
+                             "mtp.layers.0.self_attn.v_proj.weight"},
+                            fused_qkv_dim_, "mtp.layers.0.self_attn.qkv_proj.__bf16");
+        } else {
+            Projection q, k, v;
+            Quant("mtp.layers.0.self_attn.q_proj.weight", q);
+            Quant("mtp.layers.0.self_attn.k_proj.weight", k);
+            Quant("mtp.layers.0.self_attn.v_proj.weight", v);
+            Require(layer_.qkv_proj.InitNf4FusedRows(ctx_, q, k, v, &error), error);
+            for (const auto* name : {"q_proj", "k_proj", "v_proj"})
+                EraseFusedSource(std::string("mtp.layers.0.self_attn.") + name + ".weight");
+        }
         Quant("mtp.layers.0.self_attn.o_proj.weight", layer_.o_proj);
         layer_.q_norm_weight = Norm("mtp.layers.0.self_attn.q_norm.weight", true);
         layer_.k_norm_weight = Norm("mtp.layers.0.self_attn.k_norm.weight", true);
@@ -234,11 +298,19 @@ Qwen4ExpMtpDraft::Qwen4ExpMtpDraft(Context& ctx, Qwen4ExpBnb4Backend& target, Mo
         layer_.index_q_norm_weight = Norm("mtp.layers.0.self_attn.indexer.q_layernorm.weight", true);
         layer_.router_w = &weights_.upload("mtp.layers.0.mlp.gate.weight", ctx_);
         layer_.shared_expert_gate_w = &weights_.upload("mtp.layers.0.mlp.shared_expert_gate.weight", ctx_);
-        Quant("mtp.layers.0.mlp.shared_expert.gate_proj.weight", g);
-        Quant("mtp.layers.0.mlp.shared_expert.up_proj.weight", u);
-        Require(layer_.shared_gate_up_proj.InitNf4FusedRows(ctx_, g, u, &error), error);
-        EraseFusedSource("mtp.layers.0.mlp.shared_expert.gate_proj.weight");
-        EraseFusedSource("mtp.layers.0.mlp.shared_expert.up_proj.weight");
+        if (is_bf16_weight("mtp.layers.0.mlp.shared_expert.gate_proj.weight")) {
+            init_bf16_fused(layer_.shared_gate_up_proj,
+                            {"mtp.layers.0.mlp.shared_expert.gate_proj.weight",
+                             "mtp.layers.0.mlp.shared_expert.up_proj.weight"},
+                            2 * shared_inter_, "mtp.layers.0.mlp.shared_gate_up_proj.__bf16");
+        } else {
+            Projection g, u;
+            Quant("mtp.layers.0.mlp.shared_expert.gate_proj.weight", g);
+            Quant("mtp.layers.0.mlp.shared_expert.up_proj.weight", u);
+            Require(layer_.shared_gate_up_proj.InitNf4FusedRows(ctx_, g, u, &error), error);
+            EraseFusedSource("mtp.layers.0.mlp.shared_expert.gate_proj.weight");
+            EraseFusedSource("mtp.layers.0.mlp.shared_expert.up_proj.weight");
+        }
         Quant("mtp.layers.0.mlp.shared_expert.down_proj.weight", layer_.shared_down_proj);
 
         embed_ = Allocate(1, hidden_);
@@ -340,6 +412,20 @@ void Qwen4ExpMtpDraft::Quant(const std::string& name, Bnb4BitLinear& projection)
 }
 
 void Qwen4ExpMtpDraft::Quant(const std::string& name, Projection& projection) {
+    if (weights_.has_host(name)) {
+        const HostTensorView hv = weights_.host_view(name);
+        if (hv.dtype == DT_BF16 && !weights_.has_host(name + ".absmax")) {
+            Require(hv.valid() && hv.shape.size() == 2 &&
+                        hv.shape[0] > 0 && hv.shape[1] > 0,
+                    "Invalid MTP BF16 projection: " + name);
+            Tensor& raw = weights_.upload(name, ctx_);
+            Require(projection.InitBf16(ctx_, raw, static_cast<int>(hv.shape[1]),
+                                        static_cast<int>(hv.shape[0]),
+                                        /*preprocessed=*/false, /*prepare_gemv=*/false),
+                    "MTP BF16 projection init failed: " + name);
+            return;
+        }
+    }
     for (const auto* suffix :
          {"", ".absmax", ".quant_map", ".nested_absmax", ".nested_quant_map", ".quant_state.bitsandbytes__nf4"})
         if (weights_.has_host(name + suffix)) weights_.upload(name + suffix, ctx_);
@@ -1074,10 +1160,10 @@ void Qwen4ExpMtpDraft::Step(State& state, const sycl::ext::oneapi::bfloat16* hid
                           embedNorm_.data_as<bf16>(), 1, 1, hidden_, true);
     if ((ringSlot & 15u) == 15u)
         hostEmbedEvents_[ringSlot] = ctx_.queue().ext_oneapi_submit_barrier();
-    fcEmbedding_.ForwardDecodeRows(ctx_, scratch.bnb4, embedNorm_, embedFc_, 1);
+    fcEmbedding_.ForwardDecodeRows(ctx_, scratch, embedNorm_, embedFc_, 1);
     ops::grouped_rms_norm(ctx_, hidden, normHidden_->data_as<float>(), eps_,
                           hiddenNorm_.data_as<bf16>(), 1, 1, hc_hidden_, true);
-    fcHidden_.ForwardDecodeRows(ctx_, scratch.bnb4, hiddenNorm_, b.hidden4, 4);
+    fcHidden_.ForwardDecodeRows(ctx_, scratch, hiddenNorm_, b.hidden4, 4);
     auto* h = b.hidden4.data_as<bf16>();
     auto* e = embedFc_.data_as<bf16>();
     const int h_dim = hidden_;
@@ -1400,13 +1486,13 @@ void Qwen4ExpMtpDraft::StepBatchKvOnly(State& state, const bf16* hidden,
                               b.y.data_as<bf16>(), n, 1, hidden_, true);
         auto fcEmbIn = Tensor::view(ctx_, b.y.data_as<bf16>(), {n, hidden_});
         auto fcEmbOut = Tensor::view(ctx_, b.attn_out.data_as<bf16>(), {n, hidden_});
-        fcEmbedding_.forward(ctx_, scratch.bnb4, fcEmbIn, fcEmbOut, n);
+        fcEmbedding_.Forward(ctx_, scratch, fcEmbIn, fcEmbOut, n);
 
         auto hidNormOut = Tensor::view(ctx_, b.full_qkv.data_as<bf16>(), {4 * n, hidden_});
         ops::grouped_rms_norm(ctx_, hidden + size_t(offset) * hc_stride, normHidden_->data_as<float>(), eps_,
                               hidNormOut.data_as<bf16>(), n, 4, hidden_, true);
         auto hidFcOut = Tensor::view(ctx_, b.hidden4.data_as<bf16>(), {4 * n, hidden_});
-        fcHidden_.forward(ctx_, scratch.bnb4, hidNormOut, hidFcOut, 4 * n);
+        fcHidden_.Forward(ctx_, scratch, hidNormOut, hidFcOut, 4 * n);
 
         auto* h = b.hidden4.data_as<bf16>();
         const auto* e = b.attn_out.data_as<bf16>();
@@ -1532,7 +1618,15 @@ bool draft_bnb4_l0_eligible(const Bnb4BitLinear& lin) {
 }
 
 bool draft_bnb4_l0_eligible(const Projection& proj) {
-    return proj.IsNf4() && draft_bnb4_l0_eligible(*proj.AsNf4());
+    if (proj.IsNf4()) return draft_bnb4_l0_eligible(*proj.AsNf4());
+    if (proj.IsBf16()) {
+        const auto* lin = proj.AsBf16();
+        return lin && lin->supports_decode_graph() &&
+               lin->weight() && lin->weight()->valid() &&
+               lin->weight()->dtype() == aila::DType::bf16 &&
+               lin->in_features() > 0 && lin->out_features() > 0;
+    }
+    return false;
 }
 
 bool draft_hc_l0_ready(const Qwen4ExpHyperConnectionLayer& hc, bool with_inject) {
@@ -1572,6 +1666,21 @@ void draft_append_bnb4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl
 
 void draft_append_bnb4_gemv_l0(aurex::Context& actx, ze_command_list_handle_t cl,
                                const Projection& proj, void* x_ptr, void* y_ptr, int rows = 1) {
+    if (proj.IsBf16()) {
+        const Linear& lin = *proj.AsBf16();
+        const int N = lin.out_features();
+        const int K = lin.in_features();
+        const auto w_v = aurex::TensorView::make_2d(
+            const_cast<void*>(lin.weight()->data()), N, K, aurex::DType::BF16);
+        const auto x_v = (rows == 1)
+            ? aurex::TensorView::make_1d(x_ptr, K, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(x_ptr, rows, K, aurex::DType::BF16);
+        const auto y_v = (rows == 1)
+            ? aurex::TensorView::make_1d(y_ptr, N, aurex::DType::BF16)
+            : aurex::TensorView::make_2d(y_ptr, rows, N, aurex::DType::BF16);
+        aurex::l0::append_gemv_bf16_l0(actx, cl, w_v, x_v, y_v);
+        return;
+    }
     draft_append_bnb4_gemv_l0(actx, cl, *proj.AsNf4(), x_ptr, y_ptr, rows);
 }
 
@@ -1600,6 +1709,19 @@ void draft_append_bnb4_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_h
 void draft_append_bnb4_gate_up_swiglu_l0(aurex::Context& actx, ze_command_list_handle_t cl,
                                          const Projection& proj, void* x_ptr, void* y_ptr,
                                          int ff_dim) {
+    if (proj.IsBf16()) {
+        const Linear& lin = *proj.AsBf16();
+        const int K = lin.in_features();
+        if (lin.out_features() != 2 * ff_dim) {
+            throw std::runtime_error("Qwen4ExpMtpDraft L0 BF16 gate_up shape mismatch");
+        }
+        const auto w_v = aurex::TensorView::make_2d(
+            const_cast<void*>(lin.weight()->data()), 2 * ff_dim, K, aurex::DType::BF16);
+        const auto x_v = aurex::TensorView::make_1d(x_ptr, K, aurex::DType::BF16);
+        const auto y_v = aurex::TensorView::make_1d(y_ptr, ff_dim, aurex::DType::BF16);
+        aurex::detail::append_gemv_bf16_gate_up_swiglu_l0(actx, cl, w_v, x_v, y_v);
+        return;
+    }
     draft_append_bnb4_gate_up_swiglu_l0(actx, cl, *proj.AsNf4(), x_ptr, y_ptr, ff_dim);
 }
 

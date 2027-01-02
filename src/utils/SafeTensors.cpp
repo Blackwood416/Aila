@@ -83,6 +83,26 @@ bool ModelWeights::has_host(const std::string& name) const {
     return host_index_.find(name) != host_index_.end();
 }
 
+void ModelWeights::put_host(const std::string& name,
+                            std::vector<uint8_t> data,
+                            std::vector<int64_t> shape,
+                            DataType dtype) {
+    auto buf = std::make_shared<std::vector<uint8_t>>(std::move(data));
+    HostTensorEntry entry;
+    entry.shard_index = std::numeric_limits<size_t>::max();
+    entry.meta.shape = TensorShape{};
+    for (int64_t dim : shape) {
+        entry.meta.shape.push_back(dim);
+    }
+    entry.meta.dtype = dtype;
+    entry.meta.byte_offset_start = 0;
+    entry.meta.byte_offset_end = buf->size();
+    entry.tensor_data_start = buf->data();
+    entry.data_ptr = buf->data();
+    owned_host_.push_back(std::move(buf));
+    host_index_[name] = entry;
+}
+
 HostTensorView ModelWeights::host_view(const std::string& name) const {
     auto it = host_index_.find(name);
     if (it == host_index_.end()) {

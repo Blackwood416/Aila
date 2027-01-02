@@ -14,6 +14,7 @@
 #include "base/EnvUtils.hpp"
 #include "base/DxgiMemory.hpp"
 #include "base/Profiling.hpp"
+#include "ops/MlxAffineHostQuant.hpp"
 #include <sycl/sycl.hpp>
 #include <algorithm>
 #include <array>
@@ -47,6 +48,121 @@ namespace {
 // single layer past the old 128-chunk bound. The per-chunk block (row bases
 // plus slot descriptors) is small next to the shared rows/ranks region.
 constexpr int kMaxXmxPlanChunks = 256;
+
+// Compressed-tensors AWQ checkpoints ship the MTP head in BF16, including
+// stacked routed experts. Convert those experts once at load into the same
+// nested-NF4 host layout the MTP draft runtime already executes, keeping the
+// native MTP path reusable without adding BF16 expert kernels.
+bool ConvertAwqBf16MtpExperts(Context& ctx, ModelWeights& weights,
+                              int num_experts, int hidden_size, int intermediate_size,
+                              std::string* error_message) {
+    const std::string gu_name = "mtp.layers.0.mlp.experts.gate_up_proj";
+    const std::string dn_name = "mtp.layers.0.mlp.experts.down_proj";
+    if (!weights.has_host(gu_name) || !weights.has_host(dn_name)) {
+        AILA_LOG_WARN("[Qwen4Exp] AWQ MTP expert tensors not found in checkpoint; skipping conversion");
+        return true;
+    }
+    const HostTensorView gu = weights.host_view(gu_name);
+    const HostTensorView dn = weights.host_view(dn_name);
+    if (gu.dtype != DT_BF16 || dn.dtype != DT_BF16) {
+        return true;
+    }
+    const int64_t experts = num_experts;
+    const int64_t hidden = hidden_size;
+    const int64_t inter = intermediate_size;
+    const int64_t gu_rows = 2 * inter;
+    const int64_t dn_rows = hidden;
+    if (!gu.valid() || !dn.valid() || gu.shape.size() < 2 || dn.shape.size() < 2 ||
+        gu.numel() != experts * gu_rows * hidden ||
+        dn.numel() != experts * dn_rows * inter) {
+        if (error_message) *error_message = "Unexpected AWQ MTP expert tensor geometry";
+        return false;
+    }
+    static constexpr float kNf4Map[16] = {
+        -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+        -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+        0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f, 0.33791524171829224f,
+        0.44070982933044434f, 0.5626170039176941f, 0.7229568362236023f, 1.0f,
+    };
+    std::vector<float> quant_map(kNf4Map, kNf4Map + 16);
+    std::vector<float> nested_quant_map(256);
+    for (int i = 0; i < 256; ++i) nested_quant_map[static_cast<size_t>(i)] = static_cast<float>(i) * (1.0f / 255.0f);
+    auto bytes_of = [](const void* ptr, size_t bytes) {
+        const auto* p = static_cast<const uint8_t*>(ptr);
+        return std::vector<uint8_t>(p, p + bytes);
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    auto convert_one = [&](const std::string& name, const HostTensorView& hv,
+                           int rows, int cols) -> bool {
+        const int64_t blocks_per_expert = int64_t(rows) * (cols / 64);
+        if ((blocks_per_expert % 256) != 0 || (cols % 64) != 0) {
+            if (error_message) *error_message = "AWQ MTP expert blocksize geometry is unsupported: " + name;
+            return false;
+        }
+        const int64_t nested_per_expert = blocks_per_expert / 256;
+        const size_t expert_elems = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+        const size_t packed_bytes = expert_elems / 2;
+        std::vector<uint8_t> packed(static_cast<size_t>(experts) * packed_bytes);
+        std::vector<uint8_t> absmax_codes(static_cast<size_t>(experts * blocks_per_expert));
+        std::vector<float> nested_absmax(static_cast<size_t>(experts * nested_per_expert));
+        std::vector<float> absmax_f32(static_cast<size_t>(blocks_per_expert));
+        Tensor src = Tensor::allocate(ctx, {rows, cols}, aila::DType::bf16);
+        Tensor pk = Tensor::allocate(ctx, {rows, cols / 2}, aila::DType::u8);
+        Tensor am = Tensor::allocate(ctx, {rows, cols / 64}, aila::DType::f32);
+        const size_t src_bytes = expert_elems * sizeof(bf16);
+        for (int64_t e = 0; e < experts; ++e) {
+            const uint8_t* src_ptr = hv.ptr + static_cast<size_t>(e) * src_bytes;
+            ctx.memcpy_h2d(src.data(), src_ptr, src_bytes);
+            aurex::quantize_bf16_to_nf4_64(
+                ctx.aurex(), src.data_as<bf16>(), pk.data_as<uint8_t>(),
+                am.data(), aurex::DType::F32, rows, cols);
+            ctx.memcpy_d2h(packed.data() + static_cast<size_t>(e) * packed_bytes,
+                           pk.data(), packed_bytes);
+            ctx.memcpy_d2h(absmax_f32.data(), am.data(), absmax_f32.size() * sizeof(float));
+            uint8_t* codes_dst = absmax_codes.data() + static_cast<size_t>(e * blocks_per_expert);
+            float* na_dst = nested_absmax.data() + static_cast<size_t>(e * nested_per_expert);
+            for (int64_t g = 0; g < nested_per_expert; ++g) {
+                const float* blk = absmax_f32.data() + static_cast<size_t>(g * 256);
+                float nmax = 0.0f;
+                for (int j = 0; j < 256; ++j) nmax = std::max(nmax, blk[j]);
+                na_dst[g] = nmax;
+                if (nmax > 0.0f) {
+                    const float inv = 255.0f / nmax;
+                    for (int j = 0; j < 256; ++j) {
+                        int c = static_cast<int>(std::lround(blk[j] * inv));
+                        c = std::clamp(c, 0, 255);
+                        codes_dst[g * 256 + j] = static_cast<uint8_t>(c);
+                    }
+                } else {
+                    std::memset(codes_dst + g * 256, 0, 256);
+                }
+            }
+        }
+        ctx.synchronize();
+        weights.put_host(name, std::move(packed),
+                         {experts, rows, cols / 2}, DT_U8);
+        weights.put_host(name + ".absmax", std::move(absmax_codes),
+                         {experts, rows, cols / 64}, DT_U8);
+        weights.put_host(name + ".quant_map",
+                         bytes_of(quant_map.data(), quant_map.size() * sizeof(float)),
+                         {static_cast<int64_t>(quant_map.size())}, DT_F32);
+        weights.put_host(name + ".nested_absmax",
+                         bytes_of(nested_absmax.data(), nested_absmax.size() * sizeof(float)),
+                         {experts * nested_per_expert}, DT_F32);
+        weights.put_host(name + ".nested_quant_map",
+                         bytes_of(nested_quant_map.data(), nested_quant_map.size() * sizeof(float)),
+                         {static_cast<int64_t>(nested_quant_map.size())}, DT_F32);
+        return true;
+    };
+    if (!convert_one(gu_name, gu, static_cast<int>(gu_rows), static_cast<int>(hidden)) ||
+        !convert_one(dn_name, dn, static_cast<int>(dn_rows), static_cast<int>(inter))) {
+        return false;
+    }
+    const double ms = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - t0).count() * 1000.0;
+    AILA_LOG_INFO("[Qwen4Exp] Converted AWQ BF16 MTP experts to nested NF4 in %.1f ms", ms);
+    return true;
+}
 }  // namespace
 
 // ============================================================================
@@ -424,6 +540,82 @@ bool Qwen4ExpBnb4Backend::load(
     };
 
     static const bool s_q4e_async_dequant = aila::env::read_flag("AILA_Q4E_ASYNC_DEQUANT", true);
+    const bool s_awq_dense_mlx8 =
+        is_ct_int4_ && aila::env::read_flag("AILA_Q4E_AWQ_DENSE_MLX8", false);
+    if (s_awq_dense_mlx8) {
+        AILA_LOG_INFO("[Qwen4Exp] AWQ dense BF16 -> MLX8 g64 re-quantization enabled");
+    }
+    // Quantizes one or more row-compatible BF16 host tensors into an MLX affine
+    // 8-bit group-64 projection stored on the GPU. Host scratch is freed after
+    // upload, so peak host RAM stays bounded by a single fused matrix.
+    auto init_awq_mlx8_rows = [&](const std::string& key_base, Projection& proj,
+                                  const std::vector<std::string>& names,
+                                  int expected_out, int in_dim,
+                                  std::string* local_error) -> bool {
+        if (in_dim <= 0 || (in_dim % 64) != 0) {
+            if (local_error) *local_error = "AWQ MLX8 in_features must be a positive multiple of 64";
+            return false;
+        }
+        std::vector<HostTensorView> views;
+        views.reserve(names.size());
+        int64_t total_rows = 0;
+        for (const auto& n : names) {
+            if (!weights.has_host(n)) {
+                if (local_error) *local_error = "Missing AWQ BF16 dense weight: " + n;
+                return false;
+            }
+            HostTensorView v = weights.host_view(n);
+            if (!v.valid() || v.dtype != DT_BF16 || v.shape.size() != 2 ||
+                v.shape[0] <= 0 || v.shape[1] != in_dim) {
+                if (local_error) *local_error = "Invalid AWQ BF16 dense weight: " + n;
+                return false;
+            }
+            total_rows += v.shape[0];
+            views.push_back(v);
+        }
+        if (expected_out > 0 && total_rows != expected_out) {
+            if (local_error) *local_error = "AWQ MLX8 fused row count mismatch: " + key_base;
+            return false;
+        }
+        const int out_rows = static_cast<int>(total_rows);
+        const int groups = in_dim / 64;
+        std::vector<uint8_t> packed(static_cast<size_t>(out_rows) * static_cast<size_t>(in_dim));
+        std::vector<uint16_t> scales(static_cast<size_t>(out_rows) * static_cast<size_t>(groups));
+        std::vector<uint16_t> biases(static_cast<size_t>(out_rows) * static_cast<size_t>(groups));
+        int64_t row_off = 0;
+        for (const auto& v : views) {
+            const int rows = static_cast<int>(v.shape[0]);
+            const size_t row_elem = static_cast<size_t>(in_dim);
+            aila::mlx_host::quantize_bf16_rows_to_mlx8_g64(
+                reinterpret_cast<const uint16_t*>(v.ptr), rows, in_dim,
+                packed.data() + static_cast<size_t>(row_off) * row_elem,
+                scales.data() + static_cast<size_t>(row_off) * static_cast<size_t>(groups),
+                biases.data() + static_cast<size_t>(row_off) * static_cast<size_t>(groups));
+            row_off += rows;
+        }
+        const std::string key_w = key_base + ".__awq_w";
+        const std::string key_s = key_base + ".__awq_s";
+        const std::string key_b = key_base + ".__awq_b";
+        Tensor w_t = Tensor::allocate(ctx, {out_rows, in_dim / 4}, aila::DType::u32);
+        Tensor s_t = Tensor::allocate(ctx, {out_rows, groups}, aila::DType::bf16);
+        Tensor b_t = Tensor::allocate(ctx, {out_rows, groups}, aila::DType::bf16);
+        ctx.memcpy_h2d(w_t.data(), packed.data(), packed.size());
+        ctx.memcpy_h2d(s_t.data(), scales.data(), scales.size() * sizeof(uint16_t));
+        ctx.memcpy_h2d(b_t.data(), biases.data(), biases.size() * sizeof(uint16_t));
+        weights.replace(key_w, std::move(w_t));
+        weights.replace(key_s, std::move(s_t));
+        weights.replace(key_b, std::move(b_t));
+        MlxAffineWeightRef ref{};
+        ref.name = key_w;
+        ref.packed_weight = &weights.get(key_w);
+        ref.scales = &weights.get(key_s);
+        ref.biases = &weights.get(key_b);
+        ref.bits = 8;
+        ref.group_size = 64;
+        ref.out_features = out_rows;
+        ref.in_features = in_dim;
+        return proj.InitMlxAffine(ctx, ref, local_error);
+    };
     auto init_quant_linear = [&](const std::string& name, Projection& proj) -> bool {
         std::string local_error;
         if (is_ct_int4_) {
@@ -436,9 +628,17 @@ bool Qwen4ExpBnb4Backend::load(
                 if (error_message) *error_message = "Invalid BF16 weight layout: " + name;
                 return false;
             }
-            Tensor& tw = weights.upload(name, ctx);
             const int out_dim = static_cast<int>(v.shape[0]);
             const int in_dim = static_cast<int>(v.shape[1]);
+            if (s_awq_dense_mlx8 && (in_dim % 64) == 0) {
+                std::string mlx_error;
+                if (!init_awq_mlx8_rows(name + ".__awq_mlx8", proj, {name}, out_dim, in_dim, &mlx_error)) {
+                    if (error_message) *error_message = mlx_error;
+                    return false;
+                }
+                return true;
+            }
+            Tensor& tw = weights.upload(name, ctx);
             return proj.InitBf16(ctx, tw, in_dim, out_dim, /*preprocessed=*/false, /*prepare_gemv=*/false);
         }
         if (is_mlx_) {
@@ -834,18 +1034,32 @@ bool Qwen4ExpBnb4Backend::load(
             std::string fused_error;
             if (is_ct_int4_) {
                 try {
-                    Tensor& fused = upload_fused_bf16_rows(
-                        prefix + "linear_all_proj.__bf16",
-                        {prefix + "linear_attn.in_proj_qkv.weight",
-                         prefix + "linear_attn.in_proj_z.weight",
-                         prefix + "linear_attn.in_proj_a.weight",
-                         prefix + "linear_attn.in_proj_b.weight"},
-                        hidden_size_);
-                    if (static_cast<int>(fused.shape(0)) != linear_all_dim_ ||
-                        !layer.linear_all_proj.InitBf16(ctx, fused, hidden_size_, linear_all_dim_,
-                                                        /*preprocessed=*/false, /*prepare_gemv=*/false)) {
-                        if (error_message) *error_message = "Failed to init BF16 fused linear_attn projections";
-                        return false;
+                    if (s_awq_dense_mlx8) {
+                        std::string mlx_error;
+                        if (!init_awq_mlx8_rows(
+                                prefix + "linear_all_proj.__awq_mlx8", layer.linear_all_proj,
+                                {prefix + "linear_attn.in_proj_qkv.weight",
+                                 prefix + "linear_attn.in_proj_z.weight",
+                                 prefix + "linear_attn.in_proj_a.weight",
+                                 prefix + "linear_attn.in_proj_b.weight"},
+                                linear_all_dim_, hidden_size_, &mlx_error)) {
+                            if (error_message) *error_message = mlx_error;
+                            return false;
+                        }
+                    } else {
+                        Tensor& fused = upload_fused_bf16_rows(
+                            prefix + "linear_all_proj.__bf16",
+                            {prefix + "linear_attn.in_proj_qkv.weight",
+                             prefix + "linear_attn.in_proj_z.weight",
+                             prefix + "linear_attn.in_proj_a.weight",
+                             prefix + "linear_attn.in_proj_b.weight"},
+                            hidden_size_);
+                        if (static_cast<int>(fused.shape(0)) != linear_all_dim_ ||
+                            !layer.linear_all_proj.InitBf16(ctx, fused, hidden_size_, linear_all_dim_,
+                                                            /*preprocessed=*/false, /*prepare_gemv=*/false)) {
+                            if (error_message) *error_message = "Failed to init BF16 fused linear_attn projections";
+                            return false;
+                        }
                     }
                 } catch (const std::exception& ex) {
                     if (error_message) *error_message = ex.what();
@@ -888,17 +1102,30 @@ bool Qwen4ExpBnb4Backend::load(
             }
             if (is_ct_int4_) {
                 try {
-                    Tensor& fused = upload_fused_bf16_rows(
-                        prefix + "qkv_proj.__bf16",
-                        {prefix + "self_attn.q_proj.weight",
-                         prefix + "self_attn.k_proj.weight",
-                         prefix + "self_attn.v_proj.weight"},
-                        hidden_size_);
-                    if (static_cast<int>(fused.shape(0)) != full_fused_qkv_dim_ ||
-                        !layer.qkv_proj.InitBf16(ctx, fused, hidden_size_, full_fused_qkv_dim_,
-                                                 /*preprocessed=*/false, /*prepare_gemv=*/false)) {
-                        if (error_message) *error_message = "Failed to init BF16 fused QSA qkv projections";
-                        return false;
+                    if (s_awq_dense_mlx8) {
+                        std::string mlx_error;
+                        if (!init_awq_mlx8_rows(
+                                prefix + "qkv_proj.__awq_mlx8", layer.qkv_proj,
+                                {prefix + "self_attn.q_proj.weight",
+                                 prefix + "self_attn.k_proj.weight",
+                                 prefix + "self_attn.v_proj.weight"},
+                                full_fused_qkv_dim_, hidden_size_, &mlx_error)) {
+                            if (error_message) *error_message = mlx_error;
+                            return false;
+                        }
+                    } else {
+                        Tensor& fused = upload_fused_bf16_rows(
+                            prefix + "qkv_proj.__bf16",
+                            {prefix + "self_attn.q_proj.weight",
+                             prefix + "self_attn.k_proj.weight",
+                             prefix + "self_attn.v_proj.weight"},
+                            hidden_size_);
+                        if (static_cast<int>(fused.shape(0)) != full_fused_qkv_dim_ ||
+                            !layer.qkv_proj.InitBf16(ctx, fused, hidden_size_, full_fused_qkv_dim_,
+                                                     /*preprocessed=*/false, /*prepare_gemv=*/false)) {
+                            if (error_message) *error_message = "Failed to init BF16 fused QSA qkv projections";
+                            return false;
+                        }
                     }
                 } catch (const std::exception& ex) {
                     if (error_message) *error_message = ex.what();
@@ -970,17 +1197,29 @@ bool Qwen4ExpBnb4Backend::load(
         }
         if (is_ct_int4_) {
             try {
-                Tensor& fused = upload_fused_bf16_rows(
-                    prefix + "shared_gate_up_proj.__bf16",
-                    {prefix + "mlp.shared_expert.gate_proj.weight",
-                     prefix + "mlp.shared_expert.up_proj.weight"},
-                    hidden_size_);
                 const int gate_up_dim = 2 * cfg_.shared_expert_intermediate_size;
-                if (static_cast<int>(fused.shape(0)) != gate_up_dim ||
-                    !layer.shared_gate_up_proj.InitBf16(ctx, fused, hidden_size_, gate_up_dim,
-                                                         /*preprocessed=*/false, /*prepare_gemv=*/false)) {
-                    if (error_message) *error_message = "Failed to init BF16 fused shared expert projections";
-                    return false;
+                if (s_awq_dense_mlx8) {
+                    std::string mlx_error;
+                    if (!init_awq_mlx8_rows(
+                            prefix + "shared_gate_up_proj.__awq_mlx8", layer.shared_gate_up_proj,
+                            {prefix + "mlp.shared_expert.gate_proj.weight",
+                             prefix + "mlp.shared_expert.up_proj.weight"},
+                            gate_up_dim, hidden_size_, &mlx_error)) {
+                        if (error_message) *error_message = mlx_error;
+                        return false;
+                    }
+                } else {
+                    Tensor& fused = upload_fused_bf16_rows(
+                        prefix + "shared_gate_up_proj.__bf16",
+                        {prefix + "mlp.shared_expert.gate_proj.weight",
+                         prefix + "mlp.shared_expert.up_proj.weight"},
+                        hidden_size_);
+                    if (static_cast<int>(fused.shape(0)) != gate_up_dim ||
+                        !layer.shared_gate_up_proj.InitBf16(ctx, fused, hidden_size_, gate_up_dim,
+                                                             /*preprocessed=*/false, /*prepare_gemv=*/false)) {
+                        if (error_message) *error_message = "Failed to init BF16 fused shared expert projections";
+                        return false;
+                    }
                 }
             } catch (const std::exception& ex) {
                 if (error_message) *error_message = ex.what();
@@ -1038,11 +1277,11 @@ bool Qwen4ExpBnb4Backend::load(
     const bool mtp_enabled = !dflash2_enabled &&
                              (aila::env::read_flag("AILA_Q4E_MTP_DRAFT", false) ||
                               aila::env::read_flag("AILA_Q4E_SERVER_MTP", false));
-    if (mtp_enabled && is_ct_int4_) {
-        if (error_message) {
-            *error_message = "MTP draft is not yet supported for compressed-tensors AWQ W4A16 checkpoints (use --no-mtp)";
+    if (mtp_enabled && is_ct_int4_ && stage_cfg_.is_last_stage()) {
+        if (!ConvertAwqBf16MtpExperts(ctx, weights, cfg_.num_experts, hidden_size_,
+                                      cfg_.moe_intermediate_size, error_message)) {
+            return false;
         }
-        return false;
     }
     const auto kv_stream_plan = aila::memory::qwen4exp_kv_stream_plan(max_seq_len_, 0, kv_element_bytes);
     const bool dxgi_budget_enabled = aila::env::read_flag("AILA_Q4E_DXGI_BUDGET", true);
@@ -1136,7 +1375,9 @@ bool Qwen4ExpBnb4Backend::load(
                     size_t(3) * static_cast<size_t>(cfg_.moe_intermediate_size) * static_cast<size_t>(hidden_size_ / 64);
                 const size_t mtp_draft_base = ((cfg_.num_experts == 512)
                     ? (static_cast<size_t>(705) << 20)
-                    : (static_cast<size_t>(160) << 20)) + extra_draft_slots * draft_slot_bytes;
+                    : (static_cast<size_t>(160) << 20)) +
+                    (is_ct_int4_ ? (static_cast<size_t>(64) << 20) : 0) +
+                    extra_draft_slots * draft_slot_bytes;
                 mtp_shared_reserve = mtp_draft_base + mtp_hidden_rows_bytes + mtp_stage_runtime_bytes +
                     size_t{4u} * static_cast<size_t>(cfg_.vocab_size) * sizeof(bf16);
             } else {

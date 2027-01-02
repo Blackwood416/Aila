@@ -1,13 +1,16 @@
 #include "../TestCommon.hpp"
 #include "types/Types.hpp"
 #include "utils/ModelSpec.hpp"
+#include "ops/MlxAffineHostQuant.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <cmath>
 #include <type_traits>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -306,6 +309,42 @@ void test_synthetic_qwen4exp_awq_modelspec() {
     std::cout << "[Qwen4ExpModelSpecTests] Synthetic AWQ compressed-tensors fixture passed.\n";
 }
 
+void test_mlx_host_quant_helper() {
+    constexpr int kRows = 3;
+    constexpr int kCols = 128;
+    std::vector<uint16_t> src(static_cast<size_t>(kRows) * kCols);
+    for (int r = 0; r < kRows; ++r) {
+        for (int c = 0; c < kCols; ++c) {
+            const float v = std::sin(static_cast<float>(r * 31 + c) * 0.13f) * 1.7f +
+                            static_cast<float>(c % 64) * 0.01f;
+            src[static_cast<size_t>(r) * kCols + c] = aila::mlx_host::f32_to_bf16_bits(v);
+        }
+    }
+    std::vector<uint8_t> packed(static_cast<size_t>(kRows) * kCols);
+    std::vector<uint16_t> scales(static_cast<size_t>(kRows) * 2);
+    std::vector<uint16_t> biases(static_cast<size_t>(kRows) * 2);
+    aila::mlx_host::quantize_bf16_rows_to_mlx8_g64(
+        src.data(), kRows, kCols, packed.data(), scales.data(), biases.data(), 2);
+    float max_err = 0.0f;
+    for (size_t i = 0; i < src.size(); ++i) {
+        const int row = static_cast<int>(i / kCols);
+        const int col = static_cast<int>(i % kCols);
+        const int g = col / 64;
+        const float ref = aila::mlx_host::bf16_bits_to_f32(src[i]);
+        const float step = aila::mlx_host::bf16_bits_to_f32(
+            scales[static_cast<size_t>(row) * 2 + g]);
+        const float bias = aila::mlx_host::bf16_bits_to_f32(
+            biases[static_cast<size_t>(row) * 2 + g]);
+        const float out = bias + static_cast<float>(packed[i]) * step;
+        max_err = std::max(max_err, std::abs(out - ref));
+        expect(std::abs(out - ref) <= step * 0.5f + 1e-4f,
+               "MLX8 host quantizer round-trip error exceeds half step");
+    }
+    expect(max_err < 0.02f, "MLX8 host quantizer error unexpectedly large");
+    std::cout << "[Qwen4ExpModelSpecTests] MLX host quant helper passed.
+";
+}
+
 static std::string resolve_qwen4exp_model_dir(const std::string& cli_model_dir = {}) {
     return aila::test::resolve_fixture_path(cli_model_dir, "AILA_QWEN4EXP_MODEL_DIR");
 }
@@ -364,6 +403,7 @@ int main(int argc, char** argv) {
         } else {
             test_synthetic_qwen4exp_modelspec();
             test_synthetic_qwen4exp_awq_modelspec();
+            test_mlx_host_quant_helper();
             (void)test_real_qwen4exp_modelspec_if_present(cli_model_dir);
         }
         std::cout << "AilaQwen4ExpModelSpecTests: ALL PASSED\n";

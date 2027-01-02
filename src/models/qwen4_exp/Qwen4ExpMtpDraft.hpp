@@ -138,8 +138,8 @@ private:
 
     Qwen4ExpLayer layer_;
     Qwen4ExpHyperConnectionLayer mixer_;
-    Bnb4BitLinear fcEmbedding_;
-    Bnb4BitLinear fcHidden_;
+    Projection fcEmbedding_;
+    Projection fcHidden_;
     Tensor* normEmbedding_ = nullptr;
     Tensor* normHidden_ = nullptr;
     Tensor embed_;
