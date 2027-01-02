@@ -107,6 +107,15 @@
     return upgraded;
   }
 
+  function removeElement(el) {
+    if (!el) return;
+    if (typeof el.remove === 'function') {
+      el.remove();
+    } else if (el.parentNode && typeof el.parentNode.removeChild === 'function') {
+      el.parentNode.removeChild(el);
+    }
+  }
+
   function ensureKatexLoaded() {
     if (typeof window !== 'undefined' && window.katex && typeof window.katex.renderToString === 'function') {
       return Promise.resolve(window.katex);
@@ -122,19 +131,27 @@
         const link = document.createElement('link');
         link.rel = 'stylesheet';
         link.href = KATEX_CSS_HREF;
+        if (typeof link.addEventListener === 'function') {
+          link.addEventListener('error', () => {
+            removeElement(link);
+          }, { once: true });
+        }
         document.head.appendChild(link);
       }
 
+      let activeScript = null;
       const onReady = () => {
         if (typeof window !== 'undefined' && window.katex && typeof window.katex.renderToString === 'function') {
           hydratePendingMath();
           resolve(window.katex);
         } else {
+          removeElement(activeScript);
           katexLoadPromise = null;
           resolve(null);
         }
       };
       const onError = () => {
+        removeElement(activeScript);
         katexLoadPromise = null;
         resolve(null);
       };
@@ -143,6 +160,7 @@
         ? document.querySelector('script[src="' + KATEX_JS_SRC + '"]')
         : null;
       if (existingScript) {
+        activeScript = existingScript;
         if (typeof existingScript.addEventListener === 'function') {
           existingScript.addEventListener('load', onReady, { once: true });
           existingScript.addEventListener('error', onError, { once: true });
@@ -153,6 +171,7 @@
       const script = document.createElement('script');
       script.src = KATEX_JS_SRC;
       script.async = true;
+      activeScript = script;
       if (typeof script.addEventListener === 'function') {
         script.addEventListener('load', onReady, { once: true });
         script.addEventListener('error', onError, { once: true });

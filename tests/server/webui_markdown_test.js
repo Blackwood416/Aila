@@ -188,11 +188,175 @@ function testBlockContextsUseProtectedInlineLinks() {
   assert.ok(html.includes('<td><a href="https://example.com/~~draft~~" target="_blank" rel="noopener noreferrer">Cell</a> <em>end</em></td>'));
 }
 
-testLinksProtectedFromTrailingUnderscores();
-testLinkUrlsProtectedFromEmphasisAndStrikethrough();
-testBalancedParenthesisUrls();
-testMalformedLinksStayPlainText();
-testFormattedLinkLabelsAndInlinePlaceholders();
-testUnsafeUrlsReturnFormattedLabelOnly();
-testBlockContextsUseProtectedInlineLinks();
-console.log('All webui markdown link tests passed.');
+function makeKatexDomSandbox({ useParentRemoveChild = false } = {}) {
+  const code = fs.readFileSync(markdownPath, 'utf8');
+  const headChildren = [];
+  const pendingNodes = [];
+  const head = {
+    children: headChildren,
+    appendChild(el) {
+      el.parentNode = head;
+      headChildren.push(el);
+      return el;
+    },
+    removeChild(el) {
+      const idx = headChildren.indexOf(el);
+      if (idx !== -1) {
+        headChildren.splice(idx, 1);
+        el.parentNode = null;
+      }
+      return el;
+    },
+  };
+  const doc = {
+    head,
+    createElement(tag) {
+      const listeners = {};
+      const el = {
+        tagName: tag.toUpperCase(),
+        parentNode: null,
+        addEventListener(evt, fn) {
+          (listeners[evt] = listeners[evt] || []).push(fn);
+        },
+        emit(evt) {
+          const fns = listeners[evt] ? listeners[evt].slice() : [];
+          listeners[evt] = [];
+          for (const fn of fns) fn();
+        },
+      };
+      if (!useParentRemoveChild) {
+        el.remove = () => {
+          if (el.parentNode) el.parentNode.removeChild(el);
+        };
+      }
+      return el;
+    },
+    querySelector(sel) {
+      const linkMatch = sel.match(/^link\[href="(.+)"\]$/);
+      if (linkMatch) {
+        return headChildren.find((el) => el.tagName === 'LINK' && el.href === linkMatch[1]) || null;
+      }
+      const scriptMatch = sel.match(/^script\[src="(.+)"\]$/);
+      if (scriptMatch) {
+        return headChildren.find((el) => el.tagName === 'SCRIPT' && el.src === scriptMatch[1]) || null;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      return sel === '[data-katex-pending]' ? pendingNodes : [];
+    },
+  };
+  const sandbox = { window: {}, document: doc, Promise };
+  vm.runInNewContext(code, sandbox, { filename: markdownPath });
+  assert.ok(sandbox.window.AilaMarkdown, 'AilaMarkdown must be attached to window');
+  return { sandbox, md: sandbox.window.AilaMarkdown, headChildren, pendingNodes };
+}
+
+async function testKatexScriptAndStylesheetErrorCleanupAndRetry() {
+  const { sandbox, md, headChildren, pendingNodes } = makeKatexDomSandbox();
+
+  const p1 = md.ensureKatexLoaded();
+  const p1Concurrent = md.ensureKatexLoaded();
+  assert.equal(p1, p1Concurrent, 'Concurrent in-flight calls must share the same promise');
+
+  const firstLink = headChildren.find((el) => el.tagName === 'LINK');
+  const firstScript = headChildren.find((el) => el.tagName === 'SCRIPT');
+  assert.ok(firstLink, 'Expected initial KaTeX link tag in head');
+  assert.ok(firstScript, 'Expected initial KaTeX script tag in head');
+
+  // Simulate both stylesheet and script load errors
+  firstLink.emit('error');
+  assert.equal(
+    headChildren.filter((el) => el.tagName === 'LINK').length,
+    0,
+    'Failed KaTeX stylesheet link must be removed from head'
+  );
+
+  firstScript.emit('error');
+  const res1 = await p1;
+  assert.equal(res1, null, 'Failed KaTeX load must resolve to null');
+  assert.equal(
+    headChildren.filter((el) => el.tagName === 'SCRIPT').length,
+    0,
+    'Failed KaTeX script tag must be removed from head'
+  );
+
+  // Add a pending math node to verify hydration on retry
+  const pendingNode = {
+    attrs: { 'data-katex-pending': 'inline' },
+    innerHTML: '<code class="md-math-fallback">x^2</code>',
+    getAttribute(k) { return this.attrs[k]; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    querySelector(sel) { return sel === 'code.md-math-fallback' ? { textContent: 'x^2' } : null; },
+  };
+  pendingNodes.push(pendingNode);
+
+  // Retry must create fresh link + script tags and hydrate pending math on load
+  const p2 = md.ensureKatexLoaded();
+  assert.notEqual(p2, p1, 'Retry after error must create a new load promise');
+  const secondLink = headChildren.find((el) => el.tagName === 'LINK');
+  const secondScript = headChildren.find((el) => el.tagName === 'SCRIPT');
+  assert.ok(secondLink && secondLink !== firstLink, 'Retry must append a fresh stylesheet link');
+  assert.ok(secondScript && secondScript !== firstScript, 'Retry must append a fresh script tag');
+
+  const mockKatex = {
+    renderToString(tex) {
+      return `<span class="katex">${tex}</span>`;
+    },
+  };
+  sandbox.window.katex = mockKatex;
+  secondScript.emit('load');
+
+  const res2 = await p2;
+  assert.equal(res2, mockKatex, 'Retry must resolve to loaded window.katex');
+  assert.equal(pendingNode.attrs['data-katex-pending'], undefined, 'Pending attribute must be cleared');
+  assert.equal(pendingNode.innerHTML, '<span class="katex">x^2</span>', 'Pending math node must hydrate');
+}
+
+async function testKatexLoadWithoutWindowKatexRemovesScriptAndAllowsRetry() {
+  const { sandbox, md, headChildren } = makeKatexDomSandbox({ useParentRemoveChild: true });
+
+  const p1 = md.ensureKatexLoaded();
+  const firstScript = headChildren.find((el) => el.tagName === 'SCRIPT');
+  assert.ok(firstScript, 'Expected KaTeX script tag in head');
+
+  // Fire load without setting window.katex
+  firstScript.emit('load');
+  const res1 = await p1;
+  assert.equal(res1, null, 'Load event without window.katex must resolve to null');
+  assert.equal(
+    headChildren.filter((el) => el.tagName === 'SCRIPT').length,
+    0,
+    'Script tag must be removed via parentNode.removeChild when window.katex is absent'
+  );
+
+  // Retry must inject a new script and succeed when window.katex is present
+  const p2 = md.ensureKatexLoaded();
+  const secondScript = headChildren.find((el) => el.tagName === 'SCRIPT');
+  assert.ok(secondScript && secondScript !== firstScript, 'Retry must append a fresh script tag');
+
+  const mockKatex = { renderToString: (tex) => `<span class="katex">${tex}</span>` };
+  sandbox.window.katex = mockKatex;
+  secondScript.emit('load');
+
+  const res2 = await p2;
+  assert.equal(res2, mockKatex, 'Retry must resolve to window.katex');
+}
+
+async function main() {
+  testLinksProtectedFromTrailingUnderscores();
+  testLinkUrlsProtectedFromEmphasisAndStrikethrough();
+  testBalancedParenthesisUrls();
+  testMalformedLinksStayPlainText();
+  testFormattedLinkLabelsAndInlinePlaceholders();
+  testUnsafeUrlsReturnFormattedLabelOnly();
+  testBlockContextsUseProtectedInlineLinks();
+  await testKatexScriptAndStylesheetErrorCleanupAndRetry();
+  await testKatexLoadWithoutWindowKatexRemovesScriptAndAllowsRetry();
+  console.log('All webui markdown link tests passed.');
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
