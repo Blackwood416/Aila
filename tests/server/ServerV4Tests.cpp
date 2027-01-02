@@ -4432,9 +4432,11 @@ void TestSessionStateStoreAndPolicies() {
                "DemoteDiskBackedRam must never discard entries that are not durably on disk");
     }
 
-    // 7. Security policy regression: DELETE /api/cache/entries must require CSRF validation.
+    // 7. Security policy regression: state-changing cache & runtime endpoints must require CSRF validation.
     Expect(IsStateChangingApiPath("/api/cache/entries"),
            "/api/cache/entries must be protected by CSRF state-changing policy");
+    Expect(IsStateChangingApiPath("/api/runtime/prefetch"),
+           "/api/runtime/prefetch must be protected by CSRF state-changing policy");
 
     fs::remove_all(tmpDir, ec);
 }

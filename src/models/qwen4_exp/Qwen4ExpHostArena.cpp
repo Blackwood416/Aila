@@ -348,6 +348,9 @@ void Qwen4ExpHostArena::LoadLayerDirect(int layer, const Bnb4BitHostWeightRef& g
                 ++stage_experts;
             }
         }
+        if (stage_pending) {
+            stage_ev.wait_and_throw();
+        }
     }
     const auto nested_t0 = mark();
     auto& m = layer_nested_[layer];

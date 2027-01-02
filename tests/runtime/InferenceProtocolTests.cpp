@@ -2256,12 +2256,17 @@ void TestStateSnapshotV2AndEnvelope() {
 
     // 3. IPC v2 file-based export/import + checkpoints + worker.trim_memory roundtrip.
     const std::string epoch = "0123456789abcdef0123456789abcdef";
+#ifdef _WIN32
+    const std::string testTransferFilePath = "C:/tmp/aila_test.state";
+#else
+    const std::string testTransferFilePath = "/tmp/aila_test.state";
+#endif
     wire::Command expCmd;
     expCmd.method = wire::Method::SessionExportState;
     expCmd.rpcId = 10;
     expCmd.epoch = epoch;
     expCmd.sessionId = 3;
-    expCmd.transferFilePath = "C:/tmp/aila_test.state";
+    expCmd.transferFilePath = testTransferFilePath;
     aila::ipc::Frame f;
     wire::ValidationError verr;
     Expect(wire::make_command(expCmd, f, verr), "encode file SessionExportState failed");
@@ -2274,7 +2279,7 @@ void TestStateSnapshotV2AndEnvelope() {
     expResp.rpcId = 10;
     expResp.epoch = epoch;
     expResp.stateTransfer.session = {3, 1, 4096, 1024, false, 1024};
-    expResp.stateTransfer.transferFilePath = "C:/tmp/aila_test.state";
+    expResp.stateTransfer.transferFilePath = testTransferFilePath;
     expResp.stateTransfer.transferBytes = total;
     expResp.stateTransfer.stateFingerprint = Sha256::HashHex("test-model-fp");
     expResp.stateTransfer.truncationMode = StateTruncationMode::Checkpoints;
