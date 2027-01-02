@@ -17,9 +17,9 @@
 //   5. DFlash 2 + Muse pipeline parallelism is explicitly rejected at load.
 //
 // Fixtures (skip with exit 77 when absent):
-//   target: C:\aila\_research\mg15_fixture\bnb_nf4 (8 layers, hidden 128,
+//   target: _research/mg15_fixture/bnb_nf4 (8 layers, hidden 128,
 //           vocab 256, sliding window 8; env AILA_MUSEGLIMMER_TEST_MODEL)
-//   draft:  C:\aila\_research\mg15_dflash\tiny_muse (3 layers, hidden 128,
+//   draft:  _research/mg15_dflash/tiny_muse (3 layers, hidden 128,
 //           vocab 256, block 8, capture layers [1,2]; env
 //           AILA_MUSEGLIMMER_DFLASH2_DRAFT)
 
@@ -60,6 +60,23 @@ void check(bool cond, const std::string& msg) {
 std::string get_env(const char* name) {
     const char* v = std::getenv(name);
     return v ? std::string(v) : std::string();
+}
+
+std::string resolve_fixture_dir(const char* env_name, const char* rel_subpath) {
+    const std::string env = get_env(env_name);
+    if (!env.empty()) return env;
+    std::error_code ec;
+    const fs::path cwd = fs::current_path(ec);
+    if (ec) return {};
+    for (const char* prefix : {"_research", "../_research", "../../_research",
+                               "../../../_research", "../../../../_research"}) {
+        const fs::path cand = cwd / prefix / rel_subpath;
+        if (fs::exists(cand / "config.json", ec) && !ec) {
+            return cand.string();
+        }
+        ec.clear();
+    }
+    return {};
 }
 
 void set_env(const char* name, const std::string& value) {
@@ -234,13 +251,13 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
     using namespace aila::inference;
-    const std::string targetDir = get_env("AILA_MUSEGLIMMER_TEST_MODEL").empty()
-        ? std::string("C:\\aila\\_research\\mg15_fixture\\bnb_nf4")
-        : get_env("AILA_MUSEGLIMMER_TEST_MODEL");
-    const std::string draftDir = get_env("AILA_MUSEGLIMMER_DFLASH2_DRAFT").empty()
-        ? std::string("C:\\aila\\_research\\mg15_dflash\\tiny_muse")
-        : get_env("AILA_MUSEGLIMMER_DFLASH2_DRAFT");
-    if (!fs::exists(targetDir) || !fs::exists(draftDir)) {
+    const std::string targetDir = resolve_fixture_dir(
+        "AILA_MUSEGLIMMER_TEST_MODEL", "mg15_fixture/bnb_nf4");
+    const std::string draftDir = resolve_fixture_dir(
+        "AILA_MUSEGLIMMER_DFLASH2_DRAFT", "mg15_dflash/tiny_muse");
+    std::error_code ec;
+    if (targetDir.empty() || draftDir.empty() ||
+        !fs::exists(targetDir, ec) || !fs::exists(draftDir, ec)) {
         std::cout << "[SKIP] Missing Muse target (" << targetDir << ") or tiny draft (" << draftDir << ")\n";
         return 77;
     }
