@@ -2834,28 +2834,69 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
                     }
                 }
             } else if (nf4_w.valid()) {
-                if (nf4_w.is_int4sym) {
-                    throw std::runtime_error("DFlash2CtxL0: INT4Sym not supported by NF4 L0 GEMV");
-                }
                 const aurex::DType sc_dt = (nf4_w.absmax.dtype() == aila::DType::bf16)
                     ? aurex::DType::BF16 : aurex::DType::F32;
                 const auto w_v = aurex::TensorView::make_2d(
                     const_cast<void*>(nf4_w.packed.data()), out_dim, in_dim / 2, aurex::DType::U8);
                 const auto s_v = aurex::TensorView::make_2d(
                     const_cast<void*>(nf4_w.absmax.data()), out_dim, in_dim / 64, sc_dt);
-                for (int off = 0; off < rows; off += 4) {
-                    const int chunk = std::min(4, rows - off);
-                    const auto x_v = (chunk == 1)
-                        ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr) + static_cast<size_t>(off) * in_dim, in_dim, aurex::DType::BF16)
-                        : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr) + static_cast<size_t>(off) * in_dim, chunk, in_dim, aurex::DType::BF16);
-                    const auto y_v = (chunk == 1)
-                        ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
-                        : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
-                    aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                if (nf4_w.is_int4sym) {
+                    const bool used_16 = (rows >= 2 && rows <= 16) &&
+                        aurex::detail::append_gemm_int4_16x128_l0(
+                            actx, cl, w_v, s_v,
+                            aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16),
+                            aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16),
+                            64, nf4_w.s4_ba);
+                    if (!used_16) {
+                        for (int off = 0; off < rows; off += 4) {
+                            const int chunk = std::min(4, rows - off);
+                            const auto x_v = (chunk == 1)
+                                ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr) + static_cast<size_t>(off) * in_dim, in_dim, aurex::DType::BF16)
+                                : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr) + static_cast<size_t>(off) * in_dim, chunk, in_dim, aurex::DType::BF16);
+                            const auto y_v = (chunk == 1)
+                                ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
+                                : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
+                            aurex::detail::append_gemv_int4_bf16_l0(
+                                actx, cl, w_v, s_v, x_v, y_v, 64, nf4_w.s4_ba);
+                        }
+                    }
+                } else {
+                    const bool used_16 = (rows >= 5 && rows <= 16) &&
+                        aurex::l0::append_gemm_nf4_16x128_l0(
+                            actx, cl, w_v, s_v,
+                            aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16),
+                            aurex::TensorView::make_2d(out_ptr, rows, out_dim, aurex::DType::BF16),
+                            64);
+                    if (!used_16) {
+                        for (int off = 0; off < rows; off += 4) {
+                            const int chunk = std::min(4, rows - off);
+                            const auto x_v = (chunk == 1)
+                                ? aurex::TensorView::make_1d(const_cast<bf16*>(in_ptr) + static_cast<size_t>(off) * in_dim, in_dim, aurex::DType::BF16)
+                                : aurex::TensorView::make_2d(const_cast<bf16*>(in_ptr) + static_cast<size_t>(off) * in_dim, chunk, in_dim, aurex::DType::BF16);
+                            const auto y_v = (chunk == 1)
+                                ? aurex::TensorView::make_1d(out_ptr + static_cast<size_t>(off) * out_dim, out_dim, aurex::DType::BF16)
+                                : aurex::TensorView::make_2d(out_ptr + static_cast<size_t>(off) * out_dim, chunk, out_dim, aurex::DType::BF16);
+                            aurex::l0::append_gemv_nf4_bf16_l0(actx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                        }
+                    }
                 }
             } else {
                 const auto w_v = aurex::TensorView::make_2d(
                     const_cast<void*>(raw_w.data()), out_dim, in_dim, aurex::DType::BF16);
+                static const bool s_l0_bf16_gemm =
+                    aila::env::read_flag("AILA_DFLASH2_L0_BF16_GEMM", true);
+                if (s_l0_bf16_gemm && rows >= 5 && rows <= 16 &&
+                    (out_dim % 64 == 0) && (in_dim % 64 == 0) &&
+                    ((reinterpret_cast<std::uintptr_t>(in_ptr) & 63u) == 0) &&
+                    ((reinterpret_cast<std::uintptr_t>(raw_w.data()) & 63u) == 0) &&
+                    ((reinterpret_cast<std::uintptr_t>(out_ptr) & 15u) == 0)) {
+                    const auto x_v = aurex::TensorView::make_2d(
+                        const_cast<bf16*>(in_ptr), rows, in_dim, aurex::DType::BF16);
+                    const auto y_v = aurex::TensorView::make_2d(
+                        out_ptr, rows, out_dim, aurex::DType::BF16);
+                    aurex::detail::append_gemm_bf16_nt_l0(actx, cl, x_v, w_v, y_v);
+                    return;
+                }
                 for (int off = 0; off < rows; off += 4) {
                     const int chunk = std::min(4, rows - off);
                     const auto x_v = (chunk == 1)
