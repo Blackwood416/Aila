@@ -131,6 +131,15 @@ aila_add_host_test(AilaExecutionPolicyTests
     TIMEOUT 60
 )
 
+aila_add_host_test(AilaSuffixDrafterTests
+    SOURCES
+        "${AILA_REPO_ROOT}/tests/models/SuffixDrafterTests.cpp"
+        "${AILA_REPO_ROOT}/src/models/speculative/SuffixDrafter.cpp"
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LABELS "cpu;models"
+    TIMEOUT 30
+)
+
 aila_add_host_test(AilaBackendCapabilityTests
     SOURCES "${AILA_REPO_ROOT}/tests/models/BackendCapabilityTests.cpp"
     DEFINES AILA_STATIC_LIB

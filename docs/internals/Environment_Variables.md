@@ -680,6 +680,7 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_DF2_FUSE_CONV_RES` | bool | `1` | Fuse residual add into DFlash2 grouped convolution kernel in `ForwardBlockBatch`. |
 | `AILA_DF2_FUSE_CONV_NORM` | bool | `1` | Fuse residual add and RMSNorm into DFlash2 side=1 grouped convolution kernel in `ForwardBlockBatch`. |
 | `AILA_DF2_PAR_TREE` | bool | `1` | Run CPU DFlash2 draft tree selection in parallel across batch slots using a persistent worker pool. |
+| `AILA_DF2_BATCH_TIGHT_B` | bool | `1` | Shrink DFlash2 `ForwardBlockBatch` block width to `round_up_even(max_prop+1)` when trimming tail proposals. |
 | `AILA_DF2_TRIM_TAIL_PROP` | bool | `1` | Trim DFlash2 draft LM-head, Top-K, and selector rows to `max_chunk-1` in batch drafting. |
 | `AILA_DF2_PACK_KERNEL` | bool | `1` | Use fused GPU pack kernel for DFlash2 batch Q/K/V buffer assembly. |
 | `AILA_DF2_LPROF` | bool | `0` | Log per-stage timing breakdown inside `DFlash2DraftModel::ForwardBlockBatch`. |
@@ -859,9 +860,10 @@ The variables below are low-level kernel, scheduler, CPU-offload, and diagnostic
 | `AILA_MUSE_LOG_MARGINS` | bool | `0` | Log per-slot DFlash2 draft margins/probabilities during MuseGlimmer decode (`DFlash2Runtime.cpp`). |
 | `AILA_MUSE_LOOKUP_MAX_NGRAM` | int | `8` | Maximum suffix n-gram length for zero-VRAM MuseGlimmer prompt lookup (`DFlash2Runtime.cpp`). |
 | `AILA_MUSE_LOOKUP_MIN_NGRAM` | int | `4` | Minimum suffix n-gram length for zero-VRAM MuseGlimmer prompt lookup (`DFlash2Runtime.cpp`). |
-| `AILA_MUSE_LOOKUP_SPEC_S0` | int | `1` | Enable speculative Stage 0 prefetch during confident MuseGlimmer prompt-lookup streaks (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_LOOKUP_SPEC_S0` | int | `0` | Enable speculative Stage 0 prefetch during confident MuseGlimmer prompt-lookup streaks (`DFlash2Runtime.cpp`; off by default to preserve `Session::ForwardWindow` committed-length invariant on PP=2). |
 | `AILA_MUSE_LOOKUP_WINDOW` | int | `4096` | Lookback token window for MuseGlimmer prompt lookup (`DFlash2Runtime.cpp`). |
 | `AILA_MUSE_PROMPT_LOOKUP` | int | `1` | Enable zero-VRAM prompt lookup inside MuseGlimmer DFlash2 greedy decode (`DFlash2Runtime.cpp`). |
+| `AILA_MUSE_SUFFIX_DRAFTER` | bool | `1` | Use dual-hash `SuffixDrafter` (3-gram + 8-gram, cursor lock-on, `learn_rename`) for MuseGlimmer greedy prompt lookup (`DFlash2Runtime.cpp`). |
 | `AILA_MUSE_SPECPP_DRAFT_TREES` | bool | `1` | Enable draft trees during MuseGlimmer PP speculative ping-pong (`DFlash2Runtime.cpp`). |
 | `AILA_MUSE_SPEC_PP_PROF` | bool | `0` | Log Stage 0/Stage 1 timing breakdowns during MuseGlimmer PP speculative ping-pong (`DFlash2Runtime.cpp`). |
 | `AILA_MUSE_VB_BATCH_GREEDY` | bool | `1` | Use batched greedy argmax across MuseGlimmer verify-batch rows (`DFlash2Runtime.cpp`). |

@@ -496,6 +496,7 @@ target_include_directories(AilaModelDory2 PUBLIC
 add_library(AilaDFlash2Draft STATIC
     src/ops/speculative/DFlash2L0Ops.cpp
     src/models/speculative/DFlash2DraftModel.cpp
+    src/models/speculative/SuffixDrafter.cpp
 )
 target_compile_definitions(AilaDFlash2Draft PRIVATE AILA_STATIC_LIB)
 target_link_libraries(AilaDFlash2Draft PRIVATE AilaSyclKernelOptions)
