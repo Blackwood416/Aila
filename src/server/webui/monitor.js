@@ -1249,11 +1249,15 @@
 
     const transitioning = st === 'draining' || st === 'suspending' || st === 'resuming' || mon.yieldBusy;
     const isSuspended = st === 'suspended';
+    const pf = rt.prefetch && typeof rt.prefetch === 'object' ? rt.prefetch : null;
+    const pfRunning = pf && pf.state === 'running';
     const l1Btn = $('mon-yield-l1-btn');
     const l2Btn = $('mon-yield-l2-btn');
+    const pfBtn = $('mon-yield-prefetch-btn');
     const resBtn = $('mon-yield-resume-btn');
     if (l1Btn) l1Btn.disabled = transitioning || isSuspended;
     if (l2Btn) l2Btn.disabled = transitioning || (isSuspended && lv === 'full_vram_yield');
+    if (pfBtn) pfBtn.disabled = transitioning || !isSuspended || Boolean(pfRunning);
     if (resBtn) resBtn.disabled = transitioning || !isSuspended;
 
     if (lastErr && !mon.yieldBusy) {
@@ -1786,6 +1790,25 @@
     if (yieldL1Btn) yieldL1Btn.addEventListener('click', () => triggerYield('kv_only'));
     const yieldL2Btn = $('mon-yield-l2-btn');
     if (yieldL2Btn) yieldL2Btn.addEventListener('click', () => triggerYield('full_vram_yield'));
+
+    const prefetchBtn = $('mon-yield-prefetch-btn');
+    if (prefetchBtn) {
+      prefetchBtn.addEventListener('click', async () => {
+        if (mon.yieldBusy) return;
+        try {
+          const res = await apiFetch('/api/runtime/prefetch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+          });
+          if (!res.ok) throw new Error(await extractApiError(res));
+          setInlineFeedback('mon-yield-feedback', t('monYieldPrefetchStarted'), false);
+          requestTelemetryRefresh();
+        } catch (err) {
+          setInlineFeedback('mon-yield-feedback', (err && err.message) ? err.message : String(err), true);
+        }
+      });
+    }
 
     const resumeBtn = $('mon-yield-resume-btn');
     if (resumeBtn) {

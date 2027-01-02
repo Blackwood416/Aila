@@ -6,6 +6,7 @@
 #include "server/HttpServerHelpers.hpp"
 #include "server/MediaJobTracker.hpp"
 #include "server/MediaWorkerClient.hpp"
+#include "server/ModelWeightPrefetcher.hpp"
 #include "server/RuntimeLifecycleController.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerJson.hpp"
@@ -295,6 +296,7 @@ public:
     Json::Value GetRuntimeStatusJson() const;
     LifecycleOpResult HandleRuntimeYield(std::string_view body);
     LifecycleOpResult HandleRuntimeResume(std::string_view body);
+    Json::Value HandleRuntimePrefetch(std::string_view body, int& httpStatusOut);
     Json::Value GetCacheStatusJson() const;
     Json::Value GetCacheEntriesJson() const;
     Json::Value HandleCacheFlush();
@@ -457,6 +459,7 @@ private:
     WorkerPool workerPool_;
     MediaJobTracker mediaJobs_;
     RuntimeLifecycleController runtimeLifecycle_;
+    ModelWeightPrefetcher weightPrefetcher_;
     detail::JobPool controlPool_;
     detail::JobPool pool_;
     detail::JobPool mediaPool_;

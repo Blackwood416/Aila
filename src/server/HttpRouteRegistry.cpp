@@ -71,7 +71,7 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
             (path == "/api/config" || path == "/api/logs" || path == "/api/restart" || path == "/api/telemetry" ||
              path == "/api/cache/lock");
         const bool allowRuntimeAndCacheApi =
-            path == "/api/runtime/status" || path == "/api/runtime/yield" || path == "/api/runtime/resume" ||
+            path == "/api/runtime/status" || path == "/api/runtime/yield" || path == "/api/runtime/resume" || path == "/api/runtime/prefetch" ||
             path == "/api/cache/status" || path == "/api/cache/entries" || path == "/api/cache/flush" ||
             path == "/api/cache/pin" || path == "/api/cache/evict";
         const bool allowMediaPath =
@@ -687,6 +687,24 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
             reply(JsonResponse(err.ToJson(), err.httpStatus));
         } catch (const std::exception& err) {
             reply(JsonResponse(ApiError(500, "resume_failed", err.what()).ToJson(), 500));
+        }
+    }, {drogon::Post});
+
+    app.registerHandler("/api/runtime/prefetch", [runner](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
+        try {
+            if (runner->IsStopping()) {
+                throw ApiError(503, "server_stopping", "Server is stopping");
+            }
+            if (ContentTypeBase(request->getHeader("content-type")) != "application/json") {
+                throw ApiError(415, "unsupported_media_type", "Use application/json");
+            }
+            int httpStatus = 202;
+            const Json::Value out = runner->HandleRuntimePrefetch(request->body(), httpStatus);
+            reply(JsonResponse(JsonText(out), httpStatus));
+        } catch (const ApiError& err) {
+            reply(JsonResponse(err.ToJson(), err.httpStatus));
+        } catch (const std::exception& err) {
+            reply(JsonResponse(ApiError(500, "prefetch_failed", err.what()).ToJson(), 500));
         }
     }, {drogon::Post});
 

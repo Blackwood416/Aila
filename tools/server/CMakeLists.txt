@@ -258,6 +258,7 @@ add_library(AilaServerCore STATIC
     "${AILA_REPO_ROOT}/src/server/WorkerPool.cpp"
     "${AILA_REPO_ROOT}/src/server/SessionStateStore.cpp"
     "${AILA_REPO_ROOT}/src/server/RuntimeLifecycleController.cpp"
+    "${AILA_REPO_ROOT}/src/server/ModelWeightPrefetcher.cpp"
     "${AILA_REPO_ROOT}/src/server/RequestRunner.cpp"
     "${AILA_REPO_ROOT}/src/server/HttpRouteRegistry.cpp"
     "${AILA_REPO_ROOT}/src/server/SystemTelemetry.cpp"

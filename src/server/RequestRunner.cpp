@@ -1961,6 +1961,7 @@ RequestRunner::~RequestRunner() {
     if (logObserverInstalled_.exchange(false, std::memory_order_acq_rel)) {
         DefaultServerLog().SetObserver({});
     }
+    weightPrefetcher_.CancelAndJoin();
     runtimeLifecycle_.MarkStopping();
     controlPool_.Stop();
     workerPool_.StopPdReleaseThread();
@@ -4173,6 +4174,9 @@ void RequestRunner::InitStateCacheAndLifecycle() {
                                   std::string& errOut) -> bool {
         restoredOut = 0;
         if (level == YieldLevel::FullVramYield) {
+            // Stop background OS page-cache prewarming immediately so the spawning worker gets 100% disk I/O
+            // while immediately hitting all shards already warmed into OS Standby Page Cache.
+            weightPrefetcher_.CancelAndJoin();
             if (!LaunchWorkersForScope(scope, stopping_, nullptr, false, errOut)) {
                 return false;
             }
@@ -4289,8 +4293,73 @@ Json::Value RequestRunner::SerializeRuntimeLifecycleStatus(const RuntimeLifecycl
     return out;
 }
 
+static Json::Value SerializeWeightPrefetchStatus(const WeightPrefetchStatus& p) {
+    Json::Value out(Json::objectValue);
+    out["state"] = std::string(ToString(p.state));
+    out["files_total"] = Json::UInt64(p.filesTotal);
+    out["files_done"] = Json::UInt64(p.filesDone);
+    out["bytes_total"] = Json::UInt64(p.bytesTotal);
+    out["bytes_prefetched"] = Json::UInt64(p.bytesPrefetched);
+    out["elapsed_ms"] = Json::UInt64(p.elapsedMs);
+    out["avail_ram_bytes"] = Json::UInt64(p.availRamBytes);
+    if (!p.lastError.empty()) {
+        out["last_error"] = p.lastError;
+    }
+    return out;
+}
+
 Json::Value RequestRunner::GetRuntimeStatusJson() const {
-    return SerializeRuntimeLifecycleStatus(runtimeLifecycle_.Status());
+    Json::Value out = SerializeRuntimeLifecycleStatus(runtimeLifecycle_.Status());
+    out["prefetch"] = SerializeWeightPrefetchStatus(weightPrefetcher_.Snapshot());
+    return out;
+}
+
+Json::Value RequestRunner::HandleRuntimePrefetch(std::string_view body, int& httpStatusOut) {
+    bool cancel = false;
+    WeightPrefetchOptions opts;
+    if (!body.empty()) {
+        StrictJsonParseOptions parseOpts;
+        parseOpts.maxBytes = 64 * 1024;
+        const Json::Value json = ParseStrictJsonObject(body, parseOpts);
+        if (json.isMember("cancel")) {
+            if (!json["cancel"].isBool()) {
+                throw ApiError(400, "invalid_parameter", "cancel must be boolean", "cancel");
+            }
+            cancel = json["cancel"].asBool();
+        }
+        if (json.isMember("min_free_ram_mb")) {
+            if (!json["min_free_ram_mb"].isUInt64()) {
+                throw ApiError(400, "invalid_parameter", "min_free_ram_mb must be a non-negative integer", "min_free_ram_mb");
+            }
+            const uint64_t mb = json["min_free_ram_mb"].asUInt64();
+            if (mb > 1048576ULL) {
+                throw ApiError(400, "invalid_parameter", "min_free_ram_mb exceeds maximum", "min_free_ram_mb");
+            }
+            opts.minFreeRamBytes = mb << 20;
+        }
+        if (json.isMember("max_bytes")) {
+            if (!json["max_bytes"].isUInt64()) {
+                throw ApiError(400, "invalid_parameter", "max_bytes must be a non-negative integer", "max_bytes");
+            }
+            opts.maxBytes = json["max_bytes"].asUInt64();
+        }
+    }
+
+    Json::Value out(Json::objectValue);
+    out["ok"] = true;
+    if (cancel) {
+        weightPrefetcher_.CancelAndJoin();
+        httpStatusOut = 200;
+        out["prefetch"] = SerializeWeightPrefetchStatus(weightPrefetcher_.Snapshot());
+        return out;
+    }
+
+    bool alreadyRunning = false;
+    const auto st = weightPrefetcher_.Start(options_.modelDirectory, opts, &alreadyRunning);
+    httpStatusOut = (st.state == WeightPrefetchState::Running) ? 202 : 200;
+    out["already_running"] = alreadyRunning;
+    out["prefetch"] = SerializeWeightPrefetchStatus(st);
+    return out;
 }
 
 LifecycleOpResult RequestRunner::HandleRuntimeYield(std::string_view body) {

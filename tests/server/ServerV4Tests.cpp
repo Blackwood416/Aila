@@ -7,6 +7,7 @@
 #include "server/HttpServerHelpers.hpp"
 #include "server/MediaWorkerClient.hpp"
 #include "server/RequestRunner.hpp"
+#include "server/ModelWeightPrefetcher.hpp"
 #include "server/RuntimeLifecycleController.hpp"
 #include "server/SessionStateStore.hpp"
 #include "base/SessionStateEnvelope.hpp"
@@ -4688,6 +4689,51 @@ void TestRuntimeLifecycleController() {
     }
 }
 
+void TestModelWeightPrefetcher() {
+    using namespace aila::server;
+    const auto tmpDir = std::filesystem::temp_directory_path() / "aila_prefetch_unit_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+    {
+        std::ofstream f1(tmpDir / "model-00001.safetensors", std::ios::binary);
+        std::string blob(256 * 1024, 'A');
+        f1.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+        std::ofstream f2(tmpDir / "model-00002.safetensors", std::ios::binary);
+        f2.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+        std::ofstream f3(tmpDir / "README.md", std::ios::binary);
+        f3 << "ignored";
+    }
+    ModelWeightPrefetcher prefetcher;
+    WeightPrefetchOptions opts;
+    opts.minFreeRamBytes = 0;
+    bool already = false;
+    prefetcher.Start(tmpDir, opts, &already);
+    Expect(!already, "First prefetcher start should not be marked alreadyRunning");
+    for (int i = 0; i < 200; ++i) {
+        if (prefetcher.Snapshot().state != WeightPrefetchState::Running) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const auto doneSnap = prefetcher.Snapshot();
+    Expect(doneSnap.state == WeightPrefetchState::Completed, "Prefetcher must complete cleanly");
+    Expect(doneSnap.filesTotal == 2 && doneSnap.filesDone == 2, "Prefetcher must only process .safetensors shards");
+    Expect(doneSnap.bytesPrefetched == 512 * 1024, "Prefetcher must report exact prefetched byte count");
+
+    if (ModelWeightPrefetcher::QueryAvailableHostRamBytes() > 0) {
+        WeightPrefetchOptions guardOpts;
+        guardOpts.minFreeRamBytes = 1024ULL << 40; // 1 PiB
+        prefetcher.Start(tmpDir, guardOpts);
+        for (int i = 0; i < 200; ++i) {
+            if (prefetcher.Snapshot().state != WeightPrefetchState::Running) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        Expect(prefetcher.Snapshot().state == WeightPrefetchState::StoppedLowRam,
+               "Prefetcher must stop politely with StoppedLowRam when host free RAM is below guard");
+    }
+    prefetcher.CancelAndJoin();
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 int main() {
     try {
         TestServerLog();
@@ -4732,6 +4778,7 @@ int main() {
         TestRequestRunnerImmutableConfigSnapshot();
         TestSessionStateStoreAndPolicies();
         TestRuntimeLifecycleController();
+        TestModelWeightPrefetcher();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {
