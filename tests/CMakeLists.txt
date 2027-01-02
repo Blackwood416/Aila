@@ -633,6 +633,15 @@ aila_add_gpu_test(AilaDFlash2Qwen4E2ETests
     TIMEOUT 600
 )
 
+aila_add_gpu_test(AilaMuseGlimmerW4A8PrefillTests
+    SOURCES "${AILA_REPO_ROOT}/tests/models/MuseGlimmerW4A8PrefillTests.cpp"
+    DEFINES AILA_STATIC_LIB
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LIBS AilaModelDense
+    LABELS "gpu;models;muse_glimmer"
+    TIMEOUT 180
+)
+
 aila_add_gpu_test(AilaMuseGlimmerTests
     SOURCES "${AILA_REPO_ROOT}/tests/models/MuseGlimmerTests.cpp"
     DEFINES AILA_STATIC_LIB

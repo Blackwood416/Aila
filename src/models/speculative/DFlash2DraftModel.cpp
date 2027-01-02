@@ -1,5 +1,5 @@
 #include "DFlash2DraftModel.hpp"
-#include "models/muse_glimmer/MuseGlimmerOneDnnPrefill.hpp"
+#include "models/muse_glimmer/MuseGlimmerW4A8Prefill.hpp"
 #include "ops/speculative/DFlash2L0Ops.hpp"
 #include "ops/speculative/DFlash2Ops.hpp"
 #include "base/EnvUtils.hpp"
@@ -1952,7 +1952,7 @@ bool DFlash2DraftModel::Load(Context& ctx,
         return static_cast<uint16_t>((u + round_bit) >> 16);
     };
     // Dequantize pre-quantized fractional_q4 (U8 low=even, F16 scale/offset, w = (q + offset) * scale)
-    // to host BF16 [N, K] so all fast INT4Sym / s4_ba / ForwardBlockBatch / tree paths work identically.
+    // to host BF16 [N, K] so all fast INT4Sym / W4A8 / ForwardBlockBatch / tree paths work identically.
     auto load_linear_bf16_host = [&](const std::string& base, int N, int K,
                                      std::vector<uint16_t>& owned_out) -> const uint16_t* {
         if (!frac_q4) {
@@ -2292,15 +2292,6 @@ bool DFlash2DraftModel::Load(Context& ctx,
     hidden_norm_w_ = upload_tensor("hidden_norm.weight");
     final_norm_w_ = upload_tensor("norm.weight");
 
-    auto maybe_repack_s4_ba = [&](Nf4LinearWeight& w) {
-        if (!use_int4sym || !options.nf4_bf16_scales || !w.valid() || !w.is_int4sym) return;
-        if (!aila::muse::onednn_s4_inplace_enabled()) return;
-        if ((w.in_features % 64) != 0 || (w.out_features % 16) != 0) return;
-        if (aila::muse::repack_aurex_to_onednn_s4_inplace(ctx, w.packed, w.out_features, w.in_features)) {
-            w.s4_ba = true;
-        }
-    };
-
     layers_.clear();
     layers_.resize(static_cast<size_t>(cfg.num_hidden_layers));
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -2337,7 +2328,6 @@ bool DFlash2DraftModel::Load(Context& ctx,
                 ctx.memcpy_h2d(lw.attn_conv.kernel_proj_nf4.absmax.data(), am.data(), am.size() * sizeof(float));
                 dev_bytes += am.size() * sizeof(float);
             }
-            maybe_repack_s4_ba(lw.attn_conv.kernel_proj_nf4);
         } else {
             lw.attn_conv.kernel_proj_w = upload_tensor(p + "attention_conv.kernel_projection.weight");
             lw.attn_conv.kernel_proj.init(ctx, lw.attn_conv.kernel_proj_w, H, conv_proj_out, false, false);
@@ -2370,7 +2360,6 @@ bool DFlash2DraftModel::Load(Context& ctx,
                 ctx.memcpy_h2d(lw.mlp_conv.kernel_proj_nf4.absmax.data(), am.data(), am.size() * sizeof(float));
                 dev_bytes += am.size() * sizeof(float);
             }
-            maybe_repack_s4_ba(lw.mlp_conv.kernel_proj_nf4);
         } else {
             lw.mlp_conv.kernel_proj_w = upload_tensor(p + "mlp_conv.kernel_projection.weight");
             lw.mlp_conv.kernel_proj.init(ctx, lw.mlp_conv.kernel_proj_w, H, conv_proj_out, false, false);
@@ -2414,12 +2403,7 @@ bool DFlash2DraftModel::Load(Context& ctx,
                 ctx.queue().memcpy(sc_dst + qs_b, lw.k_proj_nf4.absmax.data(), ks_b);
                 ctx.queue().memcpy(sc_dst + qs_b + ks_b, lw.v_proj_nf4.absmax.data(), ks_b);
                 dev_bytes += qp_b + 2 * kp_b + qs_b + 2 * ks_b;
-                maybe_repack_s4_ba(qkv);
             }
-            maybe_repack_s4_ba(lw.q_proj_nf4);
-            maybe_repack_s4_ba(lw.k_proj_nf4);
-            maybe_repack_s4_ba(lw.v_proj_nf4);
-            maybe_repack_s4_ba(lw.o_proj_nf4);
         } else {
             lw.q_proj_w = upload_linear_bf16(p + "self_attn.q_proj", q_dim, H);
             lw.k_proj_w = upload_linear_bf16(p + "self_attn.k_proj", kv_dim, H);
@@ -2442,8 +2426,6 @@ bool DFlash2DraftModel::Load(Context& ctx,
         } else if (q_backbone && (H % 64 == 0) && (I % 128 == 0)) {
             lw.gate_up_nf4 = upload_gate_up_nf4(p + "mlp.gate_proj", p + "mlp.up_proj", I, H);
             lw.down_proj_nf4 = upload_nf4(p + "mlp.down_proj", H, I);
-            maybe_repack_s4_ba(lw.gate_up_nf4);
-            maybe_repack_s4_ba(lw.down_proj_nf4);
         } else {
             lw.gate_proj_w = upload_linear_bf16(p + "mlp.gate_proj", I, H);
             lw.up_proj_w = upload_linear_bf16(p + "mlp.up_proj", I, H);
@@ -3182,15 +3164,15 @@ Tensor& DFlash2DraftModel::ForwardBlock(Context& ctx,
 
 bool DFlash2DraftModel::SupportsBatchDraft() const noexcept {
     static const bool s_en = aila::env::read_flag("AILA_MUSE_DFLASH2_BATCH", true);
-    if (!s_en || !loaded_ || !aila::muse::onednn_int4sym_prefill_enabled()) return false;
+    if (!s_en || !loaded_) return false;
     if (cfg_.block_size < 8 || cfg_.block_size > 16) return false;
     for (const auto& lw : layers_) {
-        if (!lw.q_proj_nf4.valid() || !lw.q_proj_nf4.is_int4sym || !lw.q_proj_nf4.s4_ba ||
-            !lw.k_proj_nf4.valid() || !lw.k_proj_nf4.s4_ba ||
-            !lw.v_proj_nf4.valid() || !lw.v_proj_nf4.s4_ba ||
-            !lw.o_proj_nf4.valid() || !lw.o_proj_nf4.s4_ba ||
-            !lw.gate_up_nf4.valid() || !lw.gate_up_nf4.s4_ba ||
-            !lw.down_proj_nf4.valid() || !lw.down_proj_nf4.s4_ba) {
+        if (!lw.q_proj_nf4.valid() || !lw.q_proj_nf4.is_int4sym ||
+            !lw.k_proj_nf4.valid() || !lw.k_proj_nf4.is_int4sym ||
+            !lw.v_proj_nf4.valid() || !lw.v_proj_nf4.is_int4sym ||
+            !lw.o_proj_nf4.valid() || !lw.o_proj_nf4.is_int4sym ||
+            !lw.gate_up_nf4.valid() || !lw.gate_up_nf4.is_int4sym ||
+            !lw.down_proj_nf4.valid() || !lw.down_proj_nf4.is_int4sym) {
             return false;
         }
     }
@@ -3273,12 +3255,13 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         q.memcpy(dst + H, mask_embeds_dev, mask_bytes);
     }
 
-    auto run_onednn_proj = [&](const Nf4LinearWeight& w, Tensor& in, Tensor& out,
-                               int forced_mode, bool reuse_q_src = false) {
-        if (!aila::muse::try_onednn_int4sym_verify_batch(
-                ctx, in, w.packed, w.absmax, out,
+    if (!w4a8_scratch_) w4a8_scratch_ = std::make_unique<aila::muse::W4A8Scratch>();
+    auto run_w4a8_proj = [&](const Nf4LinearWeight& w, Tensor& in, Tensor& out,
+                             bool reuse_q_src = false) {
+        if (!aila::muse::try_w4a8_int4sym_gemm(
+                ctx, *w4a8_scratch_, in, w.packed, w.absmax, out,
                 M, w.out_features, w.in_features, 64,
-                w.s4_ba, forced_mode, reuse_q_src)) {
+                reuse_q_src, /*min_rows=*/16)) {
             const aurex::DType sc_dt = (w.absmax.dtype() == aila::DType::bf16)
                 ? aurex::DType::BF16 : aurex::DType::F32;
             const auto w_v = aurex::TensorView::make_2d(
@@ -3306,7 +3289,6 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
     if (s_lp) { ctx.synchronize(); dt0 = DClk::now(); }
 
     static const bool s_fuse_conv_norm = aila::env::read_flag("AILA_DF2_FUSE_CONV_NORM", true);
-    static const int s_conv_p_mode = (aila::env::read_int_raw("AILA_DF2_CONV_P_MODE", 1) == 0) ? 0 : 1;
     bool prev_norm_fused = false;
     bool final_norm_fused = false;
     for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
@@ -3318,8 +3300,8 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         }
         prev_norm_fused = false;
         dmark(0);
-        if (lw.attn_conv.kernel_proj_nf4.valid() && lw.attn_conv.kernel_proj_nf4.s4_ba) {
-            run_onednn_proj(lw.attn_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, s_conv_p_mode);
+        if (lw.attn_conv.kernel_proj_nf4.valid() && lw.attn_conv.kernel_proj_nf4.is_int4sym) {
+            run_w4a8_proj(lw.attn_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_);
         } else {
             RunLinear(ctx, lw.attn_conv.kernel_proj, lw.attn_conv.kernel_proj_w,
                       lw.attn_conv.kernel_proj_nf4, lw.attn_conv.kernel_proj_mlx,
@@ -3335,10 +3317,10 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
             M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
         dmark(2);
 
-        // 2. Q, K, V projections (oneDNN m1, reusing dynamic INT8 quant across all 3 — or fused df_qkv when enabled!)
+        // 2. Q, K, V projections (Aurex native W4A8, reusing dynamic INT8 quant across all 3 — or fused df_qkv when enabled!)
         const bool use_fused_qkv_layer =
             (cfg_.head_dim == 128 && B >= 4 && c >= 1 && c <= 4 &&
-             lw.qkv_nf4.valid() && lw.qkv_nf4.s4_ba && batch_qkv_buf_.valid());
+             lw.qkv_nf4.valid() && lw.qkv_nf4.is_int4sym && batch_qkv_buf_.valid());
         const int qkv_dim = q_dim + 2 * kv_dim;
         bf16* q_ptr_b = use_fused_qkv_layer ? batch_qkv_buf_.data_as<bf16>() : batch_q_buf_.data_as<bf16>();
         bf16* k_ptr_b = use_fused_qkv_layer ? (q_ptr_b + q_dim) : batch_k_cur_buf_.data_as<bf16>();
@@ -3346,11 +3328,11 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         const int q_ld_b = use_fused_qkv_layer ? qkv_dim : 0;
         const int kv_ld_b = use_fused_qkv_layer ? qkv_dim : 0;
         if (use_fused_qkv_layer) {
-            run_onednn_proj(lw.qkv_nf4, batch_conv_out_buf_, batch_qkv_buf_, /*forced_mode=*/1, /*reuse=*/false);
+            run_w4a8_proj(lw.qkv_nf4, batch_conv_out_buf_, batch_qkv_buf_, /*reuse=*/false);
         } else {
-            run_onednn_proj(lw.q_proj_nf4, batch_conv_out_buf_, batch_q_buf_, /*forced_mode=*/1, /*reuse=*/false);
-            run_onednn_proj(lw.k_proj_nf4, batch_conv_out_buf_, batch_k_cur_buf_, /*forced_mode=*/1, /*reuse=*/true);
-            run_onednn_proj(lw.v_proj_nf4, batch_conv_out_buf_, batch_v_cur_buf_, /*forced_mode=*/1, /*reuse=*/true);
+            run_w4a8_proj(lw.q_proj_nf4, batch_conv_out_buf_, batch_q_buf_, /*reuse=*/false);
+            run_w4a8_proj(lw.k_proj_nf4, batch_conv_out_buf_, batch_k_cur_buf_, /*reuse=*/true);
+            run_w4a8_proj(lw.v_proj_nf4, batch_conv_out_buf_, batch_v_cur_buf_, /*reuse=*/true);
         }
         dmark(3);
 
@@ -3421,9 +3403,9 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         }
         dmark(4);
 
-        // 4. O projection (oneDNN m1) -> fused Attn Grouped Conv + Residual + Post-Attn RMSNorm
+        // 4. O projection (Aurex W4A8) -> fused Attn Grouped Conv + Residual + Post-Attn RMSNorm
         static const bool s_fuse_conv_res = aila::env::read_flag("AILA_DF2_FUSE_CONV_RES", true);
-        run_onednn_proj(lw.o_proj_nf4, batch_attn_out_buf_, batch_o_out_buf_, /*forced_mode=*/1);
+        run_w4a8_proj(lw.o_proj_nf4, batch_attn_out_buf_, batch_o_out_buf_);
         dmark(5);
         const bool fused_attn_cn = s_fuse_conv_norm && s_fuse_conv_res &&
             ::ops::dflash2_grouped_conv_add_rms_norm_bf16(
@@ -3457,8 +3439,8 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         }
 
         // 5. MLP Grouped Conv prepare (1 batched launch!)
-        if (lw.mlp_conv.kernel_proj_nf4.valid() && lw.mlp_conv.kernel_proj_nf4.s4_ba) {
-            run_onednn_proj(lw.mlp_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, s_conv_p_mode);
+        if (lw.mlp_conv.kernel_proj_nf4.valid() && lw.mlp_conv.kernel_proj_nf4.is_int4sym) {
+            run_w4a8_proj(lw.mlp_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_);
         } else {
             RunLinear(ctx, lw.mlp_conv.kernel_proj, lw.mlp_conv.kernel_proj_w,
                       lw.mlp_conv.kernel_proj_nf4, lw.mlp_conv.kernel_proj_mlx,
@@ -3474,15 +3456,46 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
             M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/0);
         dmark(2);
 
-        // 6. MLP gate_up (oneDNN m0: bf16 x s4) -> fused SwiGLU+quant+down (oneDNN m1)
-        run_onednn_proj(lw.gate_up_nf4, batch_conv_out_buf_, batch_gu_buf_, /*forced_mode=*/0);
-        dmark(6);
-        if (!aila::muse::try_onednn_int4sym_swiglu_down_prefill(
-                ctx, batch_gu_buf_, lw.down_proj_nf4.packed, lw.down_proj_nf4.absmax,
-                batch_mlp_out_buf_, M, H, I, 64, lw.down_proj_nf4.s4_ba, /*allow_small_m=*/true)) {
+        // 6. Fused Gate+Up+SwiGLU (W4A8 at M>=81, Aurex fused W4A16 at M<=80) -> down_proj
+        bool df_swiglu_done = aila::muse::try_w4a8_int4sym_gate_up_swiglu(
+            ctx, *w4a8_scratch_, batch_conv_out_buf_,
+            lw.gate_up_nf4.packed, lw.gate_up_nf4.absmax,
+            batch_gate_buf_, M, I, H, 64,
+            /*reuse_quantized_src=*/false, /*min_rows=*/81);
+        if (!df_swiglu_done && ((2 * I) % 256) == 0 && (H % 64) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(batch_conv_out_buf_.data()) & 63u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(lw.gate_up_nf4.packed.data()) & 31u) == 0 &&
+            (reinterpret_cast<std::uintptr_t>(batch_gate_buf_.data()) & 31u) == 0) {
+            const aurex::DType sc_dt = (lw.gate_up_nf4.absmax.dtype() == aila::DType::bf16)
+                ? aurex::DType::BF16 : aurex::DType::F32;
+            const auto w_v = aurex::TensorView::make_2d(
+                const_cast<void*>(lw.gate_up_nf4.packed.data()), 2 * I, H / 2, aurex::DType::U8);
+            const auto s_v = aurex::TensorView::make_2d(
+                const_cast<void*>(lw.gate_up_nf4.absmax.data()), 2 * I, H / 64, sc_dt);
+            const auto x_v = aurex::TensorView::make_2d(batch_conv_out_buf_.data(), M, H, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(batch_gate_buf_.data(), M, I, aurex::DType::BF16);
+            aurex::gemm_int4_gate_up_swiglu_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, lw.gate_up_nf4.s4_ba);
+            df_swiglu_done = true;
+        }
+        if (!df_swiglu_done) {
+            run_w4a8_proj(lw.gate_up_nf4, batch_conv_out_buf_, batch_gu_buf_);
             ::ops::split_gate_up(ctx, batch_gu_buf_, batch_gate_buf_, batch_up_buf_, M, I);
             ::ops::swiglu(ctx, batch_gate_buf_, batch_up_buf_, batch_gate_buf_, M * I);
-            run_onednn_proj(lw.down_proj_nf4, batch_gate_buf_, batch_mlp_out_buf_, /*forced_mode=*/1);
+        }
+        dmark(6);
+        if (M <= 64 && lw.down_proj_nf4.in_features >= 16384) {
+            const auto& dn = lw.down_proj_nf4;
+            const aurex::DType sc_dt = (dn.absmax.dtype() == aila::DType::bf16)
+                ? aurex::DType::BF16 : aurex::DType::F32;
+            const auto w_v = aurex::TensorView::make_2d(
+                const_cast<void*>(dn.packed.data()), dn.out_features, dn.in_features / 2, aurex::DType::U8);
+            const auto s_v = aurex::TensorView::make_2d(
+                const_cast<void*>(dn.absmax.data()), dn.out_features, dn.in_features / 64, sc_dt);
+            const auto x_v = aurex::TensorView::make_2d(batch_gate_buf_.data(), M, dn.in_features, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(batch_mlp_out_buf_.data(), M, dn.out_features, aurex::DType::BF16);
+            aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, 64, dn.s4_ba);
+        } else {
+            run_w4a8_proj(lw.down_proj_nf4, batch_gate_buf_, batch_mlp_out_buf_);
         }
         dmark(7);
 

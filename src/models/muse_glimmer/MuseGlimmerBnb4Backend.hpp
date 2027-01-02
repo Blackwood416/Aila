@@ -8,6 +8,7 @@
 #include "ops/Ops.hpp"
 #include "ops/muse_glimmer/MuseKvqsa13Global.hpp"
 #include "MusePrefixCache.hpp"
+#include "MuseGlimmerW4A8Prefill.hpp"
 #include "ops/Projection.hpp"
 #include "utils/SafeTensors.hpp"
 #include "types/Types.hpp"
@@ -62,7 +63,7 @@ struct MuseGlimmerLayer {
         int in_features = 0;
         int out_features = 0;
         int group_size = 64;
-        bool s4_ba = false; // true after in-place repack into oneDNN s4 format_tag::ba
+        bool s4_ba = false; // native Aurex INT4Sym (false)
         bool valid() const { return packed.valid() && scales.valid(); }
     };
     Int4SymProj int4_qkv_proj;
@@ -421,8 +422,8 @@ public:
     void SetTreeVerifyCtrlAllStages(const TreeVerifySpec* spec) noexcept;
 
     // Stage 2B: Batched DFlash-2 verify across c=2..4 concurrent sessions
-    // (M = sum(counts) <= 64), routing linear projections through oneDNN 3.13.2
-    // hybrid m0 (mlp_gu) / m1 (qkv, gate, o_proj, mlp_down) so weights are read 1x.
+    // (M = sum(counts) <= 64), routing linear projections through Aurex native W4A8
+    // ESIMD XMX kernels so weights are read 1x without oneDNN.
     bool SupportsVerifyBatch() const noexcept;
     void ForwardVerifyBatchStage0(Context& ctx, const std::vector<Session*>& sessions,
                                   const std::vector<int>& counts,
@@ -791,6 +792,7 @@ private:
     int host_kv_stage_rows_ = 0;
     std::unique_ptr<ops::MuseKvqsa13Global> kvqsa_;
     std::unique_ptr<aila::muse::MusePrefixCache> prefix_cache_;
+    std::unique_ptr<aila::muse::W4A8Scratch> w4a8_scratch_;
     std::vector<aila::muse::MusePrefixCache::StageKvView> BuildPrefixCacheViews(Session& session) const;
 
     int runtime_seq_capacity_ = 0;

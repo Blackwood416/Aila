@@ -670,17 +670,11 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_MG_DFLASH2_CONF_T` | float | `0.45` | Sampling draft confidence `q(chosen)` threshold used to truncate `V_len` to `{4, 8, 12, 16}` when `AILA_MG_DFLASH2_DYN_VLEN=1`. |
 | `AILA_MG_PREFILL_CHUNK` | int | `512` | Deprecated alias (prefer `AILA_PREFILL_CHUNK`). Maximum prompt tokens processed per prefill chunk under `DFlash2Runtime::PrefillMuseGlimmer`. |
 | `AILA_MG_PROFILE` | bool | `0` | Print per-forward timing breakdown (`embed`, `d2h`, `cpu_mlp`, `copy_wait`, `slot_wait`, `lmhead`, `total` ms) in `MuseGlimmerBackend::Forward`, plus `[MG DynVlen]` bucket info when DFlash 2 is active. |
-| `AILA_MUSE_ONEDNN_PREFILL` | bool | `1` | Enable optional oneDNN `s4_ba` prefill path when built with `AILA_ENABLE_ONEDNN_PREFILL=ON`. |
-| `AILA_MUSE_ONEDNN_S4_INPLACE` | bool | `1` | Allow one-shot in-place repack of Aurex INT4Sym weights into oneDNN `s4` `format_tag::ba` layout. |
-| `AILA_MUSE_ONEDNN_W4A8` | int | `1` | oneDNN W4A8 prefill mode (`0`=bf16xs4, `1`=s8xs4 per-token, `2`=s8xs4 per-group64, `3`=hybrid). |
-| `AILA_MUSE_ONEDNN_M1_BF16_SCALES` | bool | `0` | Use BF16 weight scales instead of F32 in oneDNN `s8xs4` per-token prefill mode. |
-| `AILA_MUSE_ONEDNN_TAIL_MIN_M` | int | `384` | Skip oneDNN cold-JIT compilation for uncached non-multiple-of-64 tails below this M (`0` disables). |
-| `AILA_MUSE_FUSED_SWIGLU_QUANT` | bool | `1` | Fuse SwiGLU activation with dynamic INT8 quantization into oneDNN `s8xs4` `down_proj` prefill. |
-| `AILA_DFLASH2_FUSED_QKV` | bool | `1` | Fuse DFlash2 INT4Sym Q/K/V weights into one `s4_ba` matrix for `ForwardBlockBatch`. |
-| `AILA_MUSE_DFLASH2_BATCH` | bool | `1` | Enable batched DFlash2 draft forward path (`ForwardBlockBatch`) using oneDNN `s4_ba`. |
+| `AILA_MUSE_W4A8_PREFILL` | bool | `1` | Enable Aurex native W4A8 (`s8 x s4`) ESIMD XMX prefill and batched verify/draft GEMM for MuseGlimmer INT4Sym. |
+| `AILA_DFLASH2_FUSED_QKV` | bool | `1` | Fuse DFlash2 INT4Sym Q/K/V weights into one matrix for `ForwardBlockBatch`. |
+| `AILA_MUSE_DFLASH2_BATCH` | bool | `1` | Enable batched DFlash2 draft forward path (`ForwardBlockBatch`) for INT4Sym drafters. |
 | `AILA_DF2_FUSE_CONV_RES` | bool | `1` | Fuse residual add into DFlash2 grouped convolution kernel in `ForwardBlockBatch`. |
 | `AILA_DF2_FUSE_CONV_NORM` | bool | `1` | Fuse residual add and RMSNorm into DFlash2 side=1 grouped convolution kernel in `ForwardBlockBatch`. |
-| `AILA_DF2_CONV_P_MODE` | int | `1` | oneDNN mode for DFlash2 conv kernel projection in `ForwardBlockBatch` (`0`=bf16xs4, `1`=s8xs4). |
 | `AILA_DF2_PAR_TREE` | bool | `1` | Run CPU DFlash2 draft tree selection in parallel across batch slots using a persistent worker pool. |
 | `AILA_DF2_TRIM_TAIL_PROP` | bool | `1` | Trim DFlash2 draft LM-head, Top-K, and selector rows to `max_chunk-1` in batch drafting. |
 | `AILA_DF2_PACK_KERNEL` | bool | `1` | Use fused GPU pack kernel for DFlash2 batch Q/K/V buffer assembly. |
@@ -701,9 +695,7 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_MUSE_L0_HEAD_ARGMAX` | bool | `1` | Fuse greedy argmax-margin epilogue inside MuseGlimmer L0 decode head. |
 | `AILA_MUSE_LM_HEAD_INT4SYM` | bool | `1` | Quantize MuseGlimmer untied LM head to INT4Sym (gs=64) in VRAM. |
 | `AILA_MUSE_LM_HEAD_NF4` | bool | `0` | Fallback opt-in NF4 LM head when AILA_MUSE_LM_HEAD_INT4SYM=0. |
-| `AILA_MUSE_LM_HEAD_ONEDNN` | bool | `1` | Use oneDNN s4_ba path for MuseGlimmer LM head at large M. |
 | `AILA_MUSE_LM_HEAD_Q8` | bool | `auto` | Use W8A16 Q8 LM head when INT4Sym/NF4 LM head is disabled. |
-| `AILA_MUSE_LM_HEAD_S4_BA` | bool | `1` | Repack INT4Sym LM head in-place to oneDNN s4 format_tag::ba. |
 | `AILA_MUSE_PARALLEL_LOAD` | bool | `1` | Load MuseGlimmer PP follower stages concurrently across GPUs. |
 | `AILA_MUSE_PP_EVEN_CHUNK` | bool | `1` | Balance MuseGlimmer PP prefill micro-chunks evenly across stages. |
 | `AILA_MUSE_PP_L0_RELAY` | bool | `1` | Use L0-backed relay path for MuseGlimmer PP stage activation transfer. |

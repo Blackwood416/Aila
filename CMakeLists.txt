@@ -40,8 +40,6 @@ if(AILA_ENABLE_COMPILER_CACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
     endif()
 endif()
 
-option(AILA_ENABLE_ONEDNN_PREFILL
-    "Enable optional oneDNN s4_ba prefill" OFF)
 option(AILA_SYCL_AOT_DG2
     "Compile Aila + Aurex SYCL/ESIMD kernels AOT for Intel Arc DG2 (A770)" OFF)
 option(AILA_SYCL_NO_RDC

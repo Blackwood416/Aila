@@ -78,10 +78,9 @@ if (-not $NoDFlash2) {
     }
 }
 
-# Verified runtime env for 2x Intel Arc A770 (PP=2, INT4Sym + optional oneDNN s4_ba)
+# Verified runtime env for 2x Intel Arc A770 (PP=2, INT4Sym + Aurex native W4A8)
 $env:UR_LOADER_USE_LEVEL_ZERO_V2  = '0'
 $env:AILA_MUSE_PARALLEL_LOAD      = '1'
-$env:AILA_MUSE_ONEDNN_TAIL_MIN_M  = '384'
 $env:AILA_MUSE_LM_HEAD_INT4SYM    = '1'
 $env:AILA_MUSE_SPLITK_EPILOGUE    = '1'
 $env:AILA_MUSE_VERIFY_BATCH       = '1'

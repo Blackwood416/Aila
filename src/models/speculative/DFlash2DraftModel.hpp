@@ -16,6 +16,8 @@
 
 namespace ops { struct DFlash2DraftTree; }
 
+namespace aila::muse { class W4A8Scratch; }
+
 namespace aila {
 
 enum class DFlash2QuantMode {
@@ -307,7 +309,7 @@ public:
                                 int tree_max_children = 6);
 
     // Stage 2C: Batched draft forward across c=2..4 sessions (M = c * block_size <= 64).
-    // Reads the 5 drafter layers ONCE through oneDNN 3.13.2 (in-place s4_ba, 0 extra weight VRAM)
+    // Reads the 5 drafter layers ONCE through Aurex native W4A8 ESIMD XMX kernels
     // and writes the c * (block_size - 1) prediction hidden rows contiguously into out_pred_hidden.
     bool SupportsBatchDraft() const noexcept;
     bool ForwardBlockBatch(Context& ctx,
@@ -501,6 +503,7 @@ private:
     std::unique_ptr<DraftL0Plan> l0_plan_;
     struct CtxL0Plan;
     std::unique_ptr<CtxL0Plan> ctx_l0_plan_;
+    std::unique_ptr<aila::muse::W4A8Scratch> w4a8_scratch_;
     sycl::event last_ctx_ev_{};
     bool has_pending_ctx_ev_ = false;
 };

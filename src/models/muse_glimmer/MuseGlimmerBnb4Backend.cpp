@@ -1,5 +1,5 @@
 #include "MuseGlimmerBnb4Backend.hpp"
-#include "MuseGlimmerOneDnnPrefill.hpp"
+#include "MuseGlimmerW4A8Prefill.hpp"
 #include "memory/SessionMemory.hpp"
 #include "ops/AttentionOps.hpp"
 #include "ops/speculative/DFlash2Ops.hpp"
@@ -56,7 +56,7 @@ int prefill_row_chunk_cap() noexcept {
     static const int s_cap = []() {
         const int env_cap = aila::env::read_int_raw("AILA_MUSE_PREFILL_CHUNK", -1);
         if (env_cap >= 64) return std::min(env_cap, 4096);
-        return aila::muse::onednn_int4sym_prefill_enabled() ? 2048 : kMaxPrefillRowsPerChunk;
+        return aila::muse::w4a8_int4sym_prefill_enabled() ? 2048 : kMaxPrefillRowsPerChunk;
     }();
     return s_cap;
 }
@@ -655,6 +655,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     lm_head_nf4_enabled_ = false;
     lm_head_int4sym_enabled_ = false;
     lm_head_int4sym_s4_ba_ = false;
+    w4a8_scratch_.reset();
     logitsView_ = Tensor();
     buf_ = Buffers();
     runtime_seq_capacity_ = 0;
@@ -1294,21 +1295,6 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
                                    ff_dim_, hidden_size_)) {
                 return false;
             }
-            if (aila::muse::onednn_s4_inplace_enabled()) {
-                auto repack_one = [&](MuseGlimmerLayer::Int4SymProj& p) {
-                    if (p.group_size == 64 && (p.in_features % 64) == 0 && (p.out_features % 16) == 0 &&
-                        p.scales.dtype() == aila::DType::bf16 &&
-                        aila::muse::repack_aurex_to_onednn_s4_inplace(
-                            ctx, p.packed, p.out_features, p.in_features)) {
-                        p.s4_ba = true;
-                    }
-                };
-                repack_one(layer.int4_qkv_proj);
-                repack_one(layer.int4_attn_gate_proj);
-                repack_one(layer.int4_o_proj);
-                repack_one(layer.int4_gate_up_proj);
-                repack_one(layer.int4_down_proj);
-            }
             if (!parallel_load) {
                 ctx.synchronize();
             }
@@ -1355,7 +1341,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
         erase_bnb_weight(prefix + "mlp.up_proj.weight");
     }
     if (parallel_load && is_int4sym_) {
-        // Single drain for all batched s4_ba repack kernels launched across this stage.
+        // Single drain for all batched async H2D uploads launched across this stage.
         ctx.synchronize();
         const double st_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - load_t0).count();
@@ -1425,18 +1411,10 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
                 weights.erase(lm_head_name);
                 lm_head_nf4_enabled_ = true;
                 lm_head_int4sym_enabled_ = true;
-                static const bool s_lm_s4_ba = aila::env::read_flag("AILA_MUSE_LM_HEAD_S4_BA", true);
-                if (s_lm_s4_ba && bf16_scales && aila::muse::onednn_s4_inplace_enabled() &&
-                    aila::muse::repack_aurex_to_onednn_s4_inplace(
-                        ctx, lm_head_nf4_weight_, cfg.vocab_size, hidden_size_)) {
-                    ctx.synchronize();
-                    lm_head_int4sym_s4_ba_ = true;
-                }
                 const size_t i4_bytes =
                     lm_head_nf4_weight_.size_bytes() + lm_head_nf4_absmax_.size_bytes();
-                AILA_LOG_INFO("[MuseGlimmer] lm_head quantized to INT4Sym group-64 (%s scales, s4_ba=%d, %.1f MiB, saved %.1f MiB VRAM)",
+                AILA_LOG_INFO("[MuseGlimmer] lm_head quantized to INT4Sym group-64 (%s scales, %.1f MiB, saved %.1f MiB VRAM)",
                               bf16_scales ? "bf16" : "f32",
-                              lm_head_int4sym_s4_ba_ ? 1 : 0,
                               i4_bytes / (1024.0 * 1024.0),
                               (bf16_bytes > i4_bytes ? bf16_bytes - i4_bytes : 0) / (1024.0 * 1024.0));
             } else if (want_nf4_head && (hidden_size_ % 256) == 0 && (cfg.vocab_size % 16) == 0) {
@@ -1874,11 +1852,14 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
                 : aurex::TensorView::make_2d(out.data(), rows, i4_proj.out_features, aurex::DType::BF16);
             if (rows <= 4) {
                 aurex::gemv_int4_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, i4_proj.group_size, i4_proj.s4_ba);
-            } else if (!aila::muse::try_onednn_int4sym_prefill(
-                           ctx, in, i4_proj.packed, i4_proj.scales, out,
-                           rows, i4_proj.out_features, i4_proj.in_features, i4_proj.group_size,
-                           i4_proj.s4_ba, reuse_q_src)) {
-                aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, i4_proj.group_size, i4_proj.s4_ba);
+            } else {
+                if (!w4a8_scratch_) w4a8_scratch_ = std::make_unique<aila::muse::W4A8Scratch>();
+                if (!aila::muse::try_w4a8_int4sym_gemm(
+                        ctx, *w4a8_scratch_, in, i4_proj.packed, i4_proj.scales, out,
+                        rows, i4_proj.out_features, i4_proj.in_features, i4_proj.group_size,
+                        reuse_q_src, /*min_rows=*/16)) {
+                    aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, i4_proj.group_size, i4_proj.s4_ba);
+                }
             }
             return;
         }
@@ -2341,40 +2322,39 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
             : aurex::TensorView::make_2d(buf_.gate.data(), rows, FF, aurex::DType::BF16);
         aurex::gemv_int4_gate_up_swiglu_bf16(ctx.aurex(), w_v, s_v, x_v, y_v, gu.group_size, gu.s4_ba);
         swiglu_done = true;
-    } else if (layer.int4_gate_up_proj.valid() && rows <= kMaxPrefillRowsPerChunk &&
-               !(rows >= 64 && aila::muse::onednn_int4sym_prefill_enabled()) &&
-               layer.int4_gate_up_proj.group_size == 64 &&
-               (layer.int4_gate_up_proj.out_features % 256) == 0 &&
-               (layer.int4_gate_up_proj.in_features % 64) == 0 &&
-               (reinterpret_cast<std::uintptr_t>(buf_.normed.data()) & 63u) == 0 &&
-               (reinterpret_cast<std::uintptr_t>(layer.int4_gate_up_proj.packed.data()) & 31u) == 0 &&
-               (reinterpret_cast<std::uintptr_t>(buf_.gate.data()) & 31u) == 0) {
+    } else if (layer.int4_gate_up_proj.valid()) {
         const auto& gu = layer.int4_gate_up_proj;
-        const auto w_v = aurex::TensorView::make_2d(
-            const_cast<void*>(gu.packed.data()), gu.out_features, gu.in_features / 2, aurex::DType::U8);
-        const auto s_v = aurex::TensorView::make_2d(
-            const_cast<void*>(gu.scales.data()), gu.out_features, gu.in_features / gu.group_size,
-            gu.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
-        const auto x_v = aurex::TensorView::make_2d(
-            buf_.normed.data(), rows, gu.in_features, aurex::DType::BF16);
-        const auto y_v = aurex::TensorView::make_2d(
-            buf_.gate.data(), rows, FF, aurex::DType::BF16);
-        aurex::gemm_int4_gate_up_swiglu_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, gu.group_size, gu.s4_ba);
-        swiglu_done = true;
-    } else if (!layer.int4_gate_up_proj.valid()) {
+        if (!w4a8_scratch_) w4a8_scratch_ = std::make_unique<aila::muse::W4A8Scratch>();
+        if (aila::muse::try_w4a8_int4sym_gate_up_swiglu(
+                ctx, *w4a8_scratch_, buf_.normed, gu.packed, gu.scales, buf_.gate,
+                rows, FF, gu.in_features, gu.group_size,
+                /*reuse_quantized_src=*/false, /*min_rows=*/81)) {
+            swiglu_done = true;
+        } else if (rows <= kMaxPrefillRowsPerChunk &&
+                   gu.group_size == 64 &&
+                   (gu.out_features % 256) == 0 &&
+                   (gu.in_features % 64) == 0 &&
+                   (reinterpret_cast<std::uintptr_t>(buf_.normed.data()) & 63u) == 0 &&
+                   (reinterpret_cast<std::uintptr_t>(gu.packed.data()) & 31u) == 0 &&
+                   (reinterpret_cast<std::uintptr_t>(buf_.gate.data()) & 31u) == 0) {
+            const auto w_v = aurex::TensorView::make_2d(
+                const_cast<void*>(gu.packed.data()), gu.out_features, gu.in_features / 2, aurex::DType::U8);
+            const auto s_v = aurex::TensorView::make_2d(
+                const_cast<void*>(gu.scales.data()), gu.out_features, gu.in_features / gu.group_size,
+                gu.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+            const auto x_v = aurex::TensorView::make_2d(
+                buf_.normed.data(), rows, gu.in_features, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(
+                buf_.gate.data(), rows, FF, aurex::DType::BF16);
+            aurex::gemm_int4_gate_up_swiglu_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, gu.group_size, gu.s4_ba);
+            swiglu_done = true;
+        }
+    } else {
         swiglu_done = layer.gate_up_proj.TryForwardSwiGLU(ctx, buf_.normed, buf_.gate, FF, rows);
     }
-    bool down_done = false;
     if (!swiglu_done) {
         forward_proj(layer.gate_up_proj, layer.int4_gate_up_proj, buf_.normed, buf_.gate_up);
-        if (rows >= 64 && layer.int4_down_proj.valid() &&
-            aila::muse::try_onednn_int4sym_swiglu_down_prefill(
-                ctx, buf_.gate_up,
-                layer.int4_down_proj.packed, layer.int4_down_proj.scales,
-                buf_.proj_out, rows, H, FF,
-                layer.int4_down_proj.group_size, layer.int4_down_proj.s4_ba)) {
-            down_done = true;
-        } else if (rows == 1) {
+        if (rows == 1) {
             ops::fused_gate_up_swiglu(ctx, buf_.gate_up, buf_.gate, FF);
         } else {
             ops::split_gate_up(ctx, buf_.gate_up, buf_.gate, buf_.up, rows, FF);
@@ -2382,9 +2362,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
         }
     }
     if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.mlp_gu += prof_ms(pt0, pt1); pt0 = pt1; }
-    if (!down_done) {
-        forward_proj(layer.down_proj, layer.int4_down_proj, buf_.gate, buf_.proj_out);
-    }
+    forward_proj(layer.down_proj, layer.int4_down_proj, buf_.gate, buf_.proj_out);
     if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.mlp_down += prof_ms(pt0, pt1); pt0 = pt1; }
 
     // 6. Centered post-FFN norm (eps = post_norm_eps) before the residual add,
@@ -2513,14 +2491,14 @@ void MuseGlimmerBnb4Backend::run_lm_head(Context& ctx, Tensor& input, Tensor& ou
             lm_head_nf4_absmax_.data(), cfg_.vocab_size, hidden_size_ / 64,
             lm_head_nf4_absmax_.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
         if (lm_head_int4sym_enabled_) {
-            static const bool s_lm_onednn = aila::env::read_flag("AILA_MUSE_LM_HEAD_ONEDNN", true);
-            if (s_lm_onednn && rows >= 16 &&
-                lm_head_nf4_absmax_.dtype() == aila::DType::bf16 &&
-                aila::muse::try_onednn_int4sym_verify_batch(
-                    ctx, input, lm_head_nf4_weight_, lm_head_nf4_absmax_, output,
-                    rows, cfg_.vocab_size, hidden_size_, 64,
-                    lm_head_int4sym_s4_ba_, /*forced_mode=*/0, /*reuse_quantized_src=*/false)) {
-                return;
+            if (rows >= 16) {
+                if (!w4a8_scratch_) w4a8_scratch_ = std::make_unique<aila::muse::W4A8Scratch>();
+                if (aila::muse::try_w4a8_int4sym_gemm(
+                        ctx, *w4a8_scratch_, input, lm_head_nf4_weight_, lm_head_nf4_absmax_, output,
+                        rows, cfg_.vocab_size, hidden_size_, 64,
+                        /*reuse_quantized_src=*/false, /*min_rows=*/16)) {
+                    return;
+                }
             }
             const auto x_v = (rows == 1)
                 ? aurex::TensorView::make_1d(input.data(), hidden_size_, aurex::DType::BF16)
@@ -3047,7 +3025,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
         // Long prompts favour fewer, larger chunks: measured 8042 tokens 3216 t/s
         // at 768 vs 3257 t/s at 1024, and 15922 tokens 2936 vs 3006 t/s. At 4K
         // (4099 tokens) 768/704 stays the optimum.
-        // Balanced uniform micro-chunks (xe-serve PR #493): avoid a tiny tail wave in oneDNN.
+        // Balanced uniform micro-chunks (xe-serve PR #493): avoid a tiny underfilled tail wave.
         // Balance only when the uniform schedule would leave a tail too small to
         // cover its own fixed per-chunk cost (attention KV read + per-layer
         // launches). A few-hundred-row tail is cheaper than shrinking every chunk:
@@ -4194,13 +4172,14 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
         ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, buf_.hidden, total_rows, H);
     }
 
+    if (!w4a8_scratch_) w4a8_scratch_ = std::make_unique<aila::muse::W4A8Scratch>();
     auto forward_proj_vb = [&](MuseGlimmerLayer::Int4SymProj& p,
                                Tensor& in, Tensor& out,
-                               int forced_mode, bool reuse_q_src = false) {
-        if (!aila::muse::try_onednn_int4sym_verify_batch(
-                ctx, in, p.packed, p.scales, out,
+                               bool reuse_q_src = false) {
+        if (!aila::muse::try_w4a8_int4sym_gemm(
+                ctx, *w4a8_scratch_, in, p.packed, p.scales, out,
                 total_rows, p.out_features, p.in_features, p.group_size,
-                p.s4_ba, forced_mode, reuse_q_src)) {
+                reuse_q_src, /*min_rows=*/16)) {
             const auto w_v = aurex::TensorView::make_2d(
                 p.packed.data(), p.out_features, p.in_features / 2, aurex::DType::U8);
             const auto s_v = aurex::TensorView::make_2d(
@@ -4254,12 +4233,10 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
         }
         lp_mark(0);
 
-        // 1. QKV + attn_gate (oneDNN: mode 0 bf16xs4 wins on qkv_4608 at M<=32; mode 1 wins at M>=48).
-        const int qkv_mode = (total_rows <= 32) ? 0 : 1;
-        forward_proj_vb(layer.int4_qkv_proj, buf_.normed, buf_.qkv, qkv_mode, /*reuse=*/false);
+        // 1. QKV + attn_gate (Aurex native W4A8, sharing single BF16->S8 quantization across both).
+        forward_proj_vb(layer.int4_qkv_proj, buf_.normed, buf_.qkv, /*reuse=*/false);
         lp_mark(1);
-        forward_proj_vb(layer.int4_attn_gate_proj, buf_.normed, buf_.attn_gate, /*forced_mode=*/1,
-                        /*reuse=*/(qkv_mode == 1));
+        forward_proj_vb(layer.int4_attn_gate_proj, buf_.normed, buf_.attn_gate, /*reuse=*/true);
         lp_mark(2);
 
         // 2. Batched QK-norm + RoPE + KV write + verify GQA-16 attention (Stage 2G: 3 launches/layer!).
@@ -4430,7 +4407,7 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
         lp_mark(3);
 
         // 3. o_proj + fused post_attn_norm / pre_ff_norm.
-        forward_proj_vb(layer.int4_o_proj, buf_.attn_out, buf_.proj_out, /*forced_mode=*/1);
+        forward_proj_vb(layer.int4_o_proj, buf_.attn_out, buf_.proj_out, /*reuse=*/false);
         lp_mark(4);
         if (!can_fused_norm ||
             !ops::post_norm_residual_and_rmsnorm_rows_bf16(
@@ -4447,24 +4424,49 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
         }
         lp_mark(0);
 
-        // 4. mlp_gu (oneDNN mode 0: bf16 x s4 — faster and higher precision than mode 1!)
-        forward_proj_vb(layer.int4_gate_up_proj, buf_.normed, buf_.gate_up, /*forced_mode=*/0);
-        lp_mark(5);
-
-        // 5. SwiGLU + mlp_down (fused split+silu+quant+s8xs4 mode 1 when enabled).
-        bool down_done = false;
+        // 4-5. Fused Gate+Up+SwiGLU (W4A8 at M>=81, Aurex fused W4A16 at M<=80) -> mlp_down.
+        bool swiglu_done = false;
         if (s_vb_fused_swiglu) {
-            down_done = aila::muse::try_onednn_int4sym_swiglu_down_prefill(
-                ctx, buf_.gate_up,
-                layer.int4_down_proj.packed, layer.int4_down_proj.scales,
-                buf_.proj_out, total_rows, H, FF,
-                layer.int4_down_proj.group_size, layer.int4_down_proj.s4_ba,
-                /*allow_small_m=*/true);
+            const auto& gu = layer.int4_gate_up_proj;
+            swiglu_done = aila::muse::try_w4a8_int4sym_gate_up_swiglu(
+                ctx, *w4a8_scratch_, buf_.normed, gu.packed, gu.scales,
+                buf_.gate, total_rows, FF, H, gu.group_size,
+                /*reuse_quantized_src=*/false, /*min_rows=*/81);
+            if (!swiglu_done && gu.group_size == 64 &&
+                (gu.out_features % 256) == 0 && (gu.in_features % 64) == 0 &&
+                (reinterpret_cast<std::uintptr_t>(buf_.normed.data()) & 63u) == 0 &&
+                (reinterpret_cast<std::uintptr_t>(gu.packed.data()) & 31u) == 0 &&
+                (reinterpret_cast<std::uintptr_t>(buf_.gate.data()) & 31u) == 0) {
+                const auto w_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(gu.packed.data()), gu.out_features, gu.in_features / 2, aurex::DType::U8);
+                const auto s_v = aurex::TensorView::make_2d(
+                    const_cast<void*>(gu.scales.data()), gu.out_features, gu.in_features / gu.group_size,
+                    gu.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+                const auto x_v = aurex::TensorView::make_2d(buf_.normed.data(), total_rows, H, aurex::DType::BF16);
+                const auto y_v = aurex::TensorView::make_2d(buf_.gate.data(), total_rows, FF, aurex::DType::BF16);
+                aurex::gemm_int4_gate_up_swiglu_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, gu.group_size, gu.s4_ba);
+                swiglu_done = true;
+            }
         }
-        if (!down_done) {
+        if (!swiglu_done) {
+            forward_proj_vb(layer.int4_gate_up_proj, buf_.normed, buf_.gate_up, /*reuse=*/false);
             ops::split_gate_up(ctx, buf_.gate_up, buf_.gate, buf_.up, total_rows, FF);
             ops::swiglu(ctx, buf_.gate, buf_.up, buf_.gate, total_rows * FF);
-            forward_proj_vb(layer.int4_down_proj, buf_.gate, buf_.proj_out, /*forced_mode=*/1);
+        }
+        lp_mark(5);
+        // For M<=64 and huge K (FF=19968), W4A16 avoids BF16->S8 quant overhead (~5% faster).
+        if (total_rows <= 64 && layer.int4_down_proj.in_features >= 16384) {
+            auto& dn = layer.int4_down_proj;
+            const auto w_v = aurex::TensorView::make_2d(
+                dn.packed.data(), dn.out_features, dn.in_features / 2, aurex::DType::U8);
+            const auto s_v = aurex::TensorView::make_2d(
+                dn.scales.data(), dn.out_features, dn.in_features / dn.group_size,
+                dn.scales.dtype() == aila::DType::bf16 ? aurex::DType::BF16 : aurex::DType::F32);
+            const auto x_v = aurex::TensorView::make_2d(buf_.gate.data(), total_rows, dn.in_features, aurex::DType::BF16);
+            const auto y_v = aurex::TensorView::make_2d(buf_.proj_out.data(), total_rows, dn.out_features, aurex::DType::BF16);
+            aurex::gemm_int4_bf16(ctx.aurex(), x_v, w_v, s_v, y_v, dn.group_size, dn.s4_ba);
+        } else {
+            forward_proj_vb(layer.int4_down_proj, buf_.gate, buf_.proj_out, /*reuse=*/false);
         }
         lp_mark(6);
 

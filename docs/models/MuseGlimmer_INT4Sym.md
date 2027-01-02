@@ -1,6 +1,6 @@
 # Muse-Glimmer-1.5-30B INT4Sym on Dual Intel Arc A770 (PP=2)
 
-This guide covers running **Muse-Glimmer-1.5-30B** in `aila_int4sym` / `bnb_nf4` format (`muse_glimmer_nf4` backend, `MuseGlimmerBnb4Backend`) with **2× Intel Arc A770 (16 GB VRAM each)** using pipeline parallelism (`PP=2`), optional oneDNN `s4_ba` W4A8 prefill, **DFlash-2** speculative decoding (batched draft + branching trees), paired **INT8 global KV + XMX prefill**, optional **KVQSA-13Global** sparse attention, and opt-in **50-layer BF16 ViT-G Vision**.
+This guide covers running **Muse-Glimmer-1.5-30B** in `aila_int4sym` / `bnb_nf4` format (`muse_glimmer_nf4` backend, `MuseGlimmerBnb4Backend`) with **2× Intel Arc A770 (16 GB VRAM each)** using pipeline parallelism (`PP=2`), **Aurex native W4A8 (`s8 × s4`) ESIMD XMX prefill** (zero oneDNN dependency), **DFlash-2** speculative decoding (batched draft + branching trees), paired **INT8 global KV + XMX prefill**, optional **KVQSA-13Global** sparse attention, and opt-in **50-layer BF16 ViT-G Vision**.
 
 For the single-GPU MLX 4-bit backend (`muse_glimmer_mlx4`), see [MuseGlimmer_A770.md](MuseGlimmer_A770.md).
 
@@ -11,7 +11,7 @@ For the single-GPU MLX 4-bit backend (`muse_glimmer_mlx4`), see [MuseGlimmer_A77
 | Dense 52L INT4Sym/NF4 backend | `src/models/muse_glimmer/MuseGlimmerBnb4Backend.hpp` / `.cpp` | Centered RMSNorm, sliding window `2048` + 13 NoPE global layers, gated GQA, untied LM head |
 | Level Zero decode/verify/batch graphs | `src/models/muse_glimmer/MuseGlimmerL0Decode.cpp` | `L0DecodePlan`, `L0VerifyPlan` (`M=2..16`), `L0BatchPlan` |
 | Dedicated Bnb4 L0 ops | `src/ops/muse_glimmer/MuseGlimmerBnb4L0Ops.hpp` / `.cpp` | Kept separate from upstream MLX4 `MuseGlimmerL0Ops` |
-| Optional oneDNN `s4_ba` prefill | `src/models/muse_glimmer/MuseGlimmerOneDnnPrefill.hpp` / `.cpp` | Build-gated via `-DAILA_ENABLE_ONEDNN_PREFILL=ON` (default `OFF`) |
+| Native Aurex W4A8 prefill & batch GEMM | `src/models/muse_glimmer/MuseGlimmerW4A8Prefill.hpp` / `.cpp` | Pure Aurex ESIMD XMX `dpasw` (`s8 × s4` + fused Gate+Up+SwiGLU), zero oneDNN dependency |
 | Paired INT8 global KV + XMX prefill | `src/ops/muse_glimmer/MuseGlobalKvInt8.hpp` / `.cpp` | Stage 4b paired with Stage 6 DPAS; INT8 sliding ring KV remains disabled (`0`) |
 | Optional KVQSA-13Global sparse attention | `src/ops/muse_glimmer/MuseKvqsa13Global.hpp` / `.cpp` | Opt-in via `AILA_MUSE_KVQSA_MODEL` |
 | Sliding XMX verify/prefill attention | `src/ops/muse_glimmer/MusePrefillAttnXmx.cpp` | `dpas<8,8>` GQA16 BF16 attention |
@@ -54,9 +54,8 @@ pwsh tools/server/start_muse_glimmer_2xa770.ps1 `
 
 ## Key Defaults & Flags
 
-- **`AILA_ENABLE_ONEDNN_PREFILL`** (CMake, default `OFF`): keeps CI builds without oneDNN green; enable explicitly when Intel oneDNN is installed.
-- **`AILA_DFLASH2_QUANT`** (global default remains `nf4`): pass `--dflash2-quant int4sym-all` (`Q5`) for `INT4Sym` + `s4_ba` drafting with `fractional_q4` or BF16 drafters.
-- **`AILA_MUSE_ONEDNN_TAIL_MIN_M=384`**: routes uncached odd small prefill tails below `M=384` to Aurex AOT kernels to avoid cold oneDNN JIT spikes (`0` disables).
+- **`AILA_MUSE_W4A8_PREFILL=1`** (`ConfigTier::Test`, default `1`): uses Aurex native W4A8 (`s8 × s4` + fused SwiGLU) ESIMD XMX kernels directly on native INT4Sym weights (zero weight repack, zero oneDNN JIT cold-start spikes); set `0` to fall back to Aurex W4A16.
+- **`AILA_DFLASH2_QUANT`** (global default remains `nf4`): pass `--dflash2-quant int4sym-all` (`Q5`) for native `INT4Sym` + W4A8 batched drafting with `fractional_q4` or BF16 drafters.
 - **`AILA_MUSE_VERIFY_BATCH=1` + `AILA_MUSE_VERIFY_BATCH_MIN_C=4`**: keeps `c <= 3` on `SpecPingPong` and batches `c >= 4` on `VerifyBatch` (`AILA_MUSE_VB_MAX_CHUNK=12`, i.e., `M=48` at `c=4`).
 - **`AILA_MUSE_VB_PAIR_PINGPONG=1` + `AILA_MUSE_VB_PAIR_MIN_GROUP=3`**: overlapped `3+3` (`c=6..7`: `+19.3%`) and `4+4` (`c>=8`: `+44.8%` on `26,26`, `+63.2%` to `162.5 t/s` on `30,22`); `c=4` stays on single `VerifyBatch`.
 - **`AILA_PREFILL_SHORT_PRIORITY=1`, `AILA_PREFILL_PREEMPT_SLICE=2304`, `AILA_PREFILL_INTRA_YIELD=1`**: prioritizes short prompts (`<=4096t`) with cooperative `768`-row yielding on PP head stage (`short+54K`: `18.27 s -> 1.58 s` server / `6.21 s` client).
@@ -71,4 +70,4 @@ pwsh tools/server/start_muse_glimmer_2xa770.ps1 `
 
 ## Build Dependency Note
 
-Full `INT4Sym` / `s4_ba` / `BK=256` / `SplitK` / dual-output GPU execution requires the matching `Blackwood416/Aurex` PRs (W8A16 wide-I8 GEMV, INT4Sym/NF4 ESIMD GEMV/XMX GEMM, BK=256/SplitK/dual-output fused epilogues, and native `s4` `format_tag::ba` support).
+Full `INT4Sym` / native W4A8 (`s8 × s4`) / `BK=256` / `SplitK` / dual-output GPU execution is powered directly by `Blackwood416/Aurex` (`main`, zero oneDNN dependency).
