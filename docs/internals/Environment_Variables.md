@@ -757,7 +757,10 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_MUSE_XMX_PREFILL_32KEY` | bool | `1` | Use 32-key tile variant in MuseGlimmer XMX prefill attention. |
 | `AILA_MUSE_XMX_PREFILL_4ROW` | bool | `1` | Use 4-row Q variant in MuseGlimmer XMX prefill attention. |
 | `AILA_MUSE_XMX_SINGLE_P` | bool | `1` | Use single-pass softmax scaling in MuseGlimmer XMX prefill attention. |
+| `AILA_DEFAULT_REASONING_EFFORT` | string | `` | Override template default reasoning effort level when supported by the loaded chat template. |
 | `AILA_MUSE_VISION` | bool | `0` | Enable opt-in 50-layer BF16 ViT-G vision encoder for MuseGlimmer image inputs. |
+| `AILA_MUSE_VISION_DYNAMIC` | bool | `0` | Stream MuseGlimmer ViT-G layer weights from host RAM through 2 ping-pong GPU slots (saves ~3.4 GiB VRAM on Stage 0). |
+| `AILA_PIN_CURRENT_DATE` | string | `auto` | Pin `strftime_now('%Y-%m-%d')` per conversation prefix (`auto`, `off`, or `YYYY-MM-DD`) to preserve KV prefix caches across midnight. |
 
 ---
 
