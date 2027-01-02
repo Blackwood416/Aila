@@ -25,6 +25,13 @@ public:
         return model->SessionReservationBytes();
     }
     bool VisionEnabled() const noexcept override { return model->VisionEnabled(); }
+    bool SupportsStateTransfer() const noexcept override { return model->SupportsStateTransfer(); }
+    std::string StateFingerprint() const override { return model->StateFingerprint(); }
+    std::optional<aila::state::StateTruncationMode> StateTruncationMode() const noexcept override {
+        return model->SupportsStateTransfer()
+            ? std::optional<aila::state::StateTruncationMode>(model->StateTruncationMode())
+            : std::nullopt;
+    }
     std::optional<ipc::v2::ModelMemoryInfo> MemoryInfo() const override { return memory; }
 
 private:
@@ -77,6 +84,12 @@ public:
 
     std::string RuntimeFaultMessage() const override {
         return runtime ? runtime->FaultMessage().value_or(std::string{}) : std::string{};
+    }
+    ipc::v2::RuntimeMemoryInfo TrimRuntimeMemory() override {
+        if (runtime) {
+            runtime->TrimExecutionResources();
+        }
+        return QueryRuntimeMemory();
     }
 
     ipc::v2::RuntimeMemoryInfo QueryRuntimeMemory() const override {

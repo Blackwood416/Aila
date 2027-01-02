@@ -70,6 +70,29 @@ class ScriptPathAndDefaultTests(unittest.TestCase):
             self.assertIn("AILA_QWEN4EXP_MODEL_DIR", text, f"Missing env fallback in {rel_path}")
             self.assertIn("build-aot", text, f"Missing build-aot default in {rel_path}")
 
+    def test_tests_have_no_personal_machine_paths(self):
+        personal_root_re = re.compile(
+            r"(?:C:(?:/|\\{1,2})aila(?:/|\\{1,2})_research|T:(?:/|\\{1,2})models)",
+            re.IGNORECASE,
+        )
+        source_exts = {".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".py"}
+        tests_dir = REPO_ROOT / "tests"
+        violations = []
+        for path in sorted(tests_dir.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in source_exts:
+                continue
+            rel_path = path.relative_to(REPO_ROOT).as_posix()
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                match = personal_root_re.search(line)
+                if match:
+                    violations.append(f"{rel_path}:{lineno}: {match.group(0)}")
+        self.assertEqual(
+            violations,
+            [],
+            "Hardcoded personal machine paths found under tests/:\n" + "\n".join(violations),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

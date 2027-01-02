@@ -6,6 +6,8 @@
 #include "server/HttpServerHelpers.hpp"
 #include "server/MediaJobTracker.hpp"
 #include "server/MediaWorkerClient.hpp"
+#include "server/ModelWeightPrefetcher.hpp"
+#include "server/RuntimeLifecycleController.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerJson.hpp"
 #include "server/ServerLog.hpp"
@@ -254,6 +256,8 @@ public:
     ServerTelemetryCollector& Telemetry() noexcept { return telemetry_; }
     const ServerTelemetryCollector& Telemetry() const noexcept { return telemetry_; }
     MediaJobTracker& MediaJobs() noexcept { return mediaJobs_; }
+    RuntimeLifecycleController& RuntimeLifecycle() noexcept { return runtimeLifecycle_; }
+    const RuntimeLifecycleController& RuntimeLifecycle() const noexcept { return runtimeLifecycle_; }
 
     // Startup & lifecycle.
     void SetInitProgress(std::string stage, std::string detail = {});
@@ -282,6 +286,23 @@ public:
     void SocketOptions(int descriptor);
     void Handle(const drogon::HttpRequestPtr& request, HttpReply callback, bool isTextCompletion = false);
     bool PostMediaJob(std::function<void()> job);
+    bool PostControlJob(std::function<void()> job);
+
+    // Runtime lifecycle (VRAM Yield / Resume) & Session State Cache control plane.
+    RuntimePowerState RuntimePower() const noexcept { return runtimeLifecycle_.StateFast(); }
+    EnsureActiveResult EnsureRuntimeActiveForRequest(std::chrono::milliseconds waitBudget);
+    void CheckMediaAdmissionOrThrow() const;
+    bool HasPlannedMediaModality(MediaKind kind) const;
+    Json::Value GetRuntimeStatusJson() const;
+    LifecycleOpResult HandleRuntimeYield(std::string_view body);
+    LifecycleOpResult HandleRuntimeResume(std::string_view body);
+    Json::Value HandleRuntimePrefetch(std::string_view body, int& httpStatusOut);
+    Json::Value GetCacheStatusJson() const;
+    Json::Value GetCacheEntriesJson() const;
+    Json::Value HandleCacheFlush();
+    Json::Value HandleCachePin(std::string_view body);
+    Json::Value HandleCacheEvict(std::string_view body);
+    Json::Value HandleCacheDelete(std::string_view key, bool includePinned);
 
     // Request lifecycle observations.
     size_t ActiveInferenceCount() const;
@@ -333,7 +354,12 @@ public:
     bool IsStopping() const noexcept { return stopping_.load(); }
     bool IsInitDone() const noexcept { return initDone_.load(); }
     bool IsRestartRequested() const noexcept { return restartRequested_.load(); }
-    void SetReady(bool v) noexcept { ready_.store(v); }
+    void SetReady(bool v) noexcept {
+        ready_.store(v);
+        if (v && runtimeLifecycle_.StateFast() == RuntimePowerState::Initializing) {
+            runtimeLifecycle_.MarkActive();
+        }
+    }
     void SetInitDone(bool v) noexcept { initDone_.store(v); }
 
 private:
@@ -358,6 +384,17 @@ private:
     void PublishConfigSnapshotLocked();
     ModelListState BuildModelListState() const;
     double ComputeLiveDecodeTps() const;
+    void InitStateCacheAndLifecycle();
+    bool LaunchWorkersForScope(YieldScope scope,
+                               std::atomic<bool>& cancelFlag,
+                               std::atomic<bool>* secondaryCancel,
+                               bool updateInitProgress,
+                               std::string& errOut);
+    bool ShutdownWorkersForScope(YieldScope scope,
+                                 std::chrono::milliseconds timeout,
+                                 std::string& errOut);
+    VramObservation ProbeVramObservation();
+    static Json::Value SerializeRuntimeLifecycleStatus(const RuntimeLifecycleStatus& st);
 
     mutable std::mutex configMutex_;
     ServerOptions options_;
@@ -377,6 +414,12 @@ private:
     std::shared_ptr<MediaWorkerClient> alignWorker_;
     std::shared_ptr<MediaWorkerClient> ttsWorker_;
     std::shared_ptr<MediaWorkerClient> yoloWorker_;
+    int bootstrapMediaLogLevel_ = 1;
+    std::string bootstrapLlmCapability_ = "session_v1";
+    std::vector<std::string> lastKnownL0Luids_;
+
+    mutable std::mutex vramProbeMutex_;
+    std::unique_ptr<SystemTelemetrySampler> vramProbeSampler_;
 
     mutable std::mutex requestMutex_;
     std::condition_variable idle_;
@@ -415,6 +458,9 @@ private:
     ServerTelemetryCollector telemetry_;
     WorkerPool workerPool_;
     MediaJobTracker mediaJobs_;
+    RuntimeLifecycleController runtimeLifecycle_;
+    ModelWeightPrefetcher weightPrefetcher_;
+    detail::JobPool controlPool_;
     detail::JobPool pool_;
     detail::JobPool mediaPool_;
 };

@@ -432,6 +432,56 @@ public:
         return dflash2_ ? dflash2_->Stats().FormatSummary() : std::string{};
     }
 
+    size_t EstimatePdDraftBytes(const IBackendSession& session,
+                                const ISpeculativeSessionState& state) const override {
+        const int curLen = session.CurrentLength();
+        if (curLen <= 0) return 0;
+        const auto& ds = static_cast<const DFlash2SessionState&>(state);
+        if (dflash2_ && ds.state && ds.valid && ds.state->prefix_len == curLen) {
+            return dflash2_->EstimatePdDraftBytes(*ds.state);
+        }
+        return 0;
+    }
+
+    size_t ExportPdDraftState(Context& ctx, const IBackendSession& session,
+                              const ISpeculativeSessionState& state,
+                              void* dst, size_t capacity,
+                              uint32_t* outHeaderFlag) const override {
+        if (outHeaderFlag) *outHeaderFlag = 0;
+        const int curLen = session.CurrentLength();
+        if (curLen <= 0 || !dst || capacity == 0) return 0;
+        const auto& ds = static_cast<const DFlash2SessionState&>(state);
+        if (dflash2_ && ds.state && ds.valid && ds.state->prefix_len == curLen) {
+            const size_t w = dflash2_->ExportPdDraftState(ctx, *ds.state, dst, capacity);
+            if (w > 0 && outHeaderFlag) *outHeaderFlag = Qwen4ExpBnb4Backend::kPdFlagHasDFlash2Draft;
+            return w;
+        }
+        return 0;
+    }
+
+    void ImportPdDraftState(Context& ctx, ISpeculativeSessionState& state,
+                            const void* tailSrc, size_t tailAvail,
+                            uint32_t headerFlags, int importedLen) override {
+        auto& ds = static_cast<DFlash2SessionState&>(state);
+        if (dflash2_ && ds.state) {
+            bool ok = false;
+            if (importedLen > 0 && tailSrc && tailAvail > 0 &&
+                (headerFlags & Qwen4ExpBnb4Backend::kPdFlagHasDFlash2Draft) != 0) {
+                ok = dflash2_->ImportPdDraftState(ctx, *ds.state, tailSrc, tailAvail, importedLen);
+            }
+            if (ok) {
+                ds.valid = true;
+            } else {
+                dflash2_->RestoreSnapshot(ctx, *ds.state, 0, false);
+                dflash2_->SyncDraftQueue();
+                ds.valid = false;
+            }
+        } else if (ds.state) {
+            ds.state->Reset();
+            ds.valid = false;
+        }
+    }
+
 private:
     typename TargetBackend::Session& GetDefaultSession(Context& ctx) {
         if constexpr (std::is_same_v<TargetBackend, Qwen35HybridBackend>) {

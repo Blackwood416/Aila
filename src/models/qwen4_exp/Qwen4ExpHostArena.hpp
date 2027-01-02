@@ -126,5 +126,7 @@ private:
     std::vector<uint8_t*> initial_gpu_owners_;
     std::vector<LayerNestedMetadata> layer_nested_;
     std::vector<void*> layer_nested_dev_allocs_;
+    uint8_t* gpu_batch_staging_[2] = {nullptr, nullptr};
+    size_t gpu_batch_slots_ = 0;
 };
 } // namespace aila

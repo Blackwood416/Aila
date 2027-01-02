@@ -5,7 +5,7 @@ param(
     [string]$ServerExe = '',
     [string]$WorkerExe = '',
     [string]$PpDevices = '0,1',
-    [string]$PpSplit = '26,26',
+    [string]$PpSplit = '30,22',
     [int]$MicroChunk = 768,
     [int]$Context = 32768,
     [int]$Sessions = 4,
