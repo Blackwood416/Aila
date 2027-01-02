@@ -1,6 +1,8 @@
 #include "core/InterGpuTransport.hpp"
 
 #include "core/Context.hpp"
+#include "base/EnvUtils.hpp"
+#include <aurex/context.hpp>
 
 #include <algorithm>
 #include <array>
@@ -20,6 +22,24 @@ constexpr size_t kPipelineChunkBytes = 2ull * 1024ull * 1024ull;
 
 size_t align_up(size_t n, size_t align) noexcept {
     return (n + align - 1) & ~(align - 1);
+}
+
+// G2: Opt-in dedicated Level Zero Main Copy Engine (ordinal 1) for pinned-host
+// PP=2 transfers instead of SYCL queue().memcpy(). Default OFF (0) because
+// cross-context chunked prefill (micro=7) requires an explicit cross-engine
+// barrier between ordinal 0 compute and ordinal 1 DMA (otherwise max_abs_diff=0.276).
+bool pp_copy_engine_enabled() {
+    static const bool on = aila::env::read_flag("AILA_PP_COPY_ENGINE", false);
+    return on;
+}
+
+aurex::Context* try_copy_engine(Context& ctx) {
+    if (!pp_copy_engine_enabled()) return nullptr;
+    if (!ctx.has_aurex()) return nullptr;
+    auto ac = ctx.aurex_shared();
+    if (!ac || !ac->ze_copy_imm_list()) return nullptr;
+    if (ac->copy_ordinal() == ac->compute_ordinal()) return nullptr;
+    return ac.get();
 }
 
 class HostPinnedTransport final : public InterGpuTransport {
@@ -64,6 +84,24 @@ public:
         }
     }
 
+    void DiscardSlot(int boundary_idx, uint32_t slot_id) noexcept override {
+        if (boundary_idx < 0 || boundary_idx >= static_cast<int>(boundaries_.size())) return;
+        if (slot_id >= kNumSlots) return;
+        auto& slot = boundaries_[static_cast<size_t>(boundary_idx)]->slots[slot_id];
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(slot.mu);
+            if (slot.state == SlotState::Ready) {
+                slot.state = SlotState::Empty;
+                slot.meta = {};
+                changed = true;
+            }
+        }
+        if (changed) {
+            slot.cv.notify_all();
+        }
+    }
+
     void Send(int boundary_idx, uint32_t slot_id,
               Context& src_ctx,
               const void* src_hidden_dev, size_t hidden_bytes,
@@ -94,19 +132,37 @@ public:
         }
 
         try {
-            sycl::event last_ev;
-            bool submitted = false;
-            if (hidden_bytes > 0) {
-                last_ev = src_ctx.queue().memcpy(dst_host, src_hidden_dev, hidden_bytes);
-                submitted = true;
-            }
-            if (aux_bytes > 0) {
-                last_ev = src_ctx.queue().memcpy(
-                    static_cast<uint8_t*>(dst_host) + aux_offset, src_aux_dev, aux_bytes);
-                submitted = true;
-            }
-            if (submitted) {
-                last_ev.wait_and_throw();
+            if (auto* ce = try_copy_engine(src_ctx)) {
+                // Drain pending SYCL compute on ordinal 0 before ordinal 1 DMA reads src.
+                src_ctx.synchronize();
+                bool submitted = false;
+                if (hidden_bytes > 0) {
+                    ce->copy_async(dst_host, src_hidden_dev, hidden_bytes);
+                    submitted = true;
+                }
+                if (aux_bytes > 0) {
+                    ce->copy_async(
+                        static_cast<uint8_t*>(dst_host) + aux_offset, src_aux_dev, aux_bytes);
+                    submitted = true;
+                }
+                if (submitted) {
+                    ce->sync_copy();
+                }
+            } else {
+                sycl::event last_ev;
+                bool submitted = false;
+                if (hidden_bytes > 0) {
+                    last_ev = src_ctx.queue().memcpy(dst_host, src_hidden_dev, hidden_bytes);
+                    submitted = true;
+                }
+                if (aux_bytes > 0) {
+                    last_ev = src_ctx.queue().memcpy(
+                        static_cast<uint8_t*>(dst_host) + aux_offset, src_aux_dev, aux_bytes);
+                    submitted = true;
+                }
+                if (submitted) {
+                    last_ev.wait_and_throw();
+                }
             }
         } catch (...) {
             {
@@ -181,19 +237,35 @@ public:
                 }
             }
 
-            sycl::event last_ev;
-            bool submitted = false;
-            if (meta.hidden_bytes > 0) {
-                last_ev = dst_ctx.queue().memcpy(dst_hidden_dev, dst_host, meta.hidden_bytes);
-                submitted = true;
-            }
-            if (meta.aux_bytes > 0) {
-                last_ev = dst_ctx.queue().memcpy(
-                    dst_aux_dev, static_cast<const uint8_t*>(dst_host) + aux_offset, meta.aux_bytes);
-                submitted = true;
-            }
-            if (submitted) {
-                last_ev.wait_and_throw();
+            if (auto* ce = try_copy_engine(dst_ctx)) {
+                bool submitted = false;
+                if (meta.hidden_bytes > 0) {
+                    ce->copy_async(dst_hidden_dev, dst_host, meta.hidden_bytes);
+                    submitted = true;
+                }
+                if (meta.aux_bytes > 0) {
+                    ce->copy_async(
+                        dst_aux_dev, static_cast<const uint8_t*>(dst_host) + aux_offset, meta.aux_bytes);
+                    submitted = true;
+                }
+                if (submitted) {
+                    ce->sync_copy();
+                }
+            } else {
+                sycl::event last_ev;
+                bool submitted = false;
+                if (meta.hidden_bytes > 0) {
+                    last_ev = dst_ctx.queue().memcpy(dst_hidden_dev, dst_host, meta.hidden_bytes);
+                    submitted = true;
+                }
+                if (meta.aux_bytes > 0) {
+                    last_ev = dst_ctx.queue().memcpy(
+                        dst_aux_dev, static_cast<const uint8_t*>(dst_host) + aux_offset, meta.aux_bytes);
+                    submitted = true;
+                }
+                if (submitted) {
+                    last_ev.wait_and_throw();
+                }
             }
         } catch (...) {
             release_slot();
@@ -264,12 +336,21 @@ public:
 
         // Single-shot path (minimum latency for small transfers <= 4 MiB or cross-platform)
         ensure_scratch_locked(sctx, dctx, bytes);
-        src_ctx.queue().memcpy(scratch_src_[0], src_dev, bytes).wait_and_throw();
+        if (auto* src_ce = try_copy_engine(src_ctx)) {
+            src_ctx.synchronize();
+            src_ce->copy_sync(scratch_src_[0], src_dev, bytes);
+        } else {
+            src_ctx.queue().memcpy(scratch_src_[0], src_dev, bytes).wait_and_throw();
+        }
         void* h2d_src = same_ctx ? scratch_src_[0] : scratch_dst_[0];
         if (!same_ctx) {
             std::memcpy(scratch_dst_[0], scratch_src_[0], bytes);
         }
-        dst_ctx.queue().memcpy(dst_dev, h2d_src, bytes).wait_and_throw();
+        if (auto* dst_ce = try_copy_engine(dst_ctx)) {
+            dst_ce->copy_sync(dst_dev, h2d_src, bytes);
+        } else {
+            dst_ctx.queue().memcpy(dst_dev, h2d_src, bytes).wait_and_throw();
+        }
     }
 
     void Abort(const std::string& reason) noexcept override {

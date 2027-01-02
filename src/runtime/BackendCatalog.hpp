@@ -42,6 +42,7 @@ inline constexpr std::string_view kBackendQwen35Nf4 = "qwen35_nf4";
 inline constexpr std::string_view kBackendQwen35Bf16 = "qwen35_bf16";
 inline constexpr std::string_view kBackendQwen4ExpNf4 = "qwen4exp_nf4";
 inline constexpr std::string_view kBackendMuseGlimmerMlx4 = "muse_glimmer_mlx4";
+inline constexpr std::string_view kBackendMuseGlimmerNf4 = "muse_glimmer_nf4";
 inline constexpr std::string_view kBackendMistralLarge5Mxfp4 = "mistral_large5_mxfp4";
 inline constexpr std::string_view kBackendDory2Bf16 = "dory2_bf16";
 inline constexpr std::string_view kBackendDory2Mlx = "dory2_mlx";
