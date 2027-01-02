@@ -2640,9 +2640,23 @@ StateSnapshotDescriptor Qwen4ExpBnb4Backend::DescribeStateSnapshot(
     const size_t kvElemBytes = session.kv_host_int8_ ? 1u : sizeof(sycl::ext::oneapi::bfloat16);
     const size_t rowBytes = 256u * kvElemBytes;
 
-    // Collect valid checkpoint lengths strictly less than valid_toks.
+    // Collect valid checkpoint lengths strictly less than valid_toks present across all PP stages.
+    auto peerHasCheckpoint = [&](int targetLen) -> bool {
+        for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+            if (!session.peer_sessions_[p]) return false;
+            bool found = false;
+            for (const auto& ps : session.peer_sessions_[p]->snapshots_) {
+                if (ps.length == targetLen) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
+    };
     for (const auto& snap : session.snapshots_) {
-        if (snap.length > 0 && snap.length < valid_toks) {
+        if (snap.length > 0 && snap.length < valid_toks && peerHasCheckpoint(snap.length)) {
             desc.checkpointLengths.push_back(static_cast<uint32_t>(snap.length));
         }
     }
@@ -3011,7 +3025,7 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
     auto& session = static_cast<Session&>(baseSession);
     ValidateSession(session);
     if (!SupportsStateSnapshot()) {
-        throw std::runtime_error("Qwen4Exp state snapshot import requires single-GPU or PP head stage");
+        throw std::invalid_argument("Qwen4Exp state snapshot import requires single-GPU or PP head stage");
     }
     const auto* mainSec = reader.FindSection(aila::state::StateSectionKind::MainLayerState);
     if (!mainSec || mainSec->storedBytes < sizeof(Q4eSnapMainHeader)) {
@@ -3062,6 +3076,31 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
     const int valid_toks = static_cast<int>(mhdr.current_length);
     const size_t kvElemBytes = session.kv_host_int8_ ? 1u : sizeof(sycl::ext::oneapi::bfloat16);
     const size_t rowBytes = 256u * kvElemBytes;
+
+    // Clear transient decode/L0 plans, M-RoPE/vision overrides, and PLE prefetch tickets
+    // on head + all PP peers before overwriting session state.
+    auto clearTransientStageState = [](Qwen4ExpBnb4Backend& sBackend, Session& sSess) {
+        for (auto& ways : sSess.l0_decode_plans_) {
+            for (auto& p : ways) p.reset();
+        }
+        sBackend.InvalidateBatchL0PlansForSession(sSess.session_instance_id_);
+        sSess.embeddingOverridePositions_.clear();
+        sSess.embeddingOverrideValues_.clear();
+        sSess.embeddingOverrideHiddenSize_ = 0;
+        sSess.mropePosT_ = Tensor();
+        sSess.mropePosH_ = Tensor();
+        sSess.mropePosW_ = Tensor();
+        sSess.mropePromptLength_ = 0;
+        sSess.mropeTextPositionDelta_ = 0;
+        sBackend.ple_ticket_.valid = false;
+        sBackend.ple_next_ticket_.valid = false;
+    };
+    clearTransientStageState(*this, session);
+    for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+        if (pp_peers_[p].backend && session.peer_sessions_[p]) {
+            clearTransientStageState(*pp_peers_[p].backend, *session.peer_sessions_[p]);
+        }
+    }
 
     // Ensure KV host segments have capacity on head + peers if kv_stream_enabled.
     session.EnsureKvHostCapacity(ctx, valid_toks);
@@ -3135,13 +3174,16 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
                     }
                 } else {
                     if (lhdr.indexer_k_tail_only) {
-                        const int baseRow = valid_toks - (valid_toks % 4);
-                        owner.ctx->memcpy_h2d(
-                            static_cast<uint8_t*>(cache.indexer_k.data()) +
-                                static_cast<size_t>(baseRow) * 128u * sizeof(sycl::ext::oneapi::bfloat16),
-                            scratchBuf.data(), bytes);
-                    } else {
-                        owner.ctx->memcpy_h2d(cache.indexer_k.data(), scratchBuf.data(), bytes);
+                        throw std::invalid_argument(
+                            "Qwen4Exp snapshot tail-only indexer_k cannot be imported into full indexer_k session");
+                    }
+                    owner.ctx->memcpy_h2d(cache.indexer_k.data(), scratchBuf.data(), bytes);
+                    const int tailRows = valid_toks % 4;
+                    if (tailRows > 0) {
+                        const size_t tailBytes = static_cast<size_t>(tailRows) * 128u * sizeof(sycl::ext::oneapi::bfloat16);
+                        const size_t srcTailOff = bytes - tailBytes;
+                        importedTails[i].resize(static_cast<size_t>(tailRows) * 128u);
+                        std::memcpy(importedTails[i].data(), scratchBuf.data() + srcTailOff, tailBytes);
                     }
                 }
             }
@@ -3260,16 +3302,24 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
         if (ckCount > aila::state::kMaxEnvelopeCheckpoints) {
             throw std::invalid_argument("Qwen4Exp snapshot invalid checkpoint count");
         }
+        // Retain the newest `maxExtra` checkpoints (exported in ascending length order).
+        const uint32_t keepStart = (ckCount > static_cast<uint32_t>(maxExtra))
+            ? (ckCount - static_cast<uint32_t>(maxExtra))
+            : 0u;
+        constexpr uint64_t kMaxPleConvFloats =
+            static_cast<uint64_t>(Qwen4ExpPleState::CONV_STATE_LEN) *
+            static_cast<uint64_t>(Qwen4ExpPleState::CONV_CHANNELS);
         size_t storedIdx = 0;
         for (uint32_t c = 0; c < ckCount; ++c) {
             Q4eSnapCheckpointHeader chdr{};
             readPod(*ckSec, chdr);
             if (chdr.length <= 0 || chdr.length >= valid_toks ||
                 chdr.num_layers != static_cast<int32_t>(layers_.size()) ||
-                chdr.ple_conv_floats < 0 || chdr.ple_conv_floats > (1 << 20)) {
+                chdr.ple_conv_floats < 0 ||
+                static_cast<uint64_t>(chdr.ple_conv_floats) > kMaxPleConvFloats) {
                 throw std::invalid_argument("Qwen4Exp snapshot checkpoint header mismatch");
             }
-            const bool store = storedIdx < maxExtra;
+            const bool store = (c >= keepStart) && (storedIdx < maxExtra);
             const size_t slotIdx = 1 + storedIdx;
             for (size_t i = 0; i < layers_.size(); ++i) {
                 auto owner = findOwner(static_cast<int>(i));
@@ -3281,6 +3331,12 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
                 const bool storeOwner = store && slotIdx < owner.session->snapshots_.size() &&
                                         i < owner.session->snapshots_[slotIdx].layers.size();
                 if (layers_[i].is_linear) {
+                    const auto& expectedCache = owner.session->layerCaches_[i];
+                    if (clh.kind != 0 ||
+                        clh.state_elems != expectedCache.host_linear_state.size() ||
+                        clh.conv_elems != expectedCache.host_linear_conv_state.size()) {
+                        throw std::invalid_argument("Qwen4Exp snapshot checkpoint linear layer size mismatch");
+                    }
                     const size_t sBytes = static_cast<size_t>(clh.state_elems) * sizeof(float);
                     const size_t cBytes = static_cast<size_t>(clh.conv_elems) * sizeof(float);
                     if (storeOwner) {
@@ -3289,13 +3345,16 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
                         dstL.linear_state_host.resize(static_cast<size_t>(clh.state_elems));
                         dstL.linear_conv_state_host.resize(static_cast<size_t>(clh.conv_elems));
                         if (sBytes > 0) reader.ReadSectionSlice(*ckSec, off, dstL.linear_state_host.data(), sBytes);
-                        off += sBytes;
+                        off = aila::state::CheckedAddSize(off, sBytes);
                         if (cBytes > 0) reader.ReadSectionSlice(*ckSec, off, dstL.linear_conv_state_host.data(), cBytes);
-                        off += cBytes;
+                        off = aila::state::CheckedAddSize(off, cBytes);
                     } else {
-                        off += sBytes + cBytes;
+                        off = aila::state::CheckedAddSize(off, aila::state::CheckedAddSize(sBytes, cBytes));
                     }
                 } else {
+                    if (clh.kind != 1 || clh.state_elems > 4u * 128u || clh.num_compressed_blocks < 0) {
+                        throw std::invalid_argument("Qwen4Exp snapshot checkpoint full layer geometry invalid");
+                    }
                     const size_t tBytes = static_cast<size_t>(clh.state_elems) * sizeof(sycl::ext::oneapi::bfloat16);
                     if (storeOwner) {
                         auto& dstL = owner.session->snapshots_[slotIdx].layers[i];
@@ -3303,11 +3362,14 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
                         dstL.indexer_k_tail.resize(static_cast<size_t>(clh.state_elems));
                         if (tBytes > 0) reader.ReadSectionSlice(*ckSec, off, dstL.indexer_k_tail.data(), tBytes);
                     }
-                    off += tBytes;
+                    off = aila::state::CheckedAddSize(off, tBytes);
                 }
             }
             Q4eSnapPleHeader cph{};
             readPod(*ckSec, cph);
+            if (cph.conv_floats > kMaxPleConvFloats) {
+                throw std::invalid_argument("Qwen4Exp snapshot checkpoint PLE conv state too large");
+            }
             const size_t pleBytes = static_cast<size_t>(cph.conv_floats) * sizeof(float);
             if (store) {
                 auto& dstHead = session.snapshots_[slotIdx];
@@ -3325,7 +3387,7 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
                 }
                 ++storedIdx;
             }
-            off += pleBytes;
+            off = aila::state::CheckedAddSize(off, pleBytes);
         }
     }
 

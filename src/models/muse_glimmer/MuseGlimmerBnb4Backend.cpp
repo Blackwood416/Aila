@@ -5375,7 +5375,9 @@ StateSnapshotDescriptor MuseGlimmerBnb4Backend::DescribeStateSnapshot(
                 hasRing = true;
                 const int w = kv.window > 0 ? kv.window : kv.rows;
                 minRingWindow = std::min(minRingWindow, w);
-                liveRows = std::min(len, w);
+                // Preserve full ring buffer (live + rewind window) so Truncate() after restore
+                // never exposes stale or uninitialized KV rows.
+                liveRows = std::min(len, kv.rows);
             }
             const size_t kvBytes = static_cast<size_t>(std::max(0, kv.kv_heads)) *
                                    static_cast<size_t>(std::max(0, liveRows)) * rowBytes;
@@ -5388,8 +5390,9 @@ StateSnapshotDescriptor MuseGlimmerBnb4Backend::DescribeStateSnapshot(
         }
     }
 
+    const bool hasVision = session.has_vision_ || !session.embeddingOverridePositions_.empty();
     StateSnapshotDescriptor desc;
-    desc.supported = (sessionOwner_ != nullptr);
+    desc.supported = (sessionOwner_ != nullptr) && !hasVision;
     desc.supportsPipelineParallel = (views.size() > 1);
     desc.modelFamilyId = static_cast<uint32_t>(ModelFamily::MuseGlimmer);
     desc.familyCodecVersion = kMuseSnapCodecVersion;
@@ -5407,6 +5410,9 @@ void MuseGlimmerBnb4Backend::ExportModelSections(Context& ctx,
                                                  aila::state::StateEnvelopeBuilder& builder) {
     auto& session = dynamic_cast<Session&>(baseSession);
     ValidateSession(session);
+    if (session.has_vision_ || !session.embeddingOverridePositions_.empty()) {
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::ExportModelSections: vision sessions are not supported");
+    }
     const auto views = BuildPrefixCacheViews(session);
     for (const auto& sv : views) {
         if (sv.ctx) sv.ctx->synchronize();
@@ -5439,9 +5445,7 @@ void MuseGlimmerBnb4Backend::ExportModelSections(Context& ctx,
             const auto& kv = sv.layers[li];
             const size_t elemSz = kv.int8_kv ? sizeof(int8_t) : sizeof(uint16_t);
             const size_t rowBytes = static_cast<size_t>(kv.head_dim) * elemSz;
-            const int live = kv.ring
-                ? std::min(len, kv.window > 0 ? kv.window : kv.rows)
-                : len;
+            const int live = kv.ring ? std::min(len, kv.rows) : len;
             const size_t headBytes = static_cast<size_t>(live) * rowBytes;
             const bool hasScales = kv.int8_kv && kv.k_scale && kv.v_scale;
             const size_t headScaleBytes = hasScales ? static_cast<size_t>(live) * sizeof(float) : 0u;
@@ -5515,7 +5519,7 @@ int MuseGlimmerBnb4Backend::ImportModelSections(Context& ctx,
     ValidateSession(session);
     const auto* mainSec = reader.FindSection(aila::state::StateSectionKind::MainLayerState, 0);
     if (!mainSec) {
-        throw std::runtime_error("MuseGlimmerBnb4Backend::ImportModelSections: missing MainLayerState section");
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::ImportModelSections: missing MainLayerState section");
     }
     const auto views = BuildPrefixCacheViews(session);
     uint32_t expectedTotalLayers = 0;
@@ -5535,19 +5539,26 @@ int MuseGlimmerBnb4Backend::ImportModelSections(Context& ctx,
     MuseSnapMainHeader hdr{};
     stream.ReadExact(&hdr, sizeof(hdr));
     if (hdr.magic != kMuseSnapMagic || hdr.version != kMuseSnapCodecVersion) {
-        throw std::runtime_error("MuseGlimmerBnb4Backend::ImportStateSections: invalid header magic/version");
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::ImportStateSections: invalid header magic/version");
     }
     if (hdr.numStages != static_cast<uint32_t>(views.size()) ||
         hdr.totalLayers != expectedTotalLayers ||
         hdr.kvHeads != static_cast<uint32_t>(cfg_.num_key_value_heads) ||
         hdr.headDim != static_cast<uint32_t>(cfg_.head_dim)) {
-        throw std::runtime_error("MuseGlimmerBnb4Backend::ImportStateSections: model geometry/PP topology mismatch");
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::ImportStateSections: model geometry/PP topology mismatch");
     }
-    if (static_cast<int>(hdr.currentLength) > session.capacity_) {
-        throw std::runtime_error("MuseGlimmerBnb4Backend::ImportStateSections: snapshot exceeds session capacity");
+    if (session.capacity_ < 0 ||
+        hdr.currentLength > static_cast<uint32_t>(session.capacity_) ||
+        hdr.tokenHistoryCount > hdr.currentLength ||
+        hdr.tokenHistoryCount > static_cast<uint32_t>(session.capacity_)) {
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::ImportStateSections: snapshot exceeds session capacity");
     }
 
     Reset(session);
+    session.has_vision_ = false;
+    session.embeddingOverridePositions_.clear();
+    session.embeddingOverrideValues_.clear();
+    session.embeddingOverrideHiddenSize_ = 0;
     for (const auto& sv : views) {
         if (sv.ctx) sv.ctx->synchronize();
     }
@@ -5568,9 +5579,7 @@ int MuseGlimmerBnb4Backend::ImportModelSections(Context& ctx,
             stream.ReadExact(&lh, sizeof(lh));
             const size_t elemSz = kv.int8_kv ? sizeof(int8_t) : sizeof(uint16_t);
             const size_t rowBytes = static_cast<size_t>(kv.head_dim) * elemSz;
-            const int expectedLive = kv.ring
-                ? std::min(len, kv.window > 0 ? kv.window : kv.rows)
-                : len;
+            const int expectedLive = kv.ring ? std::min(len, kv.rows) : len;
             const bool hasScales = kv.int8_kv && kv.k_scale && kv.v_scale;
             const uint32_t expectedFlags = (kv.ring ? 1u : 0u) | (kv.int8_kv ? 2u : 0u) | (hasScales ? 4u : 0u);
             const size_t headBytes = static_cast<size_t>(expectedLive) * rowBytes;
@@ -5581,7 +5590,7 @@ int MuseGlimmerBnb4Backend::ImportModelSections(Context& ctx,
                 lh.kBytes != static_cast<uint64_t>(kv.kv_heads) * headBytes ||
                 lh.vBytes != static_cast<uint64_t>(kv.kv_heads) * headBytes ||
                 lh.scaleBytes != static_cast<uint64_t>(kv.kv_heads) * headScaleBytes) {
-                throw std::runtime_error("MuseGlimmerBnb4Backend::ImportStateSections: layer layout/dtype mismatch");
+                throw std::invalid_argument("MuseGlimmerBnb4Backend::ImportStateSections: layer layout/dtype mismatch");
             }
             if (expectedLive <= 0) continue;
 
