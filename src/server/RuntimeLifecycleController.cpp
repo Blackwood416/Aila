@@ -522,7 +522,14 @@ LifecycleOpResult RuntimeLifecycleController::RunResumeInternal(const ResumeRequ
     if (!req.force && levelToRestore == YieldLevel::FullVramYield &&
         requiredVram > 0 && hooksCopy.probeVram) {
         const VramObservation obs = hooksCopy.probeVram();
-        const uint64_t needed = requiredVram + marginBytes;
+        const uint64_t rawNeeded = requiredVram + marginBytes;
+        // Cap preflight requirement to 85% of DXGI/Sysman budget so adaptive full-VRAM MoE models
+        // can resume after an external workload unloads its models (leaving small framework context),
+        // while still rejecting resume while heavy external GPU tensors remain resident.
+        const uint64_t budgetCap = (obs.budgetBytes > 0)
+            ? static_cast<uint64_t>((obs.budgetBytes / 100u) * 85u)
+            : rawNeeded;
+        const uint64_t needed = (budgetCap > 0) ? std::min(rawNeeded, budgetCap) : rawNeeded;
         const uint64_t externalDelta = (obs.usedBytes > vramAfterBaseline)
             ? (obs.usedBytes - vramAfterBaseline) : 0;
         // Only treat baseline itself as externally occupied when over half the GPU budget

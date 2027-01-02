@@ -4558,6 +4558,26 @@ void TestRuntimeLifecycleController() {
         Expect(ctrl.StateFast() == RuntimePowerState::Active, "State must be Active after Resume");
     }
 
+    // 5b. Adaptive full-VRAM model (~14.1 GiB on 15 GiB budget) resumes cleanly once external workload unloads
+    //     models leaving ~750 MiB framework context (available ~14.25 GiB >= 85% budget cap ~12.75 GiB).
+    {
+        const int beforeShutdowns = shutdownCalls.load();
+        fakeVramUsed.store(14400ull << 20);
+        YieldRequest yReq;
+        yReq.level = YieldLevel::FullVramYield;
+        yReq.autoResume = false;
+        yReq.leaseTtlMs = 60000;
+        yReq.reason = "comfyui";
+        const auto yFull = ctrl.YieldRuntime(yReq);
+        Expect(yFull.ok, "Full-VRAM yield should succeed");
+        fakeVramUsed.store(750ull << 20);
+        ResumeRequest rFull;
+        rFull.leaseId = yFull.status.leaseId;
+        const auto resFull = ctrl.Resume(rFull);
+        Expect(resFull.ok, "Adaptive full-VRAM model must resume once external models are freed");
+        shutdownCalls.store(beforeShutdowns);
+    }
+
     // 6. Level 1 yield -> Level 2 upgrade -> Auto-resume when autoResume=true & no lease
     {
         YieldRequest req1;
