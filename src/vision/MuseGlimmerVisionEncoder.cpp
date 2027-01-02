@@ -1,5 +1,6 @@
 #include "MuseGlimmerVisionEncoder.hpp"
 
+#include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"
 #include "vision/ImageDecode.hpp"
 #include "simdjson.h"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -602,6 +604,20 @@ void MuseGlimmerVisionEncoder::release() {
     cached_h_ = -1;
     loaded_ = false;
     layers_.clear();
+    for (int s = 0; s < 2; ++s) {
+        dyn_slots_[s] = DynamicLayerSlot{};
+    }
+    if (dyn_host_slab_) {
+        if (dyn_host_pinned_ && ctx_) {
+            ctx_->free_host(dyn_host_slab_);
+        } else {
+            std::free(dyn_host_slab_);
+        }
+        dyn_host_slab_ = nullptr;
+        dyn_host_bytes_ = 0;
+        dyn_host_pinned_ = false;
+    }
+    dynamic_layers_ = false;
     pos_table_host_.clear();
     owned_weights_.clear();
     patch_proj_ = Linear();
@@ -902,30 +918,156 @@ bool MuseGlimmerVisionEncoder::load(Context& ctx,
         return false;
     }
 
+    dynamic_layers_ = aila::env::read_flag("AILA_MUSE_VISION_DYNAMIC", false);
     layers_.resize(static_cast<size_t>(depth_));
-    for (int i = 0; i < depth_; ++i) {
-        LayerWeights& lw = layers_[static_cast<size_t>(i)];
-        const std::string p = "model.vision_tower.layers." + std::to_string(i) + ".";
-        lw.window = vc.is_window_layer(i);
-        if (!load_tensor(weights, p + "norm1.weight", &lw.norm1_weight, hidden_size_, error_message) ||
-            !load_tensor(weights, p + "norm1.bias", &lw.norm1_bias, hidden_size_, error_message) ||
-            !load_tensor(weights, p + "norm2.weight", &lw.norm2_weight, hidden_size_, error_message) ||
-            !load_tensor(weights, p + "norm2.bias", &lw.norm2_bias, hidden_size_, error_message) ||
-            !load_tensor(weights, p + "attn.q_proj.bias", &lw.q_bias, hidden_size_, error_message) ||
-            !load_tensor(weights, p + "attn.k_proj.bias", &lw.k_bias, hidden_size_, error_message) ||
-            !load_tensor(weights, p + "attn.v_proj.bias", &lw.v_bias, hidden_size_, error_message) ||
-            !load_tensor(weights, p + "attn.proj.bias", &lw.proj_bias, hidden_size_, error_message) ||
-            !load_tensor(weights, p + "mlp.fc1.bias", &lw.fc1_bias, intermediate_size_, error_message) ||
-            !load_tensor(weights, p + "mlp.fc2.bias", &lw.fc2_bias, hidden_size_, error_message)) {
+    if (dynamic_layers_) {
+        // Compute total BF16 byte size for all 6 linear matrices across depth_ layers.
+        const size_t qkv_proj_bytes = static_cast<size_t>(hidden_size_) * hidden_size_ * sizeof(bf16);
+        const size_t fc_bytes = static_cast<size_t>(hidden_size_) * intermediate_size_ * sizeof(bf16);
+        const size_t per_layer_bytes = 4u * qkv_proj_bytes + 2u * fc_bytes;
+        dyn_host_bytes_ = static_cast<size_t>(depth_) * per_layer_bytes;
+        try {
+            dyn_host_slab_ = ctx.alloc_host(dyn_host_bytes_);
+            dyn_host_pinned_ = (dyn_host_slab_ != nullptr);
+        } catch (...) {
+            dyn_host_slab_ = nullptr;
+            dyn_host_pinned_ = false;
+        }
+        if (!dyn_host_slab_) {
+            dyn_host_slab_ = std::malloc(dyn_host_bytes_);
+            dyn_host_pinned_ = false;
+        }
+        if (!dyn_host_slab_) {
+            set_error(error_message, "MuseGlimmerVisionEncoder: failed to allocate host slab for dynamic streaming");
             return false;
         }
-        if (!init_linear(weights, p + "attn.q_proj.weight", hidden_size_, hidden_size_, lw.q_proj, error_message) ||
-            !init_linear(weights, p + "attn.k_proj.weight", hidden_size_, hidden_size_, lw.k_proj, error_message) ||
-            !init_linear(weights, p + "attn.v_proj.weight", hidden_size_, hidden_size_, lw.v_proj, error_message) ||
-            !init_linear(weights, p + "attn.proj.weight", hidden_size_, hidden_size_, lw.proj, error_message) ||
-            !init_linear(weights, p + "mlp.fc1.weight", hidden_size_, intermediate_size_, lw.fc1, error_message) ||
-            !init_linear(weights, p + "mlp.fc2.weight", intermediate_size_, hidden_size_, lw.fc2, error_message)) {
-            return false;
+
+        // Allocate 2 ping-pong GPU slots (~140 MiB total instead of ~3.5 GiB).
+        for (int s = 0; s < 2; ++s) {
+            auto& sl = dyn_slots_[s];
+            sl.q_w = Tensor::allocate(ctx, {hidden_size_, hidden_size_}, aila::DType::bf16);
+            sl.k_w = Tensor::allocate(ctx, {hidden_size_, hidden_size_}, aila::DType::bf16);
+            sl.v_w = Tensor::allocate(ctx, {hidden_size_, hidden_size_}, aila::DType::bf16);
+            sl.proj_w = Tensor::allocate(ctx, {hidden_size_, hidden_size_}, aila::DType::bf16);
+            sl.fc1_w = Tensor::allocate(ctx, {intermediate_size_, hidden_size_}, aila::DType::bf16);
+            sl.fc2_w = Tensor::allocate(ctx, {hidden_size_, intermediate_size_}, aila::DType::bf16);
+            sl.q_proj.init(ctx, sl.q_w, hidden_size_, hidden_size_);
+            sl.k_proj.init(ctx, sl.k_w, hidden_size_, hidden_size_);
+            sl.v_proj.init(ctx, sl.v_w, hidden_size_, hidden_size_);
+            sl.proj.init(ctx, sl.proj_w, hidden_size_, hidden_size_);
+            sl.fc1.init(ctx, sl.fc1_w, hidden_size_, intermediate_size_);
+            sl.fc2.init(ctx, sl.fc2_w, intermediate_size_, hidden_size_);
+        }
+
+        size_t off = 0;
+        auto stage_host_linear = [&](const std::string& name, int in_f, int out_f,
+                                     DynamicLinearRef& ref) -> bool {
+            const int64_t expected = static_cast<int64_t>(in_f) * out_f;
+            const size_t nbytes = static_cast<size_t>(expected) * sizeof(bf16);
+            if (off + nbytes > dyn_host_bytes_) {
+                set_error(error_message, "Vision dynamic host slab overflow for " + name);
+                return false;
+            }
+            uint8_t* dst = static_cast<uint8_t*>(dyn_host_slab_) + off;
+            if (weights.has_host(name)) {
+                auto hv = weights.host_view(name);
+                if (!hv.ptr || static_cast<int64_t>(hv.numel()) != expected) {
+                    set_error(error_message, "Vision dynamic shape mismatch for " + name);
+                    return false;
+                }
+                if (hv.dtype == DT_BF16) {
+                    std::memcpy(dst, hv.ptr, nbytes);
+                } else if (hv.dtype == DT_F32) {
+                    const float* fp = reinterpret_cast<const float*>(hv.ptr);
+                    bf16* bp = reinterpret_cast<bf16*>(dst);
+                    for (int64_t k = 0; k < expected; ++k) bp[k] = bf16(fp[k]);
+                } else {
+                    set_error(error_message, "Unsupported dtype for dynamic vision tensor " + name);
+                    return false;
+                }
+            } else if (weights.has(name)) {
+                Tensor& t = weights.get(name);
+                if (t.numel() != expected) {
+                    set_error(error_message, "Vision dynamic shape mismatch for " + name);
+                    return false;
+                }
+                if (t.dtype() == aila::DType::bf16) {
+                    ctx.memcpy_d2h(dst, t.data(), nbytes);
+                    ctx.synchronize();
+                } else if (t.dtype() == aila::DType::f32) {
+                    std::vector<float> tmp(static_cast<size_t>(expected));
+                    ctx.memcpy_d2h(tmp.data(), t.data(), tmp.size() * sizeof(float));
+                    ctx.synchronize();
+                    bf16* bp = reinterpret_cast<bf16*>(dst);
+                    for (int64_t k = 0; k < expected; ++k) bp[k] = bf16(tmp[static_cast<size_t>(k)]);
+                } else {
+                    set_error(error_message, "Unsupported dtype for dynamic vision tensor " + name);
+                    return false;
+                }
+                weights.erase(name);
+            } else {
+                set_error(error_message, "Missing vision tensor: " + name);
+                return false;
+            }
+            ref = DynamicLinearRef{off, nbytes, in_f, out_f};
+            off += nbytes;
+            return true;
+        };
+
+        for (int i = 0; i < depth_; ++i) {
+            LayerWeights& lw = layers_[static_cast<size_t>(i)];
+            const std::string p = "model.vision_tower.layers." + std::to_string(i) + ".";
+            lw.window = vc.is_window_layer(i);
+            if (!load_tensor(weights, p + "norm1.weight", &lw.norm1_weight, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "norm1.bias", &lw.norm1_bias, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "norm2.weight", &lw.norm2_weight, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "norm2.bias", &lw.norm2_bias, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "attn.q_proj.bias", &lw.q_bias, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "attn.k_proj.bias", &lw.k_bias, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "attn.v_proj.bias", &lw.v_bias, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "attn.proj.bias", &lw.proj_bias, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "mlp.fc1.bias", &lw.fc1_bias, intermediate_size_, error_message) ||
+                !load_tensor(weights, p + "mlp.fc2.bias", &lw.fc2_bias, hidden_size_, error_message)) {
+                return false;
+            }
+            if (!stage_host_linear(p + "attn.q_proj.weight", hidden_size_, hidden_size_, lw.dyn_q) ||
+                !stage_host_linear(p + "attn.k_proj.weight", hidden_size_, hidden_size_, lw.dyn_k) ||
+                !stage_host_linear(p + "attn.v_proj.weight", hidden_size_, hidden_size_, lw.dyn_v) ||
+                !stage_host_linear(p + "attn.proj.weight", hidden_size_, hidden_size_, lw.dyn_proj) ||
+                !stage_host_linear(p + "mlp.fc1.weight", hidden_size_, intermediate_size_, lw.dyn_fc1) ||
+                !stage_host_linear(p + "mlp.fc2.weight", intermediate_size_, hidden_size_, lw.dyn_fc2)) {
+                return false;
+            }
+        }
+        AILA_LOG_INFO("[Vision] Dynamic 2-slot streaming enabled: %d layers kept on host (%.1f MiB, pinned=%d), VRAM saved ~%.1f MiB",
+                      depth_, static_cast<double>(dyn_host_bytes_) / (1024.0 * 1024.0),
+                      dyn_host_pinned_ ? 1 : 0,
+                      static_cast<double>(dyn_host_bytes_ - 2u * per_layer_bytes) / (1024.0 * 1024.0));
+    } else {
+        for (int i = 0; i < depth_; ++i) {
+            LayerWeights& lw = layers_[static_cast<size_t>(i)];
+            const std::string p = "model.vision_tower.layers." + std::to_string(i) + ".";
+            lw.window = vc.is_window_layer(i);
+            if (!load_tensor(weights, p + "norm1.weight", &lw.norm1_weight, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "norm1.bias", &lw.norm1_bias, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "norm2.weight", &lw.norm2_weight, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "norm2.bias", &lw.norm2_bias, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "attn.q_proj.bias", &lw.q_bias, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "attn.k_proj.bias", &lw.k_bias, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "attn.v_proj.bias", &lw.v_bias, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "attn.proj.bias", &lw.proj_bias, hidden_size_, error_message) ||
+                !load_tensor(weights, p + "mlp.fc1.bias", &lw.fc1_bias, intermediate_size_, error_message) ||
+                !load_tensor(weights, p + "mlp.fc2.bias", &lw.fc2_bias, hidden_size_, error_message)) {
+                return false;
+            }
+            if (!init_linear(weights, p + "attn.q_proj.weight", hidden_size_, hidden_size_, lw.q_proj, error_message) ||
+                !init_linear(weights, p + "attn.k_proj.weight", hidden_size_, hidden_size_, lw.k_proj, error_message) ||
+                !init_linear(weights, p + "attn.v_proj.weight", hidden_size_, hidden_size_, lw.v_proj, error_message) ||
+                !init_linear(weights, p + "attn.proj.weight", hidden_size_, hidden_size_, lw.proj, error_message) ||
+                !init_linear(weights, p + "mlp.fc1.weight", hidden_size_, intermediate_size_, lw.fc1, error_message) ||
+                !init_linear(weights, p + "mlp.fc2.weight", intermediate_size_, hidden_size_, lw.fc2, error_message)) {
+                return false;
+            }
         }
     }
 
@@ -1296,15 +1438,39 @@ bool MuseGlimmerVisionEncoder::forward_impl(const uint8_t* rgb,
     const int* seg_end_dev = static_cast<const int*>(win_seg_end_dev.data());
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
 
+    auto load_dyn_slot = [&](int layer_idx, int slot_idx) {
+        const LayerWeights& src = layers_[static_cast<size_t>(layer_idx)];
+        DynamicLayerSlot& sl = dyn_slots_[slot_idx];
+        const uint8_t* base = static_cast<const uint8_t*>(dyn_host_slab_);
+        (void)ctx.memcpy_h2d_async(sl.q_w.data(), base + src.dyn_q.byte_offset, src.dyn_q.byte_size);
+        (void)ctx.memcpy_h2d_async(sl.k_w.data(), base + src.dyn_k.byte_offset, src.dyn_k.byte_size);
+        (void)ctx.memcpy_h2d_async(sl.v_w.data(), base + src.dyn_v.byte_offset, src.dyn_v.byte_size);
+        (void)ctx.memcpy_h2d_async(sl.proj_w.data(), base + src.dyn_proj.byte_offset, src.dyn_proj.byte_size);
+        (void)ctx.memcpy_h2d_async(sl.fc1_w.data(), base + src.dyn_fc1.byte_offset, src.dyn_fc1.byte_size);
+        (void)ctx.memcpy_h2d_async(sl.fc2_w.data(), base + src.dyn_fc2.byte_offset, src.dyn_fc2.byte_size);
+    };
+
     for (int i = 0; i < depth_; ++i) {
         LayerWeights& lw = layers_[static_cast<size_t>(i)];
+        DynamicLayerSlot* ds = nullptr;
+        if (dynamic_layers_) {
+            const int slot = i & 1;
+            load_dyn_slot(i, slot);
+            ds = &dyn_slots_[slot];
+        }
+        Linear& q_lin = ds ? ds->q_proj : lw.q_proj;
+        Linear& k_lin = ds ? ds->k_proj : lw.k_proj;
+        Linear& v_lin = ds ? ds->v_proj : lw.v_proj;
+        Linear& p_lin = ds ? ds->proj : lw.proj;
+        Linear& f1_lin = ds ? ds->fc1 : lw.fc1;
+        Linear& f2_lin = ds ? ds->fc2 : lw.fc2;
 
         ops::layer_norm(ctx, state, *lw.norm1_weight, *lw.norm1_bias, layer_norm_eps_, normed, n, hidden);
-        lw.q_proj.forward(ctx, normed, q, n);
+        q_lin.forward(ctx, normed, q, n);
         ops::bias_add_inplace(ctx, q, *lw.q_bias, n, hidden);
-        lw.k_proj.forward(ctx, normed, k, n);
+        k_lin.forward(ctx, normed, k, n);
         ops::bias_add_inplace(ctx, k, *lw.k_bias, n, hidden);
-        lw.v_proj.forward(ctx, normed, v, n);
+        v_lin.forward(ctx, normed, v, n);
         ops::bias_add_inplace(ctx, v, *lw.v_bias, n, hidden);
 
         axial_rope_inplace(ctx, q, n, num_heads_, head_dim_,
@@ -1318,15 +1484,15 @@ bool MuseGlimmerVisionEncoder::forward_impl(const uint8_t* rgb,
         const int* use_end = lw.window ? seg_end_dev : static_cast<const int*>(full_seg_end_dev.data());
         segment_attention(ctx, q, k, v, attn, n, num_heads_, head_dim_, use_start, use_end, attn_scale);
 
-        lw.proj.forward(ctx, attn, state_next, n);
+        p_lin.forward(ctx, attn, state_next, n);
         ops::bias_add_inplace(ctx, state_next, *lw.proj_bias, n, hidden);
         ops::residual_add(ctx, state, state_next, n * hidden);
 
         ops::layer_norm(ctx, state, *lw.norm2_weight, *lw.norm2_bias, layer_norm_eps_, normed, n, hidden);
-        lw.fc1.forward(ctx, normed, ffn, n);
+        f1_lin.forward(ctx, normed, ffn, n);
         ops::bias_add_inplace(ctx, ffn, *lw.fc1_bias, n, inter);
         gelu_exact_inplace(ctx, ffn, n * inter);
-        lw.fc2.forward(ctx, ffn, state_next, n);
+        f2_lin.forward(ctx, ffn, state_next, n);
         ops::bias_add_inplace(ctx, state_next, *lw.fc2_bias, n, hidden);
         ops::residual_add(ctx, state, state_next, n * hidden);
 

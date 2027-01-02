@@ -16,6 +16,7 @@ param(
     [int]$KvQsaTopK = 512,
     [string]$KvQsaDir = '',
     [switch]$Vision,
+    [switch]$VisionDynamic,
     [switch]$NoDFlash2
 )
 
@@ -97,7 +98,8 @@ $env:AILA_DFLASH2_PREQUANT_THREADS = '8'
 $env:AILA_DFLASH2_DISK_CACHE      = '1'
 $env:AILA_PP_SHARED_CTX           = '1'
 $env:AILA_PP_COPY_ENGINE          = '0'
-$env:AILA_MUSE_VISION             = if ($Vision) { '1' } else { '0' }
+$env:AILA_MUSE_VISION             = if ($Vision -or $VisionDynamic) { '1' } else { '0' }
+$env:AILA_MUSE_VISION_DYNAMIC     = if ($VisionDynamic) { '1' } else { '0' }
 $env:AILA_DFLASH2_FUSED_QKV       = '1'
 if ($KvQsa) {
     if ([string]::IsNullOrWhiteSpace($KvQsaDir)) {
@@ -145,7 +147,7 @@ if (-not $NoDFlash2) {
     $env:AILA_DFLASH2_QUANT = ''
 }
 
-Write-Host "Starting AilaServer on http://${HostAddr}:$Port (PP=$PpDevices split=$PpSplit ctx=$Context sessions=$Sessions batch=$EffBatch DFlash2=$(-not $NoDFlash2) Vision=$([bool]$Vision) KvQsa=$([bool]$KvQsa))"
+Write-Host "Starting AilaServer on http://${HostAddr}:$Port (PP=$PpDevices split=$PpSplit ctx=$Context sessions=$Sessions batch=$EffBatch DFlash2=$(-not $NoDFlash2) Vision=$([bool]($Vision -or $VisionDynamic)) VisionDynamic=$([bool]$VisionDynamic) KvQsa=$([bool]$KvQsa))"
 Write-Host "  Server : $ServerExe"
 Write-Host "  Worker : $WorkerExe"
 Write-Host "  Model  : $ModelDir"

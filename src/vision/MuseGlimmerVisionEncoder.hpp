@@ -160,6 +160,18 @@ public:
     void release();
 
 private:
+    struct DynamicLinearRef {
+        size_t byte_offset = 0;
+        size_t byte_size = 0;
+        int in_features = 0;
+        int out_features = 0;
+    };
+
+    struct DynamicLayerSlot {
+        Tensor q_w, k_w, v_w, proj_w, fc1_w, fc2_w;
+        Linear q_proj, k_proj, v_proj, proj, fc1, fc2;
+    };
+
     struct LayerWeights {
         Tensor* norm1_weight = nullptr;
         Tensor* norm1_bias = nullptr;
@@ -177,6 +189,8 @@ private:
         Tensor* fc1_bias = nullptr;
         Linear fc2;
         Tensor* fc2_bias = nullptr;
+        // Populated only when AILA_MUSE_VISION_DYNAMIC=1 (weights streamed from host RAM).
+        DynamicLinearRef dyn_q, dyn_k, dyn_v, dyn_proj, dyn_fc1, dyn_fc2;
         bool window = false;
     };
 
@@ -282,6 +296,12 @@ private:
     Linear adapter_fc1_;
     Linear adapter_fc2_;
     Linear projection_;
+
+    bool dynamic_layers_ = false;
+    void* dyn_host_slab_ = nullptr;
+    size_t dyn_host_bytes_ = 0;
+    bool dyn_host_pinned_ = false;
+    DynamicLayerSlot dyn_slots_[2];
 
     std::deque<Tensor> owned_weights_; // f32 cast copies created at load
 };

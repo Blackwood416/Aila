@@ -379,33 +379,37 @@ class ReasoningCapabilitiesCache {
 public:
     ReasoningEffortCapabilities get_or_compute(std::string_view template_source) {
         const uint64_t hash = fnv1a_hash(template_source);
+        ReasoningEffortCapabilities result;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (auto found = find_locked(hash, template_source)) {
-                return *found;
-            }
-        }
-
-        ReasoningEffortCapabilities computed = compute_reasoning_effort_capabilities(template_source);
-
-        std::lock_guard<std::mutex> lock(mu_);
-        if (auto existing = find_locked(hash, template_source)) {
-            return *existing;
-        }
-        if (lru_.size() >= kMaxCachedCapabilities) {
-            const auto& victim = lru_.back();
-            auto range = index_.equal_range(victim.hash);
-            for (auto it = range.first; it != range.second; ++it) {
-                if (it->second == std::prev(lru_.end())) {
-                    index_.erase(it);
-                    break;
+                result = *found;
+            } else {
+                result = compute_reasoning_effort_capabilities(template_source);
+                if (lru_.size() >= kMaxCachedCapabilities) {
+                    const auto& victim = lru_.back();
+                    auto range = index_.equal_range(victim.hash);
+                    for (auto it = range.first; it != range.second; ++it) {
+                        if (it->second == std::prev(lru_.end())) {
+                            index_.erase(it);
+                            break;
+                        }
+                    }
+                    lru_.pop_back();
                 }
+                lru_.push_front(Entry{hash, std::string(template_source), result});
+                index_.emplace(hash, lru_.begin());
             }
-            lru_.pop_back();
         }
-        lru_.push_front(Entry{hash, std::string(template_source), computed});
-        index_.emplace(hash, lru_.begin());
-        return computed;
+        // Honor AILA_DEFAULT_REASONING_EFFORT if set and supported by the template.
+        if (result.supported) {
+            const std::string env_default = aila::env::read_string("AILA_DEFAULT_REASONING_EFFORT", "");
+            if (!env_default.empty() &&
+                std::find(result.levels.begin(), result.levels.end(), env_default) != result.levels.end()) {
+                result.default_level = env_default;
+            }
+        }
+        return result;
     }
 
 private:
