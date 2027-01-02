@@ -2,6 +2,8 @@
 
 #include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"
+#include "ipc/SharedMemorySegment.hpp"
+#include <cstring>
 
 #include <algorithm>
 #include <cstdio>
@@ -120,6 +122,7 @@ WorkerPool::WorkerPool(bool reuseSessions, bool pdMode)
     : reuseSessions_(reuseSessions), pdMode_(pdMode) {}
 
 WorkerPool::~WorkerPool() {
+    StopSmartSpillThread(/*drain=*/false);
     StopPdReleaseThread();
 }
 
@@ -147,6 +150,475 @@ void WorkerPool::Configure(bool reuseSessions, bool pdMode) noexcept {
     std::lock_guard<std::mutex> lock(poolMutex_);
     reuseSessions_ = reuseSessions;
     pdMode_ = pdMode;
+}
+
+void WorkerPool::ConfigureStateCache(StateCacheConfig config, std::string modelKey) {
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        stateCacheModelKey_ = std::move(modelKey);
+    }
+    stateStore_.Configure(std::move(config));
+}
+
+bool WorkerPool::HasPendingSmartSpillWork() const {
+    std::lock_guard<std::mutex> lock(smartSpillMutex_);
+    return !smartSpillQueue_.empty() || smartSpillInFlight_ > 0;
+}
+
+bool WorkerPool::ShouldAttemptSpill(size_t workerIndex, size_t tokenLen,
+                                    bool hasImages, bool bypassMin) const {
+    if (tokenLen == 0) return false;
+    bool supports = false;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        if (workerIndex >= workers_.size() || !workers_[workerIndex].client) return false;
+        supports = workers_[workerIndex].supportsStateTransfer;
+    }
+    if (!supports) return false;
+    return stateStore_.ShouldSpill(tokenLen, hasImages, supports, bypassMin);
+}
+
+bool WorkerPool::SpillSessionState(size_t workerIndex,
+                                   const std::shared_ptr<runtime::InferenceSession>& session,
+                                   const std::vector<int32_t>& tokens,
+                                   const std::vector<VisionTokenSpan>& imageSpans,
+                                   std::chrono::milliseconds timeout,
+                                   StateEntryPriority priority,
+                                   YieldSnapshotTier snapshotTier,
+                                   uint64_t* outExportedBytes) {
+    if (!session || tokens.empty()) return false;
+    std::shared_ptr<runtime::InferenceClient> client;
+    std::string fingerprint;
+    bool supports = false;
+    bool supportsV2 = false;
+    aila::state::StateTruncationMode defaultTruncMode = aila::state::StateTruncationMode::ExactOnly;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        if (workerIndex >= workers_.size()) return false;
+        supports = workers_[workerIndex].supportsStateTransfer;
+        supportsV2 = workers_[workerIndex].supportsStateSnapshotV2;
+        defaultTruncMode = workers_[workerIndex].truncationMode;
+        fingerprint = workers_[workerIndex].modelFingerprint;
+        client = workers_[workerIndex].client;
+    }
+    if (!supports || !client) return false;
+    const bool hasImages = !imageSpans.empty();
+    const bool bypassMin = (priority == StateEntryPriority::Pinned ||
+                            priority == StateEntryPriority::YieldPreserved);
+    if (!stateStore_.ShouldSpill(tokens.size(), hasImages, supports, bypassMin)) return false;
+
+    const auto cacheCfg = stateStore_.Config();
+    const bool fileTransferEnv = aila::env::read_flag("AILA_STATE_FILE_TRANSFER", true);
+    const bool diskTierEnabled = cacheCfg.diskBytes > 0 && !cacheCfg.diskDir.empty();
+    const bool preferDirectFile =
+        supportsV2 && fileTransferEnv && diskTierEnabled &&
+        (snapshotTier == YieldSnapshotTier::Disk ||
+         (cacheCfg.ramBytes == 0 && (bypassMin || tokens.size() >= cacheCfg.diskMinTokens)));
+
+    if (preferDirectFile) {
+        const auto stagePath = stateStore_.AllocateStagingPath();
+        if (!stagePath.empty()) {
+            wire::StateTransferInfo info;
+            try {
+                info = session->ExportStateToFile(stagePath.u8string(), timeout);
+            } catch (const std::exception& err) {
+                std::error_code ec;
+                std::filesystem::remove(stagePath, ec);
+                AILA_LOG_WARN("[StateCache] file export failed worker=%zu tokens=%zu: %s",
+                              workerIndex, tokens.size(), err.what());
+                stateStore_.NoteSpillFailure();
+                return false;
+            } catch (...) {
+                std::error_code ec;
+                std::filesystem::remove(stagePath, ec);
+                stateStore_.NoteSpillFailure();
+                return false;
+            }
+            if (info.transferBytes == 0) {
+                std::error_code ec;
+                std::filesystem::remove(stagePath, ec);
+                stateStore_.NoteSpillFailure();
+                return false;
+            }
+            StateStoreRequest req;
+            req.fingerprint = !info.stateFingerprint.empty() ? info.stateFingerprint : fingerprint;
+            req.tokens = tokens;
+            req.imageSpans = imageSpans;
+            req.truncationMode = info.truncationMode.value_or(defaultTruncMode);
+            req.checkpointLengths = info.checkpointLengths;
+            req.priority = priority;
+            req.forcePersistToDisk = true;
+            req.keepInRam = false;
+            req.hasDraftState = info.hasDraftState;
+            const uint64_t entryId = stateStore_.AdoptStagedFile(std::move(req), stagePath);
+            if (entryId != 0) {
+                if (outExportedBytes) *outExportedBytes = info.transferBytes;
+                AILA_LOG_INFO("[StateCache] direct-file spill worker=%zu tokens=%zu bytes=%llu id=%llu ck=%zu",
+                              workerIndex, tokens.size(),
+                              static_cast<unsigned long long>(info.transferBytes),
+                              static_cast<unsigned long long>(entryId),
+                              info.checkpointLengths.size());
+                return true;
+            }
+            return false;
+        }
+    }
+
+    const uint64_t seq = stateTransferSeq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::string requestKey =
+        "aila_sc_exp_" + std::to_string(CurrentPid()) + "_" + std::to_string(seq);
+    wire::StateTransferInfo info;
+    try {
+        info = session->ExportState(requestKey, timeout);
+    } catch (const std::exception& err) {
+        AILA_LOG_WARN("[StateCache] export failed worker=%zu tokens=%zu: %s",
+                      workerIndex, tokens.size(), err.what());
+        stateStore_.NoteSpillFailure();
+        return false;
+    } catch (...) {
+        stateStore_.NoteSpillFailure();
+        return false;
+    }
+    if (info.transferBytes == 0 || info.transferKey.empty()) {
+        stateStore_.NoteSpillFailure();
+        return false;
+    }
+    auto bytes = std::make_shared<std::vector<uint8_t>>();
+    bool released = false;
+    try {
+        const size_t transferBytes = static_cast<size_t>(info.transferBytes);
+        auto segment = ipc::SharedMemorySegment::OpenReadOnly(info.transferKey, transferBytes);
+        bytes->resize(transferBytes);
+        std::memcpy(bytes->data(), segment.Data(), transferBytes);
+        segment.Close();
+        try { client->ReleaseTransfer(info.transferKey, std::chrono::milliseconds(5000)); } catch (...) {}
+        released = true;
+    } catch (...) {
+        if (!released) {
+            try { client->ReleaseTransfer(info.transferKey, std::chrono::milliseconds(5000)); } catch (...) {}
+        }
+        stateStore_.NoteSpillFailure();
+        return false;
+    }
+
+    StateStoreRequest req;
+    req.fingerprint = !info.stateFingerprint.empty() ? info.stateFingerprint : fingerprint;
+    req.tokens = tokens;
+    req.imageSpans = imageSpans;
+    req.truncationMode = info.truncationMode.value_or(defaultTruncMode);
+    req.checkpointLengths = info.checkpointLengths;
+    req.priority = priority;
+    req.forcePersistToDisk = (snapshotTier == YieldSnapshotTier::Disk) ||
+                             (priority == StateEntryPriority::YieldPreserved && snapshotTier == YieldSnapshotTier::Auto && diskTierEnabled);
+    req.keepInRam = (snapshotTier != YieldSnapshotTier::Disk);
+    req.hasDraftState = info.hasDraftState;
+
+    const uint64_t entryId = stateStore_.StoreRam(std::move(req), std::move(bytes));
+    if (entryId != 0) {
+        if (outExportedBytes) *outExportedBytes = info.transferBytes;
+        AILA_LOG_INFO("[StateCache] spill worker=%zu tokens=%zu bytes=%llu id=%llu ck=%zu",
+                      workerIndex, tokens.size(),
+                      static_cast<unsigned long long>(info.transferBytes),
+                      static_cast<unsigned long long>(entryId),
+                      info.checkpointLengths.size());
+        return true;
+    }
+    return false;
+}
+
+std::optional<StateCacheMatch> WorkerPool::FindCachedState(
+    size_t workerIndex,
+    const std::vector<int32_t>& prompt,
+    const std::vector<VisionTokenSpan>& promptSpans,
+    size_t minUsableTokens) {
+    std::string fingerprint;
+    bool supports = false;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        if (workerIndex >= workers_.size()) return std::nullopt;
+        supports = workers_[workerIndex].supportsStateTransfer;
+        fingerprint = workers_[workerIndex].modelFingerprint;
+    }
+    if (!supports || prompt.empty()) return std::nullopt;
+    return stateStore_.FindBestMatch(fingerprint, prompt, promptSpans, minUsableTokens, /*allowPartial=*/true);
+}
+
+bool WorkerPool::RestoreSessionState(size_t workerIndex,
+                                     const std::shared_ptr<runtime::InferenceSession>& session,
+                                     const StateCacheMatch& match,
+                                     std::chrono::milliseconds timeout,
+                                     uint32_t* outContextLength) {
+    if (!session) return false;
+    bool supportsV2 = false;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        if (workerIndex < workers_.size()) {
+            supportsV2 = workers_[workerIndex].supportsStateSnapshotV2;
+        }
+    }
+    const bool fileTransferEnv = aila::env::read_flag("AILA_STATE_FILE_TRANSFER", true);
+    if (match.fromDisk && !match.diskStatePath.empty() && supportsV2 && fileTransferEnv) {
+        const auto info = session->ImportStateFromFile(match.diskStatePath.u8string(), timeout);
+        const bool ok = info.contextLength.has_value() && *info.contextLength > 0;
+        if (ok) stateStore_.NoteDiskDirectRead();
+        if (outContextLength) *outContextLength = info.contextLength.value_or(0);
+        return ok;
+    }
+    auto bytes = match.ramBytes ? match.ramBytes : stateStore_.LoadVerifiedBytes(match);
+    if (!bytes || bytes->empty()) return false;
+    const uint64_t seq = stateTransferSeq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::string importKey =
+        "aila_sc_imp_" + std::to_string(CurrentPid()) + "_" + std::to_string(seq);
+    auto segment = ipc::SharedMemorySegment::Create(importKey, bytes->size());
+    std::memcpy(segment.Data(), bytes->data(), bytes->size());
+    const auto info = session->ImportState(importKey, bytes->size(), timeout);
+    segment.Close();
+    if (outContextLength) *outContextLength = info.contextLength.value_or(0);
+    return info.contextLength.has_value() && *info.contextLength > 0;
+}
+
+bool WorkerPool::EnqueueSmartSpill(size_t workerIndex,
+                                   std::shared_ptr<runtime::InferenceSession> session,
+                                   std::vector<int32_t> tokens,
+                                   std::vector<VisionTokenSpan> imageSpans,
+                                   std::chrono::milliseconds timeout,
+                                   StateEntryPriority priority) noexcept {
+    if (!session) return false;
+    try {
+        std::lock_guard<std::mutex> lock(smartSpillMutex_);
+        if (smartSpillStop_) return false;
+        if (!smartSpillThread_.joinable()) {
+            smartSpillStop_ = false;
+            smartSpillDrainOnStop_ = false;
+            smartSpillThread_ = std::thread([this] { SmartSpillLoop(); });
+        }
+        smartSpillQueue_.push_back(SmartSpillJob{
+            workerIndex, std::move(session), std::move(tokens), std::move(imageSpans), timeout, priority});
+    } catch (...) {
+        return false;
+    }
+    smartSpillCv_.notify_one();
+    return true;
+}
+
+void WorkerPool::DrainSmartSpillQueue() noexcept {
+    std::unique_lock<std::mutex> lock(smartSpillMutex_);
+    if (!smartSpillThread_.joinable()) return;
+    smartSpillCv_.wait(lock, [&] { return smartSpillQueue_.empty() && smartSpillInFlight_ == 0; });
+}
+
+void WorkerPool::StopSmartSpillThread(bool drain) noexcept {
+    std::deque<SmartSpillJob> dropped;
+    {
+        std::lock_guard<std::mutex> lock(smartSpillMutex_);
+        smartSpillStop_ = true;
+        smartSpillDrainOnStop_ = drain;
+        if (!drain) {
+            dropped.swap(smartSpillQueue_);
+        }
+    }
+    smartSpillCv_.notify_all();
+    if (smartSpillThread_.joinable()) {
+        try { smartSpillThread_.join(); } catch (...) {}
+    }
+    {
+        std::lock_guard<std::mutex> lock(smartSpillMutex_);
+        smartSpillStop_ = false;
+        smartSpillDrainOnStop_ = false;
+    }
+    for (auto& job : dropped) {
+        if (job.session) {
+            try { job.session->Release(); } catch (...) {}
+        }
+    }
+    if (!dropped.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(poolMutex_);
+            ++capacityReleaseSeq_;
+            ++slotChangeSeq_;
+        }
+        slotAvailableCv_.notify_all();
+    }
+}
+
+void WorkerPool::SmartSpillLoop() noexcept {
+    for (;;) {
+        SmartSpillJob job;
+        {
+            std::unique_lock<std::mutex> lock(smartSpillMutex_);
+            smartSpillCv_.wait(lock, [&] { return smartSpillStop_ || !smartSpillQueue_.empty(); });
+            if (smartSpillQueue_.empty()) {
+                if (smartSpillStop_) return;
+                continue;
+            }
+            job = std::move(smartSpillQueue_.front());
+            smartSpillQueue_.pop_front();
+            ++smartSpillInFlight_;
+        }
+        try {
+            (void)SpillSessionState(job.workerIndex, job.session, job.tokens,
+                                    job.imageSpans, job.timeout, job.priority, YieldSnapshotTier::Auto);
+        } catch (...) {}
+        if (job.session) {
+            try { job.session->Release(); } catch (...) {}
+        }
+        {
+            std::lock_guard<std::mutex> lock(poolMutex_);
+            ++capacityReleaseSeq_;
+            ++slotChangeSeq_;
+        }
+        slotAvailableCv_.notify_all();
+        bool stopNow = false;
+        {
+            std::lock_guard<std::mutex> lock(smartSpillMutex_);
+            if (smartSpillInFlight_ > 0) --smartSpillInFlight_;
+            stopNow = smartSpillStop_ && !smartSpillDrainOnStop_ && smartSpillQueue_.empty();
+        }
+        smartSpillCv_.notify_all();
+        if (stopNow) return;
+    }
+}
+
+SessionPreserveSummary WorkerPool::PreserveAllCachedSessionsForYield(const YieldRequest& req) {
+    SessionPreserveSummary summary;
+    DrainSmartSpillQueue();
+
+    struct PendingExport {
+        size_t workerIndex = 0;
+        std::shared_ptr<runtime::InferenceSession> session;
+        std::vector<int32_t> tokens;
+        std::vector<VisionTokenSpan> imageSpans;
+        bool locked = false;
+        bool supportsTransfer = false;
+    };
+    std::vector<PendingExport> toExport;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        for (size_t wi = 0; wi < workers_.size(); ++wi) {
+            auto& w = workers_[wi];
+            for (const auto& cs : w.cachedSessions) {
+                if (!cs.session || cs.tokens.empty()) continue;
+                toExport.push_back({wi, cs.session, cs.tokens, cs.imageSpans, cs.locked, w.supportsStateTransfer});
+            }
+        }
+    }
+    std::sort(toExport.begin(), toExport.end(), [](const PendingExport& a, const PendingExport& b) {
+        if (a.locked != b.locked) return a.locked;
+        return a.tokens.size() > b.tokens.size();
+    });
+
+    for (const auto& item : toExport) {
+        if (!item.supportsTransfer || !item.imageSpans.empty()) {
+            ++summary.skippedUnsupported;
+            continue;
+        }
+        uint64_t bytes = 0;
+        const bool ok = SpillSessionState(
+            item.workerIndex, item.session, item.tokens, item.imageSpans,
+            std::chrono::milliseconds(60000),
+            StateEntryPriority::YieldPreserved, req.snapshotTier, &bytes);
+        if (ok) {
+            ++summary.preservedSessions;
+            summary.exportedBytes += bytes;
+        } else {
+            ++summary.skippedUnsupported;
+        }
+    }
+    if (req.snapshotTier == YieldSnapshotTier::Disk) {
+        (void)stateStore_.FlushAllToDisk(/*includeShort=*/true);
+        (void)stateStore_.Clear(StateClearScope::Ram, /*includePinned=*/true);
+    } else if (summary.preservedSessions > 0) {
+        stateStore_.WaitDiskIdle();
+    }
+    return summary;
+}
+
+bool WorkerPool::ReleaseAllCachedSessionsAndTrim(std::chrono::milliseconds timeout, std::string& errOut) {
+    DrainSmartSpillQueue();
+    std::vector<std::shared_ptr<runtime::InferenceSession>> sessionsToRelease;
+    std::vector<std::shared_ptr<runtime::InferenceClient>> clientsToTrim;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        for (auto& w : workers_) {
+            for (auto& cs : w.cachedSessions) {
+                if (cs.session) sessionsToRelease.push_back(std::move(cs.session));
+            }
+            w.cachedSessions.clear();
+            if (w.client && w.supportsTrimMemory) {
+                clientsToTrim.push_back(w.client);
+            }
+        }
+        ++capacityReleaseSeq_;
+        ++slotChangeSeq_;
+    }
+    slotAvailableCv_.notify_all();
+    for (auto& s : sessionsToRelease) {
+        try { s->Release(); } catch (...) {}
+    }
+    bool ok = true;
+    for (auto& c : clientsToTrim) {
+        try {
+            (void)c->TrimMemory(timeout);
+        } catch (const std::exception& e) {
+            ok = false;
+            errOut = e.what();
+        } catch (...) {
+            ok = false;
+            errOut = "Worker TrimMemory failed";
+        }
+    }
+    return ok;
+}
+
+size_t WorkerPool::RestoreYieldPreservedSessions(RestoreSessionPolicy policy,
+                                                 std::chrono::milliseconds timeout) {
+    if (policy == RestoreSessionPolicy::None) return 0;
+    std::string fp;
+    size_t targetWorker = 0;
+    std::shared_ptr<runtime::InferenceModel> model;
+    uint32_t cap = 0;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        for (size_t wi = 0; wi < workers_.size(); ++wi) {
+            if (workers_[wi].model && workers_[wi].supportsStateTransfer && workers_[wi].sessionCapacity > 0) {
+                targetWorker = wi;
+                fp = workers_[wi].modelFingerprint;
+                model = workers_[wi].model;
+                cap = workers_[wi].sessionCapacity;
+                break;
+            }
+        }
+    }
+    if (!model || fp.empty() || cap == 0) return 0;
+
+    const size_t maxRestore = (policy == RestoreSessionPolicy::Latest) ? 1u : static_cast<size_t>(cap);
+    const auto matches = stateStore_.ListYieldPreserved(fp, maxRestore);
+    size_t restored = 0;
+    for (const auto& match : matches) {
+        if (policy == RestoreSessionPolicy::Locked && !match.pinned) continue;
+        try {
+            auto session = model->CreateSession(timeout);
+            uint32_t ctxLen = 0;
+            if (RestoreSessionState(targetWorker, session, match, timeout, &ctxLen) &&
+                ctxLen == match.tokens.size()) {
+                CachedSession cs;
+                cs.session = std::move(session);
+                cs.tokens = match.tokens;
+                cs.imageSpans = match.imageSpans;
+                cs.locked = match.pinned;
+                cs.blockPrefixHashes = ComputeBlockPrefixHashes(cs.tokens);
+                KeepSession(targetWorker, std::move(cs));
+                ++restored;
+            } else {
+                session->Release();
+            }
+        } catch (const std::exception& e) {
+            AILA_LOG_WARN("[VramYield] eager session restore failed id=%llu: %s",
+                          static_cast<unsigned long long>(match.id), e.what());
+        } catch (...) {}
+    }
+    (void)stateStore_.ClearYieldPreservedFlag(fp);
+    return restored;
 }
 
 void WorkerPool::SetStopping(bool stopping) noexcept {
@@ -202,6 +674,8 @@ WorkerPool::PublishSummary WorkerPool::SetWorkers(std::vector<LlmWorkerInstance>
     std::vector<LlmWorkerInstance> oldWorkers;
     {
         std::lock_guard<std::mutex> lock(poolMutex_);
+        stopping_.store(false);
+        shutdownCompleted_ = false;
         oldWorkers = std::move(workers_);
         workers_ = std::move(loadedWorkers);
         bool hasVisionCap = false;
@@ -213,12 +687,37 @@ WorkerPool::PublishSummary WorkerPool::SetWorkers(std::vector<LlmWorkerInstance>
                 }
             }
             if (workers_[i].model) {
-                const uint32_t seq = workers_[i].model->Info().maxSequenceLength;
+                const auto& info = workers_[i].model->Info();
+                const uint32_t seq = info.maxSequenceLength;
                 summary.minContext = summary.hasContext ? std::min(summary.minContext, seq) : seq;
                 summary.hasContext = true;
-                const auto& caps = workers_[i].model->Info().capabilities;
+                const auto& caps = info.capabilities;
                 const bool wVision = std::find(caps.begin(), caps.end(), "vision_input_v1") != caps.end();
                 summary.hasVision = (i == 0) ? wVision : (summary.hasVision && wVision);
+                workers_[i].supportsStateTransfer =
+                    std::find(caps.begin(), caps.end(), "state_transfer_v1") != caps.end() ||
+                    std::find(caps.begin(), caps.end(), "state_snapshot_v2") != caps.end();
+                workers_[i].supportsStateSnapshotV2 =
+                    std::find(caps.begin(), caps.end(), "state_snapshot_v2") != caps.end();
+                workers_[i].truncationMode = info.stateTruncationMode.value_or(
+                    aila::state::StateTruncationMode::Checkpoints);
+                if (!info.stateFingerprint.empty()) {
+                    workers_[i].modelFingerprint = info.stateFingerprint;
+                } else {
+                    std::string raw = stateCacheModelKey_ + "|caps=";
+                    for (const auto& cap : caps) { raw += cap; raw.push_back(','); }
+                    raw += "|vocab=" + std::to_string(info.vocabSize) +
+                           "|ctx=" + std::to_string(info.maxSequenceLength) +
+                           "|res=" + std::to_string(info.sessionReservationBytes);
+                    workers_[i].modelFingerprint = aila::state::Sha256::HashHex(raw);
+                }
+            }
+            if (workers_[i].client) {
+                workers_[i].supportsTrimMemory = workers_[i].client->SupportsTrimMemory();
+                if (!workers_[i].supportsStateSnapshotV2) {
+                    workers_[i].supportsStateSnapshotV2 =
+                        workers_[i].supportsStateTransfer && workers_[i].client->SupportsStateSnapshotV2();
+                }
             }
             if (workers_[i].client) {
                 const uint32_t wMaxVis = workers_[i].client->MaxVisionImages();
@@ -673,18 +1172,21 @@ void WorkerPool::RollbackWorkerSlot(size_t workerIndex) noexcept {
     }
 }
 
-void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
+void WorkerPool::KeepSession(size_t workerIndex, CachedSession value,
+                             std::chrono::milliseconds spillTimeout) {
     if (value.blockPrefixHashes.size() != value.tokens.size() / kPrefixBlockSize) {
         value.blockPrefixHashes = ComputeBlockPrefixHashes(value.tokens);
     }
-    std::vector<std::shared_ptr<host::InferenceSession>> evicted;
+    std::vector<CachedSession> evicted;
     const bool diag = PrefixDiagEnabled();
     size_t diagTokens = 0, diagImgs = 0, diagIdleBefore = 0, diagEvicted = 0;
     bool diagLocked = false, diagStored = false;
     uint32_t diagCap = 0;
     bool notifySlot = false;
+    bool allowSpill = true;
     {
         std::lock_guard<std::mutex> lock(poolMutex_);
+        allowSpill = !stopping_.load();
         bool keep = workerIndex < workers_.size() && reuseSessions_ &&
                     !stopping_.load() && workers_[workerIndex].maxSessions > 0;
         size_t evictedCount = 0;
@@ -727,7 +1229,7 @@ void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
                     break;
                 }
                 if (csList[*victim].session) {
-                    evicted.push_back(std::move(csList[*victim].session));
+                    evicted.push_back(std::move(csList[*victim]));
                 }
                 csList.erase(csList.begin() + static_cast<std::ptrdiff_t>(*victim));
                 ++evictedCount;
@@ -750,10 +1252,10 @@ void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
                 }
                 notifySlot = true;
             } else if (value.session) {
-                evicted.push_back(std::move(value.session));
+                evicted.push_back(std::move(value));
             }
         } else if (value.session) {
-            evicted.push_back(std::move(value.session));
+            evicted.push_back(std::move(value));
         }
     }
     if (notifySlot) {
@@ -765,9 +1267,20 @@ void WorkerPool::KeepSession(size_t workerIndex, CachedSession value) {
             diagIdleBefore, diagCap, diagEvicted, diagStored ? 1 : 0);
     }
     bool releasedEvicted = false;
-    for (auto& session : evicted) {
-        if (session) {
-            session->Release();
+    for (auto& cs : evicted) {
+        if (!cs.session) continue;
+        bool queued = false;
+        if (allowSpill && ShouldAttemptSpill(workerIndex, cs.tokens.size(), !cs.imageSpans.empty())) {
+            const auto prio = cs.locked
+                ? StateEntryPriority::Pinned
+                : (cs.tokens.size() >= detail::kLongConversationProtectTokens
+                       ? StateEntryPriority::LongConversation
+                       : StateEntryPriority::Normal);
+            queued = EnqueueSmartSpill(workerIndex, cs.session, std::move(cs.tokens),
+                                       std::move(cs.imageSpans), spillTimeout, prio);
+        }
+        if (!queued) {
+            cs.session->Release();
             releasedEvicted = true;
         }
     }
@@ -1060,7 +1573,8 @@ PoolTelemetryData WorkerPool::CaptureTelemetryData(
     return data;
 }
 
-bool WorkerPool::ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout) {
+bool WorkerPool::TeardownWorkersInternal(std::chrono::milliseconds shutdownTimeout, bool permanent) {
+    StopSmartSpillThread(/*drain=*/!permanent);
     StopPdReleaseThread();
     std::vector<std::shared_ptr<runtime::InferenceSession>> sessionsToRelease;
     std::vector<std::shared_ptr<runtime::InferenceModel>> modelsToRelease;
@@ -1069,9 +1583,11 @@ bool WorkerPool::ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout) {
     std::vector<std::unique_ptr<detail::WorkerLogCapture>> logsToStop;
     {
         std::lock_guard<std::mutex> lock(poolMutex_);
-        stopping_.store(true);
-        if (shutdownCompleted_) return true;
-        shutdownCompleted_ = true;
+        if (permanent) {
+            stopping_.store(true);
+            if (shutdownCompleted_) return true;
+            shutdownCompleted_ = true;
+        }
         for (auto& w : workers_) {
             for (auto& cs : w.cachedSessions) {
                 if (cs.session) sessionsToRelease.push_back(std::move(cs.session));
@@ -1085,7 +1601,13 @@ bool WorkerPool::ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout) {
                 clientsToShutdown.emplace_back(src, w.client);
             }
         }
+        if (!permanent) {
+            workers_.clear();
+            ++slotChangeSeq_;
+            ++capacityReleaseSeq_;
+        }
     }
+    slotAvailableCv_.notify_all();
     for (auto& t : telemetriesToStop) t->Stop();
     for (auto& s : sessionsToRelease) s->Release();
     for (auto& m : modelsToRelease) m->Release();
@@ -1102,7 +1624,18 @@ bool WorkerPool::ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout) {
         }
     }
     logsToStop.clear();
+    if (permanent) {
+        stateStore_.WaitDiskIdle();
+    }
     return graceful;
+}
+
+bool WorkerPool::SuspendAllWorkers(std::chrono::milliseconds shutdownTimeout) {
+    return TeardownWorkersInternal(shutdownTimeout, /*permanent=*/false);
+}
+
+bool WorkerPool::ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout) {
+    return TeardownWorkersInternal(shutdownTimeout, /*permanent=*/true);
 }
 
 } // namespace aila::server

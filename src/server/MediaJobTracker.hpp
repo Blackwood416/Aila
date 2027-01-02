@@ -31,6 +31,10 @@ public:
     void MarkCancelled(uint64_t id, std::string errorCode = {});
     void MarkRejected(uint64_t id, std::string errorCode = {});
 
+    size_t ActiveCount() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return active_.size();
+    }
     Json::Value ToJson() const;
 
 private:

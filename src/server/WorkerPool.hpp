@@ -6,7 +6,9 @@
 #include "server/HttpServer.hpp"
 #include "server/HttpServerHelpers.hpp"
 #include "server/ServerLog.hpp"
+#include "server/RuntimeLifecycleController.hpp"
 #include "server/ServerTelemetryCollector.hpp"
+#include "server/SessionStateStore.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -103,6 +105,11 @@ struct LlmWorkerInstance {
     uint64_t totalFailed = 0;
     uint64_t prefixHits = 0;
     uint64_t cachedPromptTokens = 0;
+    bool supportsStateTransfer = false;
+    bool supportsStateSnapshotV2 = false;
+    bool supportsTrimMemory = false;
+    aila::state::StateTruncationMode truncationMode = aila::state::StateTruncationMode::ExactOnly;
+    std::string modelFingerprint;
     std::optional<ipc::v2::RuntimeMemoryInfo> memoryInfo;
     const char* memoryError = nullptr;
     uint64_t memorySamples = 0;
@@ -228,7 +235,43 @@ public:
 
     void ReleaseWorkerSlot(size_t workerIndex) noexcept;
     void RollbackWorkerSlot(size_t workerIndex) noexcept;
-    void KeepSession(size_t workerIndex, CachedSession value);
+    void KeepSession(size_t workerIndex, CachedSession value,
+                     std::chrono::milliseconds spillTimeout = std::chrono::milliseconds(30000));
+
+    // Unified L2 Host-RAM + L3 Disk session state cache (SessionStateStore).
+    void ConfigureStateCache(StateCacheConfig config, std::string modelKey = {});
+    SessionStateStore& StateStore() noexcept { return stateStore_; }
+    const SessionStateStore& StateStore() const noexcept { return stateStore_; }
+    StateCacheConfig StateCacheConfigSnapshot() const { return stateStore_.Config(); }
+    StateCacheStats StateCacheStatsSnapshot() const { return stateStore_.Stats(); }
+    void FlushStateCache() { stateStore_.WaitDiskIdle(); }
+    bool HasPendingSmartSpillWork() const;
+    bool SpillSessionState(size_t workerIndex,
+                           const std::shared_ptr<runtime::InferenceSession>& session,
+                           const std::vector<int32_t>& tokens,
+                           const std::vector<VisionTokenSpan>& imageSpans,
+                           std::chrono::milliseconds timeout,
+                           StateEntryPriority priority = StateEntryPriority::Normal,
+                           YieldSnapshotTier snapshotTier = YieldSnapshotTier::Auto,
+                           uint64_t* outExportedBytes = nullptr);
+    std::optional<StateCacheMatch> FindCachedState(
+        size_t workerIndex,
+        const std::vector<int32_t>& prompt,
+        const std::vector<VisionTokenSpan>& promptSpans,
+        size_t minUsableTokens = 0);
+    bool RestoreSessionState(size_t workerIndex,
+                             const std::shared_ptr<runtime::InferenceSession>& session,
+                             const StateCacheMatch& match,
+                             std::chrono::milliseconds timeout,
+                             uint32_t* outContextLength = nullptr);
+    void NoteStateRestoreFailure() { stateStore_.NoteRestoreFailure(); }
+
+    // VRAM Yield orchestration helpers (re-entrant across Yield/Resume cycles).
+    SessionPreserveSummary PreserveAllCachedSessionsForYield(const YieldRequest& req);
+    bool ReleaseAllCachedSessionsAndTrim(std::chrono::milliseconds timeout, std::string& errOut);
+    bool SuspendAllWorkers(std::chrono::milliseconds shutdownTimeout);
+    size_t RestoreYieldPreservedSessions(RestoreSessionPolicy policy,
+                                         std::chrono::milliseconds timeout);
     bool SetCachedSessionLock(uint64_t publicSessionId, bool locked);
     bool HasUnlockedCachedSession(std::optional<size_t> workerIndex = std::nullopt) const;
     bool HasAvailableOrUnlockedSlot(std::optional<size_t> workerIndex, uint32_t defaultSessionCapacity) const;
@@ -265,8 +308,27 @@ public:
     bool ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout);
 
 private:
+    struct SmartSpillJob {
+        size_t workerIndex = 0;
+        std::shared_ptr<runtime::InferenceSession> session;
+        std::vector<int32_t> tokens;
+        std::vector<VisionTokenSpan> imageSpans;
+        std::chrono::milliseconds timeout{30000};
+        StateEntryPriority priority = StateEntryPriority::Normal;
+    };
     uint64_t EncodePublicSessionIdLocked(size_t workerIndex, uint64_t localSessionId) const noexcept;
     void PdReleaseLoop() noexcept;
+    bool ShouldAttemptSpill(size_t workerIndex, size_t tokenLen, bool hasImages, bool bypassMin = false) const;
+    bool EnqueueSmartSpill(size_t workerIndex,
+                           std::shared_ptr<runtime::InferenceSession> session,
+                           std::vector<int32_t> tokens,
+                           std::vector<VisionTokenSpan> imageSpans,
+                           std::chrono::milliseconds timeout,
+                           StateEntryPriority priority = StateEntryPriority::Normal) noexcept;
+    void SmartSpillLoop() noexcept;
+    void StopSmartSpillThread(bool drain) noexcept;
+    void DrainSmartSpillQueue() noexcept;
+    bool TeardownWorkersInternal(std::chrono::milliseconds shutdownTimeout, bool permanent);
 
     mutable std::mutex poolMutex_;
     mutable std::condition_variable slotAvailableCv_;
@@ -281,6 +343,10 @@ private:
     uint64_t cacheLruSeq_ = 0;
     uint64_t prefixHits_ = 0;
     uint64_t cachedPromptTokens_ = 0;
+
+    SessionStateStore stateStore_;
+    std::string stateCacheModelKey_;
+    std::atomic<uint64_t> stateTransferSeq_{0};
 
     std::unordered_map<std::string, uint32_t> visionTokenCountCache_;
     std::deque<std::string> visionTokenCountOrder_;
@@ -298,6 +364,14 @@ private:
     std::unordered_map<size_t, size_t> pdPendingReleaseByWorker_;
     std::thread pdReleaseThread_;
     bool pdReleaseStop_ = false;
+
+    mutable std::mutex smartSpillMutex_;
+    std::condition_variable smartSpillCv_;
+    std::deque<SmartSpillJob> smartSpillQueue_;
+    std::thread smartSpillThread_;
+    bool smartSpillStop_ = false;
+    bool smartSpillDrainOnStop_ = false;
+    size_t smartSpillInFlight_ = 0;
 };
 
 } // namespace aila::server

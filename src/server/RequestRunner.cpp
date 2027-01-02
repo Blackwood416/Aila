@@ -27,6 +27,7 @@ inline DWORD GetCurrentProcessId() { return static_cast<DWORD>(::getpid()); }
 #include <drogon/drogon.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -903,6 +904,37 @@ void RequestRun::Execute() noexcept {
             if (timedOut_.load() && !cancelled_.load()) throw makeTimeoutError();
             throw ApiError(503, "server_stopping", "Request cancelled before preparation");
         }
+        if (service->RuntimePower() != RuntimePowerState::Active) {
+            const auto ensure = service->EnsureRuntimeActiveForRequest(RemainingBudget());
+            if (ensure.outcome != EnsureActiveOutcome::Ready) {
+                switch (ensure.outcome) {
+                    case EnsureActiveOutcome::Suspending:
+                        throw ApiError(503, "runtime_suspending",
+                            ensure.detail.empty() ? "Runtime is yielding GPU VRAM; retry shortly" : ensure.detail);
+                    case EnsureActiveOutcome::LeaseHeld:
+                        throw ApiError(503, "runtime_suspended",
+                            ensure.detail.empty()
+                                ? ("Runtime GPU VRAM is yielded" +
+                                   (ensure.reason.empty() ? std::string{} : (" (" + ensure.reason + ")")))
+                                : ensure.detail);
+                    case EnsureActiveOutcome::InsufficientVram:
+                        throw ApiError(503, "insufficient_vram",
+                            ensure.detail.empty() ? "Insufficient GPU VRAM to auto-resume runtime" : ensure.detail);
+                    case EnsureActiveOutcome::Timeout:
+                        throw ApiError(504, "resume_timeout",
+                            ensure.detail.empty() ? "Timed out waiting for runtime resume" : ensure.detail);
+                    case EnsureActiveOutcome::Stopping:
+                        throw ApiError(503, "server_stopping", "The inference service is stopping");
+                    case EnsureActiveOutcome::Initializing:
+                        throw ApiError(503, "server_initializing", "Models are still loading; please wait");
+                    case EnsureActiveOutcome::ResumeFailed:
+                    default:
+                        throw ApiError(503, "resume_failed",
+                            ensure.detail.empty() ? "Failed to resume runtime" : ensure.detail);
+                }
+            }
+            TouchActivity();
+        }
         const auto configSnap = service->SnapshotConfig();
         const auto diffusion = service->DiffusionWorker();
         if (diffusion) {
@@ -1466,6 +1498,64 @@ void RequestRun::Execute() noexcept {
                         SetSessionLocked(false);
                         session = acquired.model->CreateSession(budget);
                     }
+                    if (session && prepared.cachePrompt && (!hasVisionRequest || visionMetaAllCached) &&
+                        !prepared.promptIds.empty()) {
+                        const auto& spansRef = hasVisionRequest ? requestImageSpans : std::vector<VisionTokenSpan>{};
+                        const size_t minWanted = static_cast<size_t>(cachedPromptTokens) + 1;
+                        if (auto stateMatch = service->Pool().FindCachedState(
+                                *boundWorkerIndex, prepared.promptIds, spansRef, minWanted)) {
+                            uint32_t importedLen = 0;
+                            if (service->Pool().RestoreSessionState(
+                                    *boundWorkerIndex, session, *stateMatch, budget, &importedLen)) {
+                                size_t usableLen = static_cast<size_t>(importedLen);
+                                if (usableLen > stateMatch->usablePrefix) {
+                                    const auto trunc = session->Truncate(
+                                        static_cast<uint32_t>(stateMatch->usablePrefix), budget);
+                                    usableLen = trunc.contextLength
+                                        ? static_cast<size_t>(*trunc.contextLength) : 0;
+                                }
+                                if (usableLen > prepared.promptIds.size()) {
+                                    usableLen = 0;
+                                }
+                                if (usableLen > 0 && !spansRef.empty()) {
+                                    for (const auto& span : spansRef) {
+                                        if (usableLen > span.startToken && usableLen < span.endToken) {
+                                            const auto trunc = session->Truncate(
+                                                static_cast<uint32_t>(span.startToken), budget);
+                                            usableLen = trunc.contextLength
+                                                ? static_cast<size_t>(*trunc.contextLength) : 0;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (usableLen > static_cast<size_t>(cachedPromptTokens)) {
+                                    cachedPromptTokens = static_cast<uint64_t>(usableLen);
+                                    lcpTokens = stateMatch->usablePrefix;
+                                    truncRestored = usableLen;
+                                    service->Pool().RecordCacheHit(*boundWorkerIndex, cachedPromptTokens);
+                                    if (aila::env::read_flag("AILA_STATE_CACHE_DIAG", false) || usableLen >= 256) {
+                                        DefaultServerLog().Info("state_cache",
+                                            "id=" + identity_.id +
+                                            " restored from " +
+                                            (stateMatch->fromDisk ? "disk" : "ram") +
+                                            " usable_tokens=" + std::to_string(usableLen) +
+                                            " entry_id=" + std::to_string(stateMatch->id));
+                                    }
+                                } else {
+                                    (void)session->Reset(budget);
+                                    cachedPromptTokens = 0;
+                                    lcpTokens = 0;
+                                    truncRestored = 0;
+                                    service->Pool().NoteStateRestoreFailure();
+                                }
+                            } else {
+                                try { (void)session->Reset(budget); } catch (...) {}
+                                cachedPromptTokens = 0;
+                                lcpTokens = 0;
+                                truncRestored = 0;
+                            }
+                        }
+                    }
                     break;
                 } catch (const host::InferenceClientError& error) {
                     const std::optional<size_t> failedIdx = boundWorkerIndex;
@@ -1803,6 +1893,8 @@ RequestRunner::RequestRunner(ServerOptions options, uint32_t maxNewTokensCeiling
     : options_(std::move(options)),
       maxNewTokensCeiling_(maxNewTokensCeiling),
       workerPool_(options_.reuseSessions, options_.IsPdMode()),
+      runtimeLifecycle_(options_.vramYieldAutoResume),
+      controlPool_(2),
       pool_(options_.TotalMaxSessions()),
       mediaPool_(4) {
     if (options_.configFile.empty()) {
@@ -1837,6 +1929,7 @@ RequestRunner::RequestRunner(ServerOptions options, uint32_t maxNewTokensCeiling
     cachedStreamBufferBytes_.store(options_.streamBufferBytes, std::memory_order_relaxed);
     cachedStreamStallTimeoutMs_.store(options_.streamStallTimeout.count(), std::memory_order_relaxed);
     telemetry_.InitFromOptions(options_);
+    InitStateCacheAndLifecycle();
     PublishConfigSnapshotLocked();
 }
 
@@ -1844,6 +1937,8 @@ RequestRunner::~RequestRunner() {
     if (logObserverInstalled_.exchange(false, std::memory_order_acq_rel)) {
         DefaultServerLog().SetObserver({});
     }
+    runtimeLifecycle_.MarkStopping();
+    controlPool_.Stop();
     workerPool_.StopPdReleaseThread();
     telemetry_.StopTelemetrySampling();
     telemetry_.StopMemorySampling();
@@ -1986,24 +2081,26 @@ void RequestRunner::PublishMediaWorker(const std::string& modality, std::shared_
     else if (modality == "yolo") yoloWorker_ = std::move(worker);
 }
 
-void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
-                                       std::atomic<bool>& appEnded,
-                                       std::mutex& initSyncMutex,
-                                       std::condition_variable& initSyncCv,
-                                       bool& loopStarted,
-                                       std::exception_ptr& initException,
-                                       int mediaLogLevel,
-                                       std::string llmCapability) {
-    auto finishInitSignal = [&] {
-        {
-            std::lock_guard<std::mutex> lock(initSyncMutex);
-            initDone_.store(true);
-        }
-        initSyncCv.notify_all();
+bool RequestRunner::LaunchWorkersForScope(YieldScope scope,
+                                          std::atomic<bool>& cancelFlag,
+                                          std::atomic<bool>* secondaryCancel,
+                                          bool updateInitProgress,
+                                          std::string& errOut) {
+    auto isCancelled = [&]() -> bool {
+        return cancelFlag.load() || (secondaryCancel && secondaryCancel->load());
     };
     const auto configSnap = SnapshotConfig();
     const ServerOptions& options = configSnap->options;
-    const bool hasLlm = !options.modelDirectory.empty();
+    int mediaLogLevel = 1;
+    std::string llmCapability;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        mediaLogLevel = bootstrapMediaLogLevel_;
+        llmCapability = bootstrapLlmCapability_;
+    }
+    const bool wantLlm = (scope == YieldScope::All || scope == YieldScope::Llm);
+    const bool wantMedia = (scope == YieldScope::All || scope == YieldScope::Media);
+    const bool hasLlm = wantLlm && !options.modelDirectory.empty();
     const auto* backendDesc = runtime::FindBackend(options.backend);
     const bool isDiffusionLlm = hasLlm && backendDesc != nullptr &&
         backendDesc->family == ModelFamily::DiffusionGemma;
@@ -2028,19 +2125,17 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
         if (loadedTts) loadedTts->Shutdown();
         if (loadedYolo) loadedYolo->Shutdown();
     };
+    auto setStage = [&](const std::string& st, const std::string& detail = {}) {
+        if (updateInitProgress) SetInitProgress(st, detail);
+    };
     try {
-        {
-            std::unique_lock<std::mutex> lock(initSyncMutex);
-            initSyncCv.wait(lock, [&] { return loopStarted || stopRequested.load() || appEnded.load(); });
-        }
-        if (stopRequested.load() || appEnded.load()) {
-            SetInitProgress("stopping");
-            finishInitSignal();
-            return;
+        if (isCancelled()) {
+            errOut = "Cancelled before launch";
+            return false;
         }
 
         if (hasLlm && isDiffusionLlm) {
-            SetInitProgress("loading_llm", options.modelDirectory.u8string());
+            setStage("loading_llm", options.modelDirectory.u8string());
             const uint32_t dgMaxSeq = std::min<uint32_t>(options.contextTokens, 2048);
             DefaultServerLog().Info("worker:llm",
                 "Starting DiffusionGemma worker model=" + options.modelDirectory.u8string() +
@@ -2065,15 +2160,14 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
                 std::to_string(dgMaxSeq) + ", vision=" + (visionEnabled ? "on" : "off") + ")");
             PublishDiffusionWorker(std::move(loadedDiffusion), visionEnabled, dgMaxSeq);
         } else if (hasLlm) {
-            SetInitProgress("loading_llm", options.modelDirectory.u8string());
+            setStage("loading_llm", options.modelDirectory.u8string());
             auto loadedTokenizer = std::make_shared<Tokenizer>();
             if (!loadedTokenizer->load(options.modelDirectory.u8string())) {
                 throw std::runtime_error("Could not load the model tokenizer");
             }
-            if (stopRequested.load()) {
-                SetInitProgress("stopping");
-                finishInitSignal();
-                return;
+            if (isCancelled()) {
+                errOut = "Cancelled during tokenizer load";
+                return false;
             }
 
             host::InferenceClientOptions clientOptions;
@@ -2411,9 +2505,9 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
             const bool parallelLoad = numWorkers > 1 && aila::env::read_flag("AILA_DP_PARALLEL_LOAD", false);
             if (!parallelLoad) {
                 for (size_t wi = 0; wi < numWorkers; ++wi) {
-                    if (stopRequested.load() || appEnded.load()) break;
+                    if (isCancelled()) break;
                     if (numWorkers > 1) {
-                        SetInitProgress("loading_llm",
+                        setStage("loading_llm",
                             "worker " + std::to_string(wi + 1) + "/" + std::to_string(numWorkers) +
                             " (" + std::string(WorkerRoleName(plannedWorkers[wi].role)) + " " + plannedWorkers[wi].selector + ")");
                     }
@@ -2433,7 +2527,7 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
             for (size_t wi = 0; wi < numWorkers; ++wi) {
                 if (workerErrors[wi]) std::rethrow_exception(workerErrors[wi]);
             }
-            if (stopRequested.load() || appEnded.load()) {
+            if (isCancelled()) {
                 for (auto& w : loadedWorkers) {
                     if (w.workerTelemetry) w.workerTelemetry->Stop();
                     if (w.model) w.model->Release();
@@ -2442,9 +2536,8 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
                     }
                     w.workerLog.reset();
                 }
-                SetInitProgress("stopping");
-                finishInitSignal();
-                return;
+                errOut = "Cancelled during worker load";
+                return false;
             }
 
             uint32_t minMaxSeq = options.contextTokens;
@@ -2467,8 +2560,8 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
                                     const std::string& modality,
                                     const std::filesystem::path& modelDir,
                                     int maxSeq) {
-            if (modelDir.empty() || stopRequested.load()) return;
-            SetInitProgress("loading_" + modality, modelDir.u8string());
+            if (!wantMedia || modelDir.empty() || isCancelled()) return;
+            setStage("loading_" + modality, modelDir.u8string());
             DefaultServerLog().Info("worker:" + modality,
                 "Starting " + modality + " worker model=" + modelDir.u8string() +
                 " max_seq=" + std::to_string(maxSeq) +
@@ -2494,14 +2587,124 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
         startMediaWorker(loadedTts, "tts", options.ttsModelDirectory, static_cast<int>(options.ttsMaxSeq));
         startMediaWorker(loadedYolo, "yolo", options.yoloModelDirectory, 1);
 
+        if (isCancelled()) {
+            cleanupPartial();
+            errOut = "Cancelled after media launch";
+            return false;
+        }
+
+        // Capture L0 LUIDs while workers are freshly alive for accurate VRAM preflight while suspended.
+        {
+            const auto luids = telemetry_.BuildEffectiveL0LuidOrder(workerPool_.SnapshotLogSources());
+            if (!luids.empty()) {
+                std::lock_guard<std::mutex> lock(configMutex_);
+                lastKnownL0Luids_ = luids;
+            }
+        }
+        StartMemorySampling();
+        return true;
+    } catch (const std::exception& error) {
+        cleanupPartial();
+        errOut = error.what();
+        return false;
+    } catch (...) {
+        cleanupPartial();
+        errOut = "Unknown worker launch error";
+        return false;
+    }
+}
+
+bool RequestRunner::ShutdownWorkersForScope(YieldScope scope,
+                                            std::chrono::milliseconds timeout,
+                                            std::string& errOut) {
+    // Remember L0 LUIDs before tearing down workers so VRAM preflight monitors the exact GPUs.
+    {
+        const auto luids = telemetry_.BuildEffectiveL0LuidOrder(workerPool_.SnapshotLogSources());
+        if (!luids.empty()) {
+            std::lock_guard<std::mutex> lock(configMutex_);
+            lastKnownL0Luids_ = luids;
+        }
+    }
+    const bool stopLlm = (scope == YieldScope::All || scope == YieldScope::Llm);
+    const bool stopMedia = (scope == YieldScope::All || scope == YieldScope::Media);
+
+    bool ok = true;
+    if (stopLlm) {
+        telemetry_.StopMemorySampling();
+        if (!workerPool_.SuspendAllWorkers(timeout)) {
+            ok = false;
+            errOut = "One or more LLM workers did not exit cleanly";
+        }
+        std::shared_ptr<MediaWorkerClient> diff;
+        {
+            std::lock_guard<std::mutex> lock(configMutex_);
+            diff = std::move(diffusionWorker_);
+        }
+        if (diff) {
+            try { diff->Shutdown(); } catch (...) {}
+        }
+    }
+    if (stopMedia) {
+        std::shared_ptr<MediaWorkerClient> asr, align, tts, yolo;
+        {
+            std::lock_guard<std::mutex> lock(configMutex_);
+            asr = std::move(asrWorker_);
+            align = std::move(alignWorker_);
+            tts = std::move(ttsWorker_);
+            yolo = std::move(yoloWorker_);
+        }
+        if (asr) { try { asr->Shutdown(); } catch (...) {} }
+        if (align) { try { align->Shutdown(); } catch (...) {} }
+        if (tts) { try { tts->Shutdown(); } catch (...) {} }
+        if (yolo) { try { yolo->Shutdown(); } catch (...) {} }
+    }
+    return ok;
+}
+
+void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
+                                       std::atomic<bool>& appEnded,
+                                       std::mutex& initSyncMutex,
+                                       std::condition_variable& initSyncCv,
+                                       bool& loopStarted,
+                                       std::exception_ptr& initException,
+                                       int mediaLogLevel,
+                                       std::string llmCapability) {
+    auto finishInitSignal = [&] {
+        {
+            std::lock_guard<std::mutex> lock(initSyncMutex);
+            initDone_.store(true);
+        }
+        initSyncCv.notify_all();
+    };
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        bootstrapMediaLogLevel_ = mediaLogLevel;
+        bootstrapLlmCapability_ = std::move(llmCapability);
+    }
+    runtimeLifecycle_.MarkInitializing();
+    const auto configSnap = SnapshotConfig();
+    const ServerOptions& options = configSnap->options;
+    try {
+        {
+            std::unique_lock<std::mutex> lock(initSyncMutex);
+            initSyncCv.wait(lock, [&] { return loopStarted || stopRequested.load() || appEnded.load(); });
+        }
         if (stopRequested.load() || appEnded.load()) {
             SetInitProgress("stopping");
             finishInitSignal();
             return;
         }
-
-        StartMemorySampling();
+        std::string launchErr;
+        if (!LaunchWorkersForScope(YieldScope::All, stopRequested, &appEnded, true, launchErr)) {
+            if (stopRequested.load() || appEnded.load()) {
+                SetInitProgress("stopping");
+                finishInitSignal();
+                return;
+            }
+            throw std::runtime_error(launchErr.empty() ? "Worker bootstrap failed" : launchErr);
+        }
         SetInitProgress("ready");
+        runtimeLifecycle_.MarkActive();
         ready_.store(true);
 
         const Json::Value ready = BuildReadyEventJson();
@@ -2513,14 +2716,14 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
         }
         finishInitSignal();
     } catch (const std::exception& error) {
-        cleanupPartial();
         initException = std::current_exception();
+        runtimeLifecycle_.MarkFailed(error.what());
         SetInitFailed(error.what());
         finishInitSignal();
         stopRequested.store(true);
     } catch (...) {
-        cleanupPartial();
         initException = std::current_exception();
+        runtimeLifecycle_.MarkFailed("Unknown initialization error");
         SetInitFailed("Unknown initialization error");
         finishInitSignal();
         stopRequested.store(true);
@@ -2592,29 +2795,61 @@ void RequestRunner::Handle(const drogon::HttpRequestPtr& request, HttpReply call
         throw ApiError(503, "worker_unavailable", "The inference service is stopping");
     if (!ready_.load())
         throw ApiError(503, "server_initializing", "Models are still loading; please wait");
+    const auto powerState = runtimeLifecycle_.StateFast();
+    bool allowDeferredAutoResume = false;
+    if (powerState == RuntimePowerState::Draining || powerState == RuntimePowerState::Suspending) {
+        throw ApiError(503, "runtime_suspending", "Runtime is yielding GPU VRAM; retry shortly");
+    }
+    if (powerState == RuntimePowerState::Suspended || powerState == RuntimePowerState::Resuming) {
+        const auto rtSnap = runtimeLifecycle_.Status();
+        const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+        const bool leaseBlocking = (powerState == RuntimePowerState::Suspended) &&
+            (!rtSnap.autoResume || (!rtSnap.leaseId.empty() && rtSnap.leaseExpiresAtMs > nowMs));
+        if (leaseBlocking) {
+            throw ApiError(503, "runtime_suspended",
+                "Runtime GPU VRAM is yielded" +
+                (rtSnap.reason.empty() ? std::string{} : (" (reason=" + rtSnap.reason + ")")) +
+                "; call POST /api/runtime/resume to wake");
+        }
+        bool plannedLlm = false;
+        {
+            std::lock_guard<std::mutex> lock(configMutex_);
+            plannedLlm = plannedModalities_.llm;
+        }
+        if (!plannedLlm) {
+            throw ApiError(503, "model_not_loaded", "No LLM chat model is loaded");
+        }
+        allowDeferredAutoResume = true;
+    } else if (powerState == RuntimePowerState::Failed) {
+        allowDeferredAutoResume = true;
+    }
+
     const auto snapClients = workerPool_.SnapshotClients();
     const auto tok = GetTokenizer();
     const auto diffusion = DiffusionWorker();
     const bool hasSharedLlm = !snapClients.empty() && static_cast<bool>(tok);
     const bool hasDiffusionLlm = static_cast<bool>(diffusion);
-    if (!hasSharedLlm && !hasDiffusionLlm)
-        throw ApiError(503, "model_not_loaded", "No LLM chat model is loaded");
     size_t healthyLlmWorkers = 0;
     std::string primaryEpoch;
-    if (hasSharedLlm) {
-        for (const auto& c : snapClients) {
-            if (!c) continue;
-            const auto s = c->Snapshot();
-            if (s.status == wire::DomainStatus::Ready) {
-                ++healthyLlmWorkers;
-                if (primaryEpoch.empty()) primaryEpoch = s.epoch;
+    if (!allowDeferredAutoResume) {
+        if (!hasSharedLlm && !hasDiffusionLlm)
+            throw ApiError(503, "model_not_loaded", "No LLM chat model is loaded");
+        if (hasSharedLlm) {
+            for (const auto& c : snapClients) {
+                if (!c) continue;
+                const auto s = c->Snapshot();
+                if (s.status == wire::DomainStatus::Ready) {
+                    ++healthyLlmWorkers;
+                    if (primaryEpoch.empty()) primaryEpoch = s.epoch;
+                }
             }
+            if (healthyLlmWorkers == 0)
+                throw ApiError(503, "worker_unavailable", "The inference service is not ready");
         }
-        if (healthyLlmWorkers == 0)
-            throw ApiError(503, "worker_unavailable", "The inference service is not ready");
+        if (hasDiffusionLlm && !diffusion->IsHealthy())
+            throw ApiError(503, "worker_unavailable", "DiffusionGemma worker is not healthy");
     }
-    if (hasDiffusionLlm && !diffusion->IsHealthy())
-        throw ApiError(503, "worker_unavailable", "DiffusionGemma worker is not healthy");
     auto connection = request->getConnectionPtr().lock();
     if (!connection || !connection->connected()) return;
     if (ContentTypeBase(request->getHeader("content-type")) != "application/json")
@@ -2628,7 +2863,9 @@ void RequestRunner::Handle(const drogon::HttpRequestPtr& request, HttpReply call
     if (request->body().size() > bodyLimit)
         throw ApiError(413, "request_too_large", "The JSON body exceeds the configured limit");
     ChatIdentity identity;
-    const std::string epochTag = hasSharedLlm ? primaryEpoch.substr(0, 12) : "diffusionv1";
+    const std::string epochTag = (hasSharedLlm && !primaryEpoch.empty())
+        ? primaryEpoch.substr(0, 12)
+        : (allowDeferredAutoResume ? "resumingv1" : "diffusionv1");
     identity.id = (isTextCompletion ? std::string("cmpl-") : std::string("chatcmpl-")) +
                   epochTag + "-" + std::to_string(++nextId_);
     identity.model = snap->options.modelId;
@@ -2640,9 +2877,11 @@ void RequestRunner::Handle(const drogon::HttpRequestPtr& request, HttpReply call
         std::lock_guard<std::mutex> lock(requestMutex_);
         const auto occupied = std::count_if(active_.begin(), active_.end(),
             [](const auto& entry) { return entry.second.run->UsesInferenceSlot(); });
-        const size_t effectiveMaxSlots = hasSharedLlm
-            ? healthyLlmWorkers * static_cast<size_t>(snap->options.maxSessions)
-            : static_cast<size_t>(snap->options.maxSessions);
+        const size_t effectiveMaxSlots = allowDeferredAutoResume
+            ? static_cast<size_t>(snap->options.TotalMaxSessions())
+            : (hasSharedLlm
+                ? healthyLlmWorkers * static_cast<size_t>(snap->options.maxSessions)
+                : static_cast<size_t>(snap->options.maxSessions));
         if (stopping_.load() || static_cast<size_t>(occupied) >= effectiveMaxSlots) {
             ++rejected_;
             throw ApiError(429, "server_busy", "All request slots are occupied; retry after a request finishes");
@@ -3216,6 +3455,7 @@ Json::Value RequestRunner::BuildReadyEventJson() const {
 
 void RequestRunner::BeginShutdown() {
     stopping_.store(true);
+    runtimeLifecycle_.MarkStopping();
     workerPool_.SetStopping(true);
     std::vector<std::shared_ptr<RequestRun>> runs;
     std::vector<trantor::TcpConnectionPtr> sockets;
@@ -3248,6 +3488,8 @@ bool RequestRunner::FinishShutdown() {
     if (align) align->Shutdown();
     if (tts) tts->Shutdown();
     if (yolo) yolo->Shutdown();
+    workerPool_.FlushStateCache();
+    controlPool_.Stop();
     pool_.Stop();
     mediaPool_.Stop();
     const auto drainTimeout = DrainTimeout();
@@ -3458,12 +3700,25 @@ Json::Value RequestRunner::Report() const {
             value["initializing"] = true;
         }
     } else {
-        value["status"] = allHealthy && !isStopping ? "ok" :
-            isStopping && (allHealthy || someLlmHealthy) ? "stopping" :
-            (someLlmHealthy && mediaHealthy) ? "degraded" :
-            (hasLlmClients || snapDiffusion) ? std::string(wire::to_string(llmStatus)) : "faulted";
+        const auto rtStatus = runtimeLifecycle_.Status();
+        if (!isStopping && rtStatus.state == RuntimePowerState::Suspended) {
+            value["status"] = "suspended";
+        } else if (!isStopping && rtStatus.state == RuntimePowerState::Draining) {
+            value["status"] = "draining";
+        } else if (!isStopping && rtStatus.state == RuntimePowerState::Suspending) {
+            value["status"] = "suspending";
+        } else if (!isStopping && rtStatus.state == RuntimePowerState::Resuming) {
+            value["status"] = "resuming";
+        } else {
+            value["status"] = allHealthy && !isStopping ? "ok" :
+                isStopping && (allHealthy || someLlmHealthy) ? "stopping" :
+                (someLlmHealthy && mediaHealthy) ? "degraded" :
+                (hasLlmClients || snapDiffusion) ? std::string(wire::to_string(llmStatus)) : "faulted";
+        }
         value["initializing"] = false;
     }
+    value["runtime"] = GetRuntimeStatusJson();
+    value["state_cache"] = GetCacheStatusJson();
     value["init_stage"] = snapInitStage;
     value["init_detail"] = snapInitDetail;
     value["planned_modalities"]["llm"] = snapPlanned.llm;
@@ -3814,5 +4069,442 @@ Json::Value RequestRunner::TelemetryReport() const {
     // 6. Serialize JSON completely outside all mutexes.
     return ServerTelemetryCollector::SerializeTelemetrySnapshot(snap);
 }
+// ---------------------------------------------------------------------------
+// Runtime Lifecycle (VRAM Yield / Resume) & Session State Cache Control Plane
+// ---------------------------------------------------------------------------
+
+void RequestRunner::InitStateCacheAndLifecycle() {
+    StateCacheConfig cacheCfg;
+    cacheCfg.ramBytes = static_cast<size_t>(options_.cacheRamMb) << 20;
+    cacheCfg.diskBytes = static_cast<size_t>(options_.cacheDiskMb) << 20;
+    cacheCfg.enabled = (cacheCfg.ramBytes > 0 || cacheCfg.diskBytes > 0);
+    cacheCfg.diskMinTokens = static_cast<size_t>(options_.cacheDiskMinTokens);
+    cacheCfg.diskDir = options_.cacheDir.empty()
+        ? (std::filesystem::temp_directory_path() / "aila_state_cache")
+        : options_.cacheDir;
+    if (!aila::env::read_flag("AILA_STATE_FILE_TRANSFER", true)) {
+        cacheCfg.directFileThresholdBytes = static_cast<size_t>(-1);
+    }
+    workerPool_.ConfigureStateCache(
+        std::move(cacheCfg),
+        options_.modelId + "|" + options_.backend + "|" + options_.kvType);
+
+    uint64_t marginMb = 512;
+    if (const auto raw = ReadProcessEnvUtf8("AILA_VRAM_YIELD_PREFLIGHT_MARGIN_MB")) {
+        try {
+            const auto parsed = std::stoull(*raw);
+            if (parsed <= 65536) marginMb = parsed;
+        } catch (...) {}
+    }
+    runtimeLifecycle_.SetDefaultAutoResume(options_.vramYieldAutoResume);
+    runtimeLifecycle_.SetPreflightMarginBytes(marginMb << 20);
+
+    RuntimeLifecycleHooks hooks;
+    hooks.activeRequestCount = [this]() -> size_t {
+        return ActiveInferenceCount() + mediaJobs_.ActiveCount();
+    };
+    hooks.cancelActiveRequests = [this](const std::string& reason) {
+        std::vector<std::shared_ptr<RequestRun>> runs;
+        {
+            std::lock_guard<std::mutex> lock(requestMutex_);
+            for (const auto& entry : active_) {
+                if (entry.second.run) runs.push_back(entry.second.run);
+            }
+        }
+        for (auto& r : runs) {
+            r->Cancel(reason);
+        }
+    };
+    hooks.preserveSessions = [this](const YieldRequest& req) -> SessionPreserveSummary {
+        return workerPool_.PreserveAllCachedSessionsForYield(req);
+    };
+    hooks.shutdownWorkers = [this](YieldScope scope, std::string& errOut) -> bool {
+        return ShutdownWorkersForScope(scope, 30s, errOut);
+    };
+    hooks.releaseKvAndTrimWorkers = [this](YieldScope scope, std::string& errOut) -> bool {
+        if (scope == YieldScope::Media) return true;
+        return workerPool_.ReleaseAllCachedSessionsAndTrim(15s, errOut);
+    };
+    hooks.respawnWorkers = [this](YieldLevel level,
+                                  YieldScope scope,
+                                  RestoreSessionPolicy policy,
+                                  size_t& restoredOut,
+                                  std::string& errOut) -> bool {
+        restoredOut = 0;
+        if (level == YieldLevel::FullVramYield) {
+            if (!LaunchWorkersForScope(scope, stopping_, nullptr, false, errOut)) {
+                return false;
+            }
+        }
+        if (policy != RestoreSessionPolicy::None && scope != YieldScope::Media) {
+            restoredOut = workerPool_.RestoreYieldPreservedSessions(policy, 60s);
+        }
+        return true;
+    };
+    hooks.probeVram = [this]() -> VramObservation {
+        return ProbeVramObservation();
+    };
+    runtimeLifecycle_.SetHooks(std::move(hooks));
+}
+
+bool RequestRunner::PostControlJob(std::function<void()> job) {
+    return controlPool_.Post(std::move(job));
+}
+
+EnsureActiveResult RequestRunner::EnsureRuntimeActiveForRequest(std::chrono::milliseconds waitBudget) {
+    return runtimeLifecycle_.EnsureActiveForRequest(waitBudget);
+}
+
+void RequestRunner::CheckMediaAdmissionOrThrow() const {
+    const auto powerState = runtimeLifecycle_.StateFast();
+    if (powerState == RuntimePowerState::Draining || powerState == RuntimePowerState::Suspending) {
+        throw ApiError(503, "runtime_suspending", "Runtime is yielding GPU VRAM; retry shortly");
+    }
+    if (powerState == RuntimePowerState::Suspended) {
+        const auto rtSnap = runtimeLifecycle_.Status();
+        if (rtSnap.yieldScope == YieldScope::Llm) {
+            return; // Media workers were not yielded.
+        }
+        const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+        const bool leaseBlocking = !rtSnap.autoResume ||
+            (!rtSnap.leaseId.empty() && rtSnap.leaseExpiresAtMs > nowMs);
+        if (leaseBlocking) {
+            throw ApiError(503, "runtime_suspended",
+                "Runtime GPU VRAM is yielded" +
+                (rtSnap.reason.empty() ? std::string{} : (" (reason=" + rtSnap.reason + ")")) +
+                "; call POST /api/runtime/resume to wake");
+        }
+    }
+}
+
+VramObservation RequestRunner::ProbeVramObservation() {
+    VramObservation obs;
+    try {
+        std::vector<std::string> luids = telemetry_.BuildEffectiveL0LuidOrder(workerPool_.SnapshotLogSources());
+        if (luids.empty()) {
+            std::lock_guard<std::mutex> lock(configMutex_);
+            luids = lastKnownL0Luids_;
+        }
+        HardwareSnapshot raw;
+        {
+            std::lock_guard<std::mutex> lock(vramProbeMutex_);
+            if (!vramProbeSampler_) {
+                vramProbeSampler_ = std::make_unique<SystemTelemetrySampler>();
+            }
+            raw = vramProbeSampler_->Sample();
+        }
+        const HardwareSnapshot filtered = FilterAndOrderHardwareGpus(
+            raw, luids, ServerTelemetryCollector::HasUserTelemetryGpuOverride());
+        const uint64_t budget = filtered.vramBudgetBytes > 0
+            ? filtered.vramBudgetBytes
+            : filtered.vramTotalBytes;
+        if (budget > 0) {
+            obs.valid = true;
+            obs.usedBytes = filtered.vramUsedBytes;
+            obs.budgetBytes = budget;
+            obs.availableBytes = budget > filtered.vramUsedBytes
+                ? (budget - filtered.vramUsedBytes) : 0;
+        }
+    } catch (...) {
+        obs.valid = false;
+    }
+    return obs;
+}
+
+Json::Value RequestRunner::SerializeRuntimeLifecycleStatus(const RuntimeLifecycleStatus& st) {
+    Json::Value out(Json::objectValue);
+    out["state"] = std::string(ToString(st.state));
+    out["yield_level"] = static_cast<int>(st.yieldLevel);
+    out["yield_level_name"] = std::string(ToString(st.yieldLevel));
+    out["yield_scope"] = std::string(ToString(st.yieldScope));
+    out["snapshot_tier"] = std::string(ToString(st.snapshotTier));
+    out["auto_resume"] = st.autoResume;
+    out["lease_id"] = st.leaseId;
+    out["reason"] = st.reason;
+    out["lease_expires_at_ms"] = Json::UInt64(st.leaseExpiresAtMs);
+    out["suspended_at_ms"] = Json::UInt64(st.suspendedAtMs);
+    out["last_resume_ms"] = Json::UInt64(st.lastResumeMs);
+    out["preserved_sessions"] = Json::UInt64(st.preservedSessions);
+    out["last_restored_sessions"] = Json::UInt64(st.lastRestoredSessions);
+    out["exported_bytes"] = Json::UInt64(st.exportedBytes);
+    out["vram_before_bytes"] = Json::UInt64(st.vramBeforeBytes);
+    out["vram_after_bytes"] = Json::UInt64(st.vramAfterBytes);
+    out["vram_reclaimed_bytes"] = Json::UInt64(st.vramReclaimedBytes);
+    out["required_resume_vram_bytes"] = Json::UInt64(st.requiredResumeVramBytes);
+    out["yield_count"] = Json::UInt64(st.yieldCount);
+    out["resume_count"] = Json::UInt64(st.resumeCount);
+    if (!st.lastError.empty()) {
+        out["last_error"] = st.lastError;
+    }
+    return out;
+}
+
+Json::Value RequestRunner::GetRuntimeStatusJson() const {
+    return SerializeRuntimeLifecycleStatus(runtimeLifecycle_.Status());
+}
+
+LifecycleOpResult RequestRunner::HandleRuntimeYield(std::string_view body) {
+    YieldRequest req;
+    const auto cfgSnap = SnapshotConfig();
+    req.autoResume = cfgSnap->options.vramYieldAutoResume;
+
+    if (!body.empty()) {
+        StrictJsonParseOptions parseOpts;
+        parseOpts.maxBytes = 64 * 1024;
+        const Json::Value json = ParseStrictJsonObject(body, parseOpts);
+        if (json.isMember("level")) {
+            if (json["level"].isInt() || json["level"].isUInt()) {
+                const int lv = json["level"].asInt();
+                if (lv == 1) req.level = YieldLevel::KvOnly;
+                else if (lv == 2) req.level = YieldLevel::FullVramYield;
+                else throw ApiError(400, "invalid_parameter", "level must be 1 or 2", "level");
+            } else if (json["level"].isString()) {
+                const auto parsed = ParseYieldLevel(json["level"].asString());
+                if (!parsed) throw ApiError(400, "invalid_parameter", "level must be 1/kv_only or 2/full_vram_yield", "level");
+                req.level = *parsed;
+            } else {
+                throw ApiError(400, "invalid_parameter", "level must be integer or string", "level");
+            }
+        }
+        if (json.isMember("scope")) {
+            if (!json["scope"].isString()) throw ApiError(400, "invalid_parameter", "scope must be string", "scope");
+            const auto parsed = ParseYieldScope(json["scope"].asString());
+            if (!parsed) throw ApiError(400, "invalid_parameter", "scope must be all, llm, or media", "scope");
+            req.scope = *parsed;
+        }
+        if (json.isMember("drain_policy")) {
+            if (!json["drain_policy"].isString()) throw ApiError(400, "invalid_parameter", "drain_policy must be string", "drain_policy");
+            const auto parsed = ParseDrainPolicy(json["drain_policy"].asString());
+            if (!parsed) throw ApiError(400, "invalid_parameter", "drain_policy must be wait or cancel", "drain_policy");
+            req.drainPolicy = *parsed;
+        }
+        if (json.isMember("cancel_on_drain_timeout")) {
+            if (!json["cancel_on_drain_timeout"].isBool()) throw ApiError(400, "invalid_parameter", "cancel_on_drain_timeout must be boolean", "cancel_on_drain_timeout");
+            req.cancelOnDrainTimeout = json["cancel_on_drain_timeout"].asBool();
+        }
+        if (json.isMember("drain_timeout_ms")) {
+            if (!json["drain_timeout_ms"].isUInt64() && !json["drain_timeout_ms"].isInt64()) {
+                throw ApiError(400, "invalid_parameter", "drain_timeout_ms must be integer", "drain_timeout_ms");
+            }
+            req.drainTimeoutMs = static_cast<uint64_t>(std::max<int64_t>(0, json["drain_timeout_ms"].asInt64()));
+        }
+        if (json.isMember("allow_state_loss")) {
+            if (!json["allow_state_loss"].isBool()) throw ApiError(400, "invalid_parameter", "allow_state_loss must be boolean", "allow_state_loss");
+            req.allowStateLoss = json["allow_state_loss"].asBool();
+        }
+        if (json.isMember("snapshot_tier")) {
+            if (!json["snapshot_tier"].isString()) throw ApiError(400, "invalid_parameter", "snapshot_tier must be string", "snapshot_tier");
+            const auto parsed = ParseYieldSnapshotTier(json["snapshot_tier"].asString());
+            if (!parsed) throw ApiError(400, "invalid_parameter", "snapshot_tier must be auto, ram, or disk", "snapshot_tier");
+            req.snapshotTier = *parsed;
+        }
+        if (json.isMember("auto_resume")) {
+            if (!json["auto_resume"].isBool()) throw ApiError(400, "invalid_parameter", "auto_resume must be boolean", "auto_resume");
+            req.autoResume = json["auto_resume"].asBool();
+        }
+        if (json.isMember("lease_ttl_ms")) {
+            if (!json["lease_ttl_ms"].isUInt64() && !json["lease_ttl_ms"].isInt64()) {
+                throw ApiError(400, "invalid_parameter", "lease_ttl_ms must be integer", "lease_ttl_ms");
+            }
+            req.leaseTtlMs = static_cast<uint64_t>(std::max<int64_t>(0, json["lease_ttl_ms"].asInt64()));
+        }
+        if (json.isMember("reason")) {
+            if (!json["reason"].isString()) throw ApiError(400, "invalid_parameter", "reason must be string", "reason");
+            req.reason = json["reason"].asString().substr(0, 256);
+        }
+    }
+    return runtimeLifecycle_.YieldRuntime(req);
+}
+
+LifecycleOpResult RequestRunner::HandleRuntimeResume(std::string_view body) {
+    ResumeRequest req;
+    if (!body.empty()) {
+        StrictJsonParseOptions parseOpts;
+        parseOpts.maxBytes = 64 * 1024;
+        const Json::Value json = ParseStrictJsonObject(body, parseOpts);
+        if (json.isMember("lease_id")) {
+            if (!json["lease_id"].isString()) throw ApiError(400, "invalid_parameter", "lease_id must be string", "lease_id");
+            req.leaseId = json["lease_id"].asString();
+        }
+        if (json.isMember("force")) {
+            if (!json["force"].isBool()) throw ApiError(400, "invalid_parameter", "force must be boolean", "force");
+            req.force = json["force"].asBool();
+        }
+        if (json.isMember("restore_sessions")) {
+            if (!json["restore_sessions"].isString()) throw ApiError(400, "invalid_parameter", "restore_sessions must be string", "restore_sessions");
+            const auto parsed = ParseRestoreSessionPolicy(json["restore_sessions"].asString());
+            if (!parsed) throw ApiError(400, "invalid_parameter", "restore_sessions must be on_demand, eager_top1, or eager_all", "restore_sessions");
+            req.restoreSessions = *parsed;
+        }
+        if (json.isMember("timeout_ms")) {
+            if (!json["timeout_ms"].isUInt64() && !json["timeout_ms"].isInt64()) {
+                throw ApiError(400, "invalid_parameter", "timeout_ms must be integer", "timeout_ms");
+            }
+            req.timeoutMs = static_cast<uint64_t>(std::max<int64_t>(1000, json["timeout_ms"].asInt64()));
+        }
+    }
+    return runtimeLifecycle_.Resume(req);
+}
+
+static uint64_t ParseCacheEntryId(const Json::Value& json) {
+    if (json.isMember("id")) {
+        if (json["id"].isUInt64()) return json["id"].asUInt64();
+        if (json["id"].isInt64() && json["id"].asInt64() >= 0) return static_cast<uint64_t>(json["id"].asInt64());
+        if (json["id"].isString()) {
+            const std::string s = json["id"].asString();
+            uint64_t v = 0;
+            const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
+            if (res.ec == std::errc{} && res.ptr == s.data() + s.size()) return v;
+        }
+        throw ApiError(400, "invalid_parameter", "id must be an unsigned integer", "id");
+    }
+    if (json.isMember("key") && json["key"].isString()) {
+        const std::string s = json["key"].asString();
+        uint64_t v = 0;
+        const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
+        if (res.ec == std::errc{} && res.ptr == s.data() + s.size()) return v;
+        throw ApiError(400, "invalid_parameter", "key must be an unsigned integer entry id", "key");
+    }
+    throw ApiError(400, "invalid_parameter", "Missing required entry id", "id");
+}
+
+Json::Value RequestRunner::GetCacheStatusJson() const {
+    const auto cfg = workerPool_.StateCacheConfigSnapshot();
+    const auto stats = workerPool_.StateCacheStatsSnapshot();
+    Json::Value out(Json::objectValue);
+    out["enabled"] = cfg.enabled;
+    out["ram_enabled"] = cfg.enabled && cfg.ramBytes > 0;
+    out["disk_enabled"] = cfg.enabled && cfg.diskBytes > 0;
+    out["ram_max_bytes"] = Json::UInt64(cfg.ramBytes);
+    out["disk_max_bytes"] = Json::UInt64(cfg.diskBytes);
+    out["disk_min_tokens"] = Json::UInt64(cfg.diskMinTokens);
+    out["disk_dir"] = cfg.diskDir.u8string();
+    out["ram_used_bytes"] = Json::UInt64(stats.ramBytes);
+    out["ram_entries"] = Json::UInt64(stats.ramEntries);
+    out["disk_used_bytes"] = Json::UInt64(stats.diskBytes);
+    out["disk_entries"] = Json::UInt64(stats.diskEntries);
+    out["pinned_entries"] = Json::UInt64(stats.pinnedEntries);
+    out["yield_preserved_entries"] = Json::UInt64(stats.yieldPreservedEntries);
+    out["restore_hits"] = Json::UInt64(stats.restoreHits);
+    out["partial_restore_hits"] = Json::UInt64(stats.partialRestoreHits);
+    out["restore_misses"] = Json::UInt64(stats.restoreMisses);
+    out["spills_stored"] = Json::UInt64(stats.spillsStored);
+    out["direct_file_spills"] = Json::UInt64(stats.directFileSpills);
+    out["ram_evictions"] = Json::UInt64(stats.ramEvictions);
+    out["disk_evictions"] = Json::UInt64(stats.diskEvictions);
+    out["checksum_failures"] = Json::UInt64(stats.checksumFailures);
+    out["restore_failures"] = Json::UInt64(stats.restoreFailures);
+    out["disk_writes"] = Json::UInt64(stats.diskWrites);
+    out["disk_write_failures"] = Json::UInt64(stats.diskWriteFailures);
+    out["disk_reads"] = Json::UInt64(stats.diskReads);
+    out["disk_pending_bytes"] = Json::UInt64(stats.diskPendingBytes);
+    return out;
+}
+
+Json::Value RequestRunner::GetCacheEntriesJson() const {
+    const auto entries = workerPool_.StateStore().ListEntries();
+    Json::Value out(Json::objectValue);
+    out["count"] = Json::UInt64(entries.size());
+    Json::Value arr(Json::arrayValue);
+    for (const auto& e : entries) {
+        Json::Value item(Json::objectValue);
+        item["id"] = Json::UInt64(e.id);
+        item["key"] = std::to_string(e.id);
+        item["in_ram"] = e.inRam;
+        item["on_disk"] = e.onDisk;
+        item["tier"] = e.inRam ? (e.onDisk ? "ram+disk" : "ram") : "disk";
+        item["truncation_mode"] = std::string(aila::state::ToString(e.truncationMode));
+        item["token_count"] = Json::UInt64(e.tokenCount);
+        item["byte_size"] = Json::UInt64(e.payloadBytes);
+        item["hit_count"] = Json::UInt64(e.hitCount);
+        item["pinned"] = e.pinned;
+        item["yield_preserved"] = e.yieldPreserved;
+        item["has_draft_state"] = e.hasDraftState;
+        item["checkpoint_count"] = Json::UInt64(e.checkpointCount);
+        item["created_at_ms"] = Json::UInt64(e.createdAtMs);
+        item["last_used_seq"] = Json::UInt64(e.lastUsedSeq);
+        arr.append(std::move(item));
+    }
+    out["entries"] = std::move(arr);
+    return out;
+}
+
+Json::Value RequestRunner::HandleCacheFlush() {
+    const auto res = workerPool_.StateStore().FlushAllToDisk(true);
+    workerPool_.FlushStateCache();
+    Json::Value out(Json::objectValue);
+    out["ok"] = true;
+    out["scheduled_count"] = Json::UInt64(res.scheduledCount);
+    out["flushed_bytes"] = Json::UInt64(res.flushedBytes);
+    out["status"] = GetCacheStatusJson();
+    return out;
+}
+
+Json::Value RequestRunner::HandleCachePin(std::string_view body) {
+    StrictJsonParseOptions parseOpts;
+    parseOpts.maxBytes = 64 * 1024;
+    const Json::Value json = ParseStrictJsonObject(body, parseOpts);
+    const uint64_t id = ParseCacheEntryId(json);
+    const bool pinned = json.isMember("pinned") ? json["pinned"].asBool() : true;
+    if (!workerPool_.StateStore().SetPinned(id, pinned)) {
+        throw ApiError(404, "not_found", "Cache entry not found");
+    }
+    Json::Value out(Json::objectValue);
+    out["ok"] = true;
+    out["id"] = Json::UInt64(id);
+    out["pinned"] = pinned;
+    return out;
+}
+
+Json::Value RequestRunner::HandleCacheEvict(std::string_view body) {
+    StrictJsonParseOptions parseOpts;
+    parseOpts.maxBytes = 64 * 1024;
+    const Json::Value json = ParseStrictJsonObject(body, parseOpts);
+    const bool includePinned = json.isMember("include_pinned") && json["include_pinned"].asBool();
+    if (json.isMember("all") && json["all"].asBool()) {
+        StateClearScope scope = StateClearScope::All;
+        if (json.isMember("scope") && json["scope"].isString()) {
+            const std::string sc = json["scope"].asString();
+            if (sc == "ram") scope = StateClearScope::Ram;
+            else if (sc == "disk") scope = StateClearScope::Disk;
+        }
+        const auto res = workerPool_.StateStore().Clear(scope, includePinned);
+        Json::Value out(Json::objectValue);
+        out["ok"] = true;
+        out["evicted"] = Json::UInt64(res.evictedCount);
+        out["freed_ram_bytes"] = Json::UInt64(res.freedRamBytes);
+        out["freed_disk_bytes"] = Json::UInt64(res.freedDiskBytes);
+        return out;
+    }
+    const uint64_t id = ParseCacheEntryId(json);
+    if (!workerPool_.StateStore().Evict(id, includePinned)) {
+        throw ApiError(404, "not_found", "Cache entry not found");
+    }
+    Json::Value out(Json::objectValue);
+    out["ok"] = true;
+    out["evicted"] = Json::UInt64(1);
+    return out;
+}
+
+Json::Value RequestRunner::HandleCacheDelete(std::string_view key, bool includePinned) {
+    Json::Value out(Json::objectValue);
+    out["ok"] = true;
+    if (!key.empty()) {
+        uint64_t id = 0;
+        const auto res = std::from_chars(key.data(), key.data() + key.size(), id);
+        if (res.ec != std::errc{} || res.ptr != key.data() + key.size()) {
+            throw ApiError(400, "invalid_parameter", "key must be an unsigned integer entry id", "key");
+        }
+        out["evicted"] = Json::UInt64(workerPool_.StateStore().Evict(id, includePinned) ? 1 : 0);
+    } else {
+        const auto res = workerPool_.StateStore().Clear(StateClearScope::All, includePinned);
+        out["evicted"] = Json::UInt64(res.evictedCount);
+        out["freed_ram_bytes"] = Json::UInt64(res.freedRamBytes);
+        out["freed_disk_bytes"] = Json::UInt64(res.freedDiskBytes);
+    }
+    return out;
+}
 
 } // namespace aila::server
+
