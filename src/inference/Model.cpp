@@ -6,6 +6,9 @@
 #include "base/EnvUtils.hpp"
 #include "core/ExecutionPolicy.hpp"
 #include "base/Profiling.hpp"
+#include "base/SessionStateEnvelope.hpp"
+#include <filesystem>
+#include <fstream>
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 #include "memory/SessionMemory.hpp"
@@ -211,6 +214,10 @@ struct LoadedModelState {
     std::unique_ptr<ModelWeights> weights;
     std::unique_ptr<IModelBackend> backend;
     std::unique_ptr<ExecutionWorkspace> workspace;
+    std::array<uint8_t, 32> stateFingerprintBytes{};
+    std::string stateFingerprintHex;
+    std::array<uint8_t, 32> draftFingerprintBytes{};
+    bool hasDraftFingerprint = false;
 
     ~LoadedModelState() {
         if (!device) return;
@@ -243,6 +250,7 @@ public:
           batchCap(model->backend ? model->backend->AsBatchDecodeCapability() : nullptr),
           specCap(model->backend ? model->backend->AsSpeculativeCapability() : nullptr),
           residencyCap(model->backend ? model->backend->AsResidencyCapability() : nullptr),
+        stateSnapCap(model->backend ? model->backend->AsStateSnapshotCapability() : nullptr),
           visionCap(model->backend ? model->backend->AsVisionCapability() : nullptr),
           ppCap(model->backend ? model->backend->AsPipelineParallelCapability() : nullptr) {}
 
@@ -424,26 +432,160 @@ public:
     }
 
     bool SupportsStateTransfer() const noexcept override {
-        return residencyCap != nullptr && residencyCap->SupportsStateTransfer();
+        return (stateSnapCap != nullptr && stateSnapCap->SupportsStateSnapshot()) ||
+               (residencyCap != nullptr && residencyCap->SupportsStateTransfer());
+    }
+
+    StateSnapshotMeta DescribeStateSnapshot() const override {
+        StateSnapshotMeta meta;
+        meta.stateFingerprint = model->stateFingerprintHex;
+        if (stateSnapCap && stateSnapCap->SupportsStateSnapshot()) {
+            DeviceState::LifecycleLock lock(*model->device);
+            model->device->CheckUsable();
+            const auto desc = stateSnapCap->DescribeStateSnapshot(*cache);
+            meta.supported = desc.supported;
+            meta.supportsVisionMrope = desc.supportsVisionMrope;
+            meta.supportsPipelineParallel = desc.supportsPipelineParallel;
+            meta.truncationMode = desc.truncationMode;
+            meta.checkpointLengths = desc.checkpointLengths;
+            size_t est = aila::state::ComputeEnvelopeMetadataBytes(
+                8u, static_cast<uint32_t>(desc.checkpointLengths.size()));
+            est = aila::memory::checked_memory_sum(est, aila::state::AlignUp64(desc.estimatedPayloadBytes) + 512u);
+            if (cache->CurrentLength() > 0 && specCap && specState) {
+                const size_t draftEst = specCap->EstimatePdDraftBytes(*cache, *specState);
+                if (draftEst > 0) {
+                    meta.hasDraftState = true;
+                    est = aila::memory::checked_memory_sum(est, aila::state::AlignUp64(draftEst + 64u) + 64u);
+                }
+            }
+            meta.estimatedBytes = est;
+            return meta;
+        }
+        if (residencyCap && residencyCap->SupportsStateTransfer()) {
+            DeviceState::LifecycleLock lock(*model->device);
+            model->device->CheckUsable();
+            meta.supported = true;
+            meta.truncationMode = aila::state::StateTruncationMode::Checkpoints;
+            size_t total = residencyCap->EstimateStateTransferBytes(*cache);
+            if (cache->CurrentLength() > 0 && specCap && specState) {
+                const size_t draftEst = specCap->EstimatePdDraftBytes(*cache, *specState);
+                meta.hasDraftState = draftEst > 0;
+                total = aila::memory::checked_memory_sum(total, draftEst);
+            }
+            meta.estimatedBytes = total;
+        }
+        return meta;
     }
 
     size_t EstimateStateTransferBytes() const override {
-        if (!residencyCap || !residencyCap->SupportsStateTransfer()) {
-            throw Error(ErrorCode::UnsupportedModel, "Model does not support PD state transfer");
+        if (!SupportsStateTransfer()) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support session state transfer");
         }
-        DeviceState::LifecycleLock lock(*model->device);
-        model->device->CheckUsable();
-        size_t total = residencyCap->EstimateStateTransferBytes(*cache);
-        if (cache->CurrentLength() > 0 && specCap && specState) {
-            total = aila::memory::checked_memory_sum(
-                total, specCap->EstimatePdDraftBytes(*cache, *specState));
+        return DescribeStateSnapshot().estimatedBytes;
+    }
+
+    size_t ExportUnifiedEnvelopeLocked(aila::state::IStateSink& sink, StateSnapshotMeta* outMeta) {
+        auto& device = *model->device;
+        const auto desc = stateSnapCap->DescribeStateSnapshot(*cache);
+        if (!desc.supported) {
+            throw Error(ErrorCode::UnsupportedModel, "Session does not support state snapshot export");
         }
-        return total;
+        aila::state::StateEnvelopeBuilder::InitParams init;
+        init.modelFamilyId = desc.modelFamilyId;
+        init.familyCodecVersion = desc.familyCodecVersion;
+        init.truncationMode = desc.truncationMode;
+        init.kvDtype = desc.kvDtype;
+        init.flags = desc.supportsPipelineParallel
+            ? aila::state::EnvelopeFlags::kPipelineLogicalLayers
+            : aila::state::EnvelopeFlags::kNone;
+        init.contextLength = static_cast<uint32_t>(std::max(0, cache->CurrentLength()));
+        init.numLayers = desc.numLayers;
+        init.reservedSectionSlots = 8;
+        init.baseFingerprint = model->stateFingerprintBytes;
+        init.checkpointLengths = desc.checkpointLengths;
+
+        aila::state::StateEnvelopeBuilder builder(sink, init);
+        stateSnapCap->ExportModelSections(device.context, *cache, builder);
+
+        bool wroteDraft = false;
+        const int curLen = cache->CurrentLength();
+        if (curLen > 0 && specCap && specState) {
+            const size_t draftCap = specCap->EstimatePdDraftBytes(*cache, *specState);
+            if (draftCap > 0) {
+                std::vector<uint8_t> draftBuf(draftCap);
+                uint32_t draftFlag = 0;
+                const size_t draftWritten = specCap->ExportPdDraftState(
+                    device.context, *cache, *specState, draftBuf.data(), draftBuf.size(), &draftFlag);
+                if (draftWritten > 0) {
+                    builder.AddFlags(aila::state::EnvelopeFlags::kHasDraft);
+                    builder.BeginSection(aila::state::StateSectionKind::SpeculativeDraft,
+                                         /*subId=*/draftFlag,
+                                         /*flags=*/model->hasDraftFingerprint ? 1u : 0u);
+                    builder.WriteSectionBytes(model->draftFingerprintBytes.data(), 32);
+                    builder.WriteSectionBytes(draftBuf.data(), draftWritten);
+                    builder.EndSection();
+                    wroteDraft = true;
+                }
+            }
+        }
+        const size_t totalBytes = builder.Finalize();
+        if (outMeta) {
+            outMeta->supported = true;
+            outMeta->supportsVisionMrope = desc.supportsVisionMrope;
+            outMeta->supportsPipelineParallel = desc.supportsPipelineParallel;
+            outMeta->hasDraftState = wroteDraft;
+            outMeta->truncationMode = desc.truncationMode;
+            outMeta->estimatedBytes = totalBytes;
+            outMeta->stateFingerprint = model->stateFingerprintHex;
+            outMeta->checkpointLengths = builder.Checkpoints();
+        }
+        return totalBytes;
+    }
+
+    void ImportUnifiedEnvelopeLocked(const aila::state::IStateSource& source) {
+        auto& device = *model->device;
+        aila::state::StateEnvelopeReader reader(source, /*verifyPayloadChecksum=*/true);
+        const auto& hdr = reader.Header();
+        const bool hdrHasFp = std::any_of(std::begin(hdr.baseFingerprint), std::end(hdr.baseFingerprint),
+                                          [](uint8_t b) { return b != 0; });
+        const bool modelHasFp = !model->stateFingerprintHex.empty();
+        if (hdrHasFp && modelHasFp &&
+            std::memcmp(hdr.baseFingerprint, model->stateFingerprintBytes.data(), 32) != 0) {
+            throw std::invalid_argument("Session state fingerprint mismatch");
+        }
+        const int importedLen = stateSnapCap->ImportModelSections(device.context, *cache, reader);
+        if (specCap && specState) {
+            bool draftRestored = false;
+            for (const auto& sec : reader.Summary().sections) {
+                if (sec.kind == static_cast<uint16_t>(aila::state::StateSectionKind::SpeculativeDraft) &&
+                    sec.storedBytes > 32) {
+                    auto draftPayload = reader.ReadSectionCopy(sec);
+                    const bool fpRequired = (sec.flags & 1u) != 0 && model->hasDraftFingerprint;
+                    const bool fpMatches = !fpRequired ||
+                        std::memcmp(draftPayload.data(), model->draftFingerprintBytes.data(), 32) == 0;
+                    if (fpMatches) {
+                        specCap->ImportPdDraftState(
+                            device.context, *specState,
+                            draftPayload.data() + 32, draftPayload.size() - 32,
+                            sec.subId, importedLen);
+                        draftRestored = true;
+                    }
+                    break;
+                }
+            }
+            if (!draftRestored) {
+                specCap->ImportPdDraftState(device.context, *specState, nullptr, 0, 0, importedLen);
+            }
+        }
     }
 
     size_t ExportState(void* dst, size_t capacity) override {
-        if (!residencyCap || !residencyCap->SupportsStateTransfer()) {
-            throw Error(ErrorCode::UnsupportedModel, "Model does not support PD state transfer");
+        return ExportStateWithMeta(dst, capacity, nullptr);
+    }
+
+    size_t ExportStateWithMeta(void* dst, size_t capacity, StateSnapshotMeta* outMeta) override {
+        if (!SupportsStateTransfer()) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support session state transfer");
         }
         auto& device = *model->device;
         DeviceState::LifecycleLock lock(device);
@@ -451,17 +593,32 @@ public:
         SyncPendingAuxL0();
         try {
             EnsureGpuResidentAndEvictIdlePeersLocked();
-            size_t written = residencyCap->ExportSessionState(device.context, *cache, dst, capacity);
-            const int curLen = cache->CurrentLength();
-            if (curLen > 0 && dst && written < capacity && specCap && specState) {
-                uint8_t* tailDst = static_cast<uint8_t*>(dst) + written;
-                const size_t tailCap = capacity - written;
-                uint32_t draftFlag = 0;
-                const size_t draftWritten = specCap->ExportPdDraftState(
-                    device.context, *cache, *specState, tailDst, tailCap, &draftFlag);
-                if (draftWritten > 0) {
-                    written += draftWritten;
-                    residencyCap->PatchExportedStateHeader(dst, written, draftFlag, draftWritten);
+            size_t written = 0;
+            if (stateSnapCap && stateSnapCap->SupportsStateSnapshot()) {
+                aila::state::MemoryStateSink sink(dst, capacity);
+                written = ExportUnifiedEnvelopeLocked(sink, outMeta);
+            } else {
+                written = residencyCap->ExportSessionState(device.context, *cache, dst, capacity);
+                const int curLen = cache->CurrentLength();
+                bool hasDraft = false;
+                if (curLen > 0 && dst && written < capacity && specCap && specState) {
+                    uint8_t* tailDst = static_cast<uint8_t*>(dst) + written;
+                    const size_t tailCap = capacity - written;
+                    uint32_t draftFlag = 0;
+                    const size_t draftWritten = specCap->ExportPdDraftState(
+                        device.context, *cache, *specState, tailDst, tailCap, &draftFlag);
+                    if (draftWritten > 0) {
+                        written += draftWritten;
+                        residencyCap->PatchExportedStateHeader(dst, written, draftFlag, draftWritten);
+                        hasDraft = true;
+                    }
+                }
+                if (outMeta) {
+                    outMeta->supported = true;
+                    outMeta->hasDraftState = hasDraft;
+                    outMeta->truncationMode = aila::state::StateTruncationMode::Checkpoints;
+                    outMeta->estimatedBytes = written;
+                    outMeta->stateFingerprint = model->stateFingerprintHex;
                 }
             }
             device.context.synchronize();
@@ -482,9 +639,67 @@ public:
         }
     }
 
+    size_t ExportStateToFile(const std::string& filePath, StateSnapshotMeta* outMeta = nullptr) override {
+        if (!SupportsStateTransfer()) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support session state transfer");
+        }
+        auto& device = *model->device;
+        DeviceState::LifecycleLock lock(device);
+        device.CheckUsable();
+        SyncPendingAuxL0();
+        try {
+            EnsureGpuResidentAndEvictIdlePeersLocked();
+            const auto path = std::filesystem::u8path(filePath);
+            size_t written = 0;
+            if (stateSnapCap && stateSnapCap->SupportsStateSnapshot()) {
+                aila::state::FileStateSink sink(path);
+                written = ExportUnifiedEnvelopeLocked(sink, outMeta);
+            } else {
+                const size_t est = residencyCap->EstimateStateTransferBytes(*cache) +
+                    ((cache->CurrentLength() > 0 && specCap && specState)
+                        ? specCap->EstimatePdDraftBytes(*cache, *specState) : 0);
+                std::vector<uint8_t> tmp(est);
+                written = residencyCap->ExportSessionState(device.context, *cache, tmp.data(), tmp.size());
+                if (cache->CurrentLength() > 0 && written < tmp.size() && specCap && specState) {
+                    uint32_t draftFlag = 0;
+                    const size_t draftWritten = specCap->ExportPdDraftState(
+                        device.context, *cache, *specState, tmp.data() + written, tmp.size() - written, &draftFlag);
+                    if (draftWritten > 0) {
+                        written += draftWritten;
+                        residencyCap->PatchExportedStateHeader(tmp.data(), written, draftFlag, draftWritten);
+                    }
+                }
+                aila::state::FileStateSink sink(path);
+                sink.Write(tmp.data(), written);
+                sink.Flush();
+                if (outMeta) {
+                    outMeta->supported = true;
+                    outMeta->truncationMode = aila::state::StateTruncationMode::Checkpoints;
+                    outMeta->estimatedBytes = written;
+                    outMeta->stateFingerprint = model->stateFingerprintHex;
+                }
+            }
+            device.context.synchronize();
+            device.CheckUsable();
+            return written;
+        } catch (const Error&) {
+            throw;
+        } catch (const std::invalid_argument& e) {
+            throw Error(ErrorCode::InvalidArgument, e.what());
+        } catch (const std::exception& e) {
+            device.RecordFaultNoThrow(e.what());
+            device.DrainNoThrow();
+            throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+        } catch (...) {
+            device.RecordFaultNoThrow("Unknown session file state export failure");
+            device.DrainNoThrow();
+            throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+        }
+    }
+
     void ImportState(const void* src, size_t size) override {
-        if (!residencyCap || !residencyCap->SupportsStateTransfer()) {
-            throw Error(ErrorCode::UnsupportedModel, "Model does not support PD state transfer");
+        if (!SupportsStateTransfer()) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support session state transfer");
         }
         auto& device = *model->device;
         DeviceState::LifecycleLock lock(device);
@@ -494,22 +709,30 @@ public:
         SyncPendingAuxL0();
         try {
             EnsureGpuResidentAndEvictIdlePeersLocked();
-            size_t baseConsumed = 0;
-            uint32_t hdrFlags = 0;
-            uint64_t hdrDraftBytes = 0;
-            residencyCap->ImportSessionState(
-                device.context, *cache, src, size, &baseConsumed, &hdrFlags, &hdrDraftBytes);
-            const int importedLen = cache->CurrentLength();
-            const uint8_t* tailSrc = (src && baseConsumed < size)
-                ? (static_cast<const uint8_t*>(src) + baseConsumed)
-                : nullptr;
-            size_t tailAvail = (baseConsumed < size) ? (size - baseConsumed) : 0;
-            if (hdrDraftBytes > 0 && hdrDraftBytes <= tailAvail) {
-                tailAvail = static_cast<size_t>(hdrDraftBytes);
-            }
-            if (specCap && specState) {
-                specCap->ImportPdDraftState(
-                    device.context, *specState, tailSrc, tailAvail, hdrFlags, importedLen);
+            if (stateSnapCap && stateSnapCap->SupportsStateSnapshot() &&
+                aila::state::StateEnvelopeReader::IsEnvelopeBuffer(src, size)) {
+                aila::state::MemoryStateSource source(src, size);
+                ImportUnifiedEnvelopeLocked(source);
+            } else if (residencyCap && residencyCap->SupportsStateTransfer()) {
+                size_t baseConsumed = 0;
+                uint32_t hdrFlags = 0;
+                uint64_t hdrDraftBytes = 0;
+                residencyCap->ImportSessionState(
+                    device.context, *cache, src, size, &baseConsumed, &hdrFlags, &hdrDraftBytes);
+                const int importedLen = cache->CurrentLength();
+                const uint8_t* tailSrc = (src && baseConsumed < size)
+                    ? (static_cast<const uint8_t*>(src) + baseConsumed)
+                    : nullptr;
+                size_t tailAvail = (baseConsumed < size) ? (size - baseConsumed) : 0;
+                if (hdrDraftBytes > 0 && hdrDraftBytes <= tailAvail) {
+                    tailAvail = static_cast<size_t>(hdrDraftBytes);
+                }
+                if (specCap && specState) {
+                    specCap->ImportPdDraftState(
+                        device.context, *specState, tailSrc, tailAvail, hdrFlags, importedLen);
+                }
+            } else {
+                throw std::invalid_argument("Unsupported session state payload format");
             }
             device.context.synchronize();
             device.CheckUsable();
@@ -523,6 +746,59 @@ public:
             throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
         } catch (...) {
             device.RecordFaultNoThrow("Unknown session state import failure");
+            device.DrainNoThrow();
+            throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+        }
+    }
+
+    void ImportStateFromFile(const std::string& filePath) override {
+        if (!SupportsStateTransfer()) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support session state transfer");
+        }
+        auto& device = *model->device;
+        DeviceState::LifecycleLock lock(device);
+        device.CheckUsable();
+        ClearPendingVision();
+        appliedVisionSpans.clear();
+        SyncPendingAuxL0();
+        try {
+            EnsureGpuResidentAndEvictIdlePeersLocked();
+            const auto path = std::filesystem::u8path(filePath);
+            if (stateSnapCap && stateSnapCap->SupportsStateSnapshot()) {
+                aila::state::FileStateSource source(path);
+                ImportUnifiedEnvelopeLocked(source);
+            } else if (residencyCap && residencyCap->SupportsStateTransfer()) {
+                aila::state::FileStateSource source(path);
+                std::vector<uint8_t> buf(source.Size());
+                if (!buf.empty()) source.ReadAt(0, buf.data(), buf.size());
+                size_t baseConsumed = 0;
+                uint32_t hdrFlags = 0;
+                uint64_t hdrDraftBytes = 0;
+                residencyCap->ImportSessionState(
+                    device.context, *cache, buf.data(), buf.size(), &baseConsumed, &hdrFlags, &hdrDraftBytes);
+                const int importedLen = cache->CurrentLength();
+                const uint8_t* tailSrc = baseConsumed < buf.size() ? (buf.data() + baseConsumed) : nullptr;
+                size_t tailAvail = baseConsumed < buf.size() ? (buf.size() - baseConsumed) : 0;
+                if (hdrDraftBytes > 0 && hdrDraftBytes <= tailAvail) tailAvail = static_cast<size_t>(hdrDraftBytes);
+                if (specCap && specState) {
+                    specCap->ImportPdDraftState(
+                        device.context, *specState, tailSrc, tailAvail, hdrFlags, importedLen);
+                }
+            } else {
+                throw std::invalid_argument("Unsupported session file import backend");
+            }
+            device.context.synchronize();
+            device.CheckUsable();
+        } catch (const Error&) {
+            throw;
+        } catch (const std::invalid_argument& e) {
+            throw Error(ErrorCode::InvalidArgument, e.what());
+        } catch (const std::exception& e) {
+            device.RecordFaultNoThrow(e.what());
+            device.DrainNoThrow();
+            throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+        } catch (...) {
+            device.RecordFaultNoThrow("Unknown session file state import failure");
             device.DrainNoThrow();
             throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
         }
@@ -1725,6 +2001,7 @@ private:
     IBatchDecodeCapability* batchCap = nullptr;
     ISpeculativeCapability* specCap = nullptr;
     IResidencyCapability* residencyCap = nullptr;
+    IStateSnapshotCapability* stateSnapCap = nullptr;
     IVisionCapability* visionCap = nullptr;
     IPipelineParallelCapability* ppCap = nullptr;
     std::unique_ptr<IBackendSession> cache;
@@ -1795,6 +2072,14 @@ void DeviceRuntime::SetAllocationLimits(size_t deviceBytes, size_t pinnedHostByt
     catch (const aila::memory::AllocationLimitExceeded& error) {
         throw Error(ErrorCode::ResourceLimit, error.what());
     }
+}
+
+void DeviceRuntime::TrimExecutionResources() {
+    detail::DeviceState::LifecycleLock lock(*state);
+    state->CheckUsable();
+    state->context.synchronize();
+    state->context.trim_execution_resources();
+    state->CheckUsable();
 }
 
 std::optional<std::string> DeviceRuntime::FaultMessage() const {
@@ -2024,6 +2309,83 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         loaded->sessionReservationBytes = updatedRes.deviceBytes;
         loaded->sessionHostReservationBytes = updatedRes.hostBytes;
 
+        // Compute deterministic cryptographic state fingerprint (SHA-256) covering
+        // model identity, config, tokenizer, weight shard headers, KV quant, and LoRA.
+        {
+            aila::state::Sha256 fp;
+            fp.Update("aila-state-fp-v1\n");
+            fp.UpdateU64(static_cast<uint64_t>(family));
+            fp.UpdateU64(denseWeights ? 1u : 0u);
+            fp.UpdateU64(static_cast<uint64_t>(loaded->vocabSize));
+            fp.UpdateU64(kvPolicy.use_int8_kv ? 1u : 0u);
+            fp.Update(aila::env::read_string("AILA_KV_QUANT_FORMAT", ""));
+            fp.Update("|");
+            fp.Update(aila::env::read_string("AILA_LORA_DIR", ""));
+            fp.Update("\n");
+
+            const auto hashFileSmall = [&](const std::filesystem::path& filePath, size_t maxBytes) {
+                std::error_code ec;
+                if (!std::filesystem::is_regular_file(filePath, ec)) return;
+                const auto fsz = std::filesystem::file_size(filePath, ec);
+                if (ec) return;
+                fp.Update(filePath.filename().u8string());
+                fp.UpdateU64(static_cast<uint64_t>(fsz));
+                std::ifstream in(filePath, std::ios::binary);
+                if (!in.is_open()) return;
+                std::array<char, 4096> buf{};
+                size_t rem = maxBytes == 0 ? static_cast<size_t>(fsz) : (std::min<size_t>)(static_cast<size_t>(fsz), maxBytes);
+                while (rem > 0) {
+                    const size_t n = (std::min)(rem, buf.size());
+                    in.read(buf.data(), static_cast<std::streamsize>(n));
+                    const auto got = static_cast<size_t>(in.gcount());
+                    if (got == 0) break;
+                    fp.Update(buf.data(), got);
+                    rem -= got;
+                }
+            };
+            const auto dirPath = std::filesystem::u8path(modelDirectory);
+            hashFileSmall(dirPath / "config.json", 0);
+            hashFileSmall(dirPath / "tokenizer.json", 2u << 20);
+            hashFileSmall(dirPath / "tokenizer_config.json", 0);
+            std::vector<std::filesystem::path> shards;
+            std::error_code dirEc;
+            for (const auto& entry : std::filesystem::directory_iterator(dirPath, dirEc)) {
+                if (dirEc) break;
+                if (!entry.is_regular_file(dirEc)) continue;
+                const auto ext = entry.path().extension().u8string();
+                if (ext == ".safetensors") {
+                    shards.push_back(entry.path());
+                }
+            }
+            std::sort(shards.begin(), shards.end());
+            for (const auto& shard : shards) {
+                hashFileSmall(shard, 4096);
+            }
+            loaded->stateFingerprintBytes = fp.FinalBytes();
+            loaded->stateFingerprintHex = aila::state::Sha256::ToHex(loaded->stateFingerprintBytes);
+
+            if (specRes.hasMtp || specRes.hasDFlash2) {
+                aila::state::Sha256 dfp;
+                dfp.Update("aila-draft-fp-v1\n");
+                dfp.UpdateU64(specRes.hasMtp ? 1u : 0u);
+                dfp.UpdateU64(specRes.hasDFlash2 ? 1u : 0u);
+                dfp.Update(specOpts.dflash2Dir);
+                dfp.Update("|");
+                dfp.Update(aila::env::read_string("AILA_DFLASH2_QUANT", ""));
+                if (!specOpts.dflash2Dir.empty()) {
+                    const auto dPath = std::filesystem::u8path(specOpts.dflash2Dir) / "config.json";
+                    std::error_code dec;
+                    if (std::filesystem::is_regular_file(dPath, dec)) {
+                        std::ifstream din(dPath, std::ios::binary);
+                        std::string cfg((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+                        dfp.Update(cfg);
+                    }
+                }
+                loaded->draftFingerprintBytes = dfp.FinalBytes();
+                loaded->hasDraftFingerprint = true;
+            }
+        }
+
         if (auxCap && loaded->weights) {
             (void)auxCap->ReleaseUnusedWeightShards(*loaded->weights, specRes.hasMtp);
         }
@@ -2202,6 +2564,34 @@ std::shared_ptr<SessionState> LoadedModel::CreateSession() {
 
 int LoadedModel::VocabSize() const noexcept { return state->vocabSize; }
 int LoadedModel::MaxSequenceLength() const noexcept { return state->options.maxSequenceLength; }
+bool LoadedModel::SupportsStateTransfer() const noexcept {
+    if (!state || !state->backend) return false;
+    if (auto* snapCap = state->backend->AsStateSnapshotCapability();
+        snapCap && snapCap->SupportsStateSnapshot()) {
+        return true;
+    }
+    auto* residencyCap = state->backend->AsResidencyCapability();
+    return residencyCap != nullptr && residencyCap->SupportsStateTransfer();
+}
+
+const std::string& LoadedModel::StateFingerprint() const noexcept {
+    static const std::string kEmpty;
+    return state ? state->stateFingerprintHex : kEmpty;
+}
+
+aila::state::StateTruncationMode LoadedModel::StateTruncationMode() const noexcept {
+    if (!state || !state->backend) return aila::state::StateTruncationMode::ExactOnly;
+    if (auto* snapCap = state->backend->AsStateSnapshotCapability();
+        snapCap && snapCap->SupportsStateSnapshot()) {
+        return snapCap->StateSnapshotTruncationMode();
+    }
+    if (auto* residencyCap = state->backend->AsResidencyCapability();
+        residencyCap && residencyCap->SupportsStateTransfer()) {
+        return aila::state::StateTruncationMode::Checkpoints;
+    }
+    return aila::state::StateTruncationMode::ExactOnly;
+}
+
 bool LoadedModel::VisionEnabled() const noexcept {
     const auto* vis = state->backend ? state->backend->AsVisionCapability() : nullptr;
     return vis != nullptr && vis->VisionEnabled();

@@ -29,6 +29,7 @@ bool control_method(wire::Method method) {
     return method != wire::Method::ModelLoad && method != wire::Method::SessionCreate &&
         method != wire::Method::RequestSubmit && method != wire::Method::SessionReset &&
         method != wire::Method::SessionTruncate && method != wire::Method::WorkerMemoryQuery &&
+        method != wire::Method::WorkerTrimMemory &&
         method != wire::Method::SessionVisionEncode && method != wire::Method::SessionVisionApply &&
         method != wire::Method::SessionExportState && method != wire::Method::SessionImportState;
 }
@@ -727,7 +728,8 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
                             response.stateTransfer.session.modelId == item->command.modelId &&
                             response.stateTransfer.session.capacity == item->command.maxSequenceLength &&
                             response.stateTransfer.session.cacheBytes == item->command.maxSessionCacheBytes &&
-                            (response.stateTransfer.transferKey == item->command.transferKey || response.stateTransfer.transferKey.rfind("aila_pd_pool_", 0) == 0) &&
+                            ((!item->command.transferFilePath.empty() && response.stateTransfer.transferFilePath == item->command.transferFilePath) ||
+                             (!item->command.transferKey.empty() && (response.stateTransfer.transferKey == item->command.transferKey || response.stateTransfer.transferKey.rfind("aila_pd_pool_", 0) == 0))) &&
                             response.stateTransfer.transferBytes > 0,
                             "State export response identity or transfer metadata mismatch");
                 }
@@ -1367,6 +1369,24 @@ bool InferenceClient::SupportsStateTransfer() const noexcept {
     return std::find(connection_->capabilities.begin(), connection_->capabilities.end(),
                      "session_state_transfer_v1") != connection_->capabilities.end();
 }
+bool InferenceClient::SupportsStateSnapshotV2() const noexcept {
+    if (!connection_) return false;
+    std::lock_guard<std::mutex> lock(connection_->mutex);
+    return std::find(connection_->capabilities.begin(), connection_->capabilities.end(),
+                     "state_snapshot_v2") != connection_->capabilities.end();
+}
+bool InferenceClient::SupportsTrimMemory() const noexcept {
+    if (!connection_) return false;
+    std::lock_guard<std::mutex> lock(connection_->mutex);
+    return std::find(connection_->capabilities.begin(), connection_->capabilities.end(),
+                     "worker_trim_memory_v1") != connection_->capabilities.end();
+}
+wire::RuntimeMemoryInfo InferenceClient::TrimMemory(std::chrono::milliseconds timeout) {
+    OperationOwner operation(connection_);
+    wire::Command command;
+    command.method = wire::Method::WorkerTrimMemory;
+    return connection_->Call(std::move(command), timeout).runtimeMemory;
+}
 bool InferenceClient::SupportsEngineTelemetry() const noexcept {
     if (!connection_) return false;
     std::lock_guard<std::mutex> lock(connection_->mutex);
@@ -1563,6 +1583,18 @@ wire::StateTransferInfo InferenceSession::ExportState(std::string transferKey, s
     command.transferKey = std::move(transferKey);
     return connection_->Call(std::move(command), timeout, false, {}, &released_).stateTransfer;
 }
+wire::StateTransferInfo InferenceSession::ExportStateToFile(std::string transferFilePath, std::chrono::milliseconds timeout) {
+    OperationOwner operation(connection_);
+    if (released_.load()) throw InferenceClientError(ClientErrorCode::InvalidHandle, "Inference session is released");
+    wire::Command command;
+    command.method = wire::Method::SessionExportState;
+    command.sessionId = info_.sessionId;
+    command.modelId = info_.modelId;
+    command.maxSequenceLength = info_.capacity;
+    command.maxSessionCacheBytes = info_.cacheBytes;
+    command.transferFilePath = std::move(transferFilePath);
+    return connection_->Call(std::move(command), timeout, false, {}, &released_).stateTransfer;
+}
 wire::SessionInfo InferenceSession::ImportState(std::string transferKey, uint64_t transferBytes,
                                                 std::chrono::milliseconds timeout) {
     OperationOwner operation(connection_);
@@ -1575,6 +1607,19 @@ wire::SessionInfo InferenceSession::ImportState(std::string transferKey, uint64_
     command.maxSessionCacheBytes = info_.cacheBytes;
     command.transferKey = std::move(transferKey);
     command.transferBytes = transferBytes;
+    return connection_->Call(std::move(command), timeout, false, {}, &released_).session;
+}
+wire::SessionInfo InferenceSession::ImportStateFromFile(std::string transferFilePath,
+                                                        std::chrono::milliseconds timeout) {
+    OperationOwner operation(connection_);
+    if (released_.load()) throw InferenceClientError(ClientErrorCode::InvalidHandle, "Inference session is released");
+    wire::Command command;
+    command.method = wire::Method::SessionImportState;
+    command.sessionId = info_.sessionId;
+    command.modelId = info_.modelId;
+    command.maxSequenceLength = info_.capacity;
+    command.maxSessionCacheBytes = info_.cacheBytes;
+    command.transferFilePath = std::move(transferFilePath);
     return connection_->Call(std::move(command), timeout, false, {}, &released_).session;
 }
 wire::SessionInfo InferenceSession::ContextOperation(wire::Method method, uint32_t length,

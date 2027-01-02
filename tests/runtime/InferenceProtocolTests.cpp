@@ -487,6 +487,8 @@ void TestModelCapabilities() {
     current.emplace_back("dory2_bf16_bf16_kv");
     current.emplace_back("dory2_mlx_bf16_kv");
     current.emplace_back(wire::kEngineTelemetryCapability);
+    current.emplace_back("state_snapshot_v2");
+    current.emplace_back("worker_trim_memory_v1");
     Expect(wire::supported_capabilities() == current, "Worker capabilities omitted a backend or changed Qwen3");
     Expect(wire::model_capability("qwen3_nf4") == "qwen3_nf4_bf16_kv" &&
            wire::model_capability("qwen3_bf16", "bf16") == "qwen3_bf16_bf16_kv" &&
@@ -2211,6 +2213,91 @@ void TestDirectEventFrameWirePath() {
     }
 }
 
+void TestStateSnapshotV2AndEnvelope() {
+    using namespace aila::state;
+    // 1. SHA-256 standard test vector ("abc").
+    Expect(Sha256::HashHex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+           "SHA-256 test vector mismatch");
+    // 2. Unified envelope memory & file roundtrip + corruption guard.
+    std::vector<uint8_t> memBuf(4096, 0);
+    MemoryStateSink memSink(memBuf.data(), memBuf.size());
+    StateEnvelopeBuilder::InitParams init;
+    init.modelFamilyId = 7;
+    init.familyCodecVersion = 2;
+    init.truncationMode = StateTruncationMode::Checkpoints;
+    init.kvDtype = StateKvDtype::Int8Sym;
+    init.contextLength = 1024;
+    init.numLayers = 40;
+    init.baseFingerprint = Sha256::HashBytes("test-model-fp");
+    init.checkpointLengths = {512, 256, 512, 768};
+    StateEnvelopeBuilder builder(memSink, init);
+    const std::vector<uint8_t> secData(333, 0x5A);
+    builder.WriteSection(StateSectionKind::MainLayerState, secData.data(), secData.size());
+    const size_t total = builder.Finalize();
+    Expect(total > sizeof(StateEnvelopeHeader) + secData.size(), "Envelope size too small");
+    MemoryStateSource memSrc(memBuf.data(), total);
+    StateEnvelopeReader reader(memSrc, true);
+    Expect(reader.Header().contextLength == 1024 && reader.Header().numLayers == 40,
+           "Envelope header fields mismatch");
+    Expect(reader.Summary().checkpointLengths == std::vector<uint32_t>({256, 512, 768}),
+           "Envelope checkpoints must be sorted & deduplicated");
+    const auto* sec = reader.FindSection(StateSectionKind::MainLayerState);
+    Expect(sec != nullptr && reader.ReadSectionCopy(*sec) == secData, "Section roundtrip mismatch");
+    // Corrupt 1 payload byte -> must throw.
+    memBuf[total - 1] ^= 0xFF;
+    bool threw = false;
+    try {
+        MemoryStateSource badSrc(memBuf.data(), total);
+        StateEnvelopeReader bad(badSrc, true);
+    } catch (...) {
+        threw = true;
+    }
+    Expect(threw, "Corrupted envelope payload must fail checksum");
+
+    // 3. IPC v2 file-based export/import + checkpoints + worker.trim_memory roundtrip.
+    const std::string epoch = "0123456789abcdef0123456789abcdef";
+    wire::Command expCmd;
+    expCmd.method = wire::Method::SessionExportState;
+    expCmd.rpcId = 10;
+    expCmd.epoch = epoch;
+    expCmd.sessionId = 3;
+    expCmd.transferFilePath = "C:/tmp/aila_test.state";
+    aila::ipc::Frame f;
+    wire::ValidationError verr;
+    Expect(wire::make_command(expCmd, f, verr), "encode file SessionExportState failed");
+    wire::Command parsedCmd;
+    Expect(wire::parse_command(f, parsedCmd, verr) && parsedCmd.transferFilePath == expCmd.transferFilePath,
+           "parse file SessionExportState failed");
+
+    wire::Response expResp;
+    expResp.method = wire::Method::SessionExportState;
+    expResp.rpcId = 10;
+    expResp.epoch = epoch;
+    expResp.stateTransfer.session = {3, 1, 4096, 1024, false, 1024};
+    expResp.stateTransfer.transferFilePath = "C:/tmp/aila_test.state";
+    expResp.stateTransfer.transferBytes = total;
+    expResp.stateTransfer.stateFingerprint = Sha256::HashHex("test-model-fp");
+    expResp.stateTransfer.truncationMode = StateTruncationMode::Checkpoints;
+    expResp.stateTransfer.checkpointLengths = {256, 512, 768};
+    expResp.stateTransfer.hasDraftState = true;
+    Expect(wire::make_response(expResp, f, verr), "encode state_snapshot_v2 response failed");
+    wire::Response parsedResp;
+    Expect(wire::parse_response(f, parsedResp, verr) &&
+           parsedResp.stateTransfer.transferFilePath == expResp.stateTransfer.transferFilePath &&
+           parsedResp.stateTransfer.checkpointLengths == expResp.stateTransfer.checkpointLengths &&
+           parsedResp.stateTransfer.truncationMode == StateTruncationMode::Checkpoints &&
+           parsedResp.stateTransfer.hasDraftState,
+           "parse state_snapshot_v2 response failed");
+
+    wire::Command trimCmd;
+    trimCmd.method = wire::Method::WorkerTrimMemory;
+    trimCmd.rpcId = 11;
+    trimCmd.epoch = epoch;
+    Expect(wire::make_command(trimCmd, f, verr) && wire::parse_command(f, parsedCmd, verr) &&
+           parsedCmd.method == wire::Method::WorkerTrimMemory,
+           "WorkerTrimMemory command roundtrip failed");
+}
+
 int main() {
     const std::pair<const char*, void (*)()> tests[]{
         {"versions and stable names", TestVersionsAndNames},
@@ -2243,6 +2330,7 @@ int main() {
         {"optional engine telemetry capability, model metadata and event round-trip", TestEngineTelemetryExtension},
         {"direct validation error parity and 10k token benchmark", TestDirectValidationErrorParityAndTokenBenchmark},
         {"fused direct event frame wire path parity", TestDirectEventFrameWirePath},
+        {"state snapshot v2 envelope and protocol", TestStateSnapshotV2AndEnvelope},
     };
     for (const auto& test : tests) {
         try {
