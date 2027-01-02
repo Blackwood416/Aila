@@ -326,6 +326,8 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
             static_cast<uint64_t>(command.stopTokenIds.size()) * sizeof(int32_t) + command.modelDirectory.size();
         for (const auto& capability : command.requiredCapabilities) bytes += sizeof(std::string) + capability.size();
         for (const auto& path : command.imagePaths) bytes += sizeof(std::string) + path.size();
+        bytes += static_cast<uint64_t>(command.imageByteLengths.size()) * sizeof(uint32_t) +
+                 static_cast<uint64_t>(command.imageBytes.size()) * 2;
         return bytes;
     }
 
@@ -436,11 +438,18 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
                     "Worker did not negotiate vision_chat_v1", wire::ErrorCode::UnsupportedCapability);
         }
         if (command.method == wire::Method::SessionVisionEncode) {
+            const bool inlineBytes = !command.imageByteLengths.empty();
+            if (inlineBytes &&
+                std::find(capabilities.begin(), capabilities.end(), wire::kVisionInlineBytesCapability) == capabilities.end()) {
+                throw InferenceClientError(ClientErrorCode::RemoteError,
+                        "Worker did not negotiate vision_inline_bytes_v1", wire::ErrorCode::UnsupportedCapability);
+            }
             const uint32_t negotiatedMaxImages =
                 std::find(capabilities.begin(), capabilities.end(), "vision_images_16_v1") != capabilities.end()
                     ? wire::kMaxVisionImages
                     : wire::kLegacyMaxVisionImages;
-            if (command.imagePaths.size() > negotiatedMaxImages) {
+            const size_t imageCount = inlineBytes ? command.imageByteLengths.size() : command.imagePaths.size();
+            if (imageCount > negotiatedMaxImages) {
                 throw InferenceClientError(
                     ClientErrorCode::RemoteError,
                     "Worker supports at most " + std::to_string(negotiatedMaxImages) + " images per vision encode request",
@@ -717,8 +726,11 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
                 }
                 if (response.kind == wire::ResponseKind::Result &&
                     response.method == wire::Method::SessionVisionEncode) {
+                    const size_t expectedImages = !item->command.imageByteLengths.empty()
+                        ? item->command.imageByteLengths.size()
+                        : item->command.imagePaths.size();
                     require(response.vision.sessionId == item->command.sessionId &&
-                            response.vision.segments.size() == item->command.imagePaths.size(),
+                            response.vision.segments.size() == expectedImages,
                             "Vision encode response identity or segment count mismatch");
                 }
                 if (response.kind == wire::ResponseKind::Result &&
@@ -1388,6 +1400,17 @@ uint32_t InferenceClient::MaxVisionImages() const noexcept {
     }
     return wire::kLegacyMaxVisionImages;
 }
+bool InferenceClient::SupportsVisionInlineBytes() const noexcept {
+    if (!connection_) return false;
+    std::lock_guard<std::mutex> lock(connection_->mutex);
+    return std::find(connection_->capabilities.begin(), connection_->capabilities.end(),
+                     wire::kVisionInlineBytesCapability) != connection_->capabilities.end();
+}
+uint32_t InferenceClient::MaxAttachmentBytes() const noexcept {
+    if (!connection_) return 0;
+    std::lock_guard<std::mutex> lock(connection_->mutex);
+    return connection_->limits.maxAttachmentBytes;
+}
 
 InferenceClientSnapshot InferenceClient::Snapshot() const {
     std::lock_guard<std::mutex> lock(connection_->mutex);
@@ -1536,6 +1559,29 @@ wire::VisionEncodeInfo InferenceSession::EncodeVision(std::vector<std::string> i
     command.method = wire::Method::SessionVisionEncode;
     command.sessionId = info_.sessionId;
     command.imagePaths = std::move(imagePaths);
+    return connection_->Call(std::move(command), timeout, false, {}, &released_).vision;
+}
+bool InferenceSession::SupportsVisionInlineBytes() const noexcept {
+    if (!connection_) return false;
+    std::lock_guard<std::mutex> lock(connection_->mutex);
+    return std::find(connection_->capabilities.begin(), connection_->capabilities.end(),
+                     wire::kVisionInlineBytesCapability) != connection_->capabilities.end();
+}
+uint32_t InferenceSession::MaxAttachmentBytes() const noexcept {
+    if (!connection_) return 0;
+    std::lock_guard<std::mutex> lock(connection_->mutex);
+    return connection_->limits.maxAttachmentBytes;
+}
+wire::VisionEncodeInfo InferenceSession::EncodeVisionBytes(std::vector<std::byte> packedBytes,
+                                                           std::vector<uint32_t> byteLengths,
+                                                           std::chrono::milliseconds timeout) {
+    OperationOwner operation(connection_);
+    if (released_.load()) throw InferenceClientError(ClientErrorCode::InvalidHandle, "Inference session is released");
+    wire::Command command;
+    command.method = wire::Method::SessionVisionEncode;
+    command.sessionId = info_.sessionId;
+    command.imageByteLengths = std::move(byteLengths);
+    command.imageBytes = std::move(packedBytes);
     return connection_->Call(std::move(command), timeout, false, {}, &released_).vision;
 }
 wire::SessionInfo InferenceSession::ApplyVision(std::vector<int32_t> promptIds,

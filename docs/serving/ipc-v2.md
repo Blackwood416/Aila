@@ -15,7 +15,7 @@ On launch, host and worker validate protocol version, build identity (`build_inf
 
 - **Base & lifecycle**: `token_requests_v1`, `multi_inflight_v1`, `session_lifecycle_v1`, `session_context_v1`, `domain_epoch_v1`, `cumulative_ack_v1`, `worker_log_control_v1`.
 - **Execution, limits & telemetry**: `continuous_batching_v1`, `allocation_limits_v1`, `runtime_memory_v1`, `engine_telemetry_v1`, `extended_context_v1`, `extended_generation_v1`, `extended_generation_v2`, `extended_sessions_v1`, `host_sampling_v1`.
-- **Reasoning & multimodal**: `thinking_budget_v1`, `thinking_budget_close_once_v1`, `vision_chat_v1`, `vision_images_16_v1` (raises per-request vision image cap from 8 to 16).
+- **Reasoning & multimodal**: `thinking_budget_v1`, `thinking_budget_close_once_v1`, `vision_chat_v1`, `vision_images_16_v1` (raises per-request vision image cap from 8 to 16), `vision_inline_bytes_v1` (streams encoded image bytes inline in `session.vision_encode` via `frame.attachment` + `imageByteLengths` up to `maxAttachmentBytes`, falling back to `imagePaths` when absent or oversized).
 - **Model backends**: `qwen3_nf4_bf16_kv`, `qwen3_bf16_bf16_kv`, `qwen35_nf4_bf16_kv`, `qwen35_bf16_bf16_kv`, `qwen4exp_nf4_bf16_kv`, `qwen4exp_nf4_int8_kv`, `muse_glimmer_mlx4_bf16_kv`, `muse_glimmer_nf4_bf16_kv`, `mistral_large5_mxfp4_bf16_kv`, `dory2_bf16_bf16_kv`, `dory2_mlx_bf16_kv`.
 - **PD & compatibility**: `prefill_only_v1`, `session_state_transfer_v1`, `legacy_prefill_logits_v1`.
 

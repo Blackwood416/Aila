@@ -1217,6 +1217,7 @@ std::vector<std::string> supported_capabilities() {
     capabilities.emplace_back("qwen4exp_nf4_int8_kv");
     capabilities.emplace_back("vision_chat_v1");
     capabilities.emplace_back("vision_images_16_v1");
+    capabilities.emplace_back(kVisionInlineBytesCapability);
     capabilities.emplace_back("qwen3_bf16_bf16_kv");
     capabilities.emplace_back("session_state_transfer_v1");
     capabilities.emplace_back("muse_glimmer_mlx4_bf16_kv");
@@ -1758,20 +1759,51 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
             json.U64("sessionId", command.sessionId);
             json.U64("contextLength", command.contextLength);
             break;
-        case Method::SessionVisionEncode:
+        case Method::SessionVisionEncode: {
             if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
-            if (command.imagePaths.empty() || command.imagePaths.size() > kMaxVisionImages) {
+            const bool hasPaths = !command.imagePaths.empty();
+            const bool hasInline = !command.imageByteLengths.empty() || !command.imageBytes.empty();
+            if (hasPaths == hasInline) {
                 return Fail(error, code,
-                            "imagePaths must contain between 1 and " + std::to_string(kMaxVisionImages) + " paths");
+                            "session.vision_encode must specify either imagePaths or imageByteLengths with imageBytes");
             }
-            for (const auto& path : command.imagePaths) {
-                if (path.empty() || !SafeText(path, MaxModelPathBytes)) {
-                    return Fail(error, code, "Each image path must be a non-empty bounded UTF-8 string");
+            if (hasPaths) {
+                if (command.imagePaths.size() > kMaxVisionImages) {
+                    return Fail(error, code,
+                                "imagePaths must contain between 1 and " + std::to_string(kMaxVisionImages) + " paths");
                 }
+                for (const auto& path : command.imagePaths) {
+                    if (path.empty() || !SafeText(path, MaxModelPathBytes)) {
+                        return Fail(error, code, "Each image path must be a non-empty bounded UTF-8 string");
+                    }
+                }
+                json.U64("sessionId", command.sessionId);
+                json.Strings("imagePaths", command.imagePaths);
+            } else {
+                if (command.imageByteLengths.empty() || command.imageByteLengths.size() > kMaxVisionImages) {
+                    return Fail(error, code,
+                                "imageByteLengths must contain between 1 and " + std::to_string(kMaxVisionImages) + " lengths");
+                }
+                uint64_t totalBytes = 0;
+                for (const uint32_t length : command.imageByteLengths) {
+                    if (length == 0) {
+                        return Fail(error, code, "Each inline vision image byte length must be positive");
+                    }
+                    if (length > limits.maxAttachmentBytes || totalBytes > limits.maxAttachmentBytes - length) {
+                        return Fail(error, ErrorCode::ResourceLimit,
+                                    "Inline vision image payload exceeds negotiated maxAttachmentBytes");
+                    }
+                    totalBytes += length;
+                }
+                if (totalBytes != command.imageBytes.size()) {
+                    return Fail(error, code, "Inline vision imageBytes size does not match sum of imageByteLengths");
+                }
+                candidate.attachment = command.imageBytes;
+                json.U64("sessionId", command.sessionId);
+                json.Integers("imageByteLengths", command.imageByteLengths);
             }
-            json.U64("sessionId", command.sessionId);
-            json.Strings("imagePaths", command.imagePaths);
             break;
+        }
         case Method::SessionVisionApply:
             if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
             if (command.promptIds.empty()) return Fail(error, code, "Invalid token encoding or empty vision prompt");
@@ -1896,6 +1928,7 @@ bool parse_command(const Frame& frame, Command& command, ValidationError& error,
         if (!Epoch(object, parsed.epoch, error, code)) return false;
         if (parsed.method != Method::RequestSubmit &&
             parsed.method != Method::SessionVisionApply &&
+            parsed.method != Method::SessionVisionEncode &&
             !NoAttachment(frame, error, code)) return false;
         switch (parsed.method) {
         case Method::WorkerConfigure: {
@@ -1952,22 +1985,59 @@ bool parse_command(const Frame& frame, Command& command, ValidationError& error,
                 return Fail(error, code, "Truncate length exceeds int32 range");
             break;
         case Method::SessionVisionEncode: {
-            if (!Fields(object, {"epoch", "sessionId", "imagePaths"}, {}, error, code) ||
+            if (!Fields(object, {"epoch", "sessionId"}, {"imagePaths", "imageByteLengths"}, error, code) ||
                 !Id(object, "sessionId", parsed.sessionId, error, code)) return false;
-            simdjson::dom::array array;
-            if (object.at_key("imagePaths").get_array().get(array) != simdjson::SUCCESS ||
-                array.size() == 0 || array.size() > kMaxVisionImages) {
+            Element pathsElement;
+            Element lengthsElement;
+            const bool hasPaths = object.at_key("imagePaths").get(pathsElement) == simdjson::SUCCESS;
+            const bool hasLengths = object.at_key("imageByteLengths").get(lengthsElement) == simdjson::SUCCESS;
+            if (hasPaths == hasLengths) {
                 return Fail(error, code,
-                            "imagePaths must be an array of 1.." + std::to_string(kMaxVisionImages) + " paths");
+                            "session.vision_encode must contain exactly one of imagePaths or imageByteLengths");
             }
-            parsed.imagePaths.reserve(array.size());
-            for (const auto element : array) {
-                std::string_view value;
-                if (element.get_string().get(value) != simdjson::SUCCESS ||
-                    value.empty() || !SafeText(value, MaxModelPathBytes)) {
-                    return Fail(error, code, "Each image path must be a non-empty bounded UTF-8 string");
+            if (hasPaths) {
+                if (!NoAttachment(frame, error, code)) return false;
+                simdjson::dom::array array;
+                if (pathsElement.get_array().get(array) != simdjson::SUCCESS ||
+                    array.size() == 0 || array.size() > kMaxVisionImages) {
+                    return Fail(error, code,
+                                "imagePaths must be an array of 1.." + std::to_string(kMaxVisionImages) + " paths");
                 }
-                parsed.imagePaths.emplace_back(value);
+                parsed.imagePaths.reserve(array.size());
+                for (const auto element : array) {
+                    std::string_view value;
+                    if (element.get_string().get(value) != simdjson::SUCCESS ||
+                        value.empty() || !SafeText(value, MaxModelPathBytes)) {
+                        return Fail(error, code, "Each image path must be a non-empty bounded UTF-8 string");
+                    }
+                    parsed.imagePaths.emplace_back(value);
+                }
+            } else {
+                simdjson::dom::array array;
+                if (lengthsElement.get_array().get(array) != simdjson::SUCCESS ||
+                    array.size() == 0 || array.size() > kMaxVisionImages) {
+                    return Fail(error, code,
+                                "imageByteLengths must be an array of 1.." + std::to_string(kMaxVisionImages) + " lengths");
+                }
+                parsed.imageByteLengths.reserve(array.size());
+                uint64_t totalBytes = 0;
+                for (const auto element : array) {
+                    uint64_t length = 0;
+                    if (element.get_uint64().get(length) != simdjson::SUCCESS ||
+                        length == 0 || length > limits.maxAttachmentBytes) {
+                        return Fail(error, code, "Each inline vision image byte length must be positive and within maxAttachmentBytes");
+                    }
+                    if (totalBytes > limits.maxAttachmentBytes - length) {
+                        return Fail(error, ErrorCode::ResourceLimit,
+                                    "Inline vision image payload exceeds negotiated maxAttachmentBytes");
+                    }
+                    totalBytes += length;
+                    parsed.imageByteLengths.push_back(static_cast<uint32_t>(length));
+                }
+                if (frame.attachment.size() != totalBytes) {
+                    return Fail(error, code, "Inline vision attachment byte size does not match sum of imageByteLengths");
+                }
+                parsed.imageBytes = frame.attachment;
             }
             break;
         }

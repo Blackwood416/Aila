@@ -129,6 +129,7 @@ Limits extended_context_limits() noexcept;
 // aggregate outstanding token ceiling accordingly.
 inline constexpr std::string_view kExtendedSessionsCapability = "extended_sessions_v1";
 inline constexpr std::string_view kEngineTelemetryCapability = "engine_telemetry_v1";
+inline constexpr std::string_view kVisionInlineBytesCapability = "vision_inline_bytes_v1";
 inline constexpr uint32_t kExtendedMaxSessions = 8;
 inline constexpr uint32_t kExtendedMaxActiveRequests = 8;
 inline constexpr uint64_t kExtendedSessionsMaxOutstandingTokens =
@@ -307,6 +308,8 @@ struct Command {
     uint64_t sessionId = 0;
     uint32_t contextLength = 0; // session.truncate target; reply may restore an earlier checkpoint.
     std::vector<std::string> imagePaths; // Optional vision_chat_v1: session.vision_encode input paths.
+    std::vector<uint32_t> imageByteLengths; // Optional vision_inline_bytes_v1: per-image byte lengths in imageBytes.
+    std::vector<std::byte> imageBytes; // Optional vision_inline_bytes_v1: packed encoded image payloads.
     std::string transferKey; // Optional session_state_transfer_v1: named shared memory key.
     uint64_t transferBytes = 0; // Optional session_state_transfer_v1: shared memory payload size.
     uint64_t inferenceId = 0;

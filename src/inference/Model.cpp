@@ -528,7 +528,8 @@ public:
         }
     }
 
-    VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths) override {
+    template <typename EncodeOneFn>
+    VisionEncodeResult EncodeVisionImpl(size_t imageCount, EncodeOneFn&& encodeOne) {
         if (!visionCap) {
             throw Error(ErrorCode::UnsupportedModel, "Model does not support vision inputs");
         }
@@ -545,13 +546,13 @@ public:
             throw Error(ErrorCode::RuntimeFault, "Vision encoder reported invalid output hidden size");
         }
         std::vector<VisionSegmentMeta> segments;
-        segments.reserve(imagePaths.size());
+        segments.reserve(imageCount);
         std::vector<sycl::ext::oneapi::bfloat16> flatEmbeddings;
         try {
-            for (const auto& path : imagePaths) {
+            for (size_t i = 0; i < imageCount; ++i) {
                 aila::vision::VisionEncodeResult encoded;
                 std::string err;
-                if (!encoder->encode_image(path, encoded, &err)) {
+                if (!encodeOne(encoder, i, encoded, &err)) {
                     throw Error(ErrorCode::InvalidArgument,
                                 err.empty() ? "Failed to encode vision image" : err);
                 }
@@ -594,6 +595,25 @@ public:
         pendingVisionHiddenSize = hiddenSize;
         device.CheckUsable();
         return {imageTokenId, std::move(segments)};
+    }
+
+    VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths) override {
+        return EncodeVisionImpl(imagePaths.size(),
+            [&](aila::vision::IVisionEncoder* encoder, size_t idx,
+                aila::vision::VisionEncodeResult& encoded, std::string* err) {
+                return encoder->encode_image(imagePaths[idx], encoded, err);
+            });
+    }
+
+    VisionEncodeResult EncodeVisionImageBytes(const std::vector<std::vector<uint8_t>>& imageBytes) override {
+        return EncodeVisionImpl(imageBytes.size(),
+            [&](aila::vision::IVisionEncoder* encoder, size_t idx,
+                aila::vision::VisionEncodeResult& encoded, std::string* err) {
+                ContentPart part;
+                part.type = ContentType::Image;
+                part.binary_data = imageBytes[idx];
+                return encoder->encode_image(part, encoded, err);
+            });
     }
 
     void ApplyVisionPrompt(const std::vector<int>& promptIds) override {

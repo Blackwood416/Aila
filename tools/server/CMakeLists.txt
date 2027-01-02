@@ -216,6 +216,15 @@ target_link_libraries(AilaServerChatCodec PUBLIC
     AilaServerClient
     JsonCpp::JsonCpp
     AilaServerBuildOptions)
+if(WIN32)
+    target_link_libraries(AilaServerChatCodec PRIVATE bcrypt)
+else()
+    find_package(OpenSSL COMPONENTS Crypto QUIET)
+    if(TARGET OpenSSL::Crypto)
+        target_link_libraries(AilaServerChatCodec PRIVATE OpenSSL::Crypto)
+        target_compile_definitions(AilaServerChatCodec PRIVATE AILA_HAS_OPENSSL_SHA256=1)
+    endif()
+endif()
 
 set(AILA_WEBUI_INPUT_DIR "${AILA_REPO_ROOT}/src/server/webui")
 set(AILA_WEBUI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")

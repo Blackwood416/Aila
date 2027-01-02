@@ -479,6 +479,7 @@ void TestModelCapabilities() {
     current.emplace_back("qwen4exp_nf4_int8_kv");
     current.emplace_back("vision_chat_v1");
     current.emplace_back("vision_images_16_v1");
+    current.emplace_back(wire::kVisionInlineBytesCapability);
     current.emplace_back("qwen3_bf16_bf16_kv");
     current.emplace_back("session_state_transfer_v1");
     current.emplace_back("muse_glimmer_mlx4_bf16_kv");
@@ -1335,6 +1336,8 @@ void TestVisionChatExtension() {
            "supported_capabilities must advertise vision_chat_v1");
     Expect(std::find(caps.begin(), caps.end(), "vision_images_16_v1") != caps.end(),
            "supported_capabilities must advertise vision_images_16_v1");
+    Expect(std::find(caps.begin(), caps.end(), wire::kVisionInlineBytesCapability) != caps.end(),
+           "supported_capabilities must advertise vision_inline_bytes_v1");
 
     // session.vision_encode command round-trip
     auto encCmd = Command(wire::Method::SessionVisionEncode);
@@ -1357,6 +1360,73 @@ void TestVisionChatExtension() {
     Expect(!wire::make_command(encCmd, encFrame, error), "Empty imagePaths accepted");
     encCmd.imagePaths.assign(wire::kMaxVisionImages + 1, "C:/tmp/a.jpg");
     Expect(!wire::make_command(encCmd, encFrame, error), "kMaxVisionImages + 1 imagePaths accepted");
+
+    // session.vision_encode inline binary attachment round-trip
+    {
+        auto inlineCmd = Command(wire::Method::SessionVisionEncode);
+        inlineCmd.sessionId = 7;
+        const std::string imgA = "\x89PNG\r\n\x1a\nfakeA";
+        const std::string imgB = "\xff\xd8\xff\xe0fakeB123";
+        inlineCmd.imageByteLengths = {
+            static_cast<uint32_t>(imgA.size()),
+            static_cast<uint32_t>(imgB.size()),
+        };
+        inlineCmd.imageBytes.resize(imgA.size() + imgB.size());
+        std::memcpy(inlineCmd.imageBytes.data(), imgA.data(), imgA.size());
+        std::memcpy(inlineCmd.imageBytes.data() + imgA.size(), imgB.data(), imgB.size());
+        Frame inlineFrame;
+        Success(wire::make_command(inlineCmd, inlineFrame, error), error);
+        Expect(inlineFrame.attachment == inlineCmd.imageBytes,
+               "session.vision_encode inline attachment bytes mismatch");
+        wire::Command inlineParsed;
+        Success(wire::parse_command(inlineFrame, inlineParsed, error), error);
+        Expect(inlineParsed.sessionId == 7 &&
+               inlineParsed.imagePaths.empty() &&
+               inlineParsed.imageByteLengths == inlineCmd.imageByteLengths &&
+               inlineParsed.imageBytes == inlineCmd.imageBytes,
+               "session.vision_encode inline command fields changed");
+
+        // Reject both imagePaths and imageByteLengths set simultaneously
+        auto bothCmd = inlineCmd;
+        bothCmd.imagePaths = {"C:/tmp/a.jpg"};
+        Expect(!wire::make_command(bothCmd, inlineFrame, error),
+               "Both imagePaths and imageByteLengths accepted");
+
+        // Reject zero-length entry
+        auto zeroLenCmd = inlineCmd;
+        zeroLenCmd.imageByteLengths = {static_cast<uint32_t>(imgA.size()), 0, static_cast<uint32_t>(imgB.size())};
+        Expect(!wire::make_command(zeroLenCmd, inlineFrame, error),
+               "Zero-length inline image accepted");
+
+        // Reject mismatched imageBytes size vs sum(imageByteLengths)
+        auto mismatchCmd = inlineCmd;
+        mismatchCmd.imageBytes.pop_back();
+        Expect(!wire::make_command(mismatchCmd, inlineFrame, error),
+               "Mismatched inline imageBytes size accepted");
+
+        // Reject exceeding maxAttachmentBytes
+        auto oversizeCmd = inlineCmd;
+        auto tinyLimits = wire::hard_limits();
+        tinyLimits.maxAttachmentBytes = 8;
+        Expect(!wire::make_command(oversizeCmd, inlineFrame, error, tinyLimits),
+               "Oversized inline image payload accepted");
+
+        // Reject malformed attachment length on parse_command (truncated attachment)
+        Success(wire::make_command(inlineCmd, inlineFrame, error), error);
+        inlineFrame.attachment.pop_back();
+        Expect(!wire::parse_command(inlineFrame, inlineParsed, error),
+               "Truncated inline vision attachment accepted on parse");
+
+        // Reject unexpected attachment on legacy imagePaths frame
+        auto pathCmd = Command(wire::Method::SessionVisionEncode);
+        pathCmd.sessionId = 7;
+        pathCmd.imagePaths = {"C:/tmp/a.jpg"};
+        Frame pathFrame;
+        Success(wire::make_command(pathCmd, pathFrame, error), error);
+        pathFrame.attachment.push_back(std::byte{0x42});
+        Expect(!wire::parse_command(pathFrame, inlineParsed, error),
+               "Unexpected attachment on legacy imagePaths frame accepted");
+    }
 
     // session.vision_encode response round-trip
     auto encRes = Result(wire::Method::SessionVisionEncode);

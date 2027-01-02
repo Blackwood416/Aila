@@ -10,11 +10,25 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#include <bcrypt.h>
+#elif defined(AILA_HAS_OPENSSL_SHA256)
+#include <openssl/evp.h>
+#endif
 
 namespace aila::server {
 namespace chat_detail {
@@ -153,104 +167,118 @@ std::string ApiError::ToJson() const {
     return JsonText(result);
 }
 
-void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tokenCounts,
-                        const Tokenizer& tokenizer, const ChatSettings& settings) {
-    if (prepared.images.empty() || prepared.renderedPromptTemplate.empty() || prepared.visionSentinelPrefix.empty()) {
-        throw ApiError(500, "vision_prompt_state_invalid", "Prepared chat does not contain pending vision images");
+namespace {
+
+struct VisionSentinelMatch {
+    size_t pos = 0;
+    size_t sentinelLen = 0;
+    size_t imageIdx = 0;
+    uint32_t tokenCount = 0;
+};
+
+struct VisionSpecialTokens {
+    const char* tokStart = "<|vision_start|>";
+    const char* tokPad = "<|image_pad|>";
+    const char* tokEnd = "<|vision_end|>";
+    int startId = -1;
+    int padId = -1;
+    int endId = -1;
+
+    bool CanSpliceDirectly() const noexcept {
+        return startId >= 0 && padId >= 0 && endId >= 0 &&
+               startId != padId && endId != padId;
     }
-    if (tokenCounts.size() != prepared.images.size()) {
-        throw ApiError(500, "vision_segment_mismatch", "Encoded vision segment count does not match request image count");
+};
+
+VisionSpecialTokens ResolveVisionSpecialTokens(const Tokenizer& tokenizer) {
+    VisionSpecialTokens result;
+    const int museStart = tokenizer.special_token_id("<|image_start|>");
+    const int musePad = tokenizer.special_token_id("<|patch|>");
+    const int museEnd = tokenizer.special_token_id("<|image_end|>");
+    if (museStart >= 0 && musePad >= 0 && museEnd >= 0) {
+        result.tokStart = "<|image_start|>";
+        result.tokPad = "<|patch|>";
+        result.tokEnd = "<|image_end|>";
+        result.startId = museStart;
+        result.padId = musePad;
+        result.endId = museEnd;
+        return result;
     }
-    std::string expanded = prepared.renderedPromptTemplate;
-    const bool museTokens =
-        tokenizer.special_token_id("<|image_start|>") >= 0 &&
-        tokenizer.special_token_id("<|patch|>") >= 0 &&
-        tokenizer.special_token_id("<|image_end|>") >= 0;
-    const char* tokStart = museTokens ? "<|image_start|>" : "<|vision_start|>";
-    const char* tokPad   = museTokens ? "<|patch|>"       : "<|image_pad|>";
-    const char* tokEnd   = museTokens ? "<|image_end|>"   : "<|vision_end|>";
-    for (size_t i = 0; i < tokenCounts.size(); ++i) {
-        if (tokenCounts[i] == 0) {
-            throw ApiError(500, "vision_segment_empty", "Encoded vision segment produced zero tokens");
-        }
-        const std::string sentinel = prepared.visionSentinelPrefix + std::to_string(i) + ">>";
-        const size_t pos = expanded.find(sentinel);
-        if (pos == std::string::npos) {
-            throw ApiError(500, "vision_sentinel_missing", "Image placeholder missing from rendered chat template");
-        }
-        std::string replacement;
-        replacement.reserve(32 + static_cast<size_t>(tokenCounts[i]) * 13);
-        replacement += tokStart;
-        for (uint32_t t = 0; t < tokenCounts[i]; ++t) {
-            replacement += tokPad;
-        }
-        replacement += tokEnd;
-        expanded.replace(pos, sentinel.size(), replacement);
-    }
-    const auto ids = tokenizer.encode(expanded);
-    if (ids.empty() || ids.size() > settings.maxPromptTokens) {
-        Invalid("messages", "Rendered multimodal prompt token count exceeds the server limit or is empty");
-    }
-    if (ids.size() >= settings.maxContextTokens) {
-        throw ApiError(400, "context_length_exceeded",
-                       "Multimodal prompt fills or exceeds the configured context",
-                       "messages");
-    }
-    const uint32_t remaining = settings.maxContextTokens - static_cast<uint32_t>(ids.size());
-    if (prepared.autoMaxNewTokens) {
-        prepared.options.generation.maxNewTokens = std::min(settings.maxNewTokens, remaining);
-    } else if (prepared.options.generation.maxNewTokens > remaining) {
-        prepared.options.generation.maxNewTokens = remaining;
-    }
-    if (prepared.autoThinkingReserve && prepared.options.thinkingBudget) {
-        const uint32_t maxNew = prepared.options.generation.maxNewTokens;
-        if (maxNew < 4096) {
-            prepared.options.thinkingBudget.reset();
-            prepared.chatRequest.generation_config.thinking_budget_tokens = -1;
-            prepared.autoThinkingReserve = false;
-        } else {
-            const uint32_t reserve = std::clamp<uint32_t>(maxNew / 4, 1024u, 8192u);
-            prepared.options.thinkingBudget->maxTokens = maxNew - reserve;
-            prepared.chatRequest.generation_config.thinking_budget_tokens =
-                static_cast<int>(prepared.options.thinkingBudget->maxTokens);
-        }
-    }
-    prepared.promptIds.clear();
-    prepared.promptIds.reserve(ids.size());
-    for (const int token : ids) {
-        if (token < 0 || token >= tokenizer.vocab_size()) {
-            throw ApiError(500, "tokenizer_failed", "Tokenizer returned an invalid multimodal prompt token");
-        }
-        prepared.promptIds.push_back(static_cast<int32_t>(token));
-    }
-    prepared.visionTokenSpans.clear();
-    const int imagePadId = tokenizer.special_token_id(tokPad);
-    if (imagePadId >= 0) {
-        std::vector<std::pair<size_t, size_t>> spans;
-        spans.reserve(tokenCounts.size());
-        for (size_t i = 0; i < prepared.promptIds.size();) {
-            if (prepared.promptIds[i] != imagePadId) {
-                ++i;
-                continue;
-            }
-            size_t j = i + 1;
-            while (j < prepared.promptIds.size() && prepared.promptIds[j] == imagePadId) ++j;
-            spans.emplace_back(i, j);
-            i = j;
-        }
-        bool spansValid = (spans.size() == tokenCounts.size());
-        for (size_t i = 0; spansValid && i < spans.size(); ++i) {
-            spansValid = ((spans[i].second - spans[i].first) == tokenCounts[i]);
-        }
-        if (spansValid) {
-            prepared.visionTokenSpans = std::move(spans);
-        }
-    }
-    prepared.renderedPromptTemplate.clear();
-    prepared.renderedPromptTemplate.shrink_to_fit();
+    result.startId = tokenizer.special_token_id(result.tokStart);
+    result.padId = tokenizer.special_token_id(result.tokPad);
+    result.endId = tokenizer.special_token_id(result.tokEnd);
+    return result;
 }
 
-std::string ComputeSha256Hex(std::string_view data) {
+bool SpliceVisionPromptTokens(std::string_view text,
+                              const std::vector<VisionSentinelMatch>& sortedMatches,
+                              const Tokenizer& tokenizer,
+                              const VisionSpecialTokens& tokens,
+                              std::vector<int32_t>& outIds,
+                              std::vector<std::pair<size_t, size_t>>& outSpans,
+                              bool& outTextHadPad) {
+    outIds.clear();
+    outSpans.clear();
+    outTextHadPad = false;
+
+    const int vocabSize = tokenizer.vocab_size();
+    if (tokens.startId < 0 || tokens.startId >= vocabSize ||
+        tokens.padId < 0 || tokens.padId >= vocabSize ||
+        tokens.endId < 0 || tokens.endId >= vocabSize) {
+        return false;
+    }
+
+    size_t totalVisionTokens = 0;
+    for (const auto& match : sortedMatches) {
+        totalVisionTokens += static_cast<size_t>(match.tokenCount) + 2;
+    }
+    outIds.reserve(text.size() / 4 + totalVisionTokens + 16);
+    outSpans.reserve(sortedMatches.size());
+
+    auto appendSegment = [&](std::string_view segment) -> bool {
+        if (segment.empty()) return true;
+        const auto segIds = tokenizer.encode(std::string(segment));
+        for (const int tok : segIds) {
+            if (tok < 0 || tok >= vocabSize) return false;
+            if (tok == tokens.padId) outTextHadPad = true;
+            outIds.push_back(static_cast<int32_t>(tok));
+        }
+        return true;
+    };
+
+    size_t cursor = 0;
+    for (const auto& match : sortedMatches) {
+        if (match.pos < cursor || match.pos + match.sentinelLen > text.size()) {
+            return false;
+        }
+        if (!appendSegment(text.substr(cursor, match.pos - cursor))) {
+            return false;
+        }
+        outIds.push_back(static_cast<int32_t>(tokens.startId));
+        const size_t padStart = outIds.size();
+        outIds.insert(outIds.end(), match.tokenCount, static_cast<int32_t>(tokens.padId));
+        const size_t padEnd = outIds.size();
+        outIds.push_back(static_cast<int32_t>(tokens.endId));
+        outSpans.emplace_back(padStart, padEnd);
+        cursor = match.pos + match.sentinelLen;
+    }
+    if (!appendSegment(text.substr(cursor))) {
+        return false;
+    }
+    return true;
+}
+
+std::string BytesToLowerHex(const uint8_t* bytes, size_t count) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(count * 2, '0');
+    for (size_t i = 0; i < count; ++i) {
+        out[i * 2] = kHex[(bytes[i] >> 4) & 0xfu];
+        out[i * 2 + 1] = kHex[bytes[i] & 0xfu];
+    }
+    return out;
+}
+
+std::string ComputeSha256HexScalar(std::string_view data) {
     static constexpr std::array<uint32_t, 64> kRound = {
         0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
         0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -315,14 +343,249 @@ std::string ComputeSha256Hex(std::string_view data) {
     compress(tail);
     if (totalBlocks == 2u) compress(tail + 64);
 
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out(64, '0');
+    uint8_t digest[32];
     for (int i = 0; i < 8; ++i) {
-        for (int j = 0; j < 8; ++j) {
-            out[static_cast<size_t>(i * 8 + j)] = kHex[(h[static_cast<size_t>(i)] >> (28 - j * 4)) & 0xfu];
+        digest[i * 4] = static_cast<uint8_t>((h[static_cast<size_t>(i)] >> 24) & 0xffu);
+        digest[i * 4 + 1] = static_cast<uint8_t>((h[static_cast<size_t>(i)] >> 16) & 0xffu);
+        digest[i * 4 + 2] = static_cast<uint8_t>((h[static_cast<size_t>(i)] >> 8) & 0xffu);
+        digest[i * 4 + 3] = static_cast<uint8_t>(h[static_cast<size_t>(i)] & 0xffu);
+    }
+    return BytesToLowerHex(digest, sizeof(digest));
+}
+
+} // namespace
+
+void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tokenCounts,
+                        const Tokenizer& tokenizer, const ChatSettings& settings) {
+    if (prepared.images.empty() || prepared.renderedPromptTemplate.empty() || prepared.visionSentinelPrefix.empty()) {
+        throw ApiError(500, "vision_prompt_state_invalid", "Prepared chat does not contain pending vision images");
+    }
+    if (tokenCounts.size() != prepared.images.size()) {
+        throw ApiError(500, "vision_segment_mismatch", "Encoded vision segment count does not match request image count");
+    }
+    const VisionSpecialTokens visionTokens = ResolveVisionSpecialTokens(tokenizer);
+    std::vector<VisionSentinelMatch> matches;
+    matches.reserve(tokenCounts.size());
+    for (size_t i = 0; i < tokenCounts.size(); ++i) {
+        if (tokenCounts[i] == 0) {
+            throw ApiError(500, "vision_segment_empty", "Encoded vision segment produced zero tokens");
+        }
+        const std::string sentinel = prepared.visionSentinelPrefix + std::to_string(i) + ">>";
+        const size_t pos = prepared.renderedPromptTemplate.find(sentinel);
+        if (pos == std::string::npos) {
+            throw ApiError(500, "vision_sentinel_missing", "Image placeholder missing from rendered chat template");
+        }
+        matches.push_back(VisionSentinelMatch{pos, sentinel.size(), i, tokenCounts[i]});
+    }
+    std::sort(matches.begin(), matches.end(),
+              [](const VisionSentinelMatch& a, const VisionSentinelMatch& b) { return a.pos < b.pos; });
+
+    std::vector<int32_t> builtIds;
+    std::vector<std::pair<size_t, size_t>> builtSpans;
+    bool builtSpansValid = false;
+
+    if (visionTokens.CanSpliceDirectly()) {
+        bool textHadPad = false;
+        if (!SpliceVisionPromptTokens(prepared.renderedPromptTemplate, matches, tokenizer,
+                                      visionTokens, builtIds, builtSpans, textHadPad)) {
+            throw ApiError(500, "tokenizer_failed", "Tokenizer returned an invalid multimodal prompt token");
+        }
+        builtSpansValid = !textHadPad && builtSpans.size() == tokenCounts.size();
+    } else {
+        std::string expanded = prepared.renderedPromptTemplate;
+        for (size_t i = 0; i < tokenCounts.size(); ++i) {
+            const std::string sentinel = prepared.visionSentinelPrefix + std::to_string(i) + ">>";
+            const size_t pos = expanded.find(sentinel);
+            if (pos == std::string::npos) {
+                throw ApiError(500, "vision_sentinel_missing", "Image placeholder missing from rendered chat template");
+            }
+            std::string replacement;
+            replacement.reserve(32 + static_cast<size_t>(tokenCounts[i]) * 13);
+            replacement += visionTokens.tokStart;
+            for (uint32_t t = 0; t < tokenCounts[i]; ++t) {
+                replacement += visionTokens.tokPad;
+            }
+            replacement += visionTokens.tokEnd;
+            expanded.replace(pos, sentinel.size(), replacement);
+        }
+        const auto ids = tokenizer.encode(expanded);
+        builtIds.reserve(ids.size());
+        for (const int token : ids) {
+            if (token < 0 || token >= tokenizer.vocab_size()) {
+                throw ApiError(500, "tokenizer_failed", "Tokenizer returned an invalid multimodal prompt token");
+            }
+            builtIds.push_back(static_cast<int32_t>(token));
+        }
+        if (visionTokens.padId >= 0) {
+            builtSpans.reserve(tokenCounts.size());
+            for (size_t i = 0; i < builtIds.size();) {
+                if (builtIds[i] != visionTokens.padId) {
+                    ++i;
+                    continue;
+                }
+                size_t j = i + 1;
+                while (j < builtIds.size() && builtIds[j] == visionTokens.padId) ++j;
+                builtSpans.emplace_back(i, j);
+                i = j;
+            }
+            builtSpansValid = (builtSpans.size() == tokenCounts.size());
+            for (size_t i = 0; builtSpansValid && i < builtSpans.size(); ++i) {
+                builtSpansValid = ((builtSpans[i].second - builtSpans[i].first) == tokenCounts[i]);
+            }
         }
     }
-    return out;
+
+    if (builtIds.empty() || builtIds.size() > settings.maxPromptTokens) {
+        Invalid("messages", "Rendered multimodal prompt token count exceeds the server limit or is empty");
+    }
+    if (builtIds.size() >= settings.maxContextTokens) {
+        throw ApiError(400, "context_length_exceeded",
+                       "Multimodal prompt fills or exceeds the configured context",
+                       "messages");
+    }
+    const uint32_t remaining = settings.maxContextTokens - static_cast<uint32_t>(builtIds.size());
+    if (prepared.autoMaxNewTokens) {
+        prepared.options.generation.maxNewTokens = std::min(settings.maxNewTokens, remaining);
+    } else if (prepared.options.generation.maxNewTokens > remaining) {
+        prepared.options.generation.maxNewTokens = remaining;
+    }
+    if (prepared.autoThinkingReserve && prepared.options.thinkingBudget) {
+        const uint32_t maxNew = prepared.options.generation.maxNewTokens;
+        if (maxNew < 4096) {
+            prepared.options.thinkingBudget.reset();
+            prepared.chatRequest.generation_config.thinking_budget_tokens = -1;
+            prepared.autoThinkingReserve = false;
+        } else {
+            const uint32_t reserve = std::clamp<uint32_t>(maxNew / 4, 1024u, 8192u);
+            prepared.options.thinkingBudget->maxTokens = maxNew - reserve;
+            prepared.chatRequest.generation_config.thinking_budget_tokens =
+                static_cast<int>(prepared.options.thinkingBudget->maxTokens);
+        }
+    }
+    prepared.promptIds = std::move(builtIds);
+    prepared.visionTokenSpans.clear();
+    if (builtSpansValid) {
+        prepared.visionTokenSpans = std::move(builtSpans);
+    }
+    prepared.renderedPromptTemplate.clear();
+    prepared.renderedPromptTemplate.shrink_to_fit();
+}
+
+std::string ComputeSha256Hex(std::string_view data) {
+#ifdef _WIN32
+    if (data.size() <= static_cast<size_t>((std::numeric_limits<ULONG>::max)())) {
+        struct ScopedSha256Provider {
+            BCRYPT_ALG_HANDLE handle = nullptr;
+            ScopedSha256Provider() {
+                if (BCryptOpenAlgorithmProvider(&handle, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) {
+                    handle = nullptr;
+                }
+            }
+            ~ScopedSha256Provider() {
+                if (handle) BCryptCloseAlgorithmProvider(handle, 0);
+            }
+        };
+        static const ScopedSha256Provider provider;
+        if (provider.handle) {
+            uint8_t digest[32] = {};
+            const NTSTATUS status = BCryptHash(
+                provider.handle, nullptr, 0,
+                const_cast<PUCHAR>(reinterpret_cast<const UCHAR*>(data.data())),
+                static_cast<ULONG>(data.size()),
+                digest, static_cast<ULONG>(sizeof(digest)));
+            if (status >= 0) {
+                return BytesToLowerHex(digest, sizeof(digest));
+            }
+        }
+    }
+#elif defined(AILA_HAS_OPENSSL_SHA256)
+    uint8_t digest[32] = {};
+    unsigned int digestLen = 0;
+    if (EVP_Digest(data.data(), data.size(), digest, &digestLen, EVP_sha256(), nullptr) == 1 &&
+        digestLen == sizeof(digest)) {
+        return BytesToLowerHex(digest, sizeof(digest));
+    }
+#endif
+    return ComputeSha256HexScalar(data);
+}
+
+std::string ComputeVisionImageHashHex(std::string_view data) {
+    // MurmurHash3_x64_128 (seed = 0): fast, deterministic, thread-safe 128-bit digest
+    // for internal vision cache keys (VisionTokenSpan & vision token-count lookup).
+    auto rotl64 = [](uint64_t x, int r) noexcept -> uint64_t {
+        return (x << r) | (x >> (64 - r));
+    };
+    auto fmix64 = [](uint64_t k) noexcept -> uint64_t {
+        k ^= k >> 33;
+        k *= 0xff51afd7ed558ccdULL;
+        k ^= k >> 33;
+        k *= 0xc4ceb9fe1a85ec53ULL;
+        k ^= k >> 33;
+        return k;
+    };
+
+    constexpr uint64_t c1 = 0x87c37b91114253d5ULL;
+    constexpr uint64_t c2 = 0x4cf5ad432745937fULL;
+
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+
+    const auto* bytes = reinterpret_cast<const uint8_t*>(data.data());
+    const size_t len = data.size();
+    const size_t nblocks = len / 16;
+
+    for (size_t i = 0; i < nblocks; ++i) {
+        uint64_t k1 = 0;
+        uint64_t k2 = 0;
+        std::memcpy(&k1, bytes + i * 16, sizeof(k1));
+        std::memcpy(&k2, bytes + i * 16 + 8, sizeof(k2));
+
+        k1 *= c1; k1 = rotl64(k1, 31); k1 *= c2; h1 ^= k1;
+        h1 = rotl64(h1, 27); h1 += h2; h1 = h1 * 5 + 0x52dce729ULL;
+
+        k2 *= c2; k2 = rotl64(k2, 33); k2 *= c1; h2 ^= k2;
+        h2 = rotl64(h2, 31); h2 += h1; h2 = h2 * 5 + 0x38495ab5ULL;
+    }
+
+    const uint8_t* tail = bytes + nblocks * 16;
+    uint64_t k1 = 0;
+    uint64_t k2 = 0;
+    switch (len & 15) {
+    case 15: k2 ^= static_cast<uint64_t>(tail[14]) << 48; [[fallthrough]];
+    case 14: k2 ^= static_cast<uint64_t>(tail[13]) << 40; [[fallthrough]];
+    case 13: k2 ^= static_cast<uint64_t>(tail[12]) << 32; [[fallthrough]];
+    case 12: k2 ^= static_cast<uint64_t>(tail[11]) << 24; [[fallthrough]];
+    case 11: k2 ^= static_cast<uint64_t>(tail[10]) << 16; [[fallthrough]];
+    case 10: k2 ^= static_cast<uint64_t>(tail[9]) << 8;   [[fallthrough]];
+    case 9:  k2 ^= static_cast<uint64_t>(tail[8]) << 0;
+             k2 *= c2; k2 = rotl64(k2, 33); k2 *= c1; h2 ^= k2; [[fallthrough]];
+    case 8:  k1 ^= static_cast<uint64_t>(tail[7]) << 56; [[fallthrough]];
+    case 7:  k1 ^= static_cast<uint64_t>(tail[6]) << 48; [[fallthrough]];
+    case 6:  k1 ^= static_cast<uint64_t>(tail[5]) << 40; [[fallthrough]];
+    case 5:  k1 ^= static_cast<uint64_t>(tail[4]) << 32; [[fallthrough]];
+    case 4:  k1 ^= static_cast<uint64_t>(tail[3]) << 24; [[fallthrough]];
+    case 3:  k1 ^= static_cast<uint64_t>(tail[2]) << 16; [[fallthrough]];
+    case 2:  k1 ^= static_cast<uint64_t>(tail[1]) << 8;  [[fallthrough]];
+    case 1:  k1 ^= static_cast<uint64_t>(tail[0]) << 0;
+             k1 *= c1; k1 = rotl64(k1, 31); k1 *= c2; h1 ^= k1;
+             break;
+    default:
+             break;
+    }
+
+    h1 ^= static_cast<uint64_t>(len);
+    h2 ^= static_cast<uint64_t>(len);
+    h1 += h2;
+    h2 += h1;
+    h1 = fmix64(h1);
+    h2 = fmix64(h2);
+    h1 += h2;
+    h2 += h1;
+
+    uint8_t digest[16];
+    std::memcpy(digest, &h1, sizeof(h1));
+    std::memcpy(digest + 8, &h2, sizeof(h2));
+    return BytesToLowerHex(digest, sizeof(digest));
 }
 
 size_t ComputeMultimodalPrefixLcp(const std::vector<int32_t>& cachedTokens,
@@ -393,29 +656,67 @@ bool ExtractVisionProbePrefix(const PreparedChat& prepared,
     if (earliestMissPos == std::string::npos || earliestMissPos == 0) {
         return false;
     }
-    std::string prefix = prepared.renderedPromptTemplate.substr(0, earliestMissPos);
-    const bool museTokens =
-        tokenizer.special_token_id("<|image_start|>") >= 0 &&
-        tokenizer.special_token_id("<|patch|>") >= 0 &&
-        tokenizer.special_token_id("<|image_end|>") >= 0;
-    std::vector<std::pair<size_t, uint32_t>> prefixImages; // (imageIdx, tokenCount)
+    const std::string_view prefixView(prepared.renderedPromptTemplate.data(), earliestMissPos);
+    const VisionSpecialTokens visionTokens = ResolveVisionSpecialTokens(tokenizer);
+    std::vector<VisionSentinelMatch> matches;
     for (size_t i = 0; i < prepared.images.size(); ++i) {
         const std::string sentinel = prepared.visionSentinelPrefix + std::to_string(i) + ">>";
-        const size_t pos = prefix.find(sentinel);
-        if (pos == std::string::npos) continue;
+        const size_t pos = prefixView.find(sentinel);
+        if (pos == std::string_view::npos) continue;
         if (!cachedTokenCounts[i].has_value() || *cachedTokenCounts[i] == 0) {
             return false;
         }
-        const uint32_t count = *cachedTokenCounts[i];
-        std::string replacement;
-        replacement.reserve(32 + static_cast<size_t>(count) * 13);
-        replacement += museTokens ? "<|image_start|>" : "<|vision_start|>";
-        for (uint32_t t = 0; t < count; ++t) {
-            replacement += museTokens ? "<|patch|>" : "<|image_pad|>";
+        matches.push_back(VisionSentinelMatch{pos, sentinel.size(), i, *cachedTokenCounts[i]});
+    }
+    std::sort(matches.begin(), matches.end(),
+              [](const VisionSentinelMatch& a, const VisionSentinelMatch& b) { return a.pos < b.pos; });
+
+    if (matches.empty()) {
+        const auto ids = tokenizer.encode(std::string(prefixView));
+        if (ids.empty()) return false;
+        outPromptIds.reserve(ids.size());
+        for (const int token : ids) {
+            if (token < 0 || token >= tokenizer.vocab_size()) {
+                outPromptIds.clear();
+                return false;
+            }
+            outPromptIds.push_back(static_cast<int32_t>(token));
         }
-        replacement += museTokens ? "<|image_end|>" : "<|vision_end|>";
+        return true;
+    }
+
+    if (visionTokens.CanSpliceDirectly()) {
+        std::vector<std::pair<size_t, size_t>> rawSpans;
+        bool textHadPad = false;
+        if (!SpliceVisionPromptTokens(prefixView, matches, tokenizer, visionTokens,
+                                      outPromptIds, rawSpans, textHadPad) ||
+            outPromptIds.empty() || textHadPad || rawSpans.size() != matches.size()) {
+            outPromptIds.clear();
+            outSpans.clear();
+            return false;
+        }
+        outSpans.reserve(rawSpans.size());
+        for (size_t i = 0; i < rawSpans.size(); ++i) {
+            outSpans.push_back(VisionTokenSpan{
+                rawSpans[i].first, rawSpans[i].second, imageHashes[matches[i].imageIdx]
+            });
+        }
+        return true;
+    }
+
+    std::string prefix(prefixView);
+    for (const auto& match : matches) {
+        const std::string sentinel = prepared.visionSentinelPrefix + std::to_string(match.imageIdx) + ">>";
+        const size_t pos = prefix.find(sentinel);
+        if (pos == std::string::npos) return false;
+        std::string replacement;
+        replacement.reserve(32 + static_cast<size_t>(match.tokenCount) * 13);
+        replacement += visionTokens.tokStart;
+        for (uint32_t t = 0; t < match.tokenCount; ++t) {
+            replacement += visionTokens.tokPad;
+        }
+        replacement += visionTokens.tokEnd;
         prefix.replace(pos, sentinel.size(), replacement);
-        prefixImages.emplace_back(i, count);
     }
     if (prefix.empty()) return false;
     const auto ids = tokenizer.encode(prefix);
@@ -428,37 +729,33 @@ bool ExtractVisionProbePrefix(const PreparedChat& prepared,
         }
         outPromptIds.push_back(static_cast<int32_t>(token));
     }
-    if (!prefixImages.empty()) {
-        const int imagePadId = tokenizer.special_token_id(
-            museTokens ? "<|patch|>" : "<|image_pad|>");
-        if (imagePadId < 0) {
+    if (visionTokens.padId < 0) {
+        outPromptIds.clear();
+        return false;
+    }
+    std::vector<std::pair<size_t, size_t>> runs;
+    runs.reserve(matches.size());
+    for (size_t i = 0; i < outPromptIds.size();) {
+        if (outPromptIds[i] != visionTokens.padId) { ++i; continue; }
+        size_t j = i + 1;
+        while (j < outPromptIds.size() && outPromptIds[j] == visionTokens.padId) ++j;
+        runs.emplace_back(i, j);
+        i = j;
+    }
+    if (runs.size() != matches.size()) {
+        outPromptIds.clear();
+        return false;
+    }
+    outSpans.reserve(runs.size());
+    for (size_t i = 0; i < runs.size(); ++i) {
+        if (runs[i].second - runs[i].first != matches[i].tokenCount) {
             outPromptIds.clear();
+            outSpans.clear();
             return false;
         }
-        std::vector<std::pair<size_t, size_t>> runs;
-        runs.reserve(prefixImages.size());
-        for (size_t i = 0; i < outPromptIds.size();) {
-            if (outPromptIds[i] != imagePadId) { ++i; continue; }
-            size_t j = i + 1;
-            while (j < outPromptIds.size() && outPromptIds[j] == imagePadId) ++j;
-            runs.emplace_back(i, j);
-            i = j;
-        }
-        if (runs.size() != prefixImages.size()) {
-            outPromptIds.clear();
-            return false;
-        }
-        outSpans.reserve(runs.size());
-        for (size_t i = 0; i < runs.size(); ++i) {
-            if (runs[i].second - runs[i].first != prefixImages[i].second) {
-                outPromptIds.clear();
-                outSpans.clear();
-                return false;
-            }
-            outSpans.push_back(VisionTokenSpan{
-                runs[i].first, runs[i].second, imageHashes[prefixImages[i].first]
-            });
-        }
+        outSpans.push_back(VisionTokenSpan{
+            runs[i].first, runs[i].second, imageHashes[matches[i].imageIdx]
+        });
     }
     return true;
 }
