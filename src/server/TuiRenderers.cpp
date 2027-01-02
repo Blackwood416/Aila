@@ -151,7 +151,7 @@ std::vector<std::string> BuildBannerLeftRows(const TuiSnapshot& snap,
         } else if (ir == 4) {
             l += Fg(Rgb{140, 152, 170}, plain) + "AN INFERENCE ENGINE LEVERAGING ARC GRAPHICS";
         } else if (ir == 5) {
-            l += BuildMonochromeNavPills(state, w < 82, true, plain);
+            l += BuildMonochromeNavPills(state, w < 94, true, plain);
         } else {
             const int ruleLen = std::max(1, w - Utf8DisplayWidth(l) - 1);
             l += Fg(kColBorderStrong, plain) + RepeatStr(plain ? "-" : "─", ruleLen);
@@ -524,6 +524,17 @@ std::pair<std::vector<std::string>, std::vector<std::string>> BuildOverviewDiago
           + Fg(kColLightMuted, plain) + "PREFIX " + Bold(plain) + Fg(kColPureBlack, plain) + (snap.prefixCacheEnabled ? "ON" : "OFF")
           + Reset(plain) + Bg(kColPureWhite, plain) + Fg(kColLightMuted, plain) + " "
           + std::to_string(snap.prefixCacheHits) + "h/" + FmtCompactInt(snap.prefixCacheReusedTokens));
+    if ((snap.runtime.available || snap.stateCache.available) && static_cast<int>(rightRows.size()) + 4 < bodyH) {
+        const std::string rtBadge = snap.runtime.available ? UpperAscii(snap.runtime.state) : "ACTIVE";
+        const double ramMb = static_cast<double>(snap.stateCache.ramUsedBytes) / (1024.0 * 1024.0);
+        const double diskMb = static_cast<double>(snap.stateCache.diskUsedBytes) / (1024.0 * 1024.0);
+        pushR("  " + Fg(kColLightMuted, plain) + "YIELD " + Bold(plain) + Fg(kColPureBlack, plain) + rtBadge
+              + Reset(plain) + Bg(kColPureWhite, plain) + Fg(kColLightDivider, plain) + " │ "
+              + Fg(kColLightMuted, plain) + "L2 " + Fg(kColPureBlack, plain) + FmtDouble(ramMb, 0) + "M(" + std::to_string(snap.stateCache.ramEntries) + ")"
+              + Fg(kColLightDivider, plain) + " │ "
+              + Fg(kColLightMuted, plain) + "L3 " + Fg(kColPureBlack, plain) + FmtDouble(diskMb, 0) + "M(" + std::to_string(snap.stateCache.diskEntries) + ")"
+              + Fg(kColLightMuted, plain) + " [5]Cache");
+    }
 
     if (static_cast<int>(rightRows.size()) + 4 < bodyH) pushR("");
 
@@ -829,6 +840,147 @@ std::pair<std::vector<std::string>, std::vector<std::string>> BuildConfigDiagona
     return {std::move(leftRows), std::move(rightRows)};
 }
 
+std::string FormatBytesShort(uint64_t bytes) {
+    const double gib = static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
+    if (gib >= 1.0) return FmtDouble(gib, 2) + "G";
+    const double mib = static_cast<double>(bytes) / (1024.0 * 1024.0);
+    if (mib >= 1.0) return FmtDouble(mib, 1) + "M";
+    const double kib = static_cast<double>(bytes) / 1024.0;
+    return FmtDouble(kib, 0) + "K";
+}
+
+std::pair<std::vector<std::string>, std::vector<std::string>> BuildCacheDiagonalBody(
+    const TuiSnapshot& snap,
+    const TuiViewState& state,
+    const std::vector<int>& lw,
+    const std::vector<int>& rw,
+    int bodyH) {
+    const bool plain = state.plainMode;
+    std::vector<std::string> leftRows, rightRows;
+    auto pushL = [&](std::string s) {
+        if (static_cast<int>(leftRows.size()) < bodyH)
+            leftRows.push_back(PadStyledRow(s, lw[leftRows.size()], kColObsidianBg, plain));
+    };
+    auto pushR = [&](std::string s) {
+        if (static_cast<int>(rightRows.size()) < bodyH)
+            rightRows.push_back(PadStyledRow(s, rw[rightRows.size()], kColPureWhite, plain));
+    };
+
+    const auto& sc = snap.stateCache;
+    const auto& rt = snap.runtime;
+
+    const std::string scTag = !sc.available ? "OFFLINE" : (sc.enabled ? "TIERED L2/L3" : "DISABLED");
+    pushL(MakeSectionRuleRow("TIERED KV / SESSION STATE CACHE", scTag,
+                             lw[0], kColPureWhite, kColBorderStrong, kColMuted, kColObsidianBg, plain, 1));
+
+    const double ramPct = sc.ramMaxBytes > 0
+        ? std::clamp(100.0 * static_cast<double>(sc.ramUsedBytes) / static_cast<double>(sc.ramMaxBytes), 0.0, 100.0)
+        : 0.0;
+    const double diskPct = sc.diskMaxBytes > 0
+        ? std::clamp(100.0 * static_cast<double>(sc.diskUsedBytes) / static_cast<double>(sc.diskMaxBytes), 0.0, 100.0)
+        : 0.0;
+    const int barW = std::clamp(lw[1] - 42, 8, 22);
+    pushL("  " + Fg(kColPureWhite, plain) + Bold(plain) + "L2 RAM  " + Reset(plain) + Bg(kColObsidianBg, plain)
+          + RenderProgressBar(ramPct, barW, kColPureWhite, kColBorder, kColObsidianBg, plain) + " "
+          + Fg(kColPureWhite, plain) + FormatBytesShort(sc.ramUsedBytes) + "/" + FormatBytesShort(sc.ramMaxBytes)
+          + Fg(kColMuted, plain) + " (" + std::to_string(sc.ramEntries) + " ent)");
+    pushL("  " + Fg(kColPureWhite, plain) + Bold(plain) + "L3 DISK " + Reset(plain) + Bg(kColObsidianBg, plain)
+          + RenderProgressBar(diskPct, barW, Rgb{188, 198, 212}, kColBorder, kColObsidianBg, plain) + " "
+          + Fg(kColPureWhite, plain) + FormatBytesShort(sc.diskUsedBytes) + "/" + FormatBytesShort(sc.diskMaxBytes)
+          + Fg(kColMuted, plain) + " (" + std::to_string(sc.diskEntries) + " ent)");
+
+    pushL("  " + Fg(kColMuted, plain) + "HITS " + Fg(kColPureWhite, plain) + std::to_string(sc.restoreHits)
+          + Fg(kColMuted, plain) + " (partial " + std::to_string(sc.partialRestoreHits) + ")"
+          + "  MISS " + Fg(kColText, plain) + std::to_string(sc.restoreMisses)
+          + Fg(kColMuted, plain) + "  SPILL " + Fg(kColText, plain) + std::to_string(sc.spillsStored)
+          + Fg(kColMuted, plain) + "  FAIL " + Fg(sc.restoreFailures + sc.checksumFailures > 0 ? kColPureWhite : kColMuted, plain)
+          + std::to_string(sc.restoreFailures + sc.checksumFailures));
+
+    if (static_cast<int>(leftRows.size()) + 3 < bodyH) {
+        const int rHdr = static_cast<int>(leftRows.size());
+        pushL(MakeSectionRuleRow("CACHED SESSIONS", std::to_string(sc.entries.size()) + " entries",
+                                 lw[static_cast<size_t>(rHdr)], kColPureWhite, kColBorderStrong, kColMuted, kColObsidianBg, plain, 1));
+        pushL("   " + Fg(kColMuted, plain)
+              + FitDisplayWidth("ID", 6, false) + " "
+              + FitDisplayWidth("TIER", 9, false) + " "
+              + FitDisplayWidth("TOKENS", 8, false) + " "
+              + FitDisplayWidth("SIZE", 7, false) + " "
+              + FitDisplayWidth("HITS", 5, false) + " "
+              + "FLAGS");
+
+        const int nEnt = static_cast<int>(sc.entries.size());
+        const int sel = (nEnt > 0) ? std::clamp(state.cacheSelectedIndex, 0, nEnt - 1) : 0;
+        const int visH = std::max(1, bodyH - static_cast<int>(leftRows.size()));
+        int start = std::clamp(state.cacheScrollOffset, 0, std::max(0, nEnt - visH));
+        if (sel < start) start = sel;
+        if (sel >= start + visH) start = sel - visH + 1;
+        const int end = std::min(nEnt, start + visH);
+        for (int i = start; i < end; ++i) {
+            if (static_cast<int>(leftRows.size()) >= bodyH) break;
+            const auto& e = sc.entries[static_cast<size_t>(i)];
+            const bool isSel = (i == sel);
+            const std::string cursor = isSel ? (Fg(kColPureWhite, plain) + Bold(plain) + (plain ? " > " : " ▸ ")) : "   ";
+            std::string flags;
+            if (e.pinned) flags += "PIN ";
+            if (e.yieldPreserved) flags += "YLD ";
+            if (e.hasDraftState) flags += "DFT ";
+            if (e.checkpointCount > 0) flags += "CP" + std::to_string(e.checkpointCount);
+            if (flags.empty()) flags = "-";
+            pushL(cursor
+                  + (isSel ? Bold(plain) : std::string()) + Fg(isSel ? kColPureWhite : kColText, plain)
+                  + FitDisplayWidth("#" + std::to_string(e.id), 6, true) + " "
+                  + Fg(kColMuted, plain) + FitDisplayWidth(UpperAscii(e.tier), 9, true) + " "
+                  + Fg(kColPureWhite, plain) + FitDisplayWidth(FmtCompactInt(e.tokenCount), 8, true) + " "
+                  + Fg(kColText, plain) + FitDisplayWidth(FormatBytesShort(e.byteSize), 7, true) + " "
+                  + Fg(kColMuted, plain) + FitDisplayWidth(std::to_string(e.hitCount), 5, true) + " "
+                  + Fg(e.pinned ? kColPureWhite : kColMuted, plain) + flags);
+        }
+        if (nEnt == 0) {
+            pushL("   " + Fg(kColMuted, plain) + "(no L2/L3 cached session states)");
+        }
+    }
+    while (static_cast<int>(leftRows.size()) < bodyH) pushL("");
+
+    // Right column (white): VRAM Yield & Lifecycle Control
+    const std::string rtStateUp = rt.available ? UpperAscii(rt.state) : "N/A";
+    pushR(MakeSectionRuleRow("VRAM YIELD LIFECYCLE", rtStateUp, rw[0], kColPureBlack, kColLightDivider, kColLightMuted, kColPureWhite, plain, 1));
+    pushR("  " + Fg(kColLightMuted, plain) + "STATE      " + Bold(plain) + Fg(kColPureBlack, plain) + rtStateUp
+          + Reset(plain) + Bg(kColPureWhite, plain) + Fg(kColLightMuted, plain) + " (" + rt.level + ")");
+    pushR("  " + Fg(kColLightMuted, plain) + "AUTO-WAKE  " + Bold(plain) + Fg(kColPureBlack, plain) + (rt.autoResume ? "ENABLED" : "LOCKED (LEASE)"));
+    if (!rt.leaseId.empty() || rt.leaseRemainingMs > 0) {
+        const std::string remStr = rt.leaseRemainingMs > 0 ? (FmtDouble(static_cast<double>(rt.leaseRemainingMs) / 1000.0, 1) + "s") : "none";
+        pushR("  " + Fg(kColLightMuted, plain) + "LEASE      " + Fg(kColPureBlack, plain)
+              + FitDisplayWidth(rt.leaseId.empty() ? "-" : rt.leaseId, 16, true) + " (" + remStr + ")");
+    }
+    if (!rt.reason.empty()) {
+        pushR("  " + Fg(kColLightMuted, plain) + "REASON     " + Fg(kColPureBlack, plain) + FitDisplayWidth(rt.reason, 24, true));
+    }
+    pushR("  " + Fg(kColLightMuted, plain) + "RECLAIMED  " + Bold(plain) + Fg(kColPureBlack, plain) + FormatBytesShort(rt.vramReclaimedBytes)
+          + Reset(plain) + Bg(kColPureWhite, plain) + Fg(kColLightMuted, plain)
+          + " (" + FormatBytesShort(rt.vramBeforeBytes) + "->" + FormatBytesShort(rt.vramAfterBytes) + ")");
+    pushR("  " + Fg(kColLightMuted, plain) + "SESSIONS   " + Fg(kColPureBlack, plain)
+          + "saved=" + std::to_string(rt.preservedSessions) + " restored=" + std::to_string(rt.lastRestoredSessions)
+          + " exp=" + FormatBytesShort(rt.exportedBytes));
+    pushR("  " + Fg(kColLightMuted, plain) + "CYCLES     " + Fg(kColPureBlack, plain)
+          + "yield=" + std::to_string(rt.yieldCount) + " resume=" + std::to_string(rt.resumeCount));
+    if (!rt.lastError.empty()) {
+        pushR("  " + Bg(kColPureBlack, plain) + Fg(kColPureWhite, plain) + " ERR " + Reset(plain) + Bg(kColPureWhite, plain)
+              + " " + Fg(kColPureBlack, plain) + FitDisplayWidth(rt.lastError, 26, true));
+    }
+    if (static_cast<int>(rightRows.size()) + 4 < bodyH) {
+        pushR("");
+        pushR(MakeSectionRuleRow("CONTROL ACTIONS", snap.isDemo ? "DEMO" : "LIVE", rw[rightRows.size()],
+                                 kColPureBlack, kColLightDivider, kColLightMuted, kColPureWhite, plain, 1));
+        pushR("  " + Bold(plain) + Fg(kColPureBlack, plain) + "[y]x2" + Reset(plain) + Bg(kColPureWhite, plain) + Fg(kColLightMuted, plain) + " L2 Full VRAM Yield (0B)");
+        pushR("  " + Bold(plain) + Fg(kColPureBlack, plain) + "[v]x2" + Reset(plain) + Bg(kColPureWhite, plain) + Fg(kColLightMuted, plain) + " L1 KV-Only Yield");
+        pushR("  " + Bold(plain) + Fg(kColPureBlack, plain) + "[u]  " + Reset(plain) + Bg(kColPureWhite, plain) + Fg(kColLightMuted, plain) + " Resume Runtime");
+        pushR("  " + Bold(plain) + Fg(kColPureBlack, plain) + "[w]  " + Reset(plain) + Bg(kColPureWhite, plain) + Fg(kColLightMuted, plain) + " Flush RAM -> Disk");
+        pushR("  " + Bold(plain) + Fg(kColPureBlack, plain) + "[l/x]" + Reset(plain) + Bg(kColPureWhite, plain) + Fg(kColLightMuted, plain) + " Pin / Evict Selected");
+    }
+    while (static_cast<int>(rightRows.size()) < bodyH) pushR("");
+    return {std::move(leftRows), std::move(rightRows)};
+}
+
 std::vector<std::string> RenderCompactHeader(const TuiSnapshot& snap, const TuiViewState& state, int cols) {
     const bool plain = state.plainMode;
     const auto [badgeText, ignored] = StatePresentation(snap.modelState, snap.isDemo, snap.connected);
@@ -1027,7 +1179,7 @@ std::string RenderCompactFooterBar(const TuiSnapshot& snap, const TuiViewState& 
     const bool plain = state.plainMode;
     std::string left = " " + Bg(kColPureWhite, plain) + Fg(kColPureBlack, plain) + Bold(plain) + " AILA TUI "
                      + Reset(plain) + Bg(kColObsidianBg, plain) + " "
-                     + Fg(kColPureWhite, plain) + "[1-4]" + Fg(kColMuted, plain) + "View "
+                     + Fg(kColPureWhite, plain) + "[1-5]" + Fg(kColMuted, plain) + "View "
                      + Fg(kColPureWhite, plain) + "[Space]" + Fg(kColMuted, plain) + (state.paused ? "Resume " : "Pause ")
                      + Fg(kColPureWhite, plain) + "[b]" + Fg(kColMuted, plain) + "Banner ";
     if (snap.isDemo) left += Fg(kColPureWhite, plain) + "[d]" + Fg(kColMuted, plain) + "Scenario ";
@@ -1069,8 +1221,10 @@ std::string RenderDiagonalBipolarFrame(const TuiSnapshot& snap, const TuiViewSta
         bodyPair = BuildRequestsDiagonalBody(snap, state, bLw, bRw, bodyH);
     } else if (state.activeTab == TuiTab::Logs) {
         bodyPair = BuildLogsDiagonalBody(snap, state, bLw, bRw, bodyH);
-    } else {
+    } else if (state.activeTab == TuiTab::Config) {
         bodyPair = BuildConfigDiagonalBody(snap, state, bLw, bRw, bodyH);
+    } else {
+        bodyPair = BuildCacheDiagonalBody(snap, state, bLw, bRw, bodyH);
     }
 
     const char* riftGlyph = GetSeamGlyphs(state.seamMode, plain).lowerRight;
@@ -1104,9 +1258,9 @@ std::string RenderDiagonalBipolarFrame(const TuiSnapshot& snap, const TuiViewSta
                       + Reset(plain) + Bg(kColPureBlack, plain) + " ";
     if (!note.empty()) {
         fLeft += Bold(plain) + Fg(kColPureWhite, plain) + note + Reset(plain) + Bg(kColPureBlack, plain)
-               + "  " + Fg(kColMuted, plain) + "[1-4] [q]Quit";
+               + "  " + Fg(kColMuted, plain) + "[1-5] [q]Quit";
     } else {
-        fLeft += Fg(kColPureWhite, plain) + "[1-4]" + Fg(kColMuted, plain) + "Tab "
+        fLeft += Fg(kColPureWhite, plain) + "[1-5]" + Fg(kColMuted, plain) + "Tab "
                + Fg(kColPureWhite, plain) + "[Spc]" + Fg(kColMuted, plain) + (state.paused ? "Run " : "Pause ")
                + Fg(kColPureWhite, plain) + "[b]" + Fg(kColMuted, plain) + "Bar "
                + (!plain ? (Fg(kColPureWhite, plain) + "[s]" + Fg(kColMuted, plain) + "Seam ") : std::string())
@@ -1114,6 +1268,11 @@ std::string RenderDiagonalBipolarFrame(const TuiSnapshot& snap, const TuiViewSta
                + (!snap.isDemo && state.activeTab == TuiTab::Config
                       ? (Fg(kColPureWhite, plain) + "[+/-]" + Fg(kColMuted, plain) + "Edit "
                          + Fg(kColPureWhite, plain) + "[r]" + Fg(kColMuted, plain) + "Rst ")
+                      : std::string())
+               + (!snap.isDemo && state.activeTab == TuiTab::Cache
+                      ? (Fg(kColPureWhite, plain) + "[y/v]" + Fg(kColMuted, plain) + "Yld "
+                         + Fg(kColPureWhite, plain) + "[u]" + Fg(kColMuted, plain) + "Res "
+                         + Fg(kColPureWhite, plain) + "[w/l/x]" + Fg(kColMuted, plain) + "Cache ")
                       : std::string())
                + Fg(kColPureWhite, plain) + "[q]" + Fg(kColMuted, plain) + "Quit";
     }
@@ -1224,7 +1383,7 @@ std::string RenderCompactStackedFrame(const TuiSnapshot& snap, const TuiViewStat
             lines.push_back(FormatLogEntryLine(*filtered[static_cast<size_t>(i)], cols - 4, kColSurface, state.plainMode));
         }
         body = RenderBoxedPanel(cols, bodyH, "SERVER LOG STREAM", state.logFollowTail ? "TAIL" : "HOLD", lines, kColBorderStrong, kColPureWhite, kColSurface, state.plainMode);
-    } else {
+    } else if (state.activeTab == TuiTab::Config) {
         const int nCfg = static_cast<int>(snap.config.items.size());
         const int sel = (nCfg > 0) ? std::clamp(state.configSelectedIndex, 0, nCfg - 1) : 0;
         const int visH = std::max(1, bodyH - 2);
@@ -1240,6 +1399,40 @@ std::string RenderCompactStackedFrame(const TuiSnapshot& snap, const TuiViewStat
         }
         body = RenderBoxedPanel(cols, bodyH, "RUNTIME CONFIGURATION",
                                 snap.config.valid ? (snap.isDemo ? "LOADED" : "[+/-]Edit [r]Rst") : "PREVIEW",
+                                lines, kColBorderStrong, kColPureWhite, kColSurface, state.plainMode);
+    } else {
+        const auto& sc = snap.stateCache;
+        const auto& rt = snap.runtime;
+        std::vector<std::string> lines;
+        lines.push_back(Fg(kColMuted, state.plainMode) + "RUNTIME " + Fg(kColPureWhite, state.plainMode) + Bold(state.plainMode)
+                        + UpperAscii(rt.state) + Reset(state.plainMode) + Bg(kColSurface, state.plainMode)
+                        + Fg(kColMuted, state.plainMode) + " (" + rt.level + ")  RECLAIM "
+                        + Fg(kColPureWhite, state.plainMode) + FormatBytesShort(rt.vramReclaimedBytes)
+                        + Fg(kColMuted, state.plainMode) + "  WAKE " + (rt.autoResume ? "AUTO" : "LEASE"));
+        lines.push_back(Fg(kColMuted, state.plainMode) + "L2 RAM  " + Fg(kColPureWhite, state.plainMode)
+                        + FormatBytesShort(sc.ramUsedBytes) + "/" + FormatBytesShort(sc.ramMaxBytes)
+                        + " (" + std::to_string(sc.ramEntries) + ")  "
+                        + Fg(kColMuted, state.plainMode) + "L3 DISK " + Fg(kColPureWhite, state.plainMode)
+                        + FormatBytesShort(sc.diskUsedBytes) + "/" + FormatBytesShort(sc.diskMaxBytes)
+                        + " (" + std::to_string(sc.diskEntries) + ")");
+        const int nEnt = static_cast<int>(sc.entries.size());
+        const int sel = (nEnt > 0) ? std::clamp(state.cacheSelectedIndex, 0, nEnt - 1) : 0;
+        const int visH = std::max(1, bodyH - 4);
+        const int start = (sel >= visH) ? (sel - visH + 1) : 0;
+        const int end = std::min(nEnt, start + visH);
+        for (int i = start; i < end; ++i) {
+            const auto& e = sc.entries[static_cast<size_t>(i)];
+            const bool isSel = (i == sel);
+            lines.push_back((isSel ? (Fg(kColPureWhite, state.plainMode) + Bold(state.plainMode) + "> ") : "  ")
+                            + Fg(kColPureWhite, state.plainMode) + "#" + std::to_string(e.id) + " "
+                            + Fg(kColMuted, state.plainMode) + FitDisplayWidth(UpperAscii(e.tier), 8, false) + " "
+                            + Fg(kColPureWhite, state.plainMode) + FmtCompactInt(e.tokenCount) + "t "
+                            + FormatBytesShort(e.byteSize)
+                            + (e.pinned ? " [PIN]" : "") + (e.yieldPreserved ? " [YLD]" : ""));
+        }
+        if (nEnt == 0) lines.push_back(Fg(kColMuted, state.plainMode) + "  (no cached session states)");
+        body = RenderBoxedPanel(cols, bodyH, "VRAM YIELD & STATE CACHE",
+                                snap.isDemo ? "DEMO" : "[y/v]Yld [u]Res [w/l/x]Cache",
                                 lines, kColBorderStrong, kColPureWhite, kColSurface, state.plainMode);
     }
 

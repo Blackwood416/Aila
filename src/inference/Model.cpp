@@ -2342,7 +2342,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 const auto fsz = std::filesystem::file_size(filePath, ec);
                 if (ec) return;
                 fp.Update(filePath.filename().u8string());
-                fp.Update("\0");
+                fp.Update("|");
                 fp.UpdateU64(static_cast<uint64_t>(fsz));
                 std::ifstream in(filePath, std::ios::binary);
                 if (!in.is_open()) return;

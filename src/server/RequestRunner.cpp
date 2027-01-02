@@ -4090,7 +4090,20 @@ Json::Value RequestRunner::TelemetryReport() const {
     telemetry_.PopulateSnapshot(snap, poolData.workerLogSources, ppDevices, poolData.fallbackUsmDeviceBytes);
 
     // 6. Serialize JSON completely outside all mutexes.
-    return ServerTelemetryCollector::SerializeTelemetrySnapshot(snap);
+    Json::Value report = ServerTelemetryCollector::SerializeTelemetrySnapshot(snap);
+    report["runtime"] = GetRuntimeStatusJson();
+    Json::Value stateCache = GetCacheStatusJson();
+    const Json::Value entriesRoot = GetCacheEntriesJson();
+    Json::Value entriesArr(Json::arrayValue);
+    if (entriesRoot.isMember("entries") && entriesRoot["entries"].isArray()) {
+        const Json::ArrayIndex cap = std::min<Json::ArrayIndex>(entriesRoot["entries"].size(), 64u);
+        for (Json::ArrayIndex i = 0; i < cap; ++i) {
+            entriesArr.append(entriesRoot["entries"][i]);
+        }
+    }
+    stateCache["entries"] = std::move(entriesArr);
+    report["state_cache"] = std::move(stateCache);
+    return report;
 }
 // ---------------------------------------------------------------------------
 // Runtime Lifecycle (VRAM Yield / Resume) & Session State Cache Control Plane

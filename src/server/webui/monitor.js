@@ -31,6 +31,11 @@
     lastRecentKey: '',
     lastGpuPerKey: '',
     lastVramPerKey: '',
+    lastRuntimeKey: '',
+    lastStateCacheKey: '',
+    lastLeaseId: '',
+    yieldBusy: false,
+    cacheBusy: false,
   };
 
   function invalidateRenderCache() {
@@ -42,6 +47,8 @@
     mon.lastRecentKey = '';
     mon.lastGpuPerKey = '';
     mon.lastVramPerKey = '';
+    mon.lastRuntimeKey = '';
+    mon.lastStateCacheKey = '';
   }
 
   function apiFetch(url, init) {
@@ -70,6 +77,15 @@
     const v = Number(bytes);
     if (!Number.isFinite(v) || v <= 0) return '0.0';
     return (v / (1024 * 1024 * 1024)).toFixed(1);
+  }
+
+  function fmtBytesAuto(bytes) {
+    const v = Number(bytes);
+    if (!Number.isFinite(v) || v < 0) return '--';
+    if (v >= 1024 ** 3) return (v / (1024 ** 3)).toFixed(2) + ' GiB';
+    if (v >= 1024 ** 2) return (v / (1024 ** 2)).toFixed(1) + ' MiB';
+    if (v >= 1024) return (v / 1024).toFixed(0) + ' KiB';
+    return Math.round(v) + ' B';
   }
 
   function fmtUptime(sec) {
@@ -1100,6 +1116,10 @@
     // D. Recent Requests Table
     renderRecentRequests(data.recent_requests);
 
+    // D2. Runtime VRAM Yield & Tiered Session State Cache Panels
+    renderRuntimeLifecycle(data.runtime);
+    renderStateCachePanel(data.state_cache);
+
     // E. Bottom Live Log Ticker
     if (log && log.message) {
       if ($('mon-ticker-ts')) $('mon-ticker-ts').textContent = log.timestamp || '--:--:--';
@@ -1111,6 +1131,237 @@
         reqs: fmtInt(spd.total_requests_served || 0),
         toks: fmtInt(spd.total_tokens_generated || 0),
       });
+    }
+  }
+
+  function setInlineFeedback(elId, text, isError = false) {
+    const el = $(elId);
+    if (!el) return;
+    if (!text) {
+      el.textContent = '';
+      el.classList.add('hidden');
+      return;
+    }
+    el.textContent = text;
+    el.classList.toggle('is-error', Boolean(isError));
+    el.classList.remove('hidden');
+  }
+
+  async function extractApiError(res) {
+    let detail = 'HTTP ' + res.status;
+    if (typeof res.json === 'function') {
+      try {
+        const body = await res.json();
+        const msg = body && ((body.error && body.error.message) || body.error || body.message);
+        if (typeof msg === 'string' && msg.trim()) detail = msg.trim();
+      } catch {}
+    }
+    return detail;
+  }
+
+  function renderRuntimeLifecycle(rt) {
+    const card = $('mon-yield-card');
+    if (!card) return;
+    if (!rt || typeof rt !== 'object') {
+      if (mon.lastRuntimeKey !== 'hidden') {
+        mon.lastRuntimeKey = 'hidden';
+        card.classList.add('hidden');
+      }
+      return;
+    }
+    const st = String(rt.state || 'active').toLowerCase();
+    const lv = String(rt.level || 'none');
+    const leaseId = String(rt.lease_id || '');
+    const leaseRemMs = Number(rt.lease_remaining_ms) || 0;
+    const reason = String(rt.reason || '');
+    const reclaimed = Number(rt.vram_reclaimed_bytes) || 0;
+    const before = Number(rt.vram_before_bytes) || 0;
+    const after = Number(rt.vram_after_bytes) || 0;
+    const saved = Number(rt.preserved_sessions) || 0;
+    const restored = Number(rt.last_restored_sessions) || 0;
+    const exported = Number(rt.exported_bytes) || 0;
+    const yields = Number(rt.yield_count) || 0;
+    const resumes = Number(rt.resume_count) || 0;
+    const lastErr = String(rt.last_error || '');
+    mon.lastLeaseId = leaseId;
+
+    const sig = [
+      st, lv, leaseId, Math.floor(leaseRemMs / 1000), reason,
+      reclaimed, before, after, saved, restored, exported, yields, resumes, lastErr,
+      mon.yieldBusy ? 1 : 0, t('monYieldTitle'),
+    ].join('|');
+    if (mon.lastRuntimeKey === sig) return;
+    mon.lastRuntimeKey = sig;
+
+    card.classList.remove('hidden');
+    const badge = $('mon-yield-state-badge');
+    if (badge) {
+      const stateKeyMap = {
+        active: 'monYieldStateActive',
+        draining: 'monYieldStateDraining',
+        suspending: 'monYieldStateSuspending',
+        suspended: 'monYieldStateSuspended',
+        resuming: 'monYieldStateResuming',
+      };
+      const label = t(stateKeyMap[st] || 'monYieldStateActive');
+      badge.textContent = (st === 'suspended' && lv && lv !== 'none')
+        ? (label + ' · ' + (lv === 'kv_only' ? 'L1' : 'L2'))
+        : label;
+      badge.setAttribute('data-yield-state', st);
+    }
+
+    const leaseBadge = $('mon-yield-lease-badge');
+    if (leaseBadge) {
+      if (leaseId || reason) {
+        const displayId = leaseId || reason;
+        leaseBadge.textContent = leaseRemMs > 0
+          ? t('monYieldLeaseFmt', { id: displayId, sec: Math.ceil(leaseRemMs / 1000) })
+          : t('monYieldLeaseNoTtlFmt', { id: displayId });
+        leaseBadge.classList.remove('hidden');
+      } else {
+        leaseBadge.classList.add('hidden');
+      }
+    }
+
+    const recEl = $('mon-yield-reclaimed');
+    if (recEl) {
+      recEl.textContent = t('monYieldReclaimedFmt', {
+        reclaimed: fmtBytesAuto(reclaimed),
+        before: fmtBytesAuto(before),
+        after: fmtBytesAuto(after),
+      });
+    }
+    const sesEl = $('mon-yield-sessions');
+    if (sesEl) {
+      sesEl.textContent = t('monYieldSessionsFmt', {
+        saved: fmtInt(saved),
+        restored: fmtInt(restored),
+        exported: fmtBytesAuto(exported),
+      });
+    }
+    const cycEl = $('mon-yield-cycles');
+    if (cycEl) {
+      cycEl.textContent = t('monYieldCyclesFmt', {
+        yields: fmtInt(yields),
+        resumes: fmtInt(resumes),
+      });
+    }
+
+    const transitioning = st === 'draining' || st === 'suspending' || st === 'resuming' || mon.yieldBusy;
+    const isSuspended = st === 'suspended';
+    const l1Btn = $('mon-yield-l1-btn');
+    const l2Btn = $('mon-yield-l2-btn');
+    const resBtn = $('mon-yield-resume-btn');
+    if (l1Btn) l1Btn.disabled = transitioning || isSuspended;
+    if (l2Btn) l2Btn.disabled = transitioning || (isSuspended && lv === 'full_vram_yield');
+    if (resBtn) resBtn.disabled = transitioning || !isSuspended;
+
+    if (lastErr && !mon.yieldBusy) {
+      setInlineFeedback('mon-yield-feedback', lastErr, true);
+    }
+  }
+
+  function renderStateCachePanel(sc) {
+    const card = $('mon-sc-card');
+    if (!card) return;
+    if (!sc || typeof sc !== 'object') {
+      if (mon.lastStateCacheKey !== 'hidden') {
+        mon.lastStateCacheKey = 'hidden';
+        card.classList.add('hidden');
+      }
+      return;
+    }
+    const enabled = Boolean(sc.enabled);
+    const ramUsed = Number(sc.ram_used_bytes) || 0;
+    const ramMax = Number(sc.ram_max_bytes) || 0;
+    const ramEntries = Number(sc.ram_entries) || 0;
+    const diskUsed = Number(sc.disk_used_bytes) || 0;
+    const diskMax = Number(sc.disk_max_bytes) || 0;
+    const diskEntries = Number(sc.disk_entries) || 0;
+    const hits = Number(sc.restore_hits) || 0;
+    const partial = Number(sc.partial_restore_hits) || 0;
+    const misses = Number(sc.restore_misses) || 0;
+    const spills = Number(sc.spills_stored) || 0;
+    const dw = Number(sc.disk_writes) || 0;
+    const dr = Number(sc.disk_reads) || 0;
+    const fail = (Number(sc.restore_failures) || 0) + (Number(sc.checksum_failures) || 0);
+    const entries = Array.isArray(sc.entries) ? sc.entries : [];
+
+    const entriesSig = entries.map((e) => [
+      e.id, e.tier, e.token_count, e.byte_size, e.hit_count,
+      e.pinned ? 1 : 0, e.yield_preserved ? 1 : 0, e.has_draft_state ? 1 : 0,
+    ].join(':')).join(';');
+    const sig = [
+      enabled ? 1 : 0, ramUsed, ramMax, ramEntries, diskUsed, diskMax, diskEntries,
+      hits, partial, misses, spills, dw, dr, fail, mon.cacheBusy ? 1 : 0, entriesSig,
+      t('monScTitle'),
+    ].join('|');
+    if (mon.lastStateCacheKey === sig) return;
+    mon.lastStateCacheKey = sig;
+
+    card.classList.remove('hidden');
+    const statusBadge = $('mon-sc-status-badge');
+    if (statusBadge) {
+      statusBadge.textContent = enabled ? t('monScEnabled') : t('monScDisabled');
+    }
+
+    const ramPct = ramMax > 0 ? clampPct(100 * ramUsed / ramMax) : 0;
+    const diskPct = diskMax > 0 ? clampPct(100 * diskUsed / diskMax) : 0;
+    if ($('mon-sc-ram-val')) {
+      $('mon-sc-ram-val').textContent = t('monScTierUsageFmt', {
+        used: fmtBytesAuto(ramUsed), max: fmtBytesAuto(ramMax), n: fmtInt(ramEntries),
+      });
+    }
+    if ($('mon-sc-ram-fill')) $('mon-sc-ram-fill').style.width = ramPct.toFixed(1) + '%';
+    if ($('mon-sc-disk-val')) {
+      $('mon-sc-disk-val').textContent = t('monScTierUsageFmt', {
+        used: fmtBytesAuto(diskUsed), max: fmtBytesAuto(diskMax), n: fmtInt(diskEntries),
+      });
+    }
+    if ($('mon-sc-disk-fill')) $('mon-sc-disk-fill').style.width = diskPct.toFixed(1) + '%';
+
+    const statsLine = $('mon-sc-stats-line');
+    if (statsLine) {
+      statsLine.textContent = t('monScStatsFmt', {
+        hits: fmtInt(hits), partial: fmtInt(partial), misses: fmtInt(misses),
+        spills: fmtInt(spills), dw: fmtInt(dw), dr: fmtInt(dr), fail: fmtInt(fail),
+      });
+    }
+
+    const flushBtn = $('mon-sc-flush-btn');
+    const clearBtn = $('mon-sc-clear-btn');
+    if (flushBtn) flushBtn.disabled = mon.cacheBusy || !enabled || !sc.disk_enabled;
+    if (clearBtn) clearBtn.disabled = mon.cacheBusy || !enabled || entries.length === 0;
+
+    const tbody = $('mon-sc-entries-body');
+    if (tbody) {
+      if (entries.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" class="muted">' + esc(t('monScEmpty')) + '</td></tr>';
+      } else {
+        tbody.innerHTML = entries.map((e) => {
+          const idNum = Number(e.id) || 0;
+          const pinned = Boolean(e.pinned);
+          const tags = [
+            pinned ? '<span class="mon-sc-tag">PIN</span>' : '',
+            e.yield_preserved ? '<span class="mon-sc-tag">YLD</span>' : '',
+            e.has_draft_state ? '<span class="mon-sc-tag">DFT</span>' : '',
+          ].join('');
+          return '<tr>'
+            + '<td>#' + esc(idNum) + tags + '</td>'
+            + '<td>' + esc(String(e.tier || 'ram').toUpperCase()) + '</td>'
+            + '<td>' + esc(fmtCompact(e.token_count || 0)) + '</td>'
+            + '<td>' + esc(fmtBytesAuto(e.byte_size || 0)) + '</td>'
+            + '<td>' + esc(fmtInt(e.hit_count || 0)) + '</td>'
+            + '<td><span class="mon-sc-row-actions">'
+            + '<button type="button" class="mon-sc-mini-btn mon-sc-pin-btn' + (pinned ? ' is-pinned' : '') + '"'
+            + ' data-entry-id="' + esc(idNum) + '" data-pinned="' + (pinned ? '1' : '0') + '">'
+            + esc(pinned ? t('monScUnpin') : t('monScPin')) + '</button>'
+            + '<button type="button" class="mon-sc-mini-btn mon-sc-evict-btn" data-entry-id="' + esc(idNum) + '">'
+            + esc(t('monScEvict')) + '</button>'
+            + '</span></td>'
+            + '</tr>';
+        }).join('');
+      }
     }
   }
 
@@ -1494,6 +1745,160 @@
       rawHealthBtn.addEventListener('click', () => {
         if (mon.host && typeof mon.host.openHealthModal === 'function') {
           mon.host.openHealthModal(true);
+        }
+      });
+    }
+
+    async function triggerYield(level) {
+      if (mon.yieldBusy) return;
+      mon.yieldBusy = true;
+      mon.lastRuntimeKey = '';
+      if (mon.lastData && mon.lastData.runtime) renderRuntimeLifecycle(mon.lastData.runtime);
+      setInlineFeedback('mon-yield-feedback', t('monYieldBusy'), false);
+      try {
+        const autoBox = $('mon-yield-autoresume');
+        const autoResume = autoBox ? Boolean(autoBox.checked) : true;
+        const res = await apiFetch('/api/runtime/yield', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ level, reason: 'webui_manual', auto_resume: autoResume }),
+        });
+        if (!res.ok) {
+          throw new Error(await extractApiError(res));
+        }
+        const body = typeof res.json === 'function' ? await res.json() : {};
+        const rt = body && body.runtime ? body.runtime : {};
+        setInlineFeedback('mon-yield-feedback', t('monYieldOkFmt', {
+          reclaimed: fmtBytesAuto(rt.vram_reclaimed_bytes || 0),
+          saved: fmtInt(rt.preserved_sessions || 0),
+        }), false);
+        requestTelemetryRefresh();
+      } catch (err) {
+        setInlineFeedback('mon-yield-feedback', (err && err.message) ? err.message : String(err), true);
+      } finally {
+        mon.yieldBusy = false;
+        mon.lastRuntimeKey = '';
+        if (mon.lastData && mon.lastData.runtime) renderRuntimeLifecycle(mon.lastData.runtime);
+      }
+    }
+
+    const yieldL1Btn = $('mon-yield-l1-btn');
+    if (yieldL1Btn) yieldL1Btn.addEventListener('click', () => triggerYield('kv_only'));
+    const yieldL2Btn = $('mon-yield-l2-btn');
+    if (yieldL2Btn) yieldL2Btn.addEventListener('click', () => triggerYield('full_vram_yield'));
+
+    const resumeBtn = $('mon-yield-resume-btn');
+    if (resumeBtn) {
+      resumeBtn.addEventListener('click', async () => {
+        if (mon.yieldBusy) return;
+        mon.yieldBusy = true;
+        mon.lastRuntimeKey = '';
+        if (mon.lastData && mon.lastData.runtime) renderRuntimeLifecycle(mon.lastData.runtime);
+        setInlineFeedback('mon-yield-feedback', t('monYieldBusy'), false);
+        try {
+          const payload = mon.lastLeaseId ? { lease_id: mon.lastLeaseId } : {};
+          const res = await apiFetch('/api/runtime/resume', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          if (!res.ok) {
+            throw new Error(await extractApiError(res));
+          }
+          setInlineFeedback('mon-yield-feedback', t('monYieldResumeOk'), false);
+          requestTelemetryRefresh();
+        } catch (err) {
+          setInlineFeedback('mon-yield-feedback', (err && err.message) ? err.message : String(err), true);
+        } finally {
+          mon.yieldBusy = false;
+          mon.lastRuntimeKey = '';
+          if (mon.lastData && mon.lastData.runtime) renderRuntimeLifecycle(mon.lastData.runtime);
+        }
+      });
+    }
+
+    const scFlushBtn = $('mon-sc-flush-btn');
+    if (scFlushBtn) {
+      scFlushBtn.addEventListener('click', async () => {
+        if (mon.cacheBusy) return;
+        mon.cacheBusy = true;
+        mon.lastStateCacheKey = '';
+        if (mon.lastData && mon.lastData.state_cache) renderStateCachePanel(mon.lastData.state_cache);
+        try {
+          const res = await apiFetch('/api/cache/flush', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+          });
+          if (!res.ok) throw new Error(await extractApiError(res));
+          const body = typeof res.json === 'function' ? await res.json() : {};
+          setInlineFeedback('mon-sc-feedback', t('monScFlushedFmt', { n: fmtInt(body.scheduled_count || 0) }), false);
+          requestTelemetryRefresh();
+        } catch (err) {
+          setInlineFeedback('mon-sc-feedback', (err && err.message) ? err.message : String(err), true);
+        } finally {
+          mon.cacheBusy = false;
+          mon.lastStateCacheKey = '';
+          if (mon.lastData && mon.lastData.state_cache) renderStateCachePanel(mon.lastData.state_cache);
+        }
+      });
+    }
+
+    const scClearBtn = $('mon-sc-clear-btn');
+    if (scClearBtn) {
+      scClearBtn.addEventListener('click', async () => {
+        if (mon.cacheBusy) return;
+        mon.cacheBusy = true;
+        mon.lastStateCacheKey = '';
+        if (mon.lastData && mon.lastData.state_cache) renderStateCachePanel(mon.lastData.state_cache);
+        try {
+          const res = await apiFetch('/api/cache/evict', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ all: true, scope: 'all', include_pinned: false }),
+          });
+          if (!res.ok) throw new Error(await extractApiError(res));
+          const body = typeof res.json === 'function' ? await res.json() : {};
+          setInlineFeedback('mon-sc-feedback', t('monScClearedFmt', { n: fmtInt(body.evicted || 0) }), false);
+          requestTelemetryRefresh();
+        } catch (err) {
+          setInlineFeedback('mon-sc-feedback', (err && err.message) ? err.message : String(err), true);
+        } finally {
+          mon.cacheBusy = false;
+          mon.lastStateCacheKey = '';
+          if (mon.lastData && mon.lastData.state_cache) renderStateCachePanel(mon.lastData.state_cache);
+        }
+      });
+    }
+
+    const scEntriesBody = $('mon-sc-entries-body');
+    if (scEntriesBody) {
+      scEntriesBody.addEventListener('click', async (event) => {
+        const pinBtn = event.target && typeof event.target.closest === 'function'
+          ? event.target.closest('.mon-sc-pin-btn') : null;
+        const evictBtn = event.target && typeof event.target.closest === 'function'
+          ? event.target.closest('.mon-sc-evict-btn') : null;
+        const btn = pinBtn || evictBtn;
+        if (!btn || btn.disabled) return;
+        const id = Number(btn.getAttribute('data-entry-id') || 0);
+        if (!(id > 0)) return;
+        btn.disabled = true;
+        try {
+          const url = pinBtn ? '/api/cache/pin' : '/api/cache/evict';
+          const payload = pinBtn
+            ? { id, pinned: btn.getAttribute('data-pinned') !== '1' }
+            : { id, include_pinned: false };
+          const res = await apiFetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          if (!res.ok) throw new Error(await extractApiError(res));
+          setInlineFeedback('mon-sc-feedback', '', false);
+          requestTelemetryRefresh();
+        } catch (err) {
+          setInlineFeedback('mon-sc-feedback', (err && err.message) ? err.message : String(err), true);
+          btn.disabled = false;
         }
       });
     }

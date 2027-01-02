@@ -529,7 +529,8 @@ inline bool IsPathWithinDirectory(const std::filesystem::path& filePath,
         if (ec1 || ec2 || canonDir.empty() || canonFile.empty()) return false;
         auto dit = canonDir.begin();
         auto fit = canonFile.begin();
-        for (; dit != canonDir.end(); ++dit, ++fit) {
+        for (; dit != canonDir.end(); ++dit) {
+            if (dit->empty()) continue;
             if (fit == canonFile.end()) return false;
 #ifdef _WIN32
             auto a = dit->u8string();
@@ -540,6 +541,7 @@ inline bool IsPathWithinDirectory(const std::filesystem::path& filePath,
 #else
             if (*dit != *fit) return false;
 #endif
+            ++fit;
         }
         return fit != canonFile.end();
     } catch (...) {

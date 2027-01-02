@@ -362,6 +362,30 @@
                       <div id="mon-progress-bar" class="mon-progress-bar" style="width:0%"></div>
                     </div>
                   </div>
+                  <section class="mon-card mon-yield-card hidden" id="mon-yield-card" aria-labelledby="mon-yield-title">
+                    <div class="mon-yield-head">
+                      <div class="mon-yield-title-wrap">
+                        <h3 id="mon-yield-title" data-i18n="monYieldTitle">VRAM Yield &amp; Lifecycle</h3>
+                        <span id="mon-yield-state-badge" class="badge mono" data-yield-state="active">ACTIVE</span>
+                        <span id="mon-yield-lease-badge" class="badge mono hidden">--</span>
+                      </div>
+                      <div class="mon-yield-actions">
+                        <label class="mon-yield-opt">
+                          <input id="mon-yield-autoresume" type="checkbox" checked>
+                          <span data-i18n="monYieldAutoResume">Auto-resume</span>
+                        </label>
+                        <button id="mon-yield-l1-btn" class="btn btn-xs" type="button" data-i18n="monYieldL1Btn" data-i18n-title="monYieldL1Title">L1 KV Yield</button>
+                        <button id="mon-yield-l2-btn" class="btn btn-xs" type="button" data-i18n="monYieldL2Btn" data-i18n-title="monYieldL2Title">L2 Full Yield</button>
+                        <button id="mon-yield-resume-btn" class="btn btn-xs" type="button" data-i18n="monYieldResumeBtn" data-i18n-title="monYieldResumeTitle">Resume</button>
+                      </div>
+                    </div>
+                    <div class="mon-yield-meta mono">
+                      <span id="mon-yield-reclaimed">--</span>
+                      <span id="mon-yield-sessions">--</span>
+                      <span id="mon-yield-cycles">--</span>
+                    </div>
+                    <div id="mon-yield-feedback" class="mon-inline-feedback mono hidden" role="status" aria-live="polite"></div>
+                  </section>
                   <section class="mon-card mon-hardware">
                     <div class="mon-card-head"><h3 data-i18n="monDeckHardware">Hardware</h3></div>
                     <div class="mon-kpi-grid">
@@ -547,6 +571,53 @@
                         <div class="mon-kpi-sub mono" id="mon-mtp-detail"></div>
                       </div>
                     </div>
+                  </section>
+                  <section class="mon-card mon-sc-card hidden" id="mon-sc-card" aria-labelledby="mon-sc-title">
+                    <div class="mon-sc-head">
+                      <div class="mon-sc-title-wrap">
+                        <h3 id="mon-sc-title" data-i18n="monScTitle">Tiered State Cache (L2 / L3)</h3>
+                        <span id="mon-sc-status-badge" class="badge mono">--</span>
+                      </div>
+                      <div class="mon-sc-actions">
+                        <button id="mon-sc-flush-btn" class="btn btn-xs" type="button" data-i18n="monScFlushBtn" data-i18n-title="monScFlushTitle">Flush to Disk</button>
+                        <button id="mon-sc-clear-btn" class="btn btn-xs" type="button" data-i18n="monScClearBtn" data-i18n-title="monScClearTitle">Clear Unlocked</button>
+                      </div>
+                    </div>
+                    <div class="mon-sc-bars">
+                      <div class="mon-res-row">
+                        <div class="mon-res-meta">
+                          <span data-i18n="monScRamLabel">L2 Host RAM</span>
+                          <span id="mon-sc-ram-val" class="mono">—</span>
+                        </div>
+                        <div class="mon-res-track"><div id="mon-sc-ram-fill" class="mon-res-fill is-emerald" style="width:0%"></div></div>
+                      </div>
+                      <div class="mon-res-row">
+                        <div class="mon-res-meta">
+                          <span data-i18n="monScDiskLabel">L3 Disk</span>
+                          <span id="mon-sc-disk-val" class="mono">—</span>
+                        </div>
+                        <div class="mon-res-track"><div id="mon-sc-disk-fill" class="mon-res-fill is-amber" style="width:0%"></div></div>
+                      </div>
+                    </div>
+                    <div id="mon-sc-stats-line" class="mon-sc-stats mono">--</div>
+                    <div class="mon-sc-table-wrap">
+                      <table class="mon-sc-table mono" aria-label="Cached Session States">
+                        <thead>
+                          <tr>
+                            <th data-i18n="monScColId">ID</th>
+                            <th data-i18n="monScColTier">TIER</th>
+                            <th data-i18n="monScColTokens">TOKENS</th>
+                            <th data-i18n="monScColSize">SIZE</th>
+                            <th data-i18n="monScColHits">HITS</th>
+                            <th data-i18n="monScColActions">ACTIONS</th>
+                          </tr>
+                        </thead>
+                        <tbody id="mon-sc-entries-body">
+                          <tr><td colspan="6" class="muted" data-i18n="monScEmpty">No L2/L3 cached session states.</td></tr>
+                        </tbody>
+                      </table>
+                    </div>
+                    <div id="mon-sc-feedback" class="mon-inline-feedback mono hidden" role="status" aria-live="polite"></div>
                   </section>
                   <div class="mon-card mon-hex-card hidden" id="mon-hex-card">
                     <div class="mon-hex-head">
