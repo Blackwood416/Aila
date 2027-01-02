@@ -7,6 +7,10 @@
 #include "server/HttpServerHelpers.hpp"
 #include "server/MediaWorkerClient.hpp"
 #include "server/RequestRunner.hpp"
+#include "server/ModelWeightPrefetcher.hpp"
+#include "server/RuntimeLifecycleController.hpp"
+#include "server/SessionStateStore.hpp"
+#include "base/SessionStateEnvelope.hpp"
 #include "runtime/BackendCatalog.hpp"
 #include "server/ServerConfig.hpp"
 #include "server/ServerLog.hpp"
@@ -1201,6 +1205,9 @@ void TestCliUsageAlignmentModelIdAndResolution() {
         if (flag == "--cpu-threads") return "4";
         if (flag == "--vram-reserve-mb") return "1400";
         if (flag == "--host-ram-budget-mb") return "16384";
+        if (flag == "--cache-ram-mb" || flag == "--cache-disk-mb") return "1024";
+        if (flag == "--cache-disk-min-tokens") return "256";
+        if (flag == "--vram-yield-auto-resume") return "on";
         if (flag == "--gpu-layers") return "16";
         if (flag == "--dflash2-quant") return "nf4";
         if (flag == "--dp-devices" || flag == "--pp-devices") return "0,1";
@@ -4350,6 +4357,555 @@ void TestRequestRunnerImmutableConfigSnapshot() {
            "In-flight ConfigSnapshot must remain valid after RequestRunner destruction");
 }
 
+
+void TestSessionStateStoreAndPolicies() {
+    using namespace aila::server;
+    namespace fs = std::filesystem;
+
+    const fs::path tmpDir = fs::temp_directory_path() / "aila_test_state_store_v2";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+
+    auto makeValidEnvelope = [](const std::vector<int32_t>& tokens,
+                                aila::state::StateTruncationMode mode,
+                                const std::vector<uint32_t>& checkpoints,
+                                const std::string& payload) {
+        std::vector<uint8_t> buf(payload.size() + 4096);
+        aila::state::MemoryStateSink sink(buf.data(), buf.size());
+        aila::state::StateEnvelopeBuilder::InitParams params;
+        params.modelFamilyId = 1;
+        params.truncationMode = mode;
+        params.contextLength = static_cast<uint32_t>(tokens.size());
+        params.numLayers = 2;
+        params.checkpointLengths = checkpoints;
+        params.baseFingerprint.fill(0x42);
+        aila::state::StateEnvelopeBuilder builder(sink, params);
+        builder.BeginSection(aila::state::StateSectionKind::MainLayerState, 0);
+        builder.WriteSectionBytes(payload.data(), payload.size());
+        builder.EndSection();
+        const size_t total = builder.Finalize();
+        buf.resize(total);
+        return std::make_shared<std::vector<uint8_t>>(std::move(buf));
+    };
+
+    StateCacheConfig cfg;
+    cfg.enabled = true;
+    cfg.ramBytes = 256 * 1024;
+    cfg.diskBytes = 1024 * 1024;
+    cfg.minTokens = 4;
+    cfg.diskMinTokens = 8;
+    cfg.diskDir = tmpDir;
+    cfg.ttlMs = 3600ull * 1000ull;
+
+    SessionStateStore store(cfg);
+    const std::string fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // 1. Store Arbitrary-truncation entry into RAM + async Disk and verify non-destructive read
+    std::vector<int32_t> toks1(96);
+    for (int i = 0; i < 96; ++i) toks1[i] = 100 + i;
+    auto bytes1 = makeValidEnvelope(toks1, aila::state::StateTruncationMode::Arbitrary, {}, std::string(4096, 'A'));
+
+    StateStoreRequest sreq;
+    sreq.fingerprint = fp;
+    sreq.tokens = toks1;
+    sreq.truncationMode = aila::state::StateTruncationMode::Arbitrary;
+    sreq.priority = StateEntryPriority::Normal;
+    sreq.forcePersistToDisk = true;
+    const uint64_t id1 = store.StoreRam(sreq, bytes1);
+    Expect(id1 != 0, "StoreRam must return non-zero entry id");
+    store.WaitDiskIdle();
+
+    std::vector<int32_t> prompt1 = toks1;
+    prompt1.push_back(999);
+    prompt1.push_back(1000);
+    auto match1 = store.FindBestMatch(fp, prompt1, {}, 1);
+    Expect(match1.has_value(), "FindBestMatch must find stored entry");
+    Expect(match1->usablePrefix == 96, "Full prefix usable tokens must be 96");
+    Expect(!match1->fromDisk && match1->ramBytes != nullptr, "Must hit RAM tier first");
+
+    // Non-destructive: second lookup must still hit!
+    auto match1b = store.FindBestMatch(fp, prompt1, {}, 1);
+    Expect(match1b.has_value() && match1b->usablePrefix == 96, "FindBestMatch must be non-destructive");
+
+    // Partial prefix match under Arbitrary truncation (first 70 tokens match)
+    std::vector<int32_t> promptPartial(toks1.begin(), toks1.begin() + 70);
+    promptPartial.push_back(7777);
+    auto matchPartial = store.FindBestMatch(fp, promptPartial, {}, 1);
+    Expect(matchPartial.has_value() && matchPartial->usablePrefix == 70,
+           "Arbitrary truncation must support exact LCP=70");
+
+    // Wrong fingerprint must never match
+    auto matchWrongFp = store.FindBestMatch("ffffffffffffffff", prompt1, {}, 1);
+    Expect(!matchWrongFp.has_value(), "Mismatched fingerprint must never match");
+
+    // 2. Checkpoints truncation mode (Qwen4Exp / Qwen3.5 Hybrid)
+    std::vector<int32_t> toks2(128);
+    for (int i = 0; i < 128; ++i) toks2[i] = 500 + i;
+    auto bytes2 = makeValidEnvelope(toks2, aila::state::StateTruncationMode::Checkpoints,
+                                    {32, 64, 96, 128}, std::string(4096, 'B'));
+    StateStoreRequest sreq2;
+    sreq2.fingerprint = fp;
+    sreq2.tokens = toks2;
+    sreq2.truncationMode = aila::state::StateTruncationMode::Checkpoints;
+    sreq2.checkpointLengths = {32, 64, 96, 128};
+    sreq2.priority = StateEntryPriority::YieldPreserved;
+    sreq2.forcePersistToDisk = true;
+    const uint64_t id2 = store.StoreRam(sreq2, bytes2);
+    Expect(id2 != 0, "Checkpoints entry store must succeed");
+
+    // LCP = 80 should snap down to checkpoint 64!
+    std::vector<int32_t> promptCp(toks2.begin(), toks2.begin() + 80);
+    promptCp.push_back(9999);
+    auto matchCp = store.FindBestMatch(fp, promptCp, {}, 1);
+    Expect(matchCp.has_value() && matchCp->usablePrefix == 64,
+           "Checkpoints mode must snap usablePrefix down to <= LCP checkpoint (64)");
+
+    // 3. Direct-file adoption (AdoptStagedFile) bypassing diskMinTokens (VRAM yield disk tier)
+    std::vector<int32_t> toks3 = {1, 2, 3, 4}; // shorter than diskMinTokens=8
+    auto bytes3 = makeValidEnvelope(toks3, aila::state::StateTruncationMode::ExactOnly, {}, std::string(2048, 'C'));
+    const fs::path staged = store.AllocateStagingPath();
+    {
+        std::ofstream ofs(staged, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(bytes3->data()), static_cast<std::streamsize>(bytes3->size()));
+    }
+    StateStoreRequest sreq3;
+    sreq3.fingerprint = fp;
+    sreq3.tokens = toks3;
+    sreq3.truncationMode = aila::state::StateTruncationMode::ExactOnly;
+    sreq3.priority = StateEntryPriority::YieldPreserved;
+    sreq3.forcePersistToDisk = true;
+    sreq3.keepInRam = false;
+    const uint64_t id3 = store.AdoptStagedFile(sreq3, staged);
+    Expect(id3 != 0, "AdoptStagedFile must succeed");
+
+    // ExactOnly requires at least 1 trailing uncached token (prompt.size() - 1 >= cached tokens)
+    Expect(!store.FindBestMatch(fp, toks3, {}, 1).has_value(),
+           "ExactOnly must require at least 1 uncached token for next-token logits");
+    std::vector<int32_t> prompt3 = {1, 2, 3, 4, 5};
+    auto match3 = store.FindBestMatch(fp, prompt3, {}, 1);
+    Expect(match3.has_value() && match3->fromDisk && match3->usablePrefix == 4,
+           "Adopted file must hit Disk tier with exact match");
+    auto loaded3 = store.LoadVerifiedBytes(*match3);
+    Expect(loaded3 != nullptr && loaded3->size() == bytes3->size(),
+           "LoadVerifiedBytes must verify and return adopted file bytes");
+
+    // 4. Disk corruption detection (evict RAM copy first so LoadVerifiedBytes reads from disk)
+    (void)store.Clear(StateClearScope::Ram, true);
+    auto match3Disk = store.FindBestMatch(fp, prompt3, {}, 1);
+    Expect(match3Disk.has_value() && match3Disk->fromDisk && !match3Disk->diskStatePath.empty(),
+           "Disk entry must still be found after clearing RAM");
+    {
+        std::fstream fsCorrupt(match3Disk->diskStatePath, std::ios::binary | std::ios::in | std::ios::out);
+        Expect(fsCorrupt.is_open(), "Disk state file must exist");
+        fsCorrupt.seekp(-16, std::ios::end);
+        const char bad = 0x5A;
+        fsCorrupt.write(&bad, 1);
+    }
+    auto loadedBad = store.LoadVerifiedBytes(*match3Disk);
+    Expect(loadedBad == nullptr, "Corrupted disk file must be rejected by checksum verification");
+    Expect(store.Stats().checksumFailures >= 1, "checksumFailures counter must increment");
+
+    // 5. Pinning, YieldPreserved protection, listing, Clear(includePinned=false/true)
+    Expect(store.SetPinned(id1, true), "SetPinned(id1, true) must succeed");
+    Expect(store.ListEntries().size() >= 2, "ListEntries must report remaining entries");
+    // Both id1 (pinned) and id2 (YieldPreserved) are protected against non-forced Clear
+    Expect(store.Clear(StateClearScope::All, false).evictedCount == 0,
+           "Pinned and YieldPreserved entries must both survive Clear(All, false)");
+    Expect(store.ClearYieldPreservedFlag() >= 1,
+           "ClearYieldPreservedFlag must downgrade YieldPreserved entries");
+    const auto clearedNonPinned = store.Clear(StateClearScope::All, false);
+    Expect(clearedNonPinned.evictedCount >= 1, "Clear(All, false) must remove non-pinned entries");
+    Expect(store.ListEntries().size() == 1, "Pinned entry must survive Clear(All, false)");
+    const auto clearedPinned = store.Clear(StateClearScope::All, true);
+    Expect(clearedPinned.evictedCount == 1 && store.ListEntries().empty(),
+           "Clear(All, true) must remove pinned entries");
+
+    // 6. Hardening regressions: DiskReadLease defers unlink while reader holds match,
+    //    DemoteDiskBackedRam never deletes unflushed RAM entries, SetPinned persists across restart,
+    //    and orphan .state/.tmp files are reclaimed on startup scan.
+    {
+        std::vector<int32_t> toksA(32, 77);
+        auto bytesA = makeValidEnvelope(toksA, aila::state::StateTruncationMode::Arbitrary, {}, std::string(2048, 'X'));
+        StateStoreRequest reqA;
+        reqA.fingerprint = fp;
+        reqA.tokens = toksA;
+        reqA.truncationMode = aila::state::StateTruncationMode::Arbitrary;
+        reqA.priority = StateEntryPriority::Normal;
+        reqA.forcePersistToDisk = true;
+        const uint64_t idA = store.StoreRam(reqA, bytesA);
+        store.WaitDiskIdle();
+        Expect(store.SetPinned(idA, true), "SetPinned(idA, true) must succeed");
+
+        // Hold a disk read lease via FindBestMatch, then evict while lease is held.
+        std::vector<int32_t> promptA = toksA;
+        promptA.push_back(9999);
+        auto leasedMatch = store.FindBestMatch(fp, promptA, {}, 1);
+        Expect(leasedMatch.has_value() && !leasedMatch->diskStatePath.empty(),
+               "Leased match must carry diskStatePath");
+        const fs::path leasedPath = leasedMatch->diskStatePath;
+        Expect(fs::exists(leasedPath), "Disk state file must exist before eviction");
+
+        // Reopen a second store on the same dir BEFORE evicting to verify SetPinned persistence + orphan cleanup.
+        const fs::path orphanState = leasedPath.parent_path() / "entry_999999.state";
+        {
+            std::ofstream ofs(orphanState, std::ios::binary);
+            ofs << "orphan";
+        }
+        Expect(fs::exists(orphanState), "Orphan file created");
+        {
+            SessionStateStore reloaded(cfg);
+            const auto list = reloaded.ListEntries();
+            Expect(list.size() == 1 && list[0].id == idA && list[0].pinned,
+                   "SetPinned must persist into .meta and survive reload");
+            Expect(!fs::exists(orphanState), "ScanDiskLocked must reclaim orphan .state files");
+        }
+
+        // Now evict idA on primary store while leasedMatch is still alive -> file must remain readable!
+        Expect(store.Evict(idA, true), "Evict(idA, true) must succeed");
+        Expect(fs::exists(leasedPath), "DiskReadLease must defer file deletion while match is in use");
+        leasedMatch.reset();
+        Expect(!fs::exists(leasedPath), "Releasing last DiskReadLease must delete deferred file");
+
+        // DemoteDiskBackedRam must NOT delete RAM-only entries when disk is disabled.
+        StateCacheConfig ramOnlyCfg = cfg;
+        ramOnlyCfg.diskBytes = 0;
+        SessionStateStore ramOnlyStore(ramOnlyCfg);
+        StateStoreRequest reqB;
+        reqB.fingerprint = fp;
+        reqB.tokens = toksA;
+        reqB.truncationMode = aila::state::StateTruncationMode::Arbitrary;
+        reqB.priority = StateEntryPriority::YieldPreserved;
+        const uint64_t idB = ramOnlyStore.StoreRam(reqB, bytesA);
+        Expect(idB != 0, "RAM-only store must admit YieldPreserved entry");
+        const auto demoted = ramOnlyStore.DemoteDiskBackedRam();
+        Expect(demoted.evictedCount == 0 && ramOnlyStore.ListEntries().size() == 1,
+               "DemoteDiskBackedRam must never discard entries that are not durably on disk");
+    }
+
+    // 7. Security policy regression: state-changing cache & runtime endpoints must require CSRF validation.
+    Expect(IsStateChangingApiPath("/api/cache/entries"),
+           "/api/cache/entries must be protected by CSRF state-changing policy");
+    Expect(IsStateChangingApiPath("/api/runtime/prefetch"),
+           "/api/runtime/prefetch must be protected by CSRF state-changing policy");
+
+    fs::remove_all(tmpDir, ec);
+}
+
+void TestRuntimeLifecycleController() {
+    using namespace aila::server;
+
+    std::atomic<size_t> activeReqs{0};
+    std::atomic<int> shutdownCalls{0};
+    std::atomic<int> trimCalls{0};
+    std::atomic<int> respawnCalls{0};
+    std::atomic<int> cancelCalls{0};
+    std::atomic<uint64_t> fakeVramUsed{10ull << 30};
+    std::atomic<uint64_t> fakeVramBudget{15ull << 30};
+
+    RuntimeLifecycleController ctrl(true, 512ull << 20);
+    RuntimeLifecycleHooks hooks;
+    hooks.activeRequestCount = [&]() { return activeReqs.load(); };
+    hooks.cancelActiveRequests = [&](const std::string&) {
+        ++cancelCalls;
+        activeReqs.store(0);
+    };
+    hooks.preserveSessions = [&](const YieldRequest&) {
+        SessionPreserveSummary s;
+        s.preservedSessions = 2;
+        s.exportedBytes = 32ull << 20;
+        return s;
+    };
+    hooks.shutdownWorkers = [&](YieldScope, std::string&) {
+        ++shutdownCalls;
+        fakeVramUsed.store(200ull << 20); // Simulate 9.8 GiB reclaimed
+        return true;
+    };
+    hooks.releaseKvAndTrimWorkers = [&](YieldScope, std::string&) {
+        ++trimCalls;
+        fakeVramUsed.store(8ull << 30);
+        return true;
+    };
+    hooks.respawnWorkers = [&](YieldLevel, YieldScope, RestoreSessionPolicy, size_t& restoredOut, std::string&) {
+        ++respawnCalls;
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        fakeVramUsed.store(10ull << 30);
+        restoredOut = 2;
+        return true;
+    };
+    hooks.probeVram = [&]() {
+        VramObservation obs;
+        obs.valid = true;
+        obs.usedBytes = fakeVramUsed.load();
+        obs.budgetBytes = fakeVramBudget.load();
+        obs.availableBytes = obs.budgetBytes > obs.usedBytes ? (obs.budgetBytes - obs.usedBytes) : 0;
+        return obs;
+    };
+    ctrl.SetHooks(std::move(hooks));
+    ctrl.MarkActive();
+
+    // 1. DrainPolicy::Wait timeout when busy (cancelOnDrainTimeout=false)
+    activeReqs.store(1);
+    {
+        YieldRequest req;
+        req.drainPolicy = DrainPolicy::Wait;
+        req.drainTimeoutMs = 30;
+        req.cancelOnDrainTimeout = false;
+        const auto res = ctrl.YieldRuntime(req);
+        Expect(!res.ok && res.httpStatus == 409, "Drain timeout must return 409 when active requests do not finish");
+        Expect(ctrl.StateFast() == RuntimePowerState::Active, "State must remain Active after drain timeout");
+    }
+
+    // 2. DrainPolicy::Cancel cancels active requests and succeeds Level 2 yield with Lease
+    std::string activeLeaseId;
+    {
+        YieldRequest req;
+        req.level = YieldLevel::FullVramYield;
+        req.drainPolicy = DrainPolicy::Cancel;
+        req.autoResume = false;
+        req.leaseTtlMs = 60000;
+        req.reason = "comfyui_gen";
+        const auto res = ctrl.YieldRuntime(req);
+        Expect(res.ok && res.status.state == RuntimePowerState::Suspended, "Level 2 Yield must succeed");
+        Expect(cancelCalls.load() == 1 && shutdownCalls.load() == 1, "Cancel & shutdown hooks must fire");
+        Expect(res.status.preservedSessions == 2, "Preserved session count must be recorded");
+        Expect(res.status.vramReclaimedBytes > (9ull << 30), "Reclaimed VRAM must be measured");
+        Expect(!res.status.leaseId.empty(), "Lease ID must be generated");
+        activeLeaseId = res.status.leaseId;
+    }
+
+    // 3. Lease blocks auto-resume at request admission and rejects Resume without matching lease_id
+    {
+        const auto ensure = ctrl.EnsureActiveForRequest(std::chrono::milliseconds(500));
+        Expect(ensure.outcome == EnsureActiveOutcome::LeaseHeld,
+               "Active lease with auto_resume=false must block auto-resume");
+        const auto noLeaseRes = ctrl.Resume(ResumeRequest{});
+        Expect(!noLeaseRes.ok && noLeaseRes.httpStatus == 409 && noLeaseRes.errorCode == "lease_mismatch",
+               "Resume without lease_id under an active blocking lease must return 409 lease_mismatch");
+    }
+
+    // 4. VRAM preflight rejects Resume when ComfyUI is still occupying VRAM, unless force=true
+    fakeVramUsed.store(13ull << 30); // Only 2 GiB free vs ~9.8 GiB required
+    {
+        ResumeRequest rreq;
+        rreq.leaseId = activeLeaseId;
+        rreq.force = false;
+        const auto res = ctrl.Resume(rreq);
+        Expect(!res.ok && res.errorCode == "insufficient_vram" && res.httpStatus == 409,
+               "VRAM preflight must reject resume when available VRAM is insufficient");
+        Expect(ctrl.StateFast() == RuntimePowerState::Suspended, "State must stay Suspended after preflight failure");
+    }
+
+    // 5. Release VRAM -> Resume succeeds with matching lease_id (single-flight coalescing across concurrent callers)
+    fakeVramUsed.store(200ull << 20);
+    {
+        const int beforeRespawns = respawnCalls.load();
+        ResumeRequest rreq;
+        rreq.leaseId = activeLeaseId;
+        LifecycleOpResult r1, r2;
+        std::thread t1([&] { r1 = ctrl.Resume(rreq); });
+        std::thread t2([&] { r2 = ctrl.Resume(rreq); });
+        t1.join();
+        t2.join();
+        Expect(r1.ok && r2.ok, "Both coalesced concurrent Resume calls must succeed");
+        Expect(respawnCalls.load() == beforeRespawns + 1, "Single-flight coalescing must invoke respawnWorkers exactly once");
+        Expect(ctrl.StateFast() == RuntimePowerState::Active, "State must be Active after Resume");
+    }
+
+    // 5b. Adaptive full-VRAM model (~14.1 GiB on 15 GiB budget) resumes cleanly once external workload unloads
+    //     models leaving ~750 MiB framework context (available ~14.25 GiB >= 85% budget cap ~12.75 GiB).
+    {
+        const int beforeShutdowns = shutdownCalls.load();
+        fakeVramUsed.store(14400ull << 20);
+        YieldRequest yReq;
+        yReq.level = YieldLevel::FullVramYield;
+        yReq.autoResume = false;
+        yReq.leaseTtlMs = 60000;
+        yReq.reason = "comfyui";
+        const auto yFull = ctrl.YieldRuntime(yReq);
+        Expect(yFull.ok, "Full-VRAM yield should succeed");
+        fakeVramUsed.store(750ull << 20);
+        ResumeRequest rFull;
+        rFull.leaseId = yFull.status.leaseId;
+        const auto resFull = ctrl.Resume(rFull);
+        Expect(resFull.ok, "Adaptive full-VRAM model must resume once external models are freed");
+        shutdownCalls.store(beforeShutdowns);
+    }
+
+    // 6. Level 1 yield -> Level 2 upgrade -> Auto-resume when autoResume=true & no lease
+    {
+        YieldRequest req1;
+        req1.level = YieldLevel::KvOnly;
+        req1.autoResume = true;
+        const auto r1 = ctrl.YieldRuntime(req1);
+        Expect(r1.ok && r1.status.yieldLevel == YieldLevel::KvOnly && trimCalls.load() == 1,
+               "Level 1 yield must call releaseKvAndTrimWorkers");
+
+        YieldRequest req2;
+        req2.level = YieldLevel::FullVramYield;
+        req2.autoResume = true;
+        const auto r2 = ctrl.YieldRuntime(req2);
+        Expect(r2.ok && r2.status.yieldLevel == YieldLevel::FullVramYield && shutdownCalls.load() == 2,
+               "Upgrading Level 1 -> Level 2 yield must succeed");
+
+        const auto ensure = ctrl.EnsureActiveForRequest(std::chrono::milliseconds(5000));
+        Expect(ensure.outcome == EnsureActiveOutcome::Ready && ctrl.StateFast() == RuntimePowerState::Active,
+               "Auto-resume must transparently wake runtime when auto_resume=true and no lease is held");
+    }
+
+    // 7. Hardening regressions: monotonic Lease TTL auto-unblock, epoch timestamps,
+    //    default auto_resume=false when reason is set, repeat-yield cannot weaken lease,
+    //    L1->L2 upgrade failure rolls back to Suspended, and throwing hook never wedges state machine.
+    {
+        YieldRequest reqReason;
+        reqReason.level = YieldLevel::FullVramYield;
+        reqReason.reason = "comfyui_ttl_test";
+        reqReason.leaseTtlMs = 80; // Very short TTL to verify steady_clock unblock
+        const auto yr = ctrl.YieldRuntime(reqReason);
+        Expect(yr.ok && !yr.status.autoResume && yr.status.suspendedAtMs > 1700000000000ull &&
+               yr.status.leaseExpiresAtMs >= yr.status.suspendedAtMs,
+               "Reason-bearing yield must default auto_resume=false and report Unix epoch timestamps");
+        Expect(ctrl.IsAutoResumeBlocked(), "Lease must block auto-resume before TTL expires");
+
+        // Repeat yield trying to relax auto_resume=true must be rejected with 409 lease_held.
+        YieldRequest weakenReq;
+        weakenReq.level = YieldLevel::FullVramYield;
+        weakenReq.autoResume = true;
+        const auto wr = ctrl.YieldRuntime(weakenReq);
+        Expect(!wr.ok && wr.httpStatus == 409 && wr.errorCode == "lease_held",
+               "Repeat yield must not weaken an active blocking lease");
+
+        // Wait for short TTL to expire -> IsAutoResumeBlocked() must flip false!
+        std::this_thread::sleep_for(std::chrono::milliseconds(110));
+        Expect(!ctrl.IsAutoResumeBlocked(), "Expired TTL lease must unblock auto-resume");
+        const auto ensureAfterTtl = ctrl.EnsureActiveForRequest(std::chrono::milliseconds(5000));
+        Expect(ensureAfterTtl.outcome == EnsureActiveOutcome::Ready && ctrl.StateFast() == RuntimePowerState::Active,
+               "Auto-resume must wake runtime once lease TTL expires");
+
+        // L1 with active blocking lease must reject L1->L2 upgrade attempting auto_resume=true.
+        YieldRequest l1LockReq;
+        l1LockReq.level = YieldLevel::KvOnly;
+        l1LockReq.reason = "comfyui_l1_lock";
+        l1LockReq.leaseTtlMs = 60000;
+        const auto l1LockRes = ctrl.YieldRuntime(l1LockReq);
+        Expect(l1LockRes.ok && !l1LockRes.status.autoResume, "L1 yield with reason must hold blocking lease");
+        YieldRequest l2Weaken;
+        l2Weaken.level = YieldLevel::FullVramYield;
+        l2Weaken.autoResume = true;
+        const auto l2WeakenRes = ctrl.YieldRuntime(l2Weaken);
+        Expect(!l2WeakenRes.ok && l2WeakenRes.httpStatus == 409 && l2WeakenRes.errorCode == "lease_held",
+               "L1->L2 upgrade must not weaken an active blocking lease");
+        ResumeRequest unlockL1;
+        unlockL1.leaseId = l1LockRes.status.leaseId;
+        Expect(ctrl.Resume(unlockL1).ok, "Resume with matching L1 lease_id must succeed");
+
+        // L1 -> L2 upgrade preserve failure must roll back to Suspended (not Active).
+        YieldRequest l1Req;
+        l1Req.level = YieldLevel::KvOnly;
+        l1Req.autoResume = true;
+        Expect(ctrl.YieldRuntime(l1Req).ok, "L1 yield must succeed");
+        auto failHooks = hooks;
+        failHooks.preserveSessions = [](const YieldRequest&) {
+            SessionPreserveSummary s;
+            s.errorMessage = "simulated_preserve_err";
+            return s;
+        };
+        ctrl.SetHooks(failHooks);
+        YieldRequest l2FailReq;
+        l2FailReq.level = YieldLevel::FullVramYield;
+        const auto l2FailRes = ctrl.YieldRuntime(l2FailReq);
+        Expect(!l2FailRes.ok && ctrl.StateFast() == RuntimePowerState::Suspended,
+               "Failed L1->L2 upgrade must roll back to Suspended instead of Active");
+
+        // Throwing hook during Resume must transition cleanly to Failed (never wedged in Resuming).
+        auto throwHooks = hooks;
+        throwHooks.respawnWorkers = [](YieldLevel, YieldScope, RestoreSessionPolicy, size_t&, std::string&) -> bool {
+            throw std::runtime_error("boom_respawn");
+        };
+        ctrl.SetHooks(throwHooks);
+        bool threw = false;
+        try {
+            (void)ctrl.Resume(ResumeRequest{});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Expect(threw && ctrl.StateFast() == RuntimePowerState::Failed,
+               "Throwing hook during Resume must transition cleanly to Failed instead of wedging");
+
+        // Recovery with force=true after restoring healthy hooks must succeed.
+        ctrl.SetHooks(hooks);
+        ResumeRequest forceReq;
+        forceReq.force = true;
+        const auto recRes = ctrl.Resume(forceReq);
+        Expect(recRes.ok && ctrl.StateFast() == RuntimePowerState::Active,
+               "Force resume after Failed state must recover cleanly");
+    }
+}
+
+void TestModelWeightPrefetcher() {
+    using namespace aila::server;
+    const auto tmpDir = std::filesystem::temp_directory_path() / "aila_prefetch_unit_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+    {
+        std::ofstream f1(tmpDir / "model-00001.safetensors", std::ios::binary);
+        std::string blob(256 * 1024, 'A');
+        f1.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+        std::ofstream f2(tmpDir / "model-00002.safetensors", std::ios::binary);
+        f2.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+        std::ofstream f3(tmpDir / "README.md", std::ios::binary);
+        f3 << "ignored";
+    }
+    ModelWeightPrefetcher prefetcher;
+    WeightPrefetchOptions opts;
+    opts.minFreeRamBytes = 0;
+    bool already = false;
+    prefetcher.Start(tmpDir, opts, &already);
+    Expect(!already, "First prefetcher start should not be marked alreadyRunning");
+    for (int i = 0; i < 200; ++i) {
+        if (prefetcher.Snapshot().state != WeightPrefetchState::Running) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const auto doneSnap = prefetcher.Snapshot();
+    Expect(doneSnap.state == WeightPrefetchState::Completed, "Prefetcher must complete cleanly");
+    Expect(doneSnap.filesTotal == 2 && doneSnap.filesDone == 2, "Prefetcher must only process .safetensors shards");
+    Expect(doneSnap.bytesPrefetched == 512 * 1024, "Prefetcher must report exact prefetched byte count");
+
+    if (ModelWeightPrefetcher::QueryAvailableHostRamBytes() > 0) {
+        WeightPrefetchOptions guardOpts;
+        guardOpts.minFreeRamBytes = 1024ULL << 40; // 1 PiB
+        prefetcher.Start(tmpDir, guardOpts);
+        for (int i = 0; i < 200; ++i) {
+            if (prefetcher.Snapshot().state != WeightPrefetchState::Running) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        Expect(prefetcher.Snapshot().state == WeightPrefetchState::StoppedLowRam,
+               "Prefetcher must stop politely with StoppedLowRam when host free RAM is below guard");
+    }
+    // Multi-directory prewarm (target model + DFlash2 draft model)
+    {
+        const auto dfDir = tmpDir / "dflash2";
+        std::filesystem::create_directories(dfDir, ec);
+        std::ofstream fdf(dfDir / "draft.safetensors", std::ios::binary);
+        std::string blob(128 * 1024, 'D');
+        fdf.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+        fdf.close();
+        WeightPrefetchOptions multiOpts;
+        multiOpts.minFreeRamBytes = 0;
+        prefetcher.Start(std::vector<std::filesystem::path>{tmpDir, dfDir}, multiOpts);
+        for (int i = 0; i < 200; ++i) {
+            if (prefetcher.Snapshot().state != WeightPrefetchState::Running) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const auto multiSnap = prefetcher.Snapshot();
+        Expect(multiSnap.state == WeightPrefetchState::Completed, "Multi-dir prefetcher must complete");
+        Expect(multiSnap.filesTotal == 3 && multiSnap.filesDone == 3, "Multi-dir prefetcher must cover target + DFlash2 shards");
+        Expect(multiSnap.bytesPrefetched == (512 + 128) * 1024, "Multi-dir prefetcher byte total must match");
+    }
+    prefetcher.CancelAndJoin();
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 int main() {
     try {
         TestServerLog();
@@ -4392,6 +4948,9 @@ int main() {
         TestRestartExitCodeAndWorkerPoolRollback();
         TestWebUiStaticAssetHelpers();
         TestRequestRunnerImmutableConfigSnapshot();
+        TestSessionStateStoreAndPolicies();
+        TestRuntimeLifecycleController();
+        TestModelWeightPrefetcher();
         std::cout << "AilaServerV4Tests passed" << std::endl;
         return 0;
     } catch (const std::exception& e) {

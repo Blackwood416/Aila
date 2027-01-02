@@ -39,7 +39,8 @@ struct Qwen3Layer {
 class Qwen3Backend : public IModelBackend,
                      public ISessionCapability,
                      public IBatchDecodeCapability,
-                     public IAuxiliaryModelCapability {
+                     public IAuxiliaryModelCapability,
+                     public IStateSnapshotCapability {
     struct SessionOwner {};
 
 public:
@@ -145,6 +146,21 @@ public:
     const IBatchDecodeCapability* AsBatchDecodeCapability() const noexcept override { return this; }
     IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
     const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
+    IStateSnapshotCapability* AsStateSnapshotCapability() noexcept override { return this; }
+    const IStateSnapshotCapability* AsStateSnapshotCapability() const noexcept override { return this; }
+
+    // IStateSnapshotCapability
+    bool SupportsStateSnapshot() const noexcept override {
+        return cfg_.num_hidden_layers > 0 && max_seq_len_ > 0;
+    }
+    aila::state::StateTruncationMode StateSnapshotTruncationMode() const noexcept override {
+        return aila::state::StateTruncationMode::Arbitrary;
+    }
+    StateSnapshotDescriptor DescribeStateSnapshot(const IBackendSession& session) const override;
+    void ExportModelSections(Context& ctx, IBackendSession& session,
+                             aila::state::StateEnvelopeBuilder& builder) override;
+    int ImportModelSections(Context& ctx, IBackendSession& session,
+                            const aila::state::StateEnvelopeReader& reader) override;
 
     // ISessionCapability
     bool ValidateAndEstimateSessionMemory(

@@ -8,7 +8,7 @@ MemoryMappedFile::MemoryMappedFile(const std::string& filepath)
     : hFile(INVALID_HANDLE_VALUE), hMapping(NULL), mappedData(nullptr), fileSize(0) 
 {
     hFile = CreateFileA(filepath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, 
-                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (hFile == INVALID_HANDLE_VALUE) {
         throw std::runtime_error("无法打开文件: " + filepath);
     }
@@ -87,6 +87,9 @@ MemoryMappedFile::MemoryMappedFile(const std::string& path)
     fileSize = st.st_size;
     if (fileSize) {
         mappedData = mmap(nullptr, fileSize, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mappedData != MAP_FAILED) {
+            (void)madvise(const_cast<void*>(mappedData), fileSize, MADV_SEQUENTIAL);
+        }
     }
     const int error = errno;
     close(fd);

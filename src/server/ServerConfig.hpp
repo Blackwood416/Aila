@@ -74,6 +74,11 @@ struct RestartRequiredConfig {
     uint64_t maxDeviceBytes = 0;
     uint64_t maxPinnedHostBytes = 0;
     uint64_t maxSessionHostBytes = 0;
+    uint64_t cacheRamMb = 8192;
+    uint64_t cacheDiskMb = 16384;
+    uint64_t cacheDiskMinTokens = 32768;
+    std::string cacheDir;
+    bool vramYieldAutoResume = true;
     std::map<std::string, std::string> env;
 
     bool operator==(const RestartRequiredConfig& other) const noexcept;
@@ -131,6 +136,11 @@ struct ConfigPresence {
     bool maxDeviceBytes = false;
     bool maxPinnedHostBytes = false;
     bool maxSessionHostBytes = false;
+    bool cacheRamMb = false;
+    bool cacheDiskMb = false;
+    bool cacheDiskMinTokens = false;
+    bool cacheDir = false;
+    bool vramYieldAutoResume = false;
     bool env = false;
 };
 

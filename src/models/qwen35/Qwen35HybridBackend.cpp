@@ -4592,3 +4592,476 @@ size_t Qwen35HybridBackend::ReleaseUnusedWeightShards(ModelWeights& weights, boo
 bool Qwen35HybridBackend::DefaultInitWarmupEnabled(const ModelSpec& spec) const noexcept {
     return is_supported_qwen35_hybrid_text_spec(spec.qwen35_text);
 }
+
+// ---------------------------------------------------------------------------
+// IStateSnapshotCapability (Qwen3.5 Hybrid: FullAttention KV + DeltaNet + Checkpoints)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr uint32_t kQ35SnapMagic = 0x51333553u; // "Q35S"
+constexpr uint32_t kQ35SnapCodecVersion = 1u;
+
+struct Q35SnapMainHeader {
+    uint32_t magic = kQ35SnapMagic;
+    uint32_t version = kQ35SnapCodecVersion;
+    uint32_t currentLength = 0;
+    uint32_t numLayers = 0;
+    uint32_t fullKvHeads = 0;
+    uint32_t fullHeadDim = 0;
+    uint32_t linearKvHeads = 0;
+    uint32_t linearHeadDim = 0;
+    uint32_t linearValueHeadDim = 0;
+    uint32_t linearConvKernel = 0;
+    uint32_t linearConvChannels = 0;
+    uint32_t kvElementBytes = 2;
+};
+
+struct Q35SnapLayerHeader {
+    uint32_t layerIndex = 0;
+    uint32_t kind = 0; // 0=FullAttention, 1=DeltaNet, 2=LegacyLinear
+    int32_t linearConvHead = 0;
+    uint32_t reserved = 0;
+    uint64_t bytesA = 0; // FullAttention: K bytes; DeltaNet: linear_state bytes
+    uint64_t bytesB = 0; // FullAttention: V bytes; DeltaNet: conv_state bytes
+};
+
+struct Q35SnapCheckpointHeader {
+    uint32_t length = 0;
+    uint32_t numDeltaLayers = 0;
+};
+
+struct Q35SnapCheckpointLayerHeader {
+    uint32_t layerIndex = 0;
+    int32_t linearConvHead = 0;
+    uint64_t stateBytes = 0;
+    uint64_t convBytes = 0;
+};
+
+} // namespace
+
+StateSnapshotDescriptor Qwen35HybridBackend::DescribeStateSnapshot(
+    const IBackendSession& baseSession) const {
+    const auto& session = dynamic_cast<const Session&>(baseSession);
+    const bool hasVisionMrope =
+        session.mropePromptLength_ > 0 ||
+        session.mropeTextPositionDelta_ != 0 ||
+        !session.embeddingOverridePositions_.empty() ||
+        session.mropePosT_.valid() || session.mropePosH_.valid() || session.mropePosW_.valid();
+    StateSnapshotDescriptor desc;
+    desc.supported = (decoderPlan_ != nullptr) && !hasVisionMrope;
+    desc.modelFamilyId = static_cast<uint32_t>(ModelFamily::Qwen35Hybrid);
+    desc.familyCodecVersion = kQ35SnapCodecVersion;
+    desc.numLayers = static_cast<uint32_t>(layers_.size());
+    desc.kvDtype = legacyQuantizedKv_ ? aila::state::StateKvDtype::Fp8E4M3 : aila::state::StateKvDtype::Bf16;
+    if (!decoderPlan_ || !decoderPlan_->hasRecurrentLayers) {
+        desc.truncationMode = aila::state::StateTruncationMode::Arbitrary;
+    } else {
+        desc.truncationMode = aila::state::StateTruncationMode::Checkpoints;
+        desc.checkpointLengths.reserve(session.snapshots_.size());
+        for (const auto& [len, _] : session.snapshots_) {
+            if (len > 0 && len <= session.currentLength_) {
+                desc.checkpointLengths.push_back(static_cast<uint32_t>(len));
+            }
+        }
+        std::sort(desc.checkpointLengths.begin(), desc.checkpointLengths.end());
+    }
+
+    size_t est = sizeof(Q35SnapMainHeader);
+    const size_t elemBytes = legacyQuantizedKv_ ? 1u : sizeof(bf16);
+    const size_t validToks = static_cast<size_t>(std::max(0, session.currentLength_));
+    if (decoderPlan_) {
+        for (const auto& plan : decoderPlan_->layers) {
+            const auto idx = static_cast<size_t>(plan.cacheIndex);
+            if (idx >= session.layerCaches_.size()) continue;
+            const auto& cache = session.layerCaches_[idx];
+            est = aila::state::CheckedAddSize(est, sizeof(Q35SnapLayerHeader));
+            if (plan.kind == LayerKind::DeltaNet) {
+                est = aila::state::CheckedAddSize(est, cache.host_linear_state.size() * sizeof(float));
+                est = aila::state::CheckedAddSize(est, cache.host_linear_conv_state.size() * sizeof(float));
+            } else {
+                const bool legacyLin = plan.kind == LayerKind::LegacyLinearAttention;
+                const size_t kHeads = static_cast<size_t>(legacyLin ? linear_q_heads_ : full_kv_heads_);
+                const size_t vHeads = static_cast<size_t>(legacyLin ? linear_kv_heads_ : full_kv_heads_);
+                const size_t kDim = static_cast<size_t>(legacyLin ? linear_head_dim_ : full_head_dim_);
+                const size_t vDim = static_cast<size_t>(legacyLin ? cfg_.linear_value_head_dim : full_head_dim_);
+                est = aila::state::CheckedAddSize(est, kHeads * validToks * kDim * elemBytes);
+                est = aila::state::CheckedAddSize(est, vHeads * validToks * vDim * elemBytes);
+            }
+        }
+    }
+    for (const auto& [len, snap] : session.snapshots_) {
+        if (len <= 0 || len > session.currentLength_) continue;
+        est = aila::state::CheckedAddSize(est, sizeof(Q35SnapCheckpointHeader));
+        for (const auto& ls : snap.layers) {
+            if (ls.linear_state_host.empty() && ls.linear_conv_state_host.empty()) continue;
+            est = aila::state::CheckedAddSize(est, sizeof(Q35SnapCheckpointLayerHeader));
+            est = aila::state::CheckedAddSize(est, ls.linear_state_host.size() * sizeof(float));
+            est = aila::state::CheckedAddSize(est, ls.linear_conv_state_host.size() * sizeof(float));
+        }
+    }
+    desc.estimatedPayloadBytes = est;
+    return desc;
+}
+
+void Qwen35HybridBackend::ExportModelSections(Context& ctx,
+                                              IBackendSession& baseSession,
+                                              aila::state::StateEnvelopeBuilder& builder) {
+    auto& session = dynamic_cast<Session&>(baseSession);
+    ValidateSession(session);
+    if (!decoderPlan_) {
+        throw std::logic_error("Qwen35HybridBackend::ExportStateSections: model is not loaded");
+    }
+    if (session.mropePromptLength_ > 0 || session.mropeTextPositionDelta_ != 0 ||
+        !session.embeddingOverridePositions_.empty() ||
+        session.mropePosT_.valid() || session.mropePosH_.valid() || session.mropePosW_.valid()) {
+        throw std::invalid_argument("Qwen35HybridBackend::ExportStateSections: vision/M-RoPE sessions are not supported");
+    }
+    WaitKvWritebacks();
+    ctx.synchronize();
+
+    const int validToks = std::max(0, session.currentLength_);
+    const size_t elemBytes = legacyQuantizedKv_ ? 1u : sizeof(bf16);
+
+    Q35SnapMainHeader hdr;
+    hdr.currentLength = static_cast<uint32_t>(validToks);
+    hdr.numLayers = static_cast<uint32_t>(layers_.size());
+    hdr.fullKvHeads = static_cast<uint32_t>(full_kv_heads_);
+    hdr.fullHeadDim = static_cast<uint32_t>(full_head_dim_);
+    hdr.linearKvHeads = static_cast<uint32_t>(linear_kv_heads_);
+    hdr.linearHeadDim = static_cast<uint32_t>(linear_head_dim_);
+    hdr.linearValueHeadDim = static_cast<uint32_t>(cfg_.linear_value_head_dim);
+    hdr.linearConvKernel = static_cast<uint32_t>(linear_conv_kernel_dim_);
+    hdr.linearConvChannels = static_cast<uint32_t>(linear_conv_channels_);
+    hdr.kvElementBytes = static_cast<uint32_t>(elemBytes);
+
+    // Sync any dirty GPU DeltaNet states to host mirrors before streaming.
+    bool syncedAnyDelta = false;
+    for (const auto& plan : decoderPlan_->layers) {
+        if (plan.kind != LayerKind::DeltaNet) continue;
+        auto& cache = session.layerCaches_[static_cast<size_t>(plan.cacheIndex)];
+        if (cache.device_state_dirty) {
+            if (cache.linear_state.valid() && !cache.host_linear_state.empty()) {
+                ctx.queue().memcpy(cache.host_linear_state.data(), cache.linear_state.data(),
+                                   cache.host_linear_state.size() * sizeof(float));
+                syncedAnyDelta = true;
+            }
+            if (cache.linear_conv_state.valid() && !cache.host_linear_conv_state.empty()) {
+                ctx.queue().memcpy(cache.host_linear_conv_state.data(), cache.linear_conv_state.data(),
+                                   cache.host_linear_conv_state.size() * sizeof(float));
+                syncedAnyDelta = true;
+            }
+            cache.device_state_dirty = false;
+        }
+    }
+    if (syncedAnyDelta) {
+        ctx.synchronize();
+    }
+
+    builder.BeginSection(aila::state::StateSectionKind::MainLayerState, 0);
+    builder.WriteSectionBytes(&hdr, sizeof(hdr));
+
+    std::vector<uint8_t> staging;
+    for (const auto& plan : decoderPlan_->layers) {
+        const auto idx = static_cast<size_t>(plan.cacheIndex);
+        auto& cache = session.layerCaches_[idx];
+        Q35SnapLayerHeader lh;
+        lh.layerIndex = static_cast<uint32_t>(idx);
+        if (plan.kind == LayerKind::DeltaNet) {
+            lh.kind = 1u;
+            lh.linearConvHead = cache.linear_conv_head;
+            lh.bytesA = cache.host_linear_state.size() * sizeof(float);
+            lh.bytesB = cache.host_linear_conv_state.size() * sizeof(float);
+            builder.WriteSectionBytes(&lh, sizeof(lh));
+            if (lh.bytesA > 0) builder.WriteSectionBytes(cache.host_linear_state.data(), static_cast<size_t>(lh.bytesA));
+            if (lh.bytesB > 0) builder.WriteSectionBytes(cache.host_linear_conv_state.data(), static_cast<size_t>(lh.bytesB));
+        } else {
+            const bool legacyLin = plan.kind == LayerKind::LegacyLinearAttention;
+            lh.kind = legacyLin ? 2u : 0u;
+            const size_t kHeads = static_cast<size_t>(legacyLin ? linear_q_heads_ : full_kv_heads_);
+            const size_t vHeads = static_cast<size_t>(legacyLin ? linear_kv_heads_ : full_kv_heads_);
+            const size_t kDim = static_cast<size_t>(legacyLin ? linear_head_dim_ : full_head_dim_);
+            const size_t vDim = static_cast<size_t>(legacyLin ? cfg_.linear_value_head_dim : full_head_dim_);
+            const size_t kHeadRowBytes = static_cast<size_t>(validToks) * kDim * elemBytes;
+            const size_t vHeadRowBytes = static_cast<size_t>(validToks) * vDim * elemBytes;
+            lh.bytesA = kHeads * kHeadRowBytes;
+            lh.bytesB = vHeads * vHeadRowBytes;
+            builder.WriteSectionBytes(&lh, sizeof(lh));
+
+            if (validToks > 0) {
+                const size_t cap = static_cast<size_t>(session.capacity_);
+                if (!legacyLin && cache.kv_on_host && cache.host_k_pinned && cache.host_v_pinned) {
+                    const uint8_t* kBase = static_cast<const uint8_t*>(cache.host_k_pinned);
+                    const uint8_t* vBase = static_cast<const uint8_t*>(cache.host_v_pinned);
+                    for (size_t h = 0; h < kHeads; ++h) {
+                        builder.WriteSectionBytes(kBase + h * cap * kDim * elemBytes, kHeadRowBytes);
+                    }
+                    for (size_t h = 0; h < vHeads; ++h) {
+                        builder.WriteSectionBytes(vBase + h * cap * vDim * elemBytes, vHeadRowBytes);
+                    }
+                } else {
+                    const size_t needStaging = std::max(kHeadRowBytes, vHeadRowBytes);
+                    if (staging.size() < needStaging) staging.resize(needStaging);
+                    const uint8_t* kDev = static_cast<const uint8_t*>(cache.k.data());
+                    const uint8_t* vDev = static_cast<const uint8_t*>(cache.v.data());
+                    for (size_t h = 0; h < kHeads; ++h) {
+                        ctx.queue().memcpy(staging.data(), kDev + h * cap * kDim * elemBytes, kHeadRowBytes).wait();
+                        builder.WriteSectionBytes(staging.data(), kHeadRowBytes);
+                    }
+                    for (size_t h = 0; h < vHeads; ++h) {
+                        ctx.queue().memcpy(staging.data(), vDev + h * cap * vDim * elemBytes, vHeadRowBytes).wait();
+                        builder.WriteSectionBytes(staging.data(), vHeadRowBytes);
+                    }
+                }
+            }
+        }
+    }
+    builder.EndSection();
+
+    if (decoderPlan_->hasRecurrentLayers && !session.snapshots_.empty()) {
+        std::vector<int> ckKeys;
+        ckKeys.reserve(session.snapshots_.size());
+        for (const auto& [len, _] : session.snapshots_) {
+            if (len > 0 && len <= validToks) ckKeys.push_back(len);
+        }
+        std::sort(ckKeys.begin(), ckKeys.end());
+        if (!ckKeys.empty()) {
+            builder.BeginSection(aila::state::StateSectionKind::RecurrentCheckpoints, 0);
+            const uint32_t ckCount = static_cast<uint32_t>(ckKeys.size());
+            builder.WriteSectionBytes(&ckCount, sizeof(ckCount));
+            for (int ckLen : ckKeys) {
+                const auto& snap = session.snapshots_.at(ckLen);
+                uint32_t deltaCount = 0;
+                for (const auto& plan : decoderPlan_->layers) {
+                    if (plan.kind == LayerKind::DeltaNet &&
+                        static_cast<size_t>(plan.cacheIndex) < snap.layers.size()) {
+                        ++deltaCount;
+                    }
+                }
+                Q35SnapCheckpointHeader ch;
+                ch.length = static_cast<uint32_t>(ckLen);
+                ch.numDeltaLayers = deltaCount;
+                builder.WriteSectionBytes(&ch, sizeof(ch));
+                for (const auto& plan : decoderPlan_->layers) {
+                    if (plan.kind != LayerKind::DeltaNet) continue;
+                    const auto idx = static_cast<size_t>(plan.cacheIndex);
+                    if (idx >= snap.layers.size()) continue;
+                    const auto& ls = snap.layers[idx];
+                    Q35SnapCheckpointLayerHeader clh;
+                    clh.layerIndex = static_cast<uint32_t>(idx);
+                    clh.linearConvHead = ls.linear_conv_head;
+                    clh.stateBytes = ls.linear_state_host.size() * sizeof(float);
+                    clh.convBytes = ls.linear_conv_state_host.size() * sizeof(float);
+                    builder.WriteSectionBytes(&clh, sizeof(clh));
+                    if (clh.stateBytes > 0) {
+                        builder.WriteSectionBytes(ls.linear_state_host.data(), static_cast<size_t>(clh.stateBytes));
+                    }
+                    if (clh.convBytes > 0) {
+                        builder.WriteSectionBytes(ls.linear_conv_state_host.data(), static_cast<size_t>(clh.convBytes));
+                    }
+                }
+            }
+            builder.EndSection();
+        }
+    }
+}
+
+int Qwen35HybridBackend::ImportModelSections(Context& ctx,
+                                             IBackendSession& baseSession,
+                                             const aila::state::StateEnvelopeReader& reader) {
+    auto& session = dynamic_cast<Session&>(baseSession);
+    ValidateSession(session);
+    if (!decoderPlan_) {
+        throw std::logic_error("Qwen35HybridBackend::ImportModelSections: model is not loaded");
+    }
+    const auto* mainSec = reader.FindSection(aila::state::StateSectionKind::MainLayerState, 0);
+    if (!mainSec) {
+        throw std::invalid_argument("Qwen35HybridBackend::ImportModelSections: missing MainLayerState section");
+    }
+
+    struct SliceStream {
+        const aila::state::StateEnvelopeReader& r;
+        const aila::state::StateSectionDesc& sec;
+        size_t pos = 0;
+        void ReadExact(void* dst, size_t n) {
+            if (n == 0) return;
+            r.ReadSectionSlice(sec, pos, dst, n);
+            pos += n;
+        }
+    };
+    SliceStream stream{reader, *mainSec, 0};
+    Q35SnapMainHeader hdr{};
+    stream.ReadExact(&hdr, sizeof(hdr));
+    const size_t elemBytes = legacyQuantizedKv_ ? 1u : sizeof(bf16);
+    if (hdr.magic != kQ35SnapMagic || hdr.version != kQ35SnapCodecVersion) {
+        throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: invalid header magic/version");
+    }
+    if (hdr.numLayers != layers_.size() ||
+        hdr.fullKvHeads != static_cast<uint32_t>(full_kv_heads_) ||
+        hdr.fullHeadDim != static_cast<uint32_t>(full_head_dim_) ||
+        hdr.linearKvHeads != static_cast<uint32_t>(linear_kv_heads_) ||
+        hdr.linearHeadDim != static_cast<uint32_t>(linear_head_dim_) ||
+        hdr.linearValueHeadDim != static_cast<uint32_t>(cfg_.linear_value_head_dim) ||
+        hdr.linearConvKernel != static_cast<uint32_t>(linear_conv_kernel_dim_) ||
+        hdr.linearConvChannels != static_cast<uint32_t>(linear_conv_channels_) ||
+        hdr.kvElementBytes != static_cast<uint32_t>(elemBytes)) {
+        throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: model geometry/dtype mismatch");
+    }
+    if (session.capacity_ < 0 || hdr.currentLength > static_cast<uint32_t>(session.capacity_)) {
+        throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: snapshot exceeds session capacity");
+    }
+
+    Reset(session);
+    session.mropePosT_ = Tensor();
+    session.mropePosH_ = Tensor();
+    session.mropePosW_ = Tensor();
+    session.mropePromptLength_ = 0;
+    session.mropeTextPositionDelta_ = 0;
+    session.embeddingOverridePositions_.clear();
+    session.embeddingOverrideValues_.clear();
+    session.embeddingOverrideHiddenSize_ = 0;
+    WaitKvWritebacks();
+    ctx.synchronize();
+
+    const int validToks = static_cast<int>(hdr.currentLength);
+    const size_t cap = static_cast<size_t>(session.capacity_);
+    std::vector<uint8_t> staging;
+
+    for (const auto& plan : decoderPlan_->layers) {
+        Q35SnapLayerHeader lh{};
+        stream.ReadExact(&lh, sizeof(lh));
+        const auto idx = static_cast<size_t>(plan.cacheIndex);
+        if (lh.layerIndex != idx) {
+            throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: layer index order mismatch");
+        }
+        auto& cache = session.layerCaches_[idx];
+        if (plan.kind == LayerKind::DeltaNet) {
+            if (lh.kind != 1u ||
+                lh.bytesA != cache.host_linear_state.size() * sizeof(float) ||
+                lh.bytesB != cache.host_linear_conv_state.size() * sizeof(float)) {
+                throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: DeltaNet state size mismatch");
+            }
+            if (lh.bytesA > 0) stream.ReadExact(cache.host_linear_state.data(), static_cast<size_t>(lh.bytesA));
+            if (lh.bytesB > 0) stream.ReadExact(cache.host_linear_conv_state.data(), static_cast<size_t>(lh.bytesB));
+            cache.linear_conv_head = lh.linearConvHead;
+            if (cache.linear_state.valid() && lh.bytesA > 0) {
+                ctx.queue().memcpy(cache.linear_state.data(), cache.host_linear_state.data(),
+                                   static_cast<size_t>(lh.bytesA));
+            }
+            if (cache.linear_conv_state.valid() && lh.bytesB > 0) {
+                ctx.queue().memcpy(cache.linear_conv_state.data(), cache.host_linear_conv_state.data(),
+                                   static_cast<size_t>(lh.bytesB));
+            }
+            cache.device_state_dirty = false;
+        } else {
+            const bool legacyLin = plan.kind == LayerKind::LegacyLinearAttention;
+            const size_t kHeads = static_cast<size_t>(legacyLin ? linear_q_heads_ : full_kv_heads_);
+            const size_t vHeads = static_cast<size_t>(legacyLin ? linear_kv_heads_ : full_kv_heads_);
+            const size_t kDim = static_cast<size_t>(legacyLin ? linear_head_dim_ : full_head_dim_);
+            const size_t vDim = static_cast<size_t>(legacyLin ? cfg_.linear_value_head_dim : full_head_dim_);
+            const size_t kHeadRowBytes = static_cast<size_t>(validToks) * kDim * elemBytes;
+            const size_t vHeadRowBytes = static_cast<size_t>(validToks) * vDim * elemBytes;
+            if (lh.bytesA != kHeads * kHeadRowBytes || lh.bytesB != vHeads * vHeadRowBytes) {
+                throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: KV byte size mismatch");
+            }
+            if (validToks > 0) {
+                if (!legacyLin && cache.kv_on_host && cache.host_k_pinned && cache.host_v_pinned) {
+                    uint8_t* kBase = static_cast<uint8_t*>(cache.host_k_pinned);
+                    uint8_t* vBase = static_cast<uint8_t*>(cache.host_v_pinned);
+                    for (size_t h = 0; h < kHeads; ++h) {
+                        stream.ReadExact(kBase + h * cap * kDim * elemBytes, kHeadRowBytes);
+                    }
+                    for (size_t h = 0; h < vHeads; ++h) {
+                        stream.ReadExact(vBase + h * cap * vDim * elemBytes, vHeadRowBytes);
+                    }
+                } else {
+                    const size_t needStaging = std::max(kHeadRowBytes, vHeadRowBytes);
+                    if (staging.size() < needStaging) staging.resize(needStaging);
+                    uint8_t* kDev = static_cast<uint8_t*>(cache.k.data());
+                    uint8_t* vDev = static_cast<uint8_t*>(cache.v.data());
+                    for (size_t h = 0; h < kHeads; ++h) {
+                        stream.ReadExact(staging.data(), kHeadRowBytes);
+                        ctx.queue().memcpy(kDev + h * cap * kDim * elemBytes, staging.data(), kHeadRowBytes).wait();
+                    }
+                    for (size_t h = 0; h < vHeads; ++h) {
+                        stream.ReadExact(staging.data(), vHeadRowBytes);
+                        ctx.queue().memcpy(vDev + h * cap * vDim * elemBytes, staging.data(), vHeadRowBytes).wait();
+                    }
+                }
+            }
+        }
+    }
+    ctx.synchronize();
+
+    session.snapshots_.clear();
+    if (const auto* ckSec = reader.FindSection(aila::state::StateSectionKind::RecurrentCheckpoints, 0)) {
+        SliceStream ckStream{reader, *ckSec, 0};
+        uint32_t ckCount = 0;
+        ckStream.ReadExact(&ckCount, sizeof(ckCount));
+        if (ckCount > aila::state::kMaxEnvelopeCheckpoints) {
+            throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: checkpoint count exceeds limit");
+        }
+        std::vector<uint8_t> isDeltaLayer(layers_.size(), 0);
+        uint32_t expectedDeltaLayers = 0;
+        for (const auto& plan : decoderPlan_->layers) {
+            if (plan.kind == LayerKind::DeltaNet &&
+                static_cast<size_t>(plan.cacheIndex) < isDeltaLayer.size()) {
+                isDeltaLayer[static_cast<size_t>(plan.cacheIndex)] = 1;
+                ++expectedDeltaLayers;
+            }
+        }
+        std::vector<std::pair<int, StateSnapshot>> parsed;
+        parsed.reserve(ckCount);
+        for (uint32_t ci = 0; ci < ckCount; ++ci) {
+            Q35SnapCheckpointHeader ch{};
+            ckStream.ReadExact(&ch, sizeof(ch));
+            if (ch.length == 0 || ch.length > static_cast<uint32_t>(validToks) ||
+                ch.numDeltaLayers != expectedDeltaLayers) {
+                throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: invalid checkpoint header");
+            }
+            StateSnapshot snap;
+            snap.layers.resize(layers_.size());
+            std::vector<uint8_t> seenDelta(layers_.size(), 0);
+            for (uint32_t di = 0; di < ch.numDeltaLayers; ++di) {
+                Q35SnapCheckpointLayerHeader clh{};
+                ckStream.ReadExact(&clh, sizeof(clh));
+                if (clh.layerIndex >= snap.layers.size() ||
+                    clh.layerIndex >= session.layerCaches_.size() ||
+                    !isDeltaLayer[clh.layerIndex] || seenDelta[clh.layerIndex]) {
+                    throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: corrupt or duplicate checkpoint layer index");
+                }
+                seenDelta[clh.layerIndex] = 1;
+                const auto& expectedCache = session.layerCaches_[clh.layerIndex];
+                const uint64_t expectedStateBytes =
+                    static_cast<uint64_t>(expectedCache.host_linear_state.size()) * sizeof(float);
+                const uint64_t expectedConvBytes =
+                    static_cast<uint64_t>(expectedCache.host_linear_conv_state.size()) * sizeof(float);
+                if (clh.stateBytes != expectedStateBytes || clh.convBytes != expectedConvBytes) {
+                    throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: checkpoint layer size mismatch");
+                }
+                auto& ls = snap.layers[clh.layerIndex];
+                ls.linear_conv_head = clh.linearConvHead;
+                ls.linear_state_host.resize(expectedCache.host_linear_state.size());
+                ls.linear_conv_state_host.resize(expectedCache.host_linear_conv_state.size());
+                if (clh.stateBytes > 0) ckStream.ReadExact(ls.linear_state_host.data(), static_cast<size_t>(clh.stateBytes));
+                if (clh.convBytes > 0) ckStream.ReadExact(ls.linear_conv_state_host.data(), static_cast<size_t>(clh.convBytes));
+            }
+            parsed.emplace_back(static_cast<int>(ch.length), std::move(snap));
+        }
+        std::sort(parsed.begin(), parsed.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        const size_t startIdx = (session.boundedSnapshots_ && parsed.size() > session.maxSnapshots_)
+            ? (parsed.size() - session.maxSnapshots_)
+            : 0u;
+        for (size_t i = startIdx; i < parsed.size(); ++i) {
+            session.snapshots_[parsed[i].first] = std::move(parsed[i].second);
+        }
+    }
+
+    session.currentLength_ = validToks;
+    session.InvalidateDecodeGraph();
+    if (slotManager_) {
+        slotManager_->TruncateSlot(session.slotHandle_, validToks, FirstLinearConvHead(session));
+    }
+    return validToks;
+}

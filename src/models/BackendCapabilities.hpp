@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DecodeWindowTypes.hpp"
+#include "base/SessionStateEnvelope.hpp"
 #include "../core/pipeline/PipelinePlan.hpp"
 #include "../core/Context.hpp"
 #include "../core/Tensor.hpp"
@@ -629,6 +630,49 @@ public:
         (void)outDraftBytes;
         throw std::runtime_error("Backend does not support PD state transfer");
     }
+};
+
+// 4b. Model-agnostic portable session state snapshot capability (AILASS01 envelope).
+struct StateSnapshotDescriptor {
+    bool supported = false;
+    bool supportsVisionMrope = false;
+    bool supportsPipelineParallel = false;
+    aila::state::StateTruncationMode truncationMode = aila::state::StateTruncationMode::ExactOnly;
+    uint32_t modelFamilyId = 0;
+    uint32_t familyCodecVersion = 1;
+    aila::state::StateKvDtype kvDtype = aila::state::StateKvDtype::Unknown;
+    uint32_t numLayers = 0;
+    size_t estimatedPayloadBytes = 0;
+    std::vector<uint32_t> checkpointLengths;
+};
+
+class IStateSnapshotCapability {
+public:
+    virtual ~IStateSnapshotCapability() = default;
+
+    // Static or load-time capability check (true if sessions can be snapshotted).
+    virtual bool SupportsStateSnapshot() const noexcept = 0;
+
+    // Model-level truncation capability (queryable before creating sessions).
+    virtual aila::state::StateTruncationMode StateSnapshotTruncationMode() const noexcept {
+        return aila::state::StateTruncationMode::ExactOnly;
+    }
+
+    // Describes snapshot geometry, estimated payload size, and current checkpoint lengths.
+    virtual StateSnapshotDescriptor DescribeStateSnapshot(const IBackendSession& session) const = 0;
+
+    // Emits model-owned sections (MainLayerState, optional RecurrentCheckpoints, etc.) into builder.
+    // For pipeline-parallel models, the head stage coordinates all peer stages internally.
+    virtual void ExportModelSections(
+        Context& ctx,
+        IBackendSession& session,
+        aila::state::StateEnvelopeBuilder& builder) = 0;
+
+    // Restores model-owned sections from a verified envelope reader. Returns restored context length.
+    virtual int ImportModelSections(
+        Context& ctx,
+        IBackendSession& session,
+        const aila::state::StateEnvelopeReader& reader) = 0;
 };
 
 // 5. Vision encoder ownership & per-session multimodal injection capability.

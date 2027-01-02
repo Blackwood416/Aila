@@ -1665,3 +1665,147 @@ Tensor& Qwen3Backend::ForwardDecodeBatchSessions(
     }
     return ForwardDecodeBatch(ctx, typed, tokenIdsDevice);
 }
+
+// ============================================================================
+// IStateSnapshotCapability (Qwen3 Standard Transformer, Arbitrary Truncation)
+// ============================================================================
+namespace {
+struct Qwen3SnapshotMainHeader {
+    uint32_t num_layers;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t current_length;
+    uint32_t quantized_kv;
+    uint32_t elem_bytes;
+    uint64_t reserved;
+};
+} // namespace
+
+StateSnapshotDescriptor Qwen3Backend::DescribeStateSnapshot(const IBackendSession& baseSession) const {
+    const auto& session = static_cast<const Session&>(baseSession);
+    ValidateSession(session);
+    StateSnapshotDescriptor desc;
+    desc.supported = SupportsStateSnapshot();
+    desc.supportsVisionMrope = false;
+    desc.supportsPipelineParallel = false;
+    desc.truncationMode = aila::state::StateTruncationMode::Arbitrary;
+    desc.modelFamilyId = static_cast<uint32_t>(ModelFamily::Qwen3Dense);
+    desc.familyCodecVersion = 1;
+    desc.kvDtype = session.cache_.quantized()
+        ? aila::state::StateKvDtype::Fp8E4M3
+        : aila::state::StateKvDtype::Bf16;
+    desc.numLayers = static_cast<uint32_t>(cfg_.num_hidden_layers);
+    const size_t validToks = static_cast<size_t>(std::clamp(session.CurrentLength(), 0, session.Capacity()));
+    const size_t elemBytes = session.cache_.quantized() ? 1u : sizeof(bf16);
+    const size_t kvBytesPerLayer = size_t(2) * static_cast<size_t>(cfg_.num_key_value_heads) *
+                                   validToks * static_cast<size_t>(cfg_.head_dim) * elemBytes;
+    desc.estimatedPayloadBytes = sizeof(Qwen3SnapshotMainHeader) +
+                                 static_cast<size_t>(cfg_.num_hidden_layers) * kvBytesPerLayer;
+    return desc;
+}
+
+void Qwen3Backend::ExportModelSections(Context& ctx, IBackendSession& baseSession,
+                                       aila::state::StateEnvelopeBuilder& builder) {
+    auto& session = static_cast<Session&>(baseSession);
+    ValidateSession(session);
+    ctx.synchronize();
+
+    const int validToks = std::clamp(session.CurrentLength(), 0, session.Capacity());
+    const bool quantized = session.cache_.quantized();
+    const size_t elemBytes = quantized ? 1u : sizeof(bf16);
+    const size_t rowBytes = static_cast<size_t>(cfg_.head_dim) * elemBytes;
+    const size_t headValidBytes = static_cast<size_t>(validToks) * rowBytes;
+    const size_t headStrideBytes = static_cast<size_t>(session.Capacity()) * rowBytes;
+
+    Qwen3SnapshotMainHeader hdr{};
+    hdr.num_layers = static_cast<uint32_t>(cfg_.num_hidden_layers);
+    hdr.num_kv_heads = static_cast<uint32_t>(cfg_.num_key_value_heads);
+    hdr.head_dim = static_cast<uint32_t>(cfg_.head_dim);
+    hdr.current_length = static_cast<uint32_t>(validToks);
+    hdr.quantized_kv = quantized ? 1u : 0u;
+    hdr.elem_bytes = static_cast<uint32_t>(elemBytes);
+
+    builder.BeginSection(aila::state::StateSectionKind::MainLayerState);
+    builder.WriteSectionPod(hdr);
+    if (validToks > 0) {
+        std::vector<uint8_t> headBuf(headValidBytes);
+        for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+            const auto* kBase = static_cast<const uint8_t*>(session.cache_.k_cache(l).data());
+            const auto* vBase = static_cast<const uint8_t*>(session.cache_.v_cache(l).data());
+            for (int h = 0; h < cfg_.num_key_value_heads; ++h) {
+                ctx.memcpy_d2h(headBuf.data(), kBase + static_cast<size_t>(h) * headStrideBytes, headValidBytes);
+                builder.WriteSectionBytes(headBuf.data(), headValidBytes);
+            }
+            for (int h = 0; h < cfg_.num_key_value_heads; ++h) {
+                ctx.memcpy_d2h(headBuf.data(), vBase + static_cast<size_t>(h) * headStrideBytes, headValidBytes);
+                builder.WriteSectionBytes(headBuf.data(), headValidBytes);
+            }
+        }
+    }
+    builder.EndSection();
+}
+
+int Qwen3Backend::ImportModelSections(Context& ctx, IBackendSession& baseSession,
+                                      const aila::state::StateEnvelopeReader& reader) {
+    auto& session = static_cast<Session&>(baseSession);
+    ValidateSession(session);
+    const auto* sec = reader.FindSection(aila::state::StateSectionKind::MainLayerState);
+    if (!sec || sec->storedBytes < sizeof(Qwen3SnapshotMainHeader)) {
+        throw std::invalid_argument("Qwen3 snapshot missing MainLayerState section");
+    }
+    Qwen3SnapshotMainHeader hdr{};
+    reader.ReadSectionSlice(*sec, 0, &hdr, sizeof(hdr));
+    const bool quantized = session.cache_.quantized();
+    const size_t elemBytes = quantized ? 1u : sizeof(bf16);
+    if (hdr.num_layers != static_cast<uint32_t>(cfg_.num_hidden_layers) ||
+        hdr.num_kv_heads != static_cast<uint32_t>(cfg_.num_key_value_heads) ||
+        hdr.head_dim != static_cast<uint32_t>(cfg_.head_dim) ||
+        hdr.quantized_kv != (quantized ? 1u : 0u) ||
+        hdr.elem_bytes != static_cast<uint32_t>(elemBytes) ||
+        hdr.current_length > static_cast<uint32_t>(session.Capacity())) {
+        throw std::invalid_argument("Qwen3 snapshot geometry or quantization mismatch");
+    }
+    const size_t validToks = static_cast<size_t>(hdr.current_length);
+    const size_t rowBytes = static_cast<size_t>(cfg_.head_dim) * elemBytes;
+    const size_t headValidBytes = validToks * rowBytes;
+    const size_t headStrideBytes = static_cast<size_t>(session.Capacity()) * rowBytes;
+    const size_t expectedBytes = sizeof(hdr) +
+        static_cast<size_t>(cfg_.num_hidden_layers) * size_t(2) *
+        static_cast<size_t>(cfg_.num_key_value_heads) * headValidBytes;
+    if (sec->storedBytes != expectedBytes) {
+        throw std::invalid_argument("Qwen3 snapshot section byte length mismatch");
+    }
+
+    ctx.synchronize();
+    session.InvalidateDecodeGraph();
+    size_t offset = sizeof(hdr);
+    if (validToks > 0) {
+        const uint8_t* contiguous = reader.ContiguousSectionData(*sec);
+        std::vector<uint8_t> headBuf;
+        if (!contiguous) headBuf.resize(headValidBytes);
+        for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+            auto* kBase = static_cast<uint8_t*>(session.cache_.k_cache(l).data());
+            auto* vBase = static_cast<uint8_t*>(session.cache_.v_cache(l).data());
+            for (int h = 0; h < cfg_.num_key_value_heads; ++h) {
+                const uint8_t* srcPtr = contiguous ? (contiguous + offset) : headBuf.data();
+                if (!contiguous) reader.ReadSectionSlice(*sec, offset, headBuf.data(), headValidBytes);
+                ctx.memcpy_h2d(kBase + static_cast<size_t>(h) * headStrideBytes, srcPtr, headValidBytes);
+                offset += headValidBytes;
+            }
+            for (int h = 0; h < cfg_.num_key_value_heads; ++h) {
+                const uint8_t* srcPtr = contiguous ? (contiguous + offset) : headBuf.data();
+                if (!contiguous) reader.ReadSectionSlice(*sec, offset, headBuf.data(), headValidBytes);
+                ctx.memcpy_h2d(vBase + static_cast<size_t>(h) * headStrideBytes, srcPtr, headValidBytes);
+                offset += headValidBytes;
+            }
+        }
+    }
+    session.cache_.reset();
+    if (validToks > 0) session.cache_.advance(static_cast<int>(validToks));
+    if (slotManager_) {
+        slotManager_->TruncateSlot(session.slotHandle_, session.CurrentLength());
+    }
+    session.graphNeedsSyclSync_ = true;
+    ctx.synchronize();
+    return static_cast<int>(validToks);
+}

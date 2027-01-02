@@ -842,4 +842,87 @@ bool TuiServerPoller::PostRestart(std::string& noticeOut, int timeoutMs) {
     return true;
 }
 
+bool TuiServerPoller::PostRuntimeYield(int level,
+                                       std::string_view reason,
+                                       bool autoResume,
+                                       std::string& noticeOut,
+                                       int timeoutMs) {
+    Json::Value req(Json::objectValue);
+    req["level"] = (level == 1) ? "kv_only" : "full_vram_yield";
+    if (!reason.empty()) req["reason"] = std::string(reason);
+    req["auto_resume"] = autoResume;
+    const TuiHttpResponse resp = TuiHttpRequest(endpoint_, "POST", "/api/runtime/yield", SerializeCompactJson(req), timeoutMs);
+    if (resp.status != 200) {
+        noticeOut = "VRAM yield failed: " + ExtractApiErrorMessage(resp);
+        return false;
+    }
+    Json::Value root;
+    std::string parseErr;
+    if (ParseHttpJson(resp.body, root, parseErr) && root.isMember("runtime") && root["runtime"].isObject()) {
+        const auto& rt = root["runtime"];
+        const double reclaimedMb = static_cast<double>(rt.get("vram_reclaimed_bytes", Json::UInt64(0)).asUInt64()) / (1024.0 * 1024.0);
+        const uint64_t preserved = rt.get("preserved_sessions", Json::UInt64(0)).asUInt64();
+        noticeOut = std::string("Yielded (L") + std::to_string(level) + "): -"
+            + std::to_string(static_cast<uint64_t>(reclaimedMb + 0.5)) + " MiB, " + std::to_string(preserved) + " sess saved";
+        return true;
+    }
+    noticeOut = "Runtime yielded (L" + std::to_string(level) + ")";
+    return true;
+}
+
+bool TuiServerPoller::PostRuntimeResume(std::string_view leaseId, std::string& noticeOut, int timeoutMs) {
+    Json::Value req(Json::objectValue);
+    if (!leaseId.empty()) req["lease_id"] = std::string(leaseId);
+    const TuiHttpResponse resp = TuiHttpRequest(endpoint_, "POST", "/api/runtime/resume", SerializeCompactJson(req), timeoutMs);
+    if (resp.status != 200) {
+        noticeOut = "Runtime resume failed: " + ExtractApiErrorMessage(resp);
+        return false;
+    }
+    noticeOut = "Runtime resumed";
+    return true;
+}
+
+bool TuiServerPoller::PostCacheFlush(std::string& noticeOut, int timeoutMs) {
+    const TuiHttpResponse resp = TuiHttpRequest(endpoint_, "POST", "/api/cache/flush", "{}", timeoutMs);
+    if (resp.status != 200) {
+        noticeOut = "Cache flush failed: " + ExtractApiErrorMessage(resp);
+        return false;
+    }
+    Json::Value root;
+    std::string parseErr;
+    if (ParseHttpJson(resp.body, root, parseErr)) {
+        const uint64_t cnt = root.get("scheduled_count", Json::UInt64(0)).asUInt64();
+        noticeOut = "Flushed " + std::to_string(cnt) + " state entry(s) to disk";
+        return true;
+    }
+    noticeOut = "State cache flushed to disk";
+    return true;
+}
+
+bool TuiServerPoller::PostCachePin(uint64_t entryId, bool pinned, std::string& noticeOut, int timeoutMs) {
+    Json::Value req(Json::objectValue);
+    req["id"] = Json::UInt64(entryId);
+    req["pinned"] = pinned;
+    const TuiHttpResponse resp = TuiHttpRequest(endpoint_, "POST", "/api/cache/pin", SerializeCompactJson(req), timeoutMs);
+    if (resp.status != 200) {
+        noticeOut = "Cache pin failed: " + ExtractApiErrorMessage(resp);
+        return false;
+    }
+    noticeOut = "Entry #" + std::to_string(entryId) + (pinned ? " pinned" : " unpinned");
+    return true;
+}
+
+bool TuiServerPoller::PostCacheEvict(uint64_t entryId, bool includePinned, std::string& noticeOut, int timeoutMs) {
+    Json::Value req(Json::objectValue);
+    req["id"] = Json::UInt64(entryId);
+    req["include_pinned"] = includePinned;
+    const TuiHttpResponse resp = TuiHttpRequest(endpoint_, "POST", "/api/cache/evict", SerializeCompactJson(req), timeoutMs);
+    if (resp.status != 200) {
+        noticeOut = "Cache evict failed: " + ExtractApiErrorMessage(resp);
+        return false;
+    }
+    noticeOut = "Evicted cache entry #" + std::to_string(entryId);
+    return true;
+}
+
 } // namespace aila::server::tui

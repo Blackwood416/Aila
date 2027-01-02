@@ -36,6 +36,7 @@ constexpr std::pair<Method, std::string_view> MethodNames[] = {
     {Method::SessionReset, "session.reset"}, {Method::SessionTruncate, "session.truncate"},
     {Method::WorkerSetLogLevel, "worker.set_log_level"},
     {Method::WorkerMemoryQuery, "worker.memory_query"},
+    {Method::WorkerTrimMemory, "worker.trim_memory"},
     {Method::SessionVisionEncode, "session.vision_encode"},
     {Method::SessionVisionApply, "session.vision_apply"},
     {Method::SessionExportState, "session.export_state"},
@@ -1225,6 +1226,8 @@ std::vector<std::string> supported_capabilities() {
     capabilities.emplace_back("dory2_bf16_bf16_kv");
     capabilities.emplace_back("dory2_mlx_bf16_kv");
     capabilities.emplace_back(kEngineTelemetryCapability);
+    capabilities.emplace_back("state_snapshot_v2");
+    capabilities.emplace_back("worker_trim_memory_v1");
     return capabilities;
 }
 std::string_view model_capability(std::string_view backend, std::string_view kvType) noexcept {
@@ -1710,6 +1713,7 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
         }
         case Method::WorkerQuery:
         case Method::WorkerMemoryQuery:
+        case Method::WorkerTrimMemory:
             break;
         case Method::WorkerSetLogLevel:
             if (command.logLevel > 3) return Fail(error, code, "Log level must be in 0..3");
@@ -1782,20 +1786,39 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
             break;
         case Method::SessionExportState:
             if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
-            if (!SafeText(command.transferKey, 128) || !SharedMemorySegment::IsValidKey(command.transferKey)) {
-                return Fail(error, code, "Invalid state transfer key");
+            if (!command.transferFilePath.empty()) {
+                if (!SafeText(command.transferFilePath, MaxModelPathBytes) ||
+                    !aila::state::IsValidTransferFilePath(command.transferFilePath)) {
+                    return Fail(error, code, "Invalid state transfer file path");
+                }
+                json.U64("sessionId", command.sessionId);
+                json.String("transferFilePath", command.transferFilePath);
+            } else {
+                if (!SafeText(command.transferKey, 128) || !SharedMemorySegment::IsValidKey(command.transferKey)) {
+                    return Fail(error, code, "Invalid state transfer key");
+                }
+                json.U64("sessionId", command.sessionId);
+                json.String("transferKey", command.transferKey);
             }
-            json.U64("sessionId", command.sessionId);
-            json.String("transferKey", command.transferKey);
             break;
         case Method::SessionImportState:
             if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
-            if (!SafeText(command.transferKey, 128) || !SharedMemorySegment::IsValidKey(command.transferKey) || command.transferBytes == 0) {
-                return Fail(error, code, "Invalid state transfer key or byte size");
+            if (!command.transferFilePath.empty()) {
+                if (!SafeText(command.transferFilePath, MaxModelPathBytes) ||
+                    !aila::state::IsValidTransferFilePath(command.transferFilePath)) {
+                    return Fail(error, code, "Invalid state transfer file path");
+                }
+                json.U64("sessionId", command.sessionId);
+                json.String("transferFilePath", command.transferFilePath);
+                if (command.transferBytes > 0) json.U64("transferBytes", command.transferBytes);
+            } else {
+                if (!SafeText(command.transferKey, 128) || !SharedMemorySegment::IsValidKey(command.transferKey) || command.transferBytes == 0) {
+                    return Fail(error, code, "Invalid state transfer key or byte size");
+                }
+                json.U64("sessionId", command.sessionId);
+                json.String("transferKey", command.transferKey);
+                json.U64("transferBytes", command.transferBytes);
             }
-            json.U64("sessionId", command.sessionId);
-            json.String("transferKey", command.transferKey);
-            json.U64("transferBytes", command.transferBytes);
             break;
         case Method::SessionReleaseTransfer:
             if (!SafeText(command.transferKey, 128) || !SharedMemorySegment::IsValidKey(command.transferKey)) {
@@ -1911,6 +1934,7 @@ bool parse_command(const Frame& frame, Command& command, ValidationError& error,
         }
         case Method::WorkerQuery:
         case Method::WorkerMemoryQuery:
+        case Method::WorkerTrimMemory:
             if (!Fields(object, {"epoch"}, {}, error, code)) return false;
             break;
         case Method::WorkerSetLogLevel:
@@ -1984,23 +2008,52 @@ bool parse_command(const Frame& frame, Command& command, ValidationError& error,
             if (!decode_token_ids(frame.attachment, tokenCount, parsed.promptIds, error, limits)) return false;
             break;
         }
-        case Method::SessionExportState:
-            if (!Fields(object, {"epoch", "sessionId", "transferKey"}, {}, error, code) ||
-                !Id(object, "sessionId", parsed.sessionId, error, code) ||
-                !Text(object, "transferKey", parsed.transferKey, 128, error, code)) return false;
-            if (!SharedMemorySegment::IsValidKey(parsed.transferKey)) {
-                return Fail(error, code, "Invalid state transfer key");
+        case Method::SessionExportState: {
+            if (!Fields(object, {"epoch", "sessionId"}, {"transferKey", "transferFilePath"}, error, code) ||
+                !Id(object, "sessionId", parsed.sessionId, error, code)) return false;
+            const bool hasKey = object.at_key("transferKey").error() == simdjson::SUCCESS;
+            const bool hasFile = object.at_key("transferFilePath").error() == simdjson::SUCCESS;
+            if (hasKey == hasFile) {
+                return Fail(error, code, "SessionExportState requires exactly one of transferKey or transferFilePath");
+            }
+            if (hasKey) {
+                if (!Text(object, "transferKey", parsed.transferKey, 128, error, code) ||
+                    !SharedMemorySegment::IsValidKey(parsed.transferKey)) {
+                    return Fail(error, code, "Invalid state transfer key");
+                }
+            } else {
+                if (!Text(object, "transferFilePath", parsed.transferFilePath, MaxModelPathBytes, error, code) ||
+                    !aila::state::IsValidTransferFilePath(parsed.transferFilePath)) {
+                    return Fail(error, code, "Invalid state transfer file path");
+                }
             }
             break;
-        case Method::SessionImportState:
-            if (!Fields(object, {"epoch", "sessionId", "transferKey", "transferBytes"}, {}, error, code) ||
-                !Id(object, "sessionId", parsed.sessionId, error, code) ||
-                !Text(object, "transferKey", parsed.transferKey, 128, error, code) ||
-                !Unsigned(object, "transferBytes", parsed.transferBytes, error, code)) return false;
-            if (!SharedMemorySegment::IsValidKey(parsed.transferKey) || parsed.transferBytes == 0) {
-                return Fail(error, code, "Invalid state transfer key or byte size");
+        }
+        case Method::SessionImportState: {
+            if (!Fields(object, {"epoch", "sessionId"}, {"transferKey", "transferFilePath", "transferBytes"}, error, code) ||
+                !Id(object, "sessionId", parsed.sessionId, error, code)) return false;
+            const bool hasKey = object.at_key("transferKey").error() == simdjson::SUCCESS;
+            const bool hasFile = object.at_key("transferFilePath").error() == simdjson::SUCCESS;
+            if (hasKey == hasFile) {
+                return Fail(error, code, "SessionImportState requires exactly one of transferKey or transferFilePath");
+            }
+            if (hasKey) {
+                if (!Text(object, "transferKey", parsed.transferKey, 128, error, code) ||
+                    !Unsigned(object, "transferBytes", parsed.transferBytes, error, code) ||
+                    !SharedMemorySegment::IsValidKey(parsed.transferKey) || parsed.transferBytes == 0) {
+                    return Fail(error, code, "Invalid state transfer key or byte size");
+                }
+            } else {
+                if (!Text(object, "transferFilePath", parsed.transferFilePath, MaxModelPathBytes, error, code) ||
+                    !aila::state::IsValidTransferFilePath(parsed.transferFilePath)) {
+                    return Fail(error, code, "Invalid state transfer file path");
+                }
+                if (object.at_key("transferBytes").error() == simdjson::SUCCESS) {
+                    if (!Unsigned(object, "transferBytes", parsed.transferBytes, error, code)) return false;
+                }
             }
             break;
+        }
         case Method::SessionReleaseTransfer:
             if (!Fields(object, {"epoch", "transferKey"}, {}, error, code) ||
                 !Text(object, "transferKey", parsed.transferKey, 128, error, code)) return false;
@@ -3019,6 +3072,7 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
                 WriteWorker(json, response.worker);
                 break;
             case Method::WorkerMemoryQuery:
+            case Method::WorkerTrimMemory:
                 if (!WriteRuntimeMemory(json, response.runtimeMemory, error)) return false;
                 break;
             case Method::WorkerSetLogLevel:
@@ -3046,6 +3100,15 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
                     std::string value;
                     if (!EngineTelemetryMetadataJson(*response.model.telemetry, value, error)) return false;
                     json.ObjectValue("telemetry", value);
+                }
+                if (!response.model.stateFingerprint.empty()) {
+                    if (!SafeText(response.model.stateFingerprint, 128)) {
+                        return Fail(error, code, "Invalid stateFingerprint");
+                    }
+                    json.String("stateFingerprint", response.model.stateFingerprint);
+                }
+                if (response.model.stateTruncationMode) {
+                    json.String("stateTruncationMode", aila::state::ToString(*response.model.stateTruncationMode));
                 }
                 break;
             case Method::SessionCreate:
@@ -3089,10 +3152,15 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
                 break;
             }
             case Method::SessionExportState: {
+                const bool hasKey = !response.stateTransfer.transferKey.empty();
+                const bool hasFile = !response.stateTransfer.transferFilePath.empty();
                 if (!PositiveId(response.stateTransfer.session.sessionId) ||
                     !PositiveId(response.stateTransfer.session.modelId) ||
-                    !SafeText(response.stateTransfer.transferKey, 128) ||
-                    !SharedMemorySegment::IsValidKey(response.stateTransfer.transferKey) ||
+                    (hasKey == hasFile) ||
+                    (hasKey && (!SafeText(response.stateTransfer.transferKey, 128) ||
+                                !SharedMemorySegment::IsValidKey(response.stateTransfer.transferKey))) ||
+                    (hasFile && (!SafeText(response.stateTransfer.transferFilePath, MaxModelPathBytes) ||
+                                 !aila::state::IsValidTransferFilePath(response.stateTransfer.transferFilePath))) ||
                     response.stateTransfer.transferBytes == 0) {
                     return Fail(error, ErrorCode::InvalidArgument, "Invalid state transfer export response");
                 }
@@ -3110,8 +3178,31 @@ bool make_response(const Response& response, Frame& frame, ValidationError& erro
                 json.Bool("busy", response.stateTransfer.session.busy);
                 if (response.stateTransfer.session.contextLength) json.U64("contextLength", *response.stateTransfer.session.contextLength);
                 else json.Null("contextLength");
-                json.String("transferKey", response.stateTransfer.transferKey);
+                if (!response.stateTransfer.transferKey.empty()) {
+                    json.String("transferKey", response.stateTransfer.transferKey);
+                }
+                if (!response.stateTransfer.transferFilePath.empty()) {
+                    json.String("transferFilePath", response.stateTransfer.transferFilePath);
+                }
                 json.U64("transferBytes", response.stateTransfer.transferBytes);
+                if (!response.stateTransfer.stateFingerprint.empty()) {
+                    json.String("stateFingerprint", response.stateTransfer.stateFingerprint);
+                }
+                if (response.stateTransfer.truncationMode) {
+                    json.String("truncationMode", aila::state::ToString(*response.stateTransfer.truncationMode));
+                }
+                if (!response.stateTransfer.checkpointLengths.empty()) {
+                    std::string arr = "[";
+                    for (size_t i = 0; i < response.stateTransfer.checkpointLengths.size(); ++i) {
+                        if (i > 0) arr.push_back(',');
+                        arr += std::to_string(response.stateTransfer.checkpointLengths[i]);
+                    }
+                    arr.push_back(']');
+                    json.ObjectValue("checkpointLengths", arr);
+                }
+                if (response.stateTransfer.hasDraftState) {
+                    json.Bool("hasDraftState", true);
+                }
                 break;
             }
             case Method::SessionReleaseTransfer:
@@ -3284,6 +3375,7 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
                 if (!ReadWorker(object, parsed.worker, error, limits)) return false;
                 break;
             case Method::WorkerMemoryQuery:
+            case Method::WorkerTrimMemory:
                 if (!ReadRuntimeMemory(object, parsed.runtimeMemory, error, code)) return false;
                 break;
             case Method::WorkerSetLogLevel:
@@ -3291,17 +3383,31 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
                     !Unsigned(object, "level", parsed.logLevel, error, code)) return false;
                 if (parsed.logLevel > 3) return Fail(error, code, "Invalid applied log level");
                 break;
-            case Method::ModelLoad:
-                if (!Fields(object, {"epoch", "modelId", "vocabSize", "maxSequenceLength", "sessionReservationBytes", "capabilities"}, {"memory", "telemetry"}, error, code) ||
+            case Method::ModelLoad: {
+                if (!Fields(object, {"epoch", "modelId", "vocabSize", "maxSequenceLength", "sessionReservationBytes", "capabilities"},
+                            {"memory", "telemetry", "stateFingerprint", "stateTruncationMode"}, error, code) ||
                     !Id(object, "modelId", parsed.model.modelId, error, code) ||
                     !Unsigned(object, "vocabSize", parsed.model.vocabSize, error, code) ||
                     !Unsigned(object, "maxSequenceLength", parsed.model.maxSequenceLength, error, code) ||
                     !Unsigned(object, "sessionReservationBytes", parsed.model.sessionReservationBytes, error, code) ||
                     !ReadCapabilities(object, "capabilities", parsed.model.capabilities, error, code) ||
                     !ReadOptionalModelMemory(object, parsed.model.memory, error, code) ||
-                    !ReadOptionalModelTelemetry(object, parsed.model.telemetry, error, code) ||
-                    !ValidModelInfo(parsed.model, error)) return false;
+                    !ReadOptionalModelTelemetry(object, parsed.model.telemetry, error, code)) return false;
+                if (object.at_key("stateFingerprint").error() == simdjson::SUCCESS) {
+                    if (!Text(object, "stateFingerprint", parsed.model.stateFingerprint, 128, error, code)) return false;
+                }
+                if (object.at_key("stateTruncationMode").error() == simdjson::SUCCESS) {
+                    std::string modeStr;
+                    aila::state::StateTruncationMode mode{};
+                    if (!Text(object, "stateTruncationMode", modeStr, 32, error, code) ||
+                        !aila::state::ParseTruncationMode(modeStr, mode)) {
+                        return Fail(error, code, "Invalid stateTruncationMode");
+                    }
+                    parsed.model.stateTruncationMode = mode;
+                }
+                if (!ValidModelInfo(parsed.model, error)) return false;
                 break;
+            }
             case Method::SessionCreate:
             case Method::SessionQuery:
             case Method::SessionReset:
@@ -3333,20 +3439,66 @@ bool parse_response(const Frame& frame, Response& response, ValidationError& err
                 break;
             }
             case Method::SessionExportState: {
-                if (!Fields(object, {"epoch", "sessionId", "modelId", "capacity", "cacheBytes", "busy", "contextLength", "transferKey", "transferBytes"}, {}, error, code) ||
+                if (!Fields(object, {"epoch", "sessionId", "modelId", "capacity", "cacheBytes", "busy", "contextLength", "transferBytes"},
+                            {"transferKey", "transferFilePath", "stateFingerprint", "truncationMode", "checkpointLengths", "hasDraftState"}, error, code) ||
                     !Boolean(object, "busy", parsed.stateTransfer.session.busy, error, code) ||
                     !Id(object, "sessionId", parsed.stateTransfer.session.sessionId, error, code) ||
                     !Id(object, "modelId", parsed.stateTransfer.session.modelId, error, code) ||
                     !Unsigned(object, "capacity", parsed.stateTransfer.session.capacity, error, code) ||
                     !Unsigned(object, "cacheBytes", parsed.stateTransfer.session.cacheBytes, error, code) ||
-                    !Text(object, "transferKey", parsed.stateTransfer.transferKey, 128, error, code) ||
                     !Unsigned(object, "transferBytes", parsed.stateTransfer.transferBytes, error, code)) return false;
+                const bool hasKey = object.at_key("transferKey").error() == simdjson::SUCCESS;
+                const bool hasFile = object.at_key("transferFilePath").error() == simdjson::SUCCESS;
+                if (hasKey == hasFile) {
+                    return Fail(error, code, "SessionExportState response requires exactly one of transferKey or transferFilePath");
+                }
+                if (hasKey) {
+                    if (!Text(object, "transferKey", parsed.stateTransfer.transferKey, 128, error, code) ||
+                        !SharedMemorySegment::IsValidKey(parsed.stateTransfer.transferKey)) {
+                        return Fail(error, code, "Invalid state transfer key");
+                    }
+                } else {
+                    if (!Text(object, "transferFilePath", parsed.stateTransfer.transferFilePath, MaxModelPathBytes, error, code) ||
+                        !aila::state::IsValidTransferFilePath(parsed.stateTransfer.transferFilePath)) {
+                        return Fail(error, code, "Invalid state transfer file path");
+                    }
+                }
+                if (object.at_key("stateFingerprint").error() == simdjson::SUCCESS) {
+                    if (!Text(object, "stateFingerprint", parsed.stateTransfer.stateFingerprint, 128, error, code)) return false;
+                }
+                if (object.at_key("truncationMode").error() == simdjson::SUCCESS) {
+                    std::string modeStr;
+                    aila::state::StateTruncationMode mode{};
+                    if (!Text(object, "truncationMode", modeStr, 32, error, code) ||
+                        !aila::state::ParseTruncationMode(modeStr, mode)) {
+                        return Fail(error, code, "Invalid truncationMode");
+                    }
+                    parsed.stateTransfer.truncationMode = mode;
+                }
+                if (object.at_key("checkpointLengths").error() == simdjson::SUCCESS) {
+                    simdjson::dom::array ckArr;
+                    if (object.at_key("checkpointLengths").get_array().get(ckArr) != simdjson::SUCCESS ||
+                        ckArr.size() > aila::state::kMaxEnvelopeCheckpoints) {
+                        return Fail(error, code, "Invalid checkpointLengths array");
+                    }
+                    parsed.stateTransfer.checkpointLengths.reserve(ckArr.size());
+                    for (const auto el : ckArr) {
+                        uint64_t val = 0;
+                        if (el.get_uint64().get(val) != simdjson::SUCCESS ||
+                            val > static_cast<uint64_t>((std::numeric_limits<int32_t>::max)())) {
+                            return Fail(error, code, "Invalid checkpoint length element");
+                        }
+                        parsed.stateTransfer.checkpointLengths.push_back(static_cast<uint32_t>(val));
+                    }
+                }
+                if (object.at_key("hasDraftState").error() == simdjson::SUCCESS) {
+                    if (!Boolean(object, "hasDraftState", parsed.stateTransfer.hasDraftState, error, code)) return false;
+                }
                 if (parsed.stateTransfer.session.capacity == 0 ||
                     parsed.stateTransfer.session.capacity > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()) ||
                     parsed.stateTransfer.session.cacheBytes == 0 ||
                     !ReadContextLength(object, parsed.stateTransfer.session, error) ||
                     parsed.stateTransfer.session.busy || !parsed.stateTransfer.session.contextLength ||
-                    !SharedMemorySegment::IsValidKey(parsed.stateTransfer.transferKey) ||
                     parsed.stateTransfer.transferBytes == 0) {
                     if (error.message.empty()) Fail(error, code, "Invalid state transfer export response");
                     return false;
