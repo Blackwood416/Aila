@@ -6,6 +6,7 @@
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -2878,7 +2879,8 @@ SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body_ids(
     float scale_log2e,
     bool use_tree = false,
     uint16_t anc0 = 0u,
-    uint16_t anc1 = 0u) {
+    uint16_t anc1 = 0u,
+    int num_splits = kSplitK) {
     constexpr uint32_t kKvBankStride = 4096u; // 2048 K + 2048 V
     constexpr uint32_t kKBase = 0u;
     constexpr uint32_t kVBase = 2048u;
@@ -2888,8 +2890,9 @@ SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body_ids(
     constexpr uint32_t kSlmBytes = 8448u;     // 8.25 KB total
     esimd::slm_init<kSlmBytes>();
 
-    const int split = gid % kSplitK;
-    const int tmp = gid / kSplitK;
+    const int active_splits = (num_splits > 0 && num_splits <= kSplitK) ? num_splits : kSplitK;
+    const int split = gid % active_splits;
+    const int tmp = gid / active_splits;
     const int kv_h = tmp % num_kv_heads;
     const int q_chunk = tmp / num_kv_heads;
     const int q_base = q_chunk * 2;
@@ -2954,8 +2957,8 @@ SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body_ids(
     const esimd::simd<int, 16> iota16(0, 1);
     int parity = 0;
 
-    // Interleaved 16-key blocks across kSplitK=16 -> adjacent DRAM bursts.
-    for (int t_blk = split * 16; t_blk < total_keys; t_blk += kSplitK * 16) {
+    // Interleaved 16-key blocks across active_splits (<= kSplitK=16) -> adjacent DRAM bursts.
+    for (int t_blk = split * 16; t_blk < total_keys; t_blk += active_splits * 16) {
         const uint32_t kv_bank = static_cast<uint32_t>(parity) * kKvBankStride;
         const uint32_t sc_bank = static_cast<uint32_t>(parity) * kScBankStride;
 
@@ -3113,8 +3116,10 @@ SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body_ids(
                            static_cast<size_t>(head) * kSplitK + split;
     partial_m[ml_idx0] = m0;
     partial_l[ml_idx0] = l0;
-    esimd::block_store<float, 64>(partial_o + ml_idx0 * kD, acc0.template select<64, 1>(0).read(), kA16);
-    esimd::block_store<float, 64>(partial_o + ml_idx0 * kD + 64, acc0.template select<64, 1>(64).read(), kA16);
+    if (l0 > 0.0f) {
+        esimd::block_store<float, 64>(partial_o + ml_idx0 * kD, acc0.template select<64, 1>(0).read(), kA16);
+        esimd::block_store<float, 64>(partial_o + ml_idx0 * kD + 64, acc0.template select<64, 1>(64).read(), kA16);
+    }
 
     if constexpr (TwoRows) {
         if (q_cnt > 1) {
@@ -3122,8 +3127,10 @@ SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body_ids(
                                    static_cast<size_t>(head) * kSplitK + split;
             partial_m[ml_idx1] = m1;
             partial_l[ml_idx1] = l1;
-            esimd::block_store<float, 64>(partial_o + ml_idx1 * kD, acc1.template select<64, 1>(0).read(), kA16);
-            esimd::block_store<float, 64>(partial_o + ml_idx1 * kD + 64, acc1.template select<64, 1>(64).read(), kA16);
+            if (l1 > 0.0f) {
+                esimd::block_store<float, 64>(partial_o + ml_idx1 * kD, acc1.template select<64, 1>(0).read(), kA16);
+                esimd::block_store<float, 64>(partial_o + ml_idx1 * kD + 64, acc1.template select<64, 1>(64).read(), kA16);
+            }
         }
     }
 }
@@ -3152,6 +3159,67 @@ SYCL_ESIMD_FUNCTION inline void gi8_s1_esimd_dp4a_body(
         d_ctrl, rows, start_pos_val, num_heads, num_kv_heads, cache_rows, scale_log2e);
 }
 
+struct GlobalInt8Stage2AdaptiveKernel {
+    static constexpr int kSgsPerWg = 8;
+    static constexpr int kWg = kSgsPerWg * 16;
+
+    const float* partial_o;
+    const float* partial_m;
+    const float* partial_l;
+    const bf16* gate_ptr;
+    bf16* out_ptr;
+    int total_qh;
+    int num_splits;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const auto sg = item.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int qh = static_cast<int>(item.get_group(0)) * kSgsPerWg + sg_id;
+        if (qh >= total_qh) return;
+
+        const size_t base_ml = static_cast<size_t>(qh) * kSplitK;
+        const bool lane_ok = (lane < num_splits);
+        const float m_s = lane_ok ? partial_m[base_ml + lane] : -1.0e30f;
+        const float l_s = lane_ok ? partial_l[base_ml + lane] : 0.0f;
+        const float g_max = sycl::reduce_over_group(
+            sg, (l_s > 0.0f) ? m_s : -1.0e30f, sycl::maximum<float>{});
+        const float alpha_s = (l_s > 0.0f) ? sycl::native::exp2(m_s - g_max) : 0.0f;
+        const float g_l = sycl::reduce_over_group(sg, l_s * alpha_s, sycl::plus<float>{});
+        const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+
+        const int d_base = lane * 8;
+        float acc[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
+        for (int s = 0; s < num_splits; ++s) {
+            const float ws = sycl::group_broadcast(sg, alpha_s, s);
+            if (ws > 0.0f) {
+                const auto ov = *reinterpret_cast<const sycl::vec<float, 8>*>(
+                    partial_o + (base_ml + s) * kD + d_base);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc[e] = sycl::fma(ov[e], ws, acc[e]);
+            }
+        }
+
+        const size_t out_off = static_cast<size_t>(qh) * kD + d_base;
+        sycl::vec<bf16, 8> out_v;
+        if (gate_ptr) {
+            const auto gv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(gate_ptr + out_off);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float g = static_cast<float>(gv[e]);
+                const float sig = 1.0f / (1.0f + sycl::native::exp(-g));
+                out_v[e] = bf16((acc[e] * inv_l) * sig);
+            }
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) out_v[e] = bf16(acc[e] * inv_l);
+        }
+        *reinterpret_cast<sycl::vec<bf16, 8>*>(out_ptr + out_off) = out_v;
+    }
+};
+
 struct GlobalInt8Stage1EsimdDp4aBatchKernel {
     const bf16* q_all;
     float* partial_o_all;
@@ -3161,6 +3229,7 @@ struct GlobalInt8Stage1EsimdDp4aBatchKernel {
     int num_heads;
     int num_kv_heads;
     float scale_log2e;
+    int num_splits;
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
         return sycl::ext::oneapi::experimental::properties{
             sycl::ext::intel::experimental::grf_size<128>};
@@ -3170,7 +3239,7 @@ struct GlobalInt8Stage1EsimdDp4aBatchKernel {
         const int gid = static_cast<int>(it.get_group(1));
         const int tid = static_cast<int>(it.get_local_id(1));
         const int rows = slots.rows[s];
-        const int tmp = gid / kSplitK;
+        const int tmp = gid / num_splits;
         const int q_chunk = tmp / num_kv_heads;
         if (q_chunk * 2 >= rows) return;
         const int q_row_off = slots.q_row_off[s];
@@ -3186,7 +3255,7 @@ struct GlobalInt8Stage1EsimdDp4aBatchKernel {
             partial_m_all + static_cast<size_t>(q_row_off) * ml_stride,
             partial_l_all + static_cast<size_t>(q_row_off) * ml_stride,
             nullptr, rows, slots.start_pos[s], num_heads, num_kv_heads, slots.cache_rows[s], scale_log2e,
-            slots.use_tree, anc0, anc1);
+            slots.use_tree, anc0, anc1, num_splits);
     }
 };
 
@@ -3625,8 +3694,10 @@ struct GlobalInt8BatchStage1EsimdDp4aCtrlKernel {
                                static_cast<size_t>(head) * kSplitK + split;
         partial_m[ml_idx0] = m0;
         partial_l[ml_idx0] = l0;
-        esimd::block_store<float, 64>(partial_o + ml_idx0 * kD, acc0.template select<64, 1>(0).read(), kA16);
-        esimd::block_store<float, 64>(partial_o + ml_idx0 * kD + 64, acc0.template select<64, 1>(64).read(), kA16);
+        if (l0 > 0.0f) {
+            esimd::block_store<float, 64>(partial_o + ml_idx0 * kD, acc0.template select<64, 1>(0).read(), kA16);
+            esimd::block_store<float, 64>(partial_o + ml_idx0 * kD + 64, acc0.template select<64, 1>(64).read(), kA16);
+        }
     }
 };
 
@@ -3727,21 +3798,38 @@ bool attention_verify_global_int8_batch_d128(
     float* partial_l = partial_m + pm_elems;
     const float scale_log2e = (1.0f / std::sqrt(128.0f)) * kLog2e;
 
+    int max_keys = 0;
+    for (int s = 0; s < c; ++s) {
+        const int keys_s = slots.start_pos[s] + slots.rows[s];
+        if (keys_s > max_keys) max_keys = keys_s;
+    }
+    const int num_splits = std::clamp((max_keys + 15) / 16, 1, kSplitK);
+
     const int q_chunks = (max_rows + 1) / 2;
-    const size_t wgs1 = static_cast<size_t>(q_chunks) * static_cast<size_t>(num_kv_heads) * kSplitK;
+    const size_t wgs1 = static_cast<size_t>(q_chunks) * static_cast<size_t>(num_kv_heads) *
+                        static_cast<size_t>(num_splits);
     q.parallel_for(
         sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(c), wgs1 * 16u),
                           sycl::range<2>(1, 16u)),
         GlobalInt8Stage1EsimdDp4aBatchKernel{
-            q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, scale_log2e});
+            q_all, partial_o, partial_m, partial_l, slots, num_heads, num_kv_heads, scale_log2e,
+            num_splits});
 
     const size_t wgs2 = (total_qh + GlobalInt8Stage2Kernel::kSgsPerWg - 1) /
                         GlobalInt8Stage2Kernel::kSgsPerWg;
-    q.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(wgs2 * GlobalInt8Stage2Kernel::kWg),
-                          sycl::range<1>(GlobalInt8Stage2Kernel::kWg)),
-        GlobalInt8Stage2Kernel{partial_o, partial_m, partial_l, gate_all, out_all,
-                               static_cast<int>(total_qh)});
+    if (num_splits == kSplitK) {
+        q.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(wgs2 * GlobalInt8Stage2Kernel::kWg),
+                              sycl::range<1>(GlobalInt8Stage2Kernel::kWg)),
+            GlobalInt8Stage2Kernel{partial_o, partial_m, partial_l, gate_all, out_all,
+                                   static_cast<int>(total_qh)});
+    } else {
+        q.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(wgs2 * GlobalInt8Stage2AdaptiveKernel::kWg),
+                              sycl::range<1>(GlobalInt8Stage2AdaptiveKernel::kWg)),
+            GlobalInt8Stage2AdaptiveKernel{partial_o, partial_m, partial_l, gate_all, out_all,
+                                           static_cast<int>(total_qh), num_splits});
+    }
     return true;
 }
 
