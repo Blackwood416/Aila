@@ -530,7 +530,7 @@ void ServerLog::Log(aila::LogLevel level, std::string_view source, std::string_v
             bufferedBytes_ += formatted.size();
             const auto now = std::chrono::steady_clock::now();
             const bool shouldFlush =
-                static_cast<int>(level) >= static_cast<int>(aila::LogLevel::Warning) ||
+                static_cast<int>(level) >= static_cast<int>(aila::LogLevel::Info) ||
                 bufferedBytes_ >= kFlushByteThreshold ||
                 (now - lastFlushTime_) >= kFlushInterval;
             if (shouldFlush) {
