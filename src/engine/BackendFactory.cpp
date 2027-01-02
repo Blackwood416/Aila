@@ -23,11 +23,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <random>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -296,7 +298,9 @@ public:
     bool BeginForwardHook(Context& ctx, IBackendSession& session,
                           ISpeculativeSessionState& state,
                           const int* hostTokens, int count, int startPos,
-                          bool visionActive, bool legacyPrefillLogits) override {
+                          bool visionActive, bool legacyPrefillLogits,
+                          int prefillRemaining = -1) override {
+        (void)prefillRemaining;
         (void)session;
         (void)hostTokens;
         auto& ds = static_cast<DFlash2SessionState&>(state);
@@ -606,7 +610,9 @@ public:
     bool BeginForwardHook(Context& ctx, IBackendSession& session,
                           ISpeculativeSessionState& state,
                           const int* hostTokens, int count, int startPos,
-                          bool visionActive, bool legacyPrefillLogits) override {
+                          bool visionActive, bool legacyPrefillLogits,
+                          int prefillRemaining = -1) override {
+        (void)prefillRemaining;
         auto& qs = static_cast<Qwen4ExpSpecSessionState&>(state);
         bool captured = false;
         if (dflash2_ && qs.dflash2State) {
@@ -1368,13 +1374,17 @@ public:
     bool BeginForwardHook(Context& ctx, IBackendSession& session,
                           ISpeculativeSessionState& state,
                           const int* hostTokens, int count, int startPos,
-                          bool visionActive, bool legacyPrefillLogits) override {
+                          bool visionActive, bool legacyPrefillLogits,
+                          int prefillRemaining = -1) override {
         (void)session;
         (void)hostTokens;
         auto& ds = static_cast<DFlash2SessionState&>(state);
         if (!dflash2_ || !ds.state) return false;
         const bool contiguous = (startPos == 0) || (ds.valid && ds.state->prefix_len == startPos);
-        if (!visionActive && contiguous && !legacyPrefillLogits) {
+        // Muse DFlash-2 only uses the trailing sliding_window (<=2048) tokens; skipping
+        // intermediate chunk captures saves work on long prompts and allows intra-prefill yield.
+        const bool needCapture = (prefillRemaining < 0) || (prefillRemaining <= 2048);
+        if (needCapture && !visionActive && contiguous && !legacyPrefillLogits) {
             dflash2_->BeginAuxCapture(ctx, backend_, count);
             return true;
         }
@@ -1458,6 +1468,8 @@ public:
         MuseGlimmerBnb4SpeculativeAdapter* owner = nullptr;
         std::unordered_map<IBackendSession*, aila::DFlash2SpecSessionCtx> dfCtxs;
         std::array<aila::DFlash2PendingStage0Rollback, 2> pendingDfRb{};
+        std::array<std::vector<aila::DFlash2PendingStage0Rollback>, 2> pendingBatchRb{};
+        std::array<std::vector<int>, 2> pendingBatchChunk{};
         std::array<int, 2> inflightChunk{0, 0};
 
         void FlushAllStage0Rollbacks() noexcept {
@@ -1469,6 +1481,15 @@ public:
                     } catch (...) {}
                     pendingDfRb[s].valid = false;
                 }
+                for (auto& rb : pendingBatchRb[s]) {
+                    if (rb.valid) {
+                        try {
+                            owner->dflash2_->FlushMuseSpecStage0Rollback(owner->backend_, rb);
+                        } catch (...) {}
+                        rb.valid = false;
+                    }
+                }
+                pendingBatchRb[s].clear();
             }
         }
 
@@ -1623,6 +1644,8 @@ public:
         std::vector<const aila::DFlash2DraftSamplingParams*> nextSamplings(c, nullptr);
         std::vector<bool> draftNextFlags(c, false);
 
+        static const int s_vb_max_chunk = std::clamp(
+            aila::env::read_int_raw("AILA_MUSE_VB_MAX_CHUNK", 12), 2, 16);
         for (size_t i = 0; i < c; ++i) {
             auto& mSess = static_cast<MuseGlimmerBnb4Backend::Session&>(*rows[i].session);
             auto& dState = static_cast<DFlash2SessionState&>(*rows[i].specState);
@@ -1634,8 +1657,9 @@ public:
             }
             const int curLen = mSess.PipelineTailLength();
             const int maxEmit = std::min(rows[i].maxEmitTokens, std::min(B, std::max(0, maxSeqLen - curLen)));
+            const int effB = std::min(B, s_vb_max_chunk);
             ctxs[i] = &sCtx;
-            chunks[i] = std::clamp(std::min(B, maxEmit), 2, B);
+            chunks[i] = std::clamp(std::min(effB, maxEmit), 2, effB);
             maxEmits[i] = maxEmit;
             auto acceptFn = rows[i].acceptToken;
             isEosFns[i] = [acceptFn](int32_t tok) {
@@ -1655,6 +1679,147 @@ public:
             }
         }
         return out;
+    }
+
+    std::vector<std::optional<aila::inference::DecodeWindowResult>> ExecutePipelineSpecBatchPairBeat(
+        Context& headCtx,
+        void* poolHandle,
+        const std::vector<SpecPingPongRowInput>& stage0Rows, uint32_t stage0Slot,
+        const std::vector<SpecPingPongRowInput>& tailRows, uint32_t tailSlot,
+        const std::vector<SpecPingPongRowInput>& preludeDrafts,
+        int maxSeqLen,
+        int vocabSize) override {
+        auto* pool = static_cast<MuseSpecPingPongPool*>(poolHandle);
+        if (!pool || pool->owner != this) {
+            throw std::invalid_argument("Invalid MuseGlimmer PP spec batch pair pool handle");
+        }
+        if ((!stage0Rows.empty() && (stage0Rows.size() < 2 || stage0Rows.size() > 4)) ||
+            (!tailRows.empty() && (tailRows.size() < 2 || tailRows.size() > 4)) ||
+            (!stage0Rows.empty() && !tailRows.empty() && stage0Slot == tailSlot) ||
+            stage0Slot >= 2u || tailSlot >= 2u) {
+            throw std::invalid_argument("Invalid MuseGlimmer PP spec batch pair beat args");
+        }
+        if (stage0Rows.empty() && tailRows.empty()) {
+            pool->FlushAllStage0Rollbacks();
+            return {};
+        }
+        try {
+            auto& df = *dflash2_;
+            const int B = df.Config().block_size;
+            static const int s_vb_max_chunk = std::clamp(
+                aila::env::read_int_raw("AILA_MUSE_VB_MAX_CHUNK", 12), 2, 16);
+
+            std::vector<aila::DFlash2SpecSessionCtx*> s0Ctxs;
+            std::vector<int> s0Chunks;
+            if (!stage0Rows.empty()) {
+                s0Ctxs.reserve(stage0Rows.size());
+                s0Chunks.reserve(stage0Rows.size());
+                for (const auto& row : stage0Rows) {
+                    auto& mSess = static_cast<MuseGlimmerBnb4Backend::Session&>(*row.session);
+                    auto& dState = static_cast<DFlash2SessionState&>(*row.specState);
+                    auto& sCtx = pool->dfCtxs[row.session];
+                    if (!sCtx.has_draft) {
+                        aila::DFlash2DraftSamplingParams dfSamp{};
+                        const auto* dfSampPtr = BuildDFlash2SamplingParams(vocabSize, row.sampling, dfSamp);
+                        df.DraftMuseSpecPingPong(backend_, mSess, *dState.state, row.pendingToken, dfSampPtr, sCtx);
+                    }
+                    const int curLen = mSess.CurrentLength();
+                    const int effB = std::min(B, s_vb_max_chunk);
+                    const int ch = std::min(effB, std::max(0, maxSeqLen - curLen));
+                    if (ch < 2) {
+                        throw std::invalid_argument("Muse PP spec batch pair context window full");
+                    }
+                    s0Ctxs.push_back(&sCtx);
+                    s0Chunks.push_back(ch);
+                }
+                pool->pendingBatchChunk[stage0Slot] = s0Chunks;
+            }
+
+            std::vector<std::optional<aila::inference::DecodeWindowResult>> tailOut;
+            auto runTailFn = [&]() {
+                if (!tailRows.empty()) {
+                    const size_t ct = tailRows.size();
+                    const auto& chunks = pool->pendingBatchChunk[tailSlot];
+                    if (chunks.size() != ct) {
+                        throw std::runtime_error("Muse PP spec batch pair chunk mismatch");
+                    }
+                    std::vector<aila::DFlash2SpecSessionCtx*> tCtxs(ct, nullptr);
+                    std::vector<int> maxEmits(ct, 0);
+                    std::vector<std::function<bool(int32_t)>> isEosFns(ct);
+                    std::vector<aila::DFlash2DraftSamplingParams> sampBuf(ct), nextSampBuf(ct);
+                    std::vector<const aila::DFlash2DraftSamplingParams*> sampPtrs(ct, nullptr), nextSampPtrs(ct, nullptr);
+                    std::vector<bool> draftNextFlags(ct, false);
+                    for (size_t s = 0; s < ct; ++s) {
+                        auto& mSess = static_cast<MuseGlimmerBnb4Backend::Session&>(*tailRows[s].session);
+                        tCtxs[s] = &pool->dfCtxs[tailRows[s].session];
+                        sampPtrs[s] = BuildDFlash2SamplingParams(vocabSize, tailRows[s].sampling, sampBuf[s]);
+                        nextSampPtrs[s] = BuildDFlash2SamplingParams(vocabSize, tailRows[s].nextSampling, nextSampBuf[s]);
+                        const int curLen = mSess.PipelineTailLength();
+                        maxEmits[s] = std::min(tailRows[s].maxEmitTokens, std::min(B, std::max(0, maxSeqLen - curLen)));
+                        auto acceptFn = tailRows[s].acceptToken;
+                        isEosFns[s] = [acceptFn](int32_t tok) {
+                            return acceptFn ? !acceptFn(static_cast<int>(tok)) : false;
+                        };
+                        draftNextFlags[s] = tailRows[s].draftNextIfContinuing;
+                    }
+                    std::vector<aila::DFlash2PendingStage0Rollback> outRbs;
+                    const auto steps = df.RunMuseVerifyBatchStageTailAndDraft(
+                        backend_, tCtxs, chunks, maxEmits, isEosFns,
+                        sampPtrs, draftNextFlags, nextSampPtrs,
+                        &outRbs, /*defer_stage0_rollback=*/true, tailSlot);
+                    pool->pendingBatchRb[tailSlot] = std::move(outRbs);
+                    tailOut.resize(ct);
+                    for (size_t s = 0; s < ct; ++s) {
+                        if (!steps[s].emitted_tokens.empty()) {
+                            auto& mSess = static_cast<MuseGlimmerBnb4Backend::Session&>(*tailRows[s].session);
+                            tailOut[s] = BuildWindowResultFromStep(steps[s], mSess.PipelineTailLength());
+                        }
+                    }
+                } else {
+                    for (const auto& pd : preludeDrafts) {
+                        auto& mSess = static_cast<MuseGlimmerBnb4Backend::Session&>(*pd.session);
+                        auto& dState = static_cast<DFlash2SessionState&>(*pd.specState);
+                        auto& pCtx = pool->dfCtxs[pd.session];
+                        if (!pCtx.has_draft) {
+                            aila::DFlash2DraftSamplingParams dfSamp{};
+                            const auto* dfSampPtr = BuildDFlash2SamplingParams(vocabSize, pd.sampling, dfSamp);
+                            df.DraftMuseSpecPingPong(backend_, mSess, *dState.state, pd.pendingToken, dfSampPtr, pCtx);
+                        }
+                    }
+                }
+            };
+
+            const bool runTailWorker = (!tailRows.empty() || !preludeDrafts.empty());
+            if (runTailWorker && !stage0Rows.empty()) {
+                backend_.SubmitPipelineTailTask(runTailFn);
+                std::exception_ptr s0Err;
+                try {
+                    df.RunMuseVerifyBatchStage0(
+                        headCtx, backend_, s0Ctxs, s0Chunks, stage0Slot,
+                        &pool->pendingBatchRb[stage0Slot]);
+                    pool->pendingBatchRb[stage0Slot].clear();
+                } catch (...) {
+                    s0Err = std::current_exception();
+                }
+                std::exception_ptr tailErr = backend_.WaitPipelineTailTask();
+                if (s0Err) std::rethrow_exception(s0Err);
+                if (tailErr) std::rethrow_exception(tailErr);
+            } else if (!stage0Rows.empty()) {
+                df.RunMuseVerifyBatchStage0(
+                    headCtx, backend_, s0Ctxs, s0Chunks, stage0Slot,
+                    &pool->pendingBatchRb[stage0Slot]);
+                pool->pendingBatchRb[stage0Slot].clear();
+            } else if (!tailRows.empty()) {
+                backend_.SubmitPipelineTailTask(runTailFn);
+                std::exception_ptr tailErr = backend_.WaitPipelineTailTask();
+                pool->FlushAllStage0Rollbacks();
+                if (tailErr) std::rethrow_exception(tailErr);
+            }
+            return tailOut;
+        } catch (...) {
+            pool->FlushAllStage0Rollbacks();
+            throw;
+        }
     }
 
     void ResetStats() override {
@@ -1841,11 +2006,20 @@ SpeculativeSetupResult AttachSpeculativeRuntime(
     }
 
     if (dflash2Requested) {
+        const auto t_df0 = std::chrono::steady_clock::now();
         aila::DFlash2LoadOptions dfOpts;
         dfOpts.codebooks_on_host = !aila::env::read_flag("AILA_DFLASH2_GPU_CODEBOOKS", false);
         dfOpts.quant_mode = aila::ParseDFlash2QuantMode(
             aila::env::read_string("AILA_DFLASH2_QUANT", "nf4"));
         dfOpts.nf4_bf16_scales = true;
+        if (family == ModelFamily::MuseGlimmer &&
+            aila::env::read_flag("AILA_DFLASH2_ASYNC_PREQUANT", true) &&
+            dynamic_cast<MuseGlimmerBnb4Backend*>(&backend) != nullptr) {
+            const int dfThreads = std::clamp(
+                aila::env::read_int_raw("AILA_DFLASH2_PREQUANT_THREADS", 8), 1, 32);
+            dfOpts.cpu_prequant = aila::DFlash2DraftModel::PrewarmQuantCpu(
+                options.dflash2Dir, dfOpts, dfThreads);
+        }
 
         std::string dfErr;
         auto dfRt = std::make_unique<aila::DFlash2Runtime>();
@@ -1882,14 +2056,17 @@ SpeculativeSetupResult AttachSpeculativeRuntime(
             static_cast<size_t>(dfCfg.head_dim) *
             sizeof(bf16);
 
+        const double df_load_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_df0).count();
         const char* label = (options.roleLabel && options.roleLabel[0] != '\0') ? options.roleLabel : "Opt-in";
-        AILA_LOG_INFO("[DFlash2] %s drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d, session_kv=%.1fMB)",
+        AILA_LOG_INFO("[DFlash2] %s drafter ready from %s (quant=%s, codebooks_on_host=%d, block_size=%d, session_kv=%.1fMB, load_ms=%.1f)",
                       label,
                       options.dflash2Dir.c_str(),
                       aila::DFlash2QuantModeName(dfRt->Draft().QuantMode()),
                       dfOpts.codebooks_on_host ? 1 : 0,
                       dfCfg.block_size,
-                      static_cast<double>(dfSessionKvBytes) / (1024.0 * 1024.0));
+                      static_cast<double>(dfSessionKvBytes) / (1024.0 * 1024.0),
+                      df_load_ms);
 
         dflash2 = std::move(dfRt);
         result.hasDFlash2 = true;

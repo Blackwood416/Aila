@@ -970,6 +970,64 @@ public:
         }
     }
 
+    std::vector<std::optional<DecodeWindowResult>> ExecutePipelineSpecBatchPairBeat(
+        void* poolHandle,
+        const std::vector<BackendSpecPingPongInput>& stage0Inputs, uint32_t stage0Slot,
+        const std::vector<BackendSpecPingPongInput>& tailInputs, uint32_t tailSlot,
+        const std::vector<BackendSpecPingPongInput>& preludeDrafts) override {
+        if (!specCap || !specCap->SupportsPipelineSpecBatchVerify()) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support PP spec batch pair ping-pong");
+        }
+        auto convertVec = [&](const std::vector<BackendSpecPingPongInput>& src) {
+            std::vector<SpecPingPongRowInput> dst;
+            dst.reserve(src.size());
+            for (const auto& in : src) {
+                auto* m = static_cast<PolymorphicSessionBackend*>(in.backend);
+                if (!m || m->model.get() != model.get()) {
+                    throw Error(ErrorCode::InvalidArgument, "PP spec batch pair session belongs to another model");
+                }
+                SpecPingPongRowInput out{};
+                out.session = m->cache.get();
+                out.specState = m->specState.get();
+                out.pendingToken = in.pendingToken;
+                out.maxEmitTokens = in.maxEmitTokens;
+                out.acceptToken = in.acceptToken;
+                out.sampling = in.sampling;
+                out.draftNextIfContinuing = in.draftNextIfContinuing;
+                out.nextMaxEmitTokens = in.nextMaxEmitTokens;
+                out.nextSampling = in.nextSampling;
+                dst.push_back(std::move(out));
+            }
+            return dst;
+        };
+        auto s0Rows = convertVec(stage0Inputs);
+        auto tailRows = convertVec(tailInputs);
+        auto preludeRows = convertVec(preludeDrafts);
+
+        aila::ScopedLogDeferral deferLogs;
+        auto& device = *model->device;
+        DeviceState::StepLock lock(device);
+        device.CheckUsable();
+        try {
+            return specCap->ExecutePipelineSpecBatchPairBeat(
+                device.context, poolHandle,
+                s0Rows, stage0Slot, tailRows, tailSlot, preludeRows,
+                model->options.maxSequenceLength, VocabSize());
+        } catch (const Error&) {
+            throw;
+        } catch (const std::invalid_argument& error) {
+            throw Error(ErrorCode::InvalidArgument, error.what());
+        } catch (const std::exception& error) {
+            device.RecordFaultNoThrow(error.what());
+            device.DrainNoThrow();
+            throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+        } catch (...) {
+            device.RecordFaultNoThrow("Unknown PP spec batch pair ping-pong failure");
+            device.DrainNoThrow();
+            throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+        }
+    }
+
     std::vector<std::optional<DecodeWindowResult>> ExecutePipelineSpecBatchVerify(
         void* poolHandle,
         const std::vector<BackendSpecPingPongInput>& rows,
@@ -1365,7 +1423,7 @@ private:
                 auxCaptured = specCap->BeginForwardHook(
                     context, *cache, *specState, tokenIds.data(),
                     static_cast<int>(tokenIds.size()), startPos,
-                    visionActive, legacyPrefill);
+                    visionActive, legacyPrefill, prefillRemaining);
                 specGuard.cap = specCap;
             }
 
@@ -1395,9 +1453,36 @@ private:
                         options.next_prefill_tokens = nextTokens;
                         options.next_prefill_count = nextCount;
                     }
+                    const bool allowYield = (model->spec.family == ModelFamily::MuseGlimmer) &&
+                                            (prefillRemaining > 2048) &&
+                                            !auxCaptured && (tokenIds.size() > 768);
+                    struct YieldFlagGuard {
+                        ISessionCapability* cap = nullptr;
+                        ~YieldFlagGuard() { if (cap) cap->SetPrefillYieldFlag(nullptr); }
+                    } yfGuard{allowYield ? sessionCap : nullptr};
+                    if (allowYield) {
+                        sessionCap->SetPrefillYieldFlag(&GlobalPrefillYieldSignal());
+                    }
                     forwardedLogits = &sessionCap->ForwardSession(
                         context, *cache, slot.tokenIds.data_as<int>(),
                         static_cast<int>(tokenIds.size()), options);
+                    if (allowYield) {
+                        const size_t actualCount = sessionCap->LastPrefillProcessed(tokenIds.size());
+                        if (actualCount > 0 && actualCount < tokenIds.size()) {
+                            submitted.Complete();
+                            if (specGuard.cap) {
+                                specGuard.cap->EndForwardHook();
+                                specGuard.cap = nullptr;
+                            }
+                            if (specCap && specState) {
+                                specCap->AfterForwardHook(
+                                    context, *cache, *specState, tokenIds, startPos, false);
+                            }
+                            ExecutionResult yr{};
+                            yr.processedTokens = actualCount;
+                            return yr;
+                        }
+                    }
                 }
                 submitted.Complete();
             }

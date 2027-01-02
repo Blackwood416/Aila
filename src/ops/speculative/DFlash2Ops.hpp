@@ -32,6 +32,24 @@ void dflash2_grouped_conv_bf16(
     int side,
     bf16* add_residual = nullptr);
 
+// Fused Stage-P1 kernel: grouped_conv(side, add_residual) + in-register RMSNorm.
+// Eliminates 10 launches and 10 [M, H] DRAM round-trips across 5 DFlash-2 layers.
+bool dflash2_grouped_conv_add_rms_norm_bf16(
+    Context& ctx,
+    const bf16* hidden,
+    const bf16* delta,
+    const bf16* base,
+    bf16* add_residual,
+    const bf16* norm_weight,
+    bf16* norm_out,
+    int rows,
+    int hidden_size,
+    int block_size,
+    int taps,
+    int group_size,
+    int side,
+    float eps);
+
 // Standard Qwen3 per-head RMSNorm (direct weight multiply, NOT 1+w) + 1D NeoX RoPE (full head_dim).
 //   src: [rows, num_heads, head_dim] bf16
 //   norm_weight: [head_dim] bf16
@@ -173,6 +191,20 @@ struct DFlash2DraftTree {
     std::array<float, kMaxNodes> margins{};
 };
 
+struct DFlash2TreeScratch {
+    std::vector<float> ctx_heap;
+    std::vector<float> scores;
+    std::vector<int> order;
+    struct FrontierCand {
+        float cum_logp;
+        float margin;
+        int32_t token;
+        int8_t parent;
+        int8_t depth;
+    };
+    std::vector<FrontierCand> frontier;
+};
+
 void dflash2_selector_tree_host(
     const bf16* proj_h_host,
     const int32_t* cand_ids_host,
@@ -187,7 +219,8 @@ void dflash2_selector_tree_host(
     int max_nodes,
     DFlash2DraftTree& out_tree,
     const std::vector<int>* banned_tokens = nullptr,
-    int max_children_per_node = 4);
+    int max_children_per_node = 4,
+    DFlash2TreeScratch* scratch = nullptr);
 
 // Single-request sampling CandidateSelector walk on CPU (using host/mmap BF16 codebooks).
 // Builds exact normalized draft distribution q_e over the top-K candidates using post-selector scores,
@@ -243,14 +276,15 @@ void dflash2_scatter_tap_bf16(
     int num_taps,
     int tap_idx);
 
-// Pack prediction rows [s * block_size + 1 .. s * block_size + block_size - 1]
-// for s in [0, c) into contiguous [c * (block_size - 1), hidden_size] bf16.
+// Pack the first `out_prop` prediction rows [s * block_size + 1 .. s * block_size + out_prop]
+// for s in [0, c) into contiguous [c * out_prop, hidden_size] bf16 (out_prop <= 0 => block_size - 1).
 void dflash2_pack_pred_rows_bf16(
     Context& ctx,
     const bf16* src_hidden,
     bf16* dst_pred,
     int c,
     int block_size,
-    int hidden_size);
+    int hidden_size,
+    int out_prop = 0);
 
 } // namespace ops

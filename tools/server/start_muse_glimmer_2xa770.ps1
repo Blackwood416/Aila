@@ -22,7 +22,8 @@ param(
 $ErrorActionPreference = 'Stop'
 
 if ($Sessions -lt 1 -or $Sessions -gt 8) { throw "Sessions must be 1..8 (got $Sessions)" }
-$EffBatch = [Math]::Min($DecodeBatch, $Sessions)
+# Non-speculative continuous decode-batch wire ceiling is 4; PairPP 4+4 scales up to c=8 via -Sessions 8.
+$EffBatch = [Math]::Min(4, [Math]::Min($DecodeBatch, $Sessions))
 if ($EffBatch -lt 1 -or $EffBatch -gt 4) { throw "DecodeBatch must be 1..4 (got $EffBatch)" }
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
@@ -84,7 +85,17 @@ $env:AILA_MUSE_ONEDNN_TAIL_MIN_M  = '384'
 $env:AILA_MUSE_LM_HEAD_INT4SYM    = '1'
 $env:AILA_MUSE_SPLITK_EPILOGUE    = '1'
 $env:AILA_MUSE_VERIFY_BATCH       = '1'
-$env:AILA_MUSE_VERIFY_BATCH_MIN_C = '3'
+$env:AILA_MUSE_VERIFY_BATCH_MIN_C = '4'
+$env:AILA_MUSE_VB_MAX_CHUNK       = '12'
+$env:AILA_MUSE_VB_PAIR_PINGPONG   = '1'
+$env:AILA_MUSE_VB_PAIR_MIN_GROUP  = '3'
+$env:AILA_MUSE_PRESIZE_ROWS       = '768'
+$env:AILA_PREFILL_SHORT_PRIORITY  = '1'
+$env:AILA_PREFILL_PREEMPT_SLICE   = '2304'
+$env:AILA_PREFILL_INTRA_YIELD     = '1'
+$env:AILA_DFLASH2_ASYNC_PREQUANT  = '1'
+$env:AILA_DFLASH2_PREQUANT_THREADS = '8'
+$env:AILA_DFLASH2_DISK_CACHE      = '1'
 $env:AILA_PP_SHARED_CTX           = '1'
 $env:AILA_PP_COPY_ENGINE          = '0'
 $env:AILA_MUSE_VISION             = if ($Vision) { '1' } else { '0' }
@@ -99,9 +110,10 @@ if ($KvQsa) {
     if ([string]::IsNullOrWhiteSpace($KvQsaDir) -or -not (Test-Path -LiteralPath $KvQsaDir)) {
         throw "KVQSA adapter directory not found. Pass -KvQsaDir <path> or set AILA_MUSE_KVQSA_MODEL."
     }
-    $env:AILA_MUSE_KVQSA_MODEL   = $KvQsaDir
-    $env:AILA_MUSE_KVQSA_PREFILL = '1'
-    $env:AILA_MUSE_KVQSA_TOPK    = "$KvQsaTopK"
+    $env:AILA_MUSE_KVQSA_MODEL           = $KvQsaDir
+    $env:AILA_MUSE_KVQSA_PREFILL         = '1'
+    $env:AILA_MUSE_KVQSA_PREFILL_SUBROWS = '768'
+    $env:AILA_MUSE_KVQSA_TOPK            = "$KvQsaTopK"
 } else {
     $env:AILA_MUSE_KVQSA_MODEL   = ''
     $env:AILA_MUSE_KVQSA_PREFILL = '0'

@@ -16,8 +16,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -565,12 +568,106 @@ struct DFlash2DraftModel::CtxL0Plan {
     }
 };
 
+struct DFlash2DraftModel::TreePool {
+    static constexpr int kMaxWorkers = 3;
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    uint64_t gen = 0;
+    int active_jobs = 0;
+    int remaining = 0;
+    bool stop = false;
+    std::function<void(int)> fn;
+    std::exception_ptr err;
+    std::array<::ops::DFlash2TreeScratch, 4> scratches;
+    std::vector<std::thread> workers;
+
+    TreePool() {
+        workers.reserve(kMaxWorkers);
+        for (int w = 0; w < kMaxWorkers; ++w) {
+            const int job_idx = w + 1;
+            workers.emplace_back([this, job_idx]() {
+                uint64_t seen = 0;
+                for (;;) {
+                    std::function<void(int)> job;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || gen != seen; });
+                        if (stop) return;
+                        seen = gen;
+                        if (job_idx >= active_jobs) continue;
+                        job = fn;
+                    }
+                    std::exception_ptr local_err;
+                    try {
+                        job(job_idx);
+                    } catch (...) {
+                        local_err = std::current_exception();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (local_err && !err) err = local_err;
+                        if (--remaining == 0) {
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    ~TreePool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void Run(int count, std::function<void(int)> f) {
+        if (count <= 0) return;
+        if (count == 1 || count > kMaxWorkers + 1) {
+            for (int i = 0; i < count; ++i) f(i);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = std::move(f);
+            active_jobs = count;
+            remaining = count - 1;
+            err = nullptr;
+            ++gen;
+        }
+        cv_work.notify_all();
+        std::exception_ptr main_err;
+        try {
+            fn(0);
+        } catch (...) {
+            main_err = std::current_exception();
+        }
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return remaining == 0; });
+            if (main_err) std::rethrow_exception(main_err);
+            if (err) std::rethrow_exception(err);
+        }
+    }
+};
+
 DFlash2DraftModel::~DFlash2DraftModel() {
     WaitPendingContextSync();
     WaitPendingL0ContextSync();
+    tree_pool_.reset();
     ctx_l0_plan_.reset();
     l0_plan_.reset();
     if (ctx_) {
+        if (batch_sel_proj_h_host_) { try { ctx_->free_host(batch_sel_proj_h_host_); } catch (...) {} batch_sel_proj_h_host_ = nullptr; }
+        if (batch_topk_ids_host_) { try { ctx_->free_host(batch_topk_ids_host_); } catch (...) {} batch_topk_ids_host_ = nullptr; }
+        if (batch_topk_vals_host_) { try { ctx_->free_host(batch_topk_vals_host_); } catch (...) {} batch_topk_vals_host_ = nullptr; }
+        batch_host_cap_rows_ = 0;
         try { ctx_->synchronize(); } catch (...) {}
     }
 }
@@ -2755,6 +2852,9 @@ bool DFlash2DraftModel::TryAppendTargetContextL0(Context& ctx,
                     }
                 }
             } else if (nf4_w.valid()) {
+                if (nf4_w.is_int4sym) {
+                    throw std::runtime_error("DFlash2CtxL0: INT4Sym not supported by NF4 L0 GEMV");
+                }
                 const aurex::DType sc_dt = (nf4_w.absmax.dtype() == aila::DType::bf16)
                     ? aurex::DType::BF16 : aurex::DType::F32;
                 const auto w_v = aurex::TensorView::make_2d(
@@ -3102,7 +3202,8 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
                                           const std::vector<const bf16*>& anchor_embeds_host,
                                           const bf16* mask_embeds_dev,
                                           const std::vector<int>& start_positions,
-                                          bf16* out_pred_hidden_dev) {
+                                          bf16* out_pred_hidden_dev,
+                                          int out_prop) {
     if (!SupportsBatchDraft()) return false;
     const int c = static_cast<int>(states.size());
     if (c < 2 || c > 4 || static_cast<int>(anchor_embeds_host.size()) != c ||
@@ -3204,14 +3305,21 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
     };
     if (s_lp) { ctx.synchronize(); dt0 = DClk::now(); }
 
+    static const bool s_fuse_conv_norm = aila::env::read_flag("AILA_DF2_FUSE_CONV_NORM", true);
+    static const int s_conv_p_mode = (aila::env::read_int_raw("AILA_DF2_CONV_P_MODE", 1) == 0) ? 0 : 1;
+    bool prev_norm_fused = false;
+    bool final_norm_fused = false;
     for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
         auto& lw = layers_[static_cast<size_t>(l)];
 
-        // 1. Input RMSNorm -> Attention Grouped Conv prepare (1 batched launch: pos = row % B!)
-        ::ops::rms_norm(ctx, batch_h_buf_, lw.input_ln_w, cfg_.rms_norm_eps, batch_normed_buf_, M, H);
+        // 1. Input RMSNorm (skipped if fused into previous layer's mlp_conv) -> Attention Grouped Conv prepare
+        if (!prev_norm_fused) {
+            ::ops::rms_norm(ctx, batch_h_buf_, lw.input_ln_w, cfg_.rms_norm_eps, batch_normed_buf_, M, H);
+        }
+        prev_norm_fused = false;
         dmark(0);
         if (lw.attn_conv.kernel_proj_nf4.valid() && lw.attn_conv.kernel_proj_nf4.s4_ba) {
-            run_onednn_proj(lw.attn_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, /*forced_mode=*/0);
+            run_onednn_proj(lw.attn_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, s_conv_p_mode);
         } else {
             RunLinear(ctx, lw.attn_conv.kernel_proj, lw.attn_conv.kernel_proj_w,
                       lw.attn_conv.kernel_proj_nf4, lw.attn_conv.kernel_proj_mlx,
@@ -3313,29 +3421,44 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         }
         dmark(4);
 
-        // 4. O projection (oneDNN m1) -> Attn Grouped Conv finish (1 batched launch!) -> Residual Add
+        // 4. O projection (oneDNN m1) -> fused Attn Grouped Conv + Residual + Post-Attn RMSNorm
         static const bool s_fuse_conv_res = aila::env::read_flag("AILA_DF2_FUSE_CONV_RES", true);
         run_onednn_proj(lw.o_proj_nf4, batch_attn_out_buf_, batch_o_out_buf_, /*forced_mode=*/1);
         dmark(5);
-        ::ops::dflash2_grouped_conv_bf16(
-            ctx,
-            batch_o_out_buf_.data_as<bf16>(),
-            batch_conv_delta_buf_.data_as<bf16>(),
-            lw.attn_conv.base_kernel.data_as<bf16>(),
-            batch_conv_out_buf_.data_as<bf16>(),
-            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1,
-            /*add_residual=*/s_fuse_conv_res ? batch_h_buf_.data_as<bf16>() : nullptr);
-        if (!s_fuse_conv_res) {
-            ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
-                                  batch_h_buf_.data_as<bf16>(), mh);
+        const bool fused_attn_cn = s_fuse_conv_norm && s_fuse_conv_res &&
+            ::ops::dflash2_grouped_conv_add_rms_norm_bf16(
+                ctx,
+                batch_o_out_buf_.data_as<bf16>(),
+                batch_conv_delta_buf_.data_as<bf16>(),
+                lw.attn_conv.base_kernel.data_as<bf16>(),
+                batch_h_buf_.data_as<bf16>(),
+                lw.post_attn_ln_w.data_as<bf16>(),
+                batch_normed_buf_.data_as<bf16>(),
+                M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1,
+                cfg_.rms_norm_eps);
+        if (!fused_attn_cn) {
+            ::ops::dflash2_grouped_conv_bf16(
+                ctx,
+                batch_o_out_buf_.data_as<bf16>(),
+                batch_conv_delta_buf_.data_as<bf16>(),
+                lw.attn_conv.base_kernel.data_as<bf16>(),
+                batch_conv_out_buf_.data_as<bf16>(),
+                M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1,
+                /*add_residual=*/s_fuse_conv_res ? batch_h_buf_.data_as<bf16>() : nullptr);
+            if (!s_fuse_conv_res) {
+                ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
+                                      batch_h_buf_.data_as<bf16>(), mh);
+            }
+            dmark(2);
+            ::ops::rms_norm(ctx, batch_h_buf_, lw.post_attn_ln_w, cfg_.rms_norm_eps, batch_normed_buf_, M, H);
+            dmark(0);
+        } else {
+            dmark(2);
         }
-        dmark(2);
 
-        // 5. Post-Attention RMSNorm -> MLP Grouped Conv prepare (1 batched launch!)
-        ::ops::rms_norm(ctx, batch_h_buf_, lw.post_attn_ln_w, cfg_.rms_norm_eps, batch_normed_buf_, M, H);
-        dmark(0);
+        // 5. MLP Grouped Conv prepare (1 batched launch!)
         if (lw.mlp_conv.kernel_proj_nf4.valid() && lw.mlp_conv.kernel_proj_nf4.s4_ba) {
-            run_onednn_proj(lw.mlp_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, /*forced_mode=*/0);
+            run_onednn_proj(lw.mlp_conv.kernel_proj_nf4, batch_normed_buf_, batch_conv_delta_buf_, s_conv_p_mode);
         } else {
             RunLinear(ctx, lw.mlp_conv.kernel_proj, lw.mlp_conv.kernel_proj_w,
                       lw.mlp_conv.kernel_proj_nf4, lw.mlp_conv.kernel_proj_mlx,
@@ -3363,17 +3486,38 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         }
         dmark(7);
 
-        ::ops::dflash2_grouped_conv_bf16(
-            ctx,
-            batch_mlp_out_buf_.data_as<bf16>(),
-            batch_conv_delta_buf_.data_as<bf16>(),
-            lw.mlp_conv.base_kernel.data_as<bf16>(),
-            batch_conv_out_buf_.data_as<bf16>(),
-            M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1,
-            /*add_residual=*/s_fuse_conv_res ? batch_h_buf_.data_as<bf16>() : nullptr);
-        if (!s_fuse_conv_res) {
-            ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
-                                  batch_h_buf_.data_as<bf16>(), mh);
+        const bool has_next = (l + 1 < cfg_.num_hidden_layers);
+        const bf16* next_ln_w = has_next
+            ? layers_[static_cast<size_t>(l + 1)].input_ln_w.data_as<bf16>()
+            : final_norm_w_.data_as<bf16>();
+        bf16* next_norm_dst = has_next ? batch_normed_buf_.data_as<bf16>() : batch_hidden_out_.data_as<bf16>();
+        const bool fused_mlp_cn = s_fuse_conv_norm && s_fuse_conv_res &&
+            ::ops::dflash2_grouped_conv_add_rms_norm_bf16(
+                ctx,
+                batch_mlp_out_buf_.data_as<bf16>(),
+                batch_conv_delta_buf_.data_as<bf16>(),
+                lw.mlp_conv.base_kernel.data_as<bf16>(),
+                batch_h_buf_.data_as<bf16>(),
+                next_ln_w,
+                next_norm_dst,
+                M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1,
+                cfg_.rms_norm_eps);
+        if (fused_mlp_cn) {
+            if (has_next) prev_norm_fused = true;
+            else final_norm_fused = true;
+        } else {
+            ::ops::dflash2_grouped_conv_bf16(
+                ctx,
+                batch_mlp_out_buf_.data_as<bf16>(),
+                batch_conv_delta_buf_.data_as<bf16>(),
+                lw.mlp_conv.base_kernel.data_as<bf16>(),
+                batch_conv_out_buf_.data_as<bf16>(),
+                M, H, B, cfg_.conv_kernel_size, cfg_.conv_group_size, /*side=*/1,
+                /*add_residual=*/s_fuse_conv_res ? batch_h_buf_.data_as<bf16>() : nullptr);
+            if (!s_fuse_conv_res) {
+                ::ops::dflash2_add_bf16(ctx, batch_h_buf_.data_as<bf16>(), batch_conv_out_buf_.data_as<bf16>(),
+                                      batch_h_buf_.data_as<bf16>(), mh);
+            }
         }
         dmark(2);
     }
@@ -3386,19 +3530,22 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         }
     }
 
-    ::ops::rms_norm(ctx, batch_h_buf_, final_norm_w_, cfg_.rms_norm_eps, batch_hidden_out_, M, H);
-    // Pack the c * (B - 1) prediction rows contiguously in 1 vectorized launch.
+    if (!final_norm_fused) {
+        ::ops::rms_norm(ctx, batch_h_buf_, final_norm_w_, cfg_.rms_norm_eps, batch_hidden_out_, M, H);
+    }
+    // Pack the first c * eff_prop prediction rows contiguously in 1 vectorized launch.
+    const int eff_prop = (out_prop > 0 && out_prop < proposals) ? out_prop : proposals;
     static const bool s_pack_kernel = aila::env::read_flag("AILA_DF2_PACK_KERNEL", true);
     if (s_pack_kernel && ((H & 7) == 0) &&
         ((reinterpret_cast<std::uintptr_t>(batch_hidden_out_.data_as<bf16>()) |
           reinterpret_cast<std::uintptr_t>(out_pred_hidden_dev)) & 15u) == 0) {
         ::ops::dflash2_pack_pred_rows_bf16(
-            ctx, batch_hidden_out_.data_as<bf16>(), out_pred_hidden_dev, c, B, H);
+            ctx, batch_hidden_out_.data_as<bf16>(), out_pred_hidden_dev, c, B, H, eff_prop);
     } else {
-        const size_t pred_bytes = static_cast<size_t>(proposals) * row_bytes;
+        const size_t pred_bytes = static_cast<size_t>(eff_prop) * row_bytes;
         for (int s = 0; s < c; ++s) {
             const bf16* src = batch_hidden_out_.data_as<bf16>() + static_cast<size_t>(s * B + 1) * static_cast<size_t>(H);
-            bf16* dst = out_pred_hidden_dev + static_cast<size_t>(s * proposals) * static_cast<size_t>(H);
+            bf16* dst = out_pred_hidden_dev + static_cast<size_t>(s * eff_prop) * static_cast<size_t>(H);
             q.memcpy(dst, src, pred_bytes);
         }
     }
@@ -3415,16 +3562,18 @@ void DFlash2DraftModel::BatchSelectTokensFromLogits(
     std::vector<DFlash2DraftDist*>& out_dists,
     std::vector<std::vector<float>*>& out_margins,
     std::vector<::ops::DFlash2DraftTree*>* out_trees,
-    int tree_max_children) {
+    int tree_max_children,
+    int max_prop) {
     const int cd = static_cast<int>(anchor_token_ids.size());
-    const int prop = cfg_.num_proposals();
+    const int full_prop = cfg_.num_proposals();
+    const int prop = (max_prop > 0 && max_prop < full_prop) ? max_prop : full_prop;
     const int total_rows = cd * prop;
     const int K = cfg_.selector_top_k;
     const int R = cfg_.selector_rank;
     const int num_chunks = ::ops::dflash2_topk_num_chunks(cfg_.vocab_size);
     if (batch_topk_cap_rows_ < total_rows) {
         ctx.synchronize();
-        const int cap = std::max(total_rows, 4 * prop);
+        const int cap = std::max(total_rows, 4 * full_prop);
         batch_sel_proj_h_        = Tensor::allocate(ctx, {cap, R}, aila::DType::bf16);
         batch_topk_scratch_vals_ = Tensor::allocate(ctx, {static_cast<int64_t>(cap) * num_chunks * K}, aila::DType::f32);
         batch_topk_scratch_ids_  = Tensor::allocate(ctx, {static_cast<int64_t>(cap) * num_chunks * K}, aila::DType::s32);
@@ -3449,15 +3598,35 @@ void DFlash2DraftModel::BatchSelectTokensFromLogits(
     out_tokens.resize(static_cast<size_t>(cd));
     const bool host_ready = (pred_codebook_host_ != nullptr);
     if (host_ready) {
-        std::vector<bf16> proj_h_host(static_cast<size_t>(total_rows) * static_cast<size_t>(R));
-        std::vector<int32_t> cand_ids_host(static_cast<size_t>(total_rows) * static_cast<size_t>(K));
-        std::vector<float> unary_vals_host(static_cast<size_t>(total_rows) * static_cast<size_t>(K));
-        // 3 single D2H transfers instead of 3 * cd!
-        ctx.memcpy_d2h(proj_h_host.data(), batch_sel_proj_h_.data(), proj_h_host.size() * sizeof(bf16));
-        ctx.memcpy_d2h(cand_ids_host.data(), batch_topk_ids_dev_.data(), cand_ids_host.size() * sizeof(int32_t));
-        ctx.memcpy_d2h(unary_vals_host.data(), batch_topk_vals_dev_.data(), unary_vals_host.size() * sizeof(float));
+        if (batch_host_cap_rows_ < total_rows) {
+            ctx.synchronize();
+            if (batch_sel_proj_h_host_) ctx.free_host(batch_sel_proj_h_host_);
+            if (batch_topk_ids_host_) ctx.free_host(batch_topk_ids_host_);
+            if (batch_topk_vals_host_) ctx.free_host(batch_topk_vals_host_);
+            const int cap = std::max(total_rows, 4 * full_prop);
+            batch_sel_proj_h_host_ = static_cast<bf16*>(
+                ctx.alloc_host(static_cast<size_t>(cap) * static_cast<size_t>(R) * sizeof(bf16)));
+            batch_topk_ids_host_ = static_cast<int32_t*>(
+                ctx.alloc_host(static_cast<size_t>(cap) * static_cast<size_t>(K) * sizeof(int32_t)));
+            batch_topk_vals_host_ = static_cast<float*>(
+                ctx.alloc_host(static_cast<size_t>(cap) * static_cast<size_t>(K) * sizeof(float)));
+            batch_host_cap_rows_ = cap;
+        }
+        // 3 async D2H transfers into reusable pinned host buffers + 1 single event wait!
+        const size_t ph_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(R) * sizeof(bf16);
+        const size_t id_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(K) * sizeof(int32_t);
+        const size_t vl_bytes = static_cast<size_t>(total_rows) * static_cast<size_t>(K) * sizeof(float);
+        (void)ctx.memcpy_d2h_async(batch_sel_proj_h_host_, batch_sel_proj_h_.data(), ph_bytes);
+        (void)ctx.memcpy_d2h_async(batch_topk_ids_host_, batch_topk_ids_dev_.data(), id_bytes);
+        sycl::event ev_last = ctx.memcpy_d2h_async(batch_topk_vals_host_, batch_topk_vals_dev_.data(), vl_bytes);
+        ev_last.wait_and_throw();
 
-        for (int i = 0; i < cd; ++i) {
+        const int tree_max_nodes = std::min(cfg_.block_size, prop + 1);
+        static const bool s_par_tree = aila::env::read_flag("AILA_DF2_PAR_TREE", true);
+        if (s_par_tree && cd >= 2 && cd <= 4 && !tree_pool_) {
+            tree_pool_ = std::make_unique<TreePool>();
+        }
+        auto run_one_slot = [&](int i) {
             const auto* sp = sample_params[static_cast<size_t>(i)];
             const bool do_sample = (sp != nullptr && sp->do_sample && sp->rng != nullptr);
             auto* dist = out_dists[static_cast<size_t>(i)];
@@ -3465,9 +3634,9 @@ void DFlash2DraftModel::BatchSelectTokensFromLogits(
             auto& toks = out_tokens[static_cast<size_t>(i)];
             toks.resize(static_cast<size_t>(prop));
             const size_t r_off = static_cast<size_t>(i) * static_cast<size_t>(prop);
-            const bf16* ph = proj_h_host.data() + r_off * static_cast<size_t>(R);
-            const int32_t* cid = cand_ids_host.data() + r_off * static_cast<size_t>(K);
-            const float* uval = unary_vals_host.data() + r_off * static_cast<size_t>(K);
+            const bf16* ph = batch_sel_proj_h_host_ + r_off * static_cast<size_t>(R);
+            const int32_t* cid = batch_topk_ids_host_ + r_off * static_cast<size_t>(K);
+            const float* uval = batch_topk_vals_host_ + r_off * static_cast<size_t>(K);
             if (do_sample) {
                 if (dist) {
                     dist->top_k = K;
@@ -3492,11 +3661,12 @@ void DFlash2DraftModel::BatchSelectTokensFromLogits(
             } else if (out_trees && static_cast<size_t>(i) < out_trees->size() &&
                        (*out_trees)[static_cast<size_t>(i)] != nullptr) {
                 auto& tree = *(*out_trees)[static_cast<size_t>(i)];
+                ::ops::DFlash2TreeScratch* sc = (tree_pool_ && i < 4) ? &tree_pool_->scratches[static_cast<size_t>(i)] : nullptr;
                 ::ops::dflash2_selector_tree_host(
                     ph, cid, uval, pred_codebook_host_, succ_codebook_host_,
                     prop, K, R, cfg_.vocab_size, anchor_token_ids[static_cast<size_t>(i)],
-                    cfg_.block_size, tree,
-                    sp ? sp->banned_tokens : nullptr, tree_max_children);
+                    tree_max_nodes, tree,
+                    sp ? sp->banned_tokens : nullptr, tree_max_children, sc);
                 if (tree.num_nodes > 1) {
                     const int copy_n = std::min(prop, tree.num_nodes - 1);
                     for (int j = 0; j < copy_n; ++j) {
@@ -3517,6 +3687,11 @@ void DFlash2DraftModel::BatchSelectTokensFromLogits(
                     toks.data(), marg ? marg->data() : nullptr,
                     sp ? sp->banned_tokens : nullptr);
             }
+        };
+        if (s_par_tree && tree_pool_ && cd >= 2 && cd <= 4) {
+            tree_pool_->Run(cd, run_one_slot);
+        } else {
+            for (int i = 0; i < cd; ++i) run_one_slot(i);
         }
     } else {
         for (int i = 0; i < cd; ++i) {

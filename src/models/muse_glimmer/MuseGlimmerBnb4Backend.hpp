@@ -16,6 +16,7 @@
 
 #include <aurex/ops_hc_moe.hpp>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -437,7 +438,8 @@ public:
     void SetTreeVerifyCtrlAllStages(const ops::MuseTreeVerifyCtrl* ctrl) noexcept;
     int TruncateLocalStage(Session& session, int newLength);
     // Optional cooperative intra-prefill yield checked between PP micro-chunks.
-    void SetPrefillYieldFlag(const std::atomic<bool>* flag) noexcept { prefill_yield_flag_ = flag; }
+    void SetPrefillYieldFlag(const std::atomic<bool>* flag) noexcept override { prefill_yield_flag_ = flag; }
+    size_t LastPrefillProcessed(size_t /*fallbackCount*/) const noexcept override { return last_prefill_processed_; }
     size_t LastPrefillProcessed() const noexcept { return last_prefill_processed_; }
     void Reset(Session& session);
     // Returns the restored length. Invalid lengths leave the Session intact.
@@ -685,7 +687,8 @@ private:
                                 bool keep_logits_on_tail_stage = false);
     Tensor& ForwardPrefillPipelinedHead(Context& ctx, Session& session,
                                         const int* tokenIdsDevice, int count,
-                                        int micro_chunk);
+                                        int micro_chunk,
+                                        const int* host_token_ids = nullptr);
     Tensor& ForwardVerifyPipelined(Context& ctx, Session& session,
                                    const int* tokenIdsDevice, int count,
                                    const int* hostTokenIds = nullptr);
@@ -701,7 +704,8 @@ private:
     // Lazy decode gather workspace for ring sliding layers: [kv_heads, rows,
     // head_dim] per K/V (rows = sliding_window).
     void ensure_ring_scratch(Context& ctx, int rows);
-    void run_embed_lookup(Context& ctx, const int* token_ids_device, int count, Tensor& dst);
+    void run_embed_lookup(Context& ctx, const int* token_ids_device, int count, Tensor& dst,
+                          const int* host_token_ids = nullptr);
     void run_verify_batch_stage(Context& ctx, const std::vector<Session*>& sessions,
                                 const std::vector<int>& counts,
                                 const int* host_token_ids,

@@ -1071,13 +1071,24 @@ void RequestRun::Execute() noexcept {
                     cachedPromptTokens = lcp;
                     truncRestored = lcp;
                 } else {
-                    const auto truncated = session->Truncate(static_cast<uint32_t>(lcp), budget);
                     size_t restored = 0;
-                    if (truncated.contextLength && *truncated.contextLength <= lcp) {
-                        restored = *truncated.contextLength;
-                    } else {
+                    try {
+                        const auto truncated = session->Truncate(static_cast<uint32_t>(lcp), budget);
+                        if (truncated.contextLength && *truncated.contextLength <= lcp) {
+                            restored = *truncated.contextLength;
+                        } else {
+                            if (preservePendingVision) (void)session->Truncate(0, budget);
+                            else session->Reset(budget);
+                        }
+                    } catch (const host::InferenceClientError& truncErr) {
+                        if (truncErr.RemoteCode() != wire::ErrorCode::InvalidArgument) throw;
+                        // Backends with bounded sliding-window rings reject deep non-zero
+                        // rewinds with InvalidArgument and require Reset() to re-prefill.
+                        AILA_LOG_WARN("[PfxDiag] truncate(%zu) rejected (%s); resetting session",
+                                      lcp, truncErr.what());
                         if (preservePendingVision) (void)session->Truncate(0, budget);
                         else session->Reset(budget);
+                        restored = 0;
                     }
                     if (prefix_diag_enabled()) {
                         AILA_LOG_WARN("[PfxDiag] truncate cached_len=%zu lcp=%zu restored=%zu",
@@ -1182,11 +1193,19 @@ void RequestRun::Execute() noexcept {
                                 } else if (pLcp == pLen) {
                                     pCachedTokens = pLcp;
                                 } else {
-                                    const auto trunc = pSession->Truncate(static_cast<uint32_t>(pLcp), budget);
-                                    if (trunc.contextLength && *trunc.contextLength <= pLcp) {
-                                        pCachedTokens = *trunc.contextLength;
-                                    } else {
+                                    try {
+                                        const auto trunc = pSession->Truncate(static_cast<uint32_t>(pLcp), budget);
+                                        if (trunc.contextLength && *trunc.contextLength <= pLcp) {
+                                            pCachedTokens = *trunc.contextLength;
+                                        } else {
+                                            pSession->Reset(budget);
+                                        }
+                                    } catch (const host::InferenceClientError& truncErr) {
+                                        if (truncErr.RemoteCode() != wire::ErrorCode::InvalidArgument) throw;
+                                        AILA_LOG_WARN("[PfxDiag] pd truncate(%zu) rejected (%s); resetting session",
+                                                      pLcp, truncErr.what());
                                         pSession->Reset(budget);
+                                        pCachedTokens = 0;
                                     }
                                 }
                             } else {

@@ -679,6 +679,10 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_DFLASH2_FUSED_QKV` | bool | `1` | Fuse DFlash2 INT4Sym Q/K/V weights into one `s4_ba` matrix for `ForwardBlockBatch`. |
 | `AILA_MUSE_DFLASH2_BATCH` | bool | `1` | Enable batched DFlash2 draft forward path (`ForwardBlockBatch`) using oneDNN `s4_ba`. |
 | `AILA_DF2_FUSE_CONV_RES` | bool | `1` | Fuse residual add into DFlash2 grouped convolution kernel in `ForwardBlockBatch`. |
+| `AILA_DF2_FUSE_CONV_NORM` | bool | `1` | Fuse residual add and RMSNorm into DFlash2 side=1 grouped convolution kernel in `ForwardBlockBatch`. |
+| `AILA_DF2_CONV_P_MODE` | int | `1` | oneDNN mode for DFlash2 conv kernel projection in `ForwardBlockBatch` (`0`=bf16xs4, `1`=s8xs4). |
+| `AILA_DF2_PAR_TREE` | bool | `1` | Run CPU DFlash2 draft tree selection in parallel across batch slots using a persistent worker pool. |
+| `AILA_DF2_TRIM_TAIL_PROP` | bool | `1` | Trim DFlash2 draft LM-head, Top-K, and selector rows to `max_chunk-1` in batch drafting. |
 | `AILA_DF2_PACK_KERNEL` | bool | `1` | Use fused GPU pack kernel for DFlash2 batch Q/K/V buffer assembly. |
 | `AILA_DF2_LPROF` | bool | `0` | Log per-stage timing breakdown inside `DFlash2DraftModel::ForwardBlockBatch`. |
 | `AILA_DFLASH2_L0_BF16_GEMM` | bool | `1` | Use BF16 GEMM path inside DFlash2 Level Zero draft command lists when available. |
@@ -715,6 +719,17 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_MUSE_VB_BATCH_ATTN` | bool | `1` | Use batched attention kernel in MuseGlimmer verify batch. |
 | `AILA_MUSE_VB_FUSED_SWIGLU` | bool | `1` | Use fused SwiGLU down-proj in MuseGlimmer verify batch. |
 | `AILA_MUSE_VB_LAYER_PROF` | bool | `0` | Log per-layer timing breakdown in MuseGlimmer verify batch. |
+| `AILA_MUSE_VB_MAX_CHUNK` | int | `12` | Maximum per-slot draft chunk width (`2..16`) inside MuseGlimmer VerifyBatch / PairPP (default `12`, i.e., `M=48` at `c=4`). |
+| `AILA_MUSE_VB_PAIR_PINGPONG` | bool | `1` | Enable overlapped `3+3`/`4+4` Pair Ping-Pong verify batching for `c>=6` MuseGlimmer sessions. |
+| `AILA_MUSE_VB_PAIR_MIN_GROUP` | int | `3` | Minimum group size (`2..4`) for Pair Ping-Pong verify batching (`3` keeps `c=4` on single VerifyBatch). |
+| `AILA_MUSE_PRESIZE_ROWS` | int | `768` | Pre-size MuseGlimmer runtime/prefill workspace buffers at `load()` to avoid mid-serving resizes/recompiles. |
+| `AILA_PREFILL_SHORT_PRIORITY` | bool | `1` | Prioritize short prompts (`<=4096t`) ahead of long prefills (`>=8192t`) with anti-starvation cap. |
+| `AILA_PREFILL_PREEMPT_SLICE` | int | `2304` | Prefill slice cap (tokens) applied only when waiting/runnable short work is queued. |
+| `AILA_PREFILL_SLICE_MAX` | int | `0` | Optional global prefill slice cap (tokens, `>=256`; `0` disables global slicing). |
+| `AILA_PREFILL_INTRA_YIELD` | bool | `1` | Enable cooperative `768`-row intra-prefill yielding on PP head stage when short work arrives. |
+| `AILA_DFLASH2_ASYNC_PREQUANT` | bool | `1` | Pre-quantize DFlash-2 CPU weights via `PrewarmQuantCpu` during MuseGlimmer load. |
+| `AILA_DFLASH2_PREQUANT_THREADS` | int | `8` | CPU thread count (`1..32`) for DFlash-2 pre-quantization. |
+| `AILA_DFLASH2_DISK_CACHE` | bool | `1` | Cache pre-quantized DFlash-2 tensors (`AIDF2PQ1`, FNV-1a keyed) under `%LOCALAPPDATA%\Aila\df2_cache\`. |
 | `AILA_MUSE_VERIFY_BATCH` | bool | `1` | Enable batched DFlash2 verify execution in MuseGlimmerBnb4Backend. |
 | `AILA_MUSE_VERIFY_GRAPH` | bool | `1` | Enable Level Zero M=2..16 verify command-list graph on MuseGlimmerBnb4Backend. |
 | `AILA_MUSE_VERIFY_L0_PROF` | bool | `0` | Log per-layer L0 timestamp breakdown in MuseGlimmer verify graph. |
@@ -737,6 +752,9 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_MUSE_KVQSA_PREFILL_MIN_POS` | int | `16384` | Minimum context position before KVQSA-13Global sparse prefill activates. |
 | `AILA_MUSE_KVQSA_SINK_PAGES` | int | `2` | Initial sink pages always retained by KVQSA-13Global. |
 | `AILA_MUSE_KVQSA_RECENT_PAGES` | int | `4` | Trailing recent pages always retained by KVQSA-13Global. |
+| `AILA_MUSE_KVQSA_PREFILL_SUBROWS` | int | `768` | Rows processed per sub-tile in KVQSA-13Global sparse prefill (default `768`). |
+| `AILA_MUSE_KVQSA_FAST_COMPACT` | bool | `1` | Use 32-WG deterministic 2-phase KVQSA-13Global compaction kernel (`2.36x` faster). |
+| `AILA_MUSE_KVQSA_PROF` | bool | `0` | Enable opt-in L0 timestamp profiling inside KVQSA-13Global kernels. |
 | `AILA_MUSE_VERIFY_SLIDING_XMX` | bool | `1` | Use XMX dpas stage-1 kernel for MuseGlimmer sliding verify attention (M>=4). |
 | `AILA_MUSE_XMX_PREFILL_ATTN` | bool | `1` | Enable XMX dpas GQA16 BF16 prefill attention kernel on MuseGlimmer. |
 | `AILA_MUSE_XMX_PREFILL_32KEY` | bool | `1` | Use 32-key tile variant in MuseGlimmer XMX prefill attention. |
@@ -851,7 +869,7 @@ The variables below are low-level kernel, scheduler, CPU-offload, and diagnostic
 | `AILA_MUSE_SPEC_PP_PROF` | bool | `0` | Log Stage 0/Stage 1 timing breakdowns during MuseGlimmer PP speculative ping-pong (`DFlash2Runtime.cpp`). |
 | `AILA_MUSE_VB_BATCH_GREEDY` | bool | `1` | Use batched greedy argmax across MuseGlimmer verify-batch rows (`DFlash2Runtime.cpp`). |
 | `AILA_MUSE_VB_PROF` | bool | `0` | Log per-round timing breakdowns for MuseGlimmer verify batches (`DFlash2Runtime.cpp`). |
-| `AILA_MUSE_VERIFY_BATCH_MIN_C` | int | `3` | Minimum concurrent sessions (`2..4`) required to enter MuseGlimmer verify batching (`Scheduler.cpp`). |
+| `AILA_MUSE_VERIFY_BATCH_MIN_C` | int | `4` | Minimum concurrent sessions (`2..4`) required to enter MuseGlimmer verify batching (`Scheduler.cpp`; default `4` so `SpecPingPong` handles `c=2..3`). |
 | `AILA_MUSE_VERIFY_LOW_PATIENCE` | int | `1` | Consecutive low-confidence slots before adaptive verify cutoff (`DFlash2Runtime.cpp`). |
 | `AILA_MUSE_VERIFY_MARGIN_THR` | float | `1.5` | Greedy margin threshold for MuseGlimmer adaptive verify cutoff (`DFlash2Runtime.cpp`). |
 | `AILA_MUSE_VERIFY_PROB_THR` | float | `0.35` | Sampling probability threshold for MuseGlimmer adaptive verify cutoff (`DFlash2Runtime.cpp`). |

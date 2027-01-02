@@ -79,6 +79,7 @@ struct DFlash2SpecSessionCtx {
     bool has_draft = false;
     bool has_tree = false;
     bool stage0_was_l0 = false;
+    float ema_accept = 3.5f;
     ::ops::DFlash2DraftTree draft_tree{};
 };
 
@@ -322,6 +323,25 @@ public:
                                      DFlash2PendingStage0Rollback& rb);
 
     // Batched PP=2 verify across c=2..4 DFlash-2 sessions (M = sum(chunks) <= 64).
+    void RunMuseVerifyBatchStage0(
+        Context& head_ctx,
+        MuseGlimmerBnb4Backend& head_target,
+        std::vector<DFlash2SpecSessionCtx*>& ctxs,
+        const std::vector<int>& chunks,
+        uint32_t slot,
+        const std::vector<DFlash2PendingStage0Rollback>* prev_rbs);
+    std::vector<DFlash2StepResult> RunMuseVerifyBatchStageTailAndDraft(
+        MuseGlimmerBnb4Backend& head_target,
+        std::vector<DFlash2SpecSessionCtx*>& ctxs,
+        const std::vector<int>& chunks,
+        const std::vector<int>& max_emit_tokens,
+        const std::vector<std::function<bool(int32_t)>>& is_eos_fns,
+        const std::vector<const DFlash2DraftSamplingParams*>& samplings,
+        const std::vector<bool>& draft_next_flags,
+        const std::vector<const DFlash2DraftSamplingParams*>& next_samplings,
+        std::vector<DFlash2PendingStage0Rollback>* out_stage0_rbs,
+        bool defer_stage0_rollback,
+        uint32_t slot);
     std::vector<DFlash2StepResult> RunMuseVerifyBatchRound(
         Context& head_ctx,
         MuseGlimmerBnb4Backend& head_target,
@@ -442,6 +462,8 @@ private:
     Tensor muse_vb_logits_;
     Tensor batch_greedy_partials_;
     Tensor batch_greedy_res_dev_;
+    ::ops::GreedyResult* batch_greedy_host_ = nullptr;
+    int batch_greedy_host_cap_ = 0;
     bool force_reject_all_ = false;
 };
 

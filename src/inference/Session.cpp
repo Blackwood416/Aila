@@ -236,12 +236,14 @@ ExecutionResult SessionState::Execute(const std::vector<int>& tokenIds,
     auto result = prefillRemaining >= 0
         ? backend->ForwardPrefill(tokenIds, sampling, captureLogits, prefillRemaining, nextTokens, nextCount)
         : backend->Forward(tokenIds, sampling, captureLogits);
-    const int expectedLength = currentLength + static_cast<int>(tokenIds.size());
+    const size_t consumed = (result.processedTokens > 0 && result.processedTokens < tokenIds.size())
+        ? result.processedTokens : tokenIds.size();
+    const int expectedLength = currentLength + static_cast<int>(consumed);
     if (CheckedContextLength(*backend, capacity) != expectedLength) {
         throw Error(ErrorCode::RuntimeFault,
                     "Session backend did not consume the complete input token sequence");
     }
-    if (sampling && (result.tokenId < 0 || result.tokenId >= vocabSize)) {
+    if (consumed == tokenIds.size() && sampling && (result.tokenId < 0 || result.tokenId >= vocabSize)) {
         throw Error(ErrorCode::RuntimeFault,
                     "Session backend sampled a token outside the model vocabulary");
     }
@@ -622,6 +624,51 @@ std::vector<std::optional<DecodeWindowResult>> SessionState::ExecutePipelineSpec
         converted.push_back(std::move(out));
     }
     return anchor->backend->ExecutePipelineSpecBatchVerify(poolHandle, converted, slot);
+}
+
+std::vector<std::optional<DecodeWindowResult>> SessionState::ExecutePipelineSpecBatchPairBeat(
+    SessionState* anchor, void* poolHandle,
+    const std::vector<SessionSpecPingPongInput>& stage0Inputs, uint32_t stage0Slot,
+    const std::vector<SessionSpecPingPongInput>& tailInputs, uint32_t tailSlot,
+    const std::vector<SessionSpecPingPongInput>& preludeDrafts) {
+    if (!anchor || !poolHandle) {
+        throw Error(ErrorCode::InvalidArgument, "PP spec batch pair beat requires valid anchor and pool");
+    }
+    std::vector<SessionState*> ordered;
+    ordered.reserve(stage0Inputs.size() + tailInputs.size() + preludeDrafts.size());
+    for (const auto& in : stage0Inputs) if (in.session) ordered.push_back(in.session);
+    for (const auto& in : tailInputs) if (in.session) ordered.push_back(in.session);
+    for (const auto& in : preludeDrafts) if (in.session) ordered.push_back(in.session);
+    std::sort(ordered.begin(), ordered.end(), std::less<SessionState*>{});
+    ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
+
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(ordered.size());
+    for (auto* s : ordered) locks.emplace_back(s->operationMutex);
+
+    auto convertVec = [](const std::vector<SessionSpecPingPongInput>& src) {
+        std::vector<BackendSpecPingPongInput> dst;
+        dst.reserve(src.size());
+        for (const auto& in : src) {
+            if (!in.session) continue;
+            BackendSpecPingPongInput out{};
+            out.backend = in.session->backend.get();
+            out.pendingToken = in.pendingToken;
+            out.maxEmitTokens = in.maxEmitTokens;
+            out.acceptToken = in.acceptToken;
+            out.sampling = in.sampling;
+            out.draftNextIfContinuing = in.draftNextIfContinuing;
+            out.nextMaxEmitTokens = in.nextMaxEmitTokens;
+            out.nextSampling = in.nextSampling;
+            dst.push_back(std::move(out));
+        }
+        return dst;
+    };
+    return anchor->backend->ExecutePipelineSpecBatchPairBeat(
+        poolHandle,
+        convertVec(stage0Inputs), stage0Slot,
+        convertVec(tailInputs), tailSlot,
+        convertVec(preludeDrafts));
 }
 
 } // namespace aila::inference

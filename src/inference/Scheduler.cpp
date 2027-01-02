@@ -78,6 +78,7 @@ struct ScheduledRequestState {
     size_t buffered = 0;
     uint64_t deliveredTokens = 0;
     size_t maxNewTokens = 0;
+    size_t promptTokens = 0;
     ScheduledRequestSnapshot snapshot;
     std::function<void()> onReady;
     std::atomic<RequestEndReason> cancellation{RequestEndReason::None};
@@ -340,6 +341,20 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                 std::lock_guard<std::mutex> lock(entry->mutex);
                 outputSlots = entry->buffer.size() - entry->buffered;
             }
+            static const int s_preempt_slice = []() -> int {
+                const char* v = std::getenv("AILA_PREFILL_PREEMPT_SLICE");
+                if (!v || !*v) return 2304;
+                const int n = std::atoi(v);
+                return (n > 0) ? std::max(256, n) : 0;
+            }();
+            if (s_preempt_slice > 0) {
+                bool otherWork = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    otherWork = !waiting.empty() || !runnable.empty();
+                }
+                request->SetPrefillChunkCap(otherWork ? s_preempt_slice : 0);
+            }
             const auto step = request->Step(outputSlots);
             return PublishOne(entry, request, step, request->Progress());
         } catch (const Error& error) {
@@ -493,10 +508,112 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                 return false;
             };
 
-            // Opt-in AILA_MUSE_VERIFY_BATCH=1: batch c>=min_c (default 3) concurrent DFlash2 sessions.
+            // Overlapped Pair Ping-Pong (3+3 at c=6..7, 4+4 at c>=8).
+            // c=4 stays on single VerifyBatch (2+2 loses -6.6% due to 2x weight reads).
+            static const bool s_vb_pair_pp = []() -> bool {
+                const char* v = std::getenv("AILA_MUSE_VB_PAIR_PINGPONG");
+                if (!v || !*v) return true;
+                return (*v == '1' || *v == 't' || *v == 'T' || *v == 'y' || *v == 'Y');
+            }();
+            static const size_t s_vb_pair_min_grp = []() -> size_t {
+                const char* v = std::getenv("AILA_MUSE_VB_PAIR_MIN_GROUP");
+                if (!v || !*v) return 3;
+                return static_cast<size_t>(std::clamp(std::atoi(v), 2, 4));
+            }();
+            const size_t targetGrp = (readyQueue.size() >= 8) ? 4
+                                   : ((readyQueue.size() >= 6) ? 3
+                                   : ((readyQueue.size() >= 4) ? 2 : 0));
+            if (anchorReq->SupportsPipelineSpecBatchVerify() && s_vb_pair_pp && targetGrp >= s_vb_pair_min_grp) {
+                std::array<std::vector<RequestState::SpecPingPongInflightState>, 2> pairStates{};
+                std::array<std::vector<size_t>, 2> pairIdx{};
+                auto popGroup = [&](size_t want, std::vector<size_t>& outIdx, std::vector<std::shared_ptr<RequestState>>& outReqs) {
+                    outIdx.clear();
+                    outReqs.clear();
+                    while (!readyQueue.empty() && outIdx.size() < want) {
+                        const size_t idx = readyQueue.front();
+                        readyQueue.pop_front();
+                        if (!entrySpecCanContinue(allEntries[idx])) continue;
+                        outIdx.push_back(idx);
+                        outReqs.push_back(allReqs[idx]);
+                    }
+                    if (outIdx.size() < 2) {
+                        for (int k = static_cast<int>(outIdx.size()) - 1; k >= 0; --k) {
+                            readyQueue.push_front(outIdx[static_cast<size_t>(k)]);
+                        }
+                        outIdx.clear();
+                        outReqs.clear();
+                    }
+                };
+                std::vector<size_t> initA, initB;
+                std::vector<std::shared_ptr<RequestState>> reqsA, reqsB;
+                popGroup(targetGrp, initA, reqsA);
+                popGroup(targetGrp, initB, reqsB);
+                if (initA.size() >= s_vb_pair_min_grp && initB.size() >= s_vb_pair_min_grp) {
+                    uint32_t inflightSlot = 0;
+                    pairIdx[inflightSlot] = initA;
+                    for (int k = static_cast<int>(initB.size()) - 1; k >= 0; --k) readyQueue.push_front(initB[static_cast<size_t>(k)]);
+                    (void)RequestState::StepPipelineSpecBatchPairBeat(
+                        anchorReq, pool.get(),
+                        reqsA, inflightSlot, pairStates[inflightSlot],
+                        nullptr, {}, 0u, {}, reqsB);
+                    for (;;) {
+                        const uint32_t nextSlot = 1u - inflightSlot;
+                        std::vector<size_t> nextIdx;
+                        std::vector<std::shared_ptr<RequestState>> nextReqs;
+                        const bool ext = hasExternalWork();
+                        if (!ext) popGroup(targetGrp, nextIdx, nextReqs);
+                        const bool canSubmitNext = (!ext && nextIdx.size() >= s_vb_pair_min_grp);
+                        if (!canSubmitNext && !nextIdx.empty()) {
+                            for (int k = static_cast<int>(nextIdx.size()) - 1; k >= 0; --k) {
+                                readyQueue.push_front(nextIdx[static_cast<size_t>(k)]);
+                            }
+                        }
+
+                        const auto& curIdx = pairIdx[inflightSlot];
+                        std::vector<size_t> tailSlots(curIdx.size(), 0);
+                        std::vector<bool> tailDraftNext(curIdx.size(), false);
+                        for (size_t b = 0; b < curIdx.size(); ++b) {
+                            tailSlots[b] = freeOutputSlots(allEntries[curIdx[b]]);
+                            tailDraftNext[b] = canSubmitNext && (tailSlots[b] >= 4);
+                        }
+                        if (!canSubmitNext) {
+                            std::vector<RequestState::SpecPingPongInflightState> dummy;
+                            const auto allSteps = RequestState::StepPipelineSpecBatchPairBeat(
+                                anchorReq, pool.get(),
+                                {}, 0u, dummy,
+                                &pairStates[inflightSlot], tailSlots, inflightSlot, tailDraftNext, {});
+                            for (size_t b = 0; b < curIdx.size(); ++b) {
+                                const bool finished = publishBeatSteps(curIdx[b], allSteps[b]);
+                                if (!finished && entrySpecCanContinue(allEntries[curIdx[b]])) {
+                                    readyQueue.push_back(curIdx[b]);
+                                }
+                            }
+                            break;
+                        }
+                        pairIdx[nextSlot] = nextIdx;
+                        const auto allSteps = RequestState::StepPipelineSpecBatchPairBeat(
+                            anchorReq, pool.get(),
+                            nextReqs, nextSlot, pairStates[nextSlot],
+                            &pairStates[inflightSlot], tailSlots, inflightSlot, tailDraftNext, {});
+                        for (size_t b = 0; b < curIdx.size(); ++b) {
+                            const bool finished = publishBeatSteps(curIdx[b], allSteps[b]);
+                            if (!finished && entrySpecCanContinue(allEntries[curIdx[b]])) {
+                                readyQueue.push_back(curIdx[b]);
+                            }
+                        }
+                        inflightSlot = nextSlot;
+                    }
+                    if (hasExternalWork() || readyQueue.empty()) return completedMask;
+                } else {
+                    for (int k = static_cast<int>(initB.size()) - 1; k >= 0; --k) readyQueue.push_front(initB[static_cast<size_t>(k)]);
+                    for (int k = static_cast<int>(initA.size()) - 1; k >= 0; --k) readyQueue.push_front(initA[static_cast<size_t>(k)]);
+                }
+            }
+
+            // Batch c>=min_c (default 4: SpecPingPong wins c=2..3 on 2xA770, VerifyBatch wins c=4).
             static const size_t s_vb_min_c = []() -> size_t {
                 const char* v = std::getenv("AILA_MUSE_VERIFY_BATCH_MIN_C");
-                if (!v || !*v) return 3;
+                if (!v || !*v) return 4;
                 const int n = std::atoi(v);
                 return static_cast<size_t>(std::clamp(n, 2, 4));
             }();
@@ -736,6 +853,12 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
         // queue path. Running nodes remain retained until locks are released.
         std::list<std::shared_ptr<ScheduledRequestState>> current;
         bool lastWasQueuedCancellation = false;
+        int shortPrefillJumps = 0;
+        static const bool s_short_prio = []() -> bool {
+            const char* v = std::getenv("AILA_PREFILL_SHORT_PRIORITY");
+            if (!v || !*v) return true;
+            return (*v == '1' || *v == 't' || *v == 'T' || *v == 'y' || *v == 'Y');
+        }();
         for (;;) {
             bool wasActive = false;
             {
@@ -763,6 +886,25 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                     current.splice(current.end(), waiting, cancelled);
                     lastWasQueuedCancellation = true;
                 } else if (!runnable.empty()) {
+                    bool shortPending = false;
+                    if (s_short_prio && runnable.front()->promptTokens >= 8192 && runnable.size() > 1 &&
+                        shortPrefillJumps < 12) {
+                        auto shortIt = std::find_if(std::next(runnable.begin()), runnable.end(),
+                            [](const auto& e) { return e->promptTokens <= 4096; });
+                        if (shortIt != runnable.end()) {
+                            runnable.splice(runnable.begin(), runnable, shortIt);
+                            ++shortPrefillJumps;
+                        } else {
+                            shortPrefillJumps = 0;
+                        }
+                    } else if (runnable.front()->promptTokens >= 8192) {
+                        shortPrefillJumps = 0;
+                    }
+                    if (s_short_prio && runnable.front()->promptTokens >= 8192) {
+                        shortPending = std::any_of(std::next(runnable.begin()), runnable.end(),
+                            [](const auto& e) { return e->promptTokens <= 4096; });
+                    }
+                    GlobalPrefillYieldSignal().store(shortPending, std::memory_order_release);
                     current.splice(current.end(), runnable, runnable.begin());
                     wasActive = true;
                     lastWasQueuedCancellation = false;
@@ -1039,6 +1181,15 @@ std::shared_ptr<ScheduledRequest> Scheduler::Submit(
     const size_t tokens = promptIds.size() + maxNewTokens;
     const size_t cacheBytes = session->CacheBytes();
     options.prefillChunkSize = std::min(options.prefillChunkSize, limits.maxPrefillChunkSize);
+    static const int s_slice_max = []() -> int {
+        const char* v = std::getenv("AILA_PREFILL_SLICE_MAX");
+        if (!v || !*v) return 0;
+        const int n = std::atoi(v);
+        return (n > 0) ? std::max(256, n) : 0;
+    }();
+    if (s_slice_max > 0) {
+        options.prefillChunkSize = std::min(options.prefillChunkSize, s_slice_max);
+    }
 
     auto credit = std::make_unique<detail::AdmissionCredit>();
     credit->scheduler = retained;
@@ -1067,6 +1218,7 @@ std::shared_ptr<ScheduledRequest> Scheduler::Submit(
     auto entry = std::make_shared<detail::ScheduledRequestState>(limits.maxBufferedTokensPerRequest);
     entry->scheduler = retained;
     entry->maxNewTokens = maxNewTokens;
+    entry->promptTokens = promptIds.size();
     entry->snapshot.requestId = requestId;
     entry->credit = std::move(credit);
     entry->onReady = std::move(onReady);
@@ -1088,6 +1240,9 @@ std::shared_ptr<ScheduledRequest> Scheduler::Submit(
         std::lock_guard<std::mutex> lock(retained->mutex);
         retained->CheckAccepting();
         retained->waiting.push_back(entry);
+        if (entry->promptTokens <= 4096 && retained->activeRequests > 0) {
+            GlobalPrefillYieldSignal().store(true, std::memory_order_release);
+        }
     }
     retained->changed.notify_one();
     return handle;

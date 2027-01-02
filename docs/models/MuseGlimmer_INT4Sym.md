@@ -38,15 +38,31 @@ pwsh tools/server/start_muse_glimmer_2xa770.ps1 `
 pwsh tools/server/start_muse_glimmer_2xa770.ps1 `
     -ModelDir <path-to-Muse-Glimmer-1.5-30B-INT4Sym> `
     -DraftDir <path-to-Muse-Glimmer-1.5-30B-assistant> `
-    -Context 65536 -KvQsa -KvQsaDir <path-to-Muse-Glimmer-1.5-30B-KVQSA-13Global> -KvQsaTopK 512
+    -Context 65536 -KvQsa -KvQsaDir <path-to-Muse-Glimmer-1.5-30B-KVQSA-13Global> -KvQsaTopK 256
+
+# High-concurrency decode peak (PP split 30,22, PairPP 4+4: c=8 ~162 t/s on 2x A770)
+pwsh tools/server/start_muse_glimmer_2xa770.ps1 `
+    -ModelDir <path-to-Muse-Glimmer-1.5-30B-INT4Sym> `
+    -DraftDir <path-to-Muse-Glimmer-1.5-30B-assistant> `
+    -PpSplit 30,22 -Sessions 8 -DecodeBatch 4
 ```
+
+### `--pp-split` Trade-Off (`2x Intel Arc A770`, `52` layers)
+- **`30,22`** — decode peak (`c=2: 78.06 t/s`, `c=8: 161.12–162.50 t/s`, `69K PP: 2,501.8 t/s`); balances Stage 0 against Stage 1 + `lm_head` (`681 MiB`) + `DFlash-2 5L` (`1.46 GiB`).
+- **`28,24`** — balanced (`c=4: 93.72 t/s`, `c=8: 153.26 t/s`).
+- **`26,26`** — long prefill peak (`69K PP: 2,720–2,952 t/s` with `KVQSA top_k=256`, `subrows=768`).
 
 ## Key Defaults & Flags
 
 - **`AILA_ENABLE_ONEDNN_PREFILL`** (CMake, default `OFF`): keeps CI builds without oneDNN green; enable explicitly when Intel oneDNN is installed.
 - **`AILA_DFLASH2_QUANT`** (global default remains `nf4`): pass `--dflash2-quant int4sym-all` (`Q5`) for `INT4Sym` + `s4_ba` drafting with `fractional_q4` or BF16 drafters.
 - **`AILA_MUSE_ONEDNN_TAIL_MIN_M=384`**: routes uncached odd small prefill tails below `M=384` to Aurex AOT kernels to avoid cold oneDNN JIT spikes (`0` disables).
-- **`AILA_MUSE_VERIFY_BATCH=1` + `AILA_MUSE_VERIFY_BATCH_MIN_C=3`**: keeps `c <= 2` on SpecPP+Tree and batches `c >= 3` on `VerifyBatch`+Tree.
+- **`AILA_MUSE_VERIFY_BATCH=1` + `AILA_MUSE_VERIFY_BATCH_MIN_C=4`**: keeps `c <= 3` on `SpecPingPong` and batches `c >= 4` on `VerifyBatch` (`AILA_MUSE_VB_MAX_CHUNK=12`, i.e., `M=48` at `c=4`).
+- **`AILA_MUSE_VB_PAIR_PINGPONG=1` + `AILA_MUSE_VB_PAIR_MIN_GROUP=3`**: overlapped `3+3` (`c=6..7`: `+19.3%`) and `4+4` (`c>=8`: `+44.8%` on `26,26`, `+63.2%` to `162.5 t/s` on `30,22`); `c=4` stays on single `VerifyBatch`.
+- **`AILA_PREFILL_SHORT_PRIORITY=1`, `AILA_PREFILL_PREEMPT_SLICE=2304`, `AILA_PREFILL_INTRA_YIELD=1`**: prioritizes short prompts (`<=4096t`) with cooperative `768`-row yielding on PP head stage (`short+54K`: `18.27 s -> 1.58 s` server / `6.21 s` client).
+- **`AILA_MUSE_KVQSA_PREFILL_SUBROWS=768`**: raises `69K PP` from `1,975.3 -> 2,952.0 t/s` (`+49.4%`, 3/3 exact `NIAH`) alongside 32-WG 2-phase compaction (`2.36x`).
+- **`AILA_DFLASH2_ASYNC_PREQUANT=1`, `AILA_DFLASH2_PREQUANT_THREADS=8`, `AILA_DFLASH2_DISK_CACHE=1`**: FNV-1a-keyed binary prequant cache (`AIDF2PQ1` under `%LOCALAPPDATA%\Aila\df2_cache\`) cuts warm startup from `35.25 s -> 11.04–12.31 s` (`DFlash-2 load_ms = 1.12–1.27 s`).
+- **`AILA_MUSE_PRESIZE_ROWS=768`**: pre-sizes runtime/prefill/`verify_logits` buffers at `load()` to eliminate mid-serving resizes and repeated `L0Verify` recompiles.
 - **`AILA_PP_SHARED_CTX=1` / `AILA_PP_COPY_ENGINE=0`**: shared SYCL/L0 relay enabled; ordinal-1 Copy Engine DMA remains opt-in (`0`) pending cross-engine barrier isolation.
 - **`AILA_MUSE_LM_HEAD_INT4SYM=1` / `AILA_MUSE_SPLITK_EPILOGUE=1`**: INT4Sym untied LM head and fused Split-K epilogue enabled by default.
 - **`AILA_MUSE_GLOBAL_KV_INT8=1` paired with `AILA_MUSE_GLOBAL_KV_INT8_DPAS=1`**: Stage 4b INT8 global KV is automatically gated by Stage 6 INT8-XMX prefill DPAS so it is never enabled alone.

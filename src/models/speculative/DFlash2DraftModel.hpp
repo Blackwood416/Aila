@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <random>
 #include <vector>
 
@@ -314,7 +315,8 @@ public:
                            const std::vector<const bf16*>& anchor_embeds_host,
                            const bf16* mask_embeds_dev,
                            const std::vector<int>& start_positions,
-                           bf16* out_pred_hidden_dev);
+                           bf16* out_pred_hidden_dev,
+                           int out_prop = 0);
     // Batched Top-K + selector hidden projection across cd sessions (1 launch instead of cd).
     void BatchSelectTokensFromLogits(Context& ctx,
                                      const bf16* pred_hidden_dev,
@@ -325,7 +327,8 @@ public:
                                      std::vector<DFlash2DraftDist*>& out_dists,
                                      std::vector<std::vector<float>*>& out_margins,
                                      std::vector<::ops::DFlash2DraftTree*>* out_trees = nullptr,
-                                     int tree_max_children = 4);
+                                     int tree_max_children = 4,
+                                     int max_prop = 0);
 
     // Wait for any pending SYCL/L0 AppendTargetContext barriers before cross-queue/reset work.
     void WaitPendingContextSync();
@@ -488,6 +491,12 @@ private:
     Tensor batch_topk_scratch_ids_;
     Tensor batch_topk_ids_dev_;
     Tensor batch_topk_vals_dev_;
+    int batch_host_cap_rows_ = 0;
+    bf16* batch_sel_proj_h_host_ = nullptr;
+    int32_t* batch_topk_ids_host_ = nullptr;
+    float* batch_topk_vals_host_ = nullptr;
+    struct TreePool;
+    std::unique_ptr<TreePool> tree_pool_;
     struct DraftL0Plan;
     std::unique_ptr<DraftL0Plan> l0_plan_;
     struct CtxL0Plan;
