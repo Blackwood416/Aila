@@ -646,6 +646,17 @@ add_test(NAME AilaMuseGlimmerRealFixtureTests
 set_tests_properties(AilaMuseGlimmerRealFixtureTests PROPERTIES
     LABELS "gpu;models;muse_glimmer" RESOURCE_LOCK aila_gpu SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+aila_add_gpu_test(AilaMuseGlimmerVisionEncoderTests
+    SOURCES "${AILA_REPO_ROOT}/tests/vision/MuseGlimmerVisionEncoderTests.cpp"
+    DEFINES AILA_STATIC_LIB
+    INCLUDES "${AILA_REPO_ROOT}/include" "${AILA_REPO_ROOT}/src"
+    LIBS AilaVisionMuseGlimmer simdjson
+    LABELS "gpu;vision;muse_glimmer"
+    RESOURCE_LOCK aila_gpu
+    SKIP_RETURN_CODE 77
+    TIMEOUT 300
+)
+
 aila_add_gpu_test(AilaMistralLarge5Tests
     SOURCES "${AILA_REPO_ROOT}/tests/models/MistralLarge5Tests.cpp"
     DEFINES AILA_STATIC_LIB
