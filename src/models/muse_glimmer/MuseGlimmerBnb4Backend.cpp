@@ -1204,7 +1204,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
             host_view.shape[1] == hidden_size_) {
             embed_host_ = host_view;
             embed_weight_ = nullptr;
-            embed_host_cap_ = kMaxPrefillRowsPerChunk;
+            embed_host_cap_ = prefill_row_chunk_cap();
             embed_host_ids_ = static_cast<int*>(
                 ctx.alloc_host(static_cast<size_t>(embed_host_cap_) * sizeof(int)));
             embed_host_rows_ = static_cast<uint8_t*>(
@@ -2460,7 +2460,8 @@ MuseGlimmerBnb4Backend::Session& MuseGlimmerBnb4Backend::DefaultSession(Context&
 }
 
 void MuseGlimmerBnb4Backend::run_embed_lookup(Context& ctx, const int* token_ids_device,
-                                              int count, Tensor& dst) {
+                                              int count, Tensor& dst,
+                                              const int* host_token_ids) {
     if (!embed_host_.valid()) {
         if (!embed_weight_) {
             throw std::logic_error("MuseGlimmerBnb4Backend: embedding is not resident");
@@ -2473,11 +2474,23 @@ void MuseGlimmerBnb4Backend::run_embed_lookup(Context& ctx, const int* token_ids
     bf16* dst_base = dst.data_as<bf16>();
     for (int off = 0; off < count; off += embed_host_cap_) {
         const int chunk = std::min(embed_host_cap_, count - off);
-        // Blocking readback also drains any previous async h2d from embed_host_rows_.
-        ctx.memcpy_d2h(embed_host_ids_, token_ids_device + off,
-                       static_cast<size_t>(chunk) * sizeof(int));
+        const int* ids_ptr = nullptr;
+        if (host_token_ids != nullptr) {
+            // Host IDs already available: skip blocking D2H readback! Drain only the prior
+            // async H2D from embed_host_rows_ before overwriting the pinned staging buffer.
+            if (embed_h2d_event_.get_info<sycl::info::event::command_execution_status>() !=
+                sycl::info::event_command_status::complete) {
+                embed_h2d_event_.wait_and_throw();
+            }
+            ids_ptr = host_token_ids + off;
+        } else {
+            // Blocking readback also drains any previous async h2d from embed_host_rows_.
+            ctx.memcpy_d2h(embed_host_ids_, token_ids_device + off,
+                           static_cast<size_t>(chunk) * sizeof(int));
+            ids_ptr = embed_host_ids_;
+        }
         for (int t = 0; t < chunk; ++t) {
-            const int id = embed_host_ids_[t];
+            const int id = ids_ptr[t];
             if (id < 0 || id >= vocab_rows) {
                 throw std::runtime_error("MuseGlimmerBnb4Backend: token id " +
                                          std::to_string(id) + " outside embedding table");
@@ -2865,7 +2878,8 @@ void MuseGlimmerBnb4Backend::ForwardStage(Context& ctx, Session& session,
         if (!input_is_hidden) {
             // Embedding lookup followed by the weightless RMSNorm that becomes
             // the residual stream the first layer reads.
-            run_embed_lookup(ctx, token_ids_device + row_begin, chunk, buf_.normed);
+            run_embed_lookup(ctx, token_ids_device + row_begin, chunk, buf_.normed,
+                             host_token_ids ? (host_token_ids + row_begin) : nullptr);
             ops::rms_norm_unweighted(ctx, buf_.normed, cfg_.rms_norm_eps, hidden_chunk, chunk, H);
             // Vision overrides from MuseGlimmerVisionEncoder are already rms_norm_unweighted,
             // so copy contiguous runs directly into hidden_chunk (no double normalization).
@@ -3063,7 +3077,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPipelineHead(Context& ctx, Session& sessi
         if (micro_chunk < 64 || micro_chunk >= count) micro_chunk = 0;
     }
     if (micro_chunk > 0 && count > micro_chunk) {
-        return ForwardPrefillPipelinedHead(ctx, session, tokenIdsDevice, count, micro_chunk);
+        return ForwardPrefillPipelinedHead(ctx, session, tokenIdsDevice, count, micro_chunk, host_token_ids);
     }
 
     const int head_start = session.CurrentLength();
@@ -3291,7 +3305,8 @@ void MuseGlimmerBnb4Backend::ensure_wire_i8_buffers(Context& ctx, int rows) {
 // Double-buffered micro-chunk prefill: stage 0 on the caller thread overlaps
 // chunk c+1 with follower stages consuming chunk c (two transport slots).
 Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
-    Context& ctx, Session& session, const int* tokenIdsDevice, int count, int micro_chunk) {
+    Context& ctx, Session& session, const int* tokenIdsDevice, int count, int micro_chunk,
+    const int* host_token_ids) {
     if (session.peer_sessions_.size() != pp_peers_.size()) {
         throw std::runtime_error("MuseGlimmer PP: peer session count mismatch");
     }
@@ -3452,7 +3467,8 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
                 ForwardStage(ctx, session, chunk_ids, chunk_len, /*input_is_hidden=*/false,
                              /*emit_logits=*/false, /*emit_all_rows_logits=*/false,
                              /*advance_session=*/false,
-                             /*explicit_start_pos=*/base_start + offset);
+                             /*explicit_start_pos=*/base_start + offset,
+                             host_token_ids ? (host_token_ids + offset) : nullptr);
             } catch (...) {
                 dflash2_capture_.aux_row_offset = saved_head_aux_off;
                 throw;

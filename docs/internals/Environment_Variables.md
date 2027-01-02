@@ -670,6 +670,10 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_DFLASH2_FUSED_QKV` | bool | `1` | Fuse DFlash2 INT4Sym Q/K/V weights into one `s4_ba` matrix for `ForwardBlockBatch`. |
 | `AILA_MUSE_DFLASH2_BATCH` | bool | `1` | Enable batched DFlash2 draft forward path (`ForwardBlockBatch`) using oneDNN `s4_ba`. |
 | `AILA_DF2_FUSE_CONV_RES` | bool | `1` | Fuse residual add into DFlash2 grouped convolution kernel in `ForwardBlockBatch`. |
+| `AILA_DF2_FUSE_CONV_NORM` | bool | `1` | Fuse residual add and RMSNorm into DFlash2 side=1 grouped convolution kernel in `ForwardBlockBatch`. |
+| `AILA_DF2_CONV_P_MODE` | int | `1` | oneDNN mode for DFlash2 conv kernel projection in `ForwardBlockBatch` (`0`=bf16xs4, `1`=s8xs4). |
+| `AILA_DF2_PAR_TREE` | bool | `1` | Run CPU DFlash2 draft tree selection in parallel across batch slots using a persistent worker pool. |
+| `AILA_DF2_TRIM_TAIL_PROP` | bool | `1` | Trim DFlash2 draft LM-head, Top-K, and selector rows to `max_chunk-1` in batch drafting. |
 | `AILA_DF2_PACK_KERNEL` | bool | `1` | Use fused GPU pack kernel for DFlash2 batch Q/K/V buffer assembly. |
 | `AILA_DF2_LPROF` | bool | `0` | Log per-stage timing breakdown inside `DFlash2DraftModel::ForwardBlockBatch`. |
 | `AILA_DFLASH2_L0_BF16_GEMM` | bool | `1` | Use BF16 GEMM path inside DFlash2 Level Zero draft command lists when available. |

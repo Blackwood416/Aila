@@ -153,6 +153,125 @@ void dflash2_grouped_conv_bf16(
     });
 }
 
+bool dflash2_grouped_conv_add_rms_norm_bf16(
+    Context& ctx,
+    const bf16* hidden,
+    const bf16* delta,
+    const bf16* base,
+    bf16* add_residual,
+    const bf16* norm_weight,
+    bf16* norm_out,
+    int rows,
+    int hidden_size,
+    int block_size,
+    int taps,
+    int group_size,
+    int side,
+    float eps) {
+    if (rows <= 0 || hidden_size <= 0 || !hidden || !delta || !base ||
+        !add_residual || !norm_weight || !norm_out) {
+        return false;
+    }
+    if (group_size <= 0 || (hidden_size % group_size) != 0 ||
+        taps <= 0 || taps > 4 || side < 0 || side > 1 || block_size <= 0) {
+        return false;
+    }
+    // 1 WG = 256 threads (SG=16), each thread caches up to 4 vec<bf16,8> = 32 elems -> H <= 8192.
+    if ((hidden_size & 7) != 0 || (group_size & 7) != 0 || hidden_size > 8192) {
+        return false;
+    }
+    if (((reinterpret_cast<std::uintptr_t>(hidden) |
+          reinterpret_cast<std::uintptr_t>(base) |
+          reinterpret_cast<std::uintptr_t>(add_residual) |
+          reinterpret_cast<std::uintptr_t>(norm_weight) |
+          reinterpret_cast<std::uintptr_t>(norm_out)) & 15u) != 0) {
+        return false;
+    }
+    constexpr int kWg = 256;
+    constexpr int kMaxV = 4;
+    const int h8 = hidden_size >> 3;
+    const int gs8 = group_size >> 3;
+    const int num_groups = hidden_size / group_size;
+    const size_t base_side_offset =
+        static_cast<size_t>(side) * static_cast<size_t>(taps) * static_cast<size_t>(h8);
+    const auto* hv = reinterpret_cast<const sycl::vec<bf16, 8>*>(hidden);
+    const auto* bv = reinterpret_cast<const sycl::vec<bf16, 8>*>(base);
+    const auto* wv = reinterpret_cast<const sycl::vec<bf16, 8>*>(norm_weight);
+    auto* rv = reinterpret_cast<sycl::vec<bf16, 8>*>(add_residual);
+    auto* ov = reinterpret_cast<sycl::vec<bf16, 8>*>(norm_out);
+    const float inv_h = 1.0f / static_cast<float>(hidden_size);
+
+    ctx.queue().submit([&](sycl::handler& cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kWg), sycl::range<1>(kWg)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const int row = static_cast<int>(item.get_group(0));
+                const int lid = static_cast<int>(item.get_local_id(0));
+                const int pos = row % block_size;
+                const size_t row_off8 = static_cast<size_t>(row) * static_cast<size_t>(h8);
+                const size_t delta_side_base =
+                    (static_cast<size_t>(row) * 2u + static_cast<size_t>(side)) *
+                    static_cast<size_t>(taps) * static_cast<size_t>(num_groups);
+
+                sycl::vec<bf16, 8> reg_h[kMaxV];
+                float sum_sq = 0.0f;
+#pragma unroll
+                for (int t = 0; t < kMaxV; ++t) {
+                    const int col8 = lid + t * kWg;
+                    if (col8 < h8) {
+                        const int g = col8 / gs8;
+                        float acc[8]{};
+                        const auto h0 = hv[row_off8 + col8];
+                        for (int tap = 0; tap < taps; ++tap) {
+                            const float d = static_cast<float>(
+                                delta[delta_side_base + static_cast<size_t>(tap) * num_groups + g]);
+                            const auto b = bv[base_side_offset + static_cast<size_t>(tap) * h8 + col8];
+                            if (tap == 0) {
+#pragma unroll
+                                for (int e = 0; e < 8; ++e) {
+                                    acc[e] += (static_cast<float>(b[e]) + d) * static_cast<float>(h0[e]);
+                                }
+                            } else if (pos >= tap) {
+                                const auto hp = hv[static_cast<size_t>(row - tap) * h8 + col8];
+#pragma unroll
+                                for (int e = 0; e < 8; ++e) {
+                                    acc[e] += (static_cast<float>(b[e]) + d) * static_cast<float>(hp[e]);
+                                }
+                            }
+                        }
+                        const auto r0 = rv[row_off8 + col8];
+                        sycl::vec<bf16, 8> updated;
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            const bf16 u = bf16(static_cast<float>(r0[e]) + static_cast<float>(bf16(acc[e])));
+                            updated[e] = u;
+                            const float fu = static_cast<float>(u);
+                            sum_sq = sycl::fma(fu, fu, sum_sq);
+                        }
+                        reg_h[t] = updated;
+                        rv[row_off8 + col8] = updated;
+                    }
+                }
+                const float tot_sq = sycl::reduce_over_group(item.get_group(), sum_sq, sycl::plus<float>{});
+                const float inv_rms = sycl::rsqrt(tot_sq * inv_h + eps);
+#pragma unroll
+                for (int t = 0; t < kMaxV; ++t) {
+                    const int col8 = lid + t * kWg;
+                    if (col8 < h8) {
+                        const auto w = wv[col8];
+                        sycl::vec<bf16, 8> ny;
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) {
+                            ny[e] = bf16(static_cast<float>(reg_h[t][e]) * inv_rms * static_cast<float>(w[e]));
+                        }
+                        ov[row_off8 + col8] = ny;
+                    }
+                }
+            });
+    });
+    return true;
+}
+
 void dflash2_head_rmsnorm_rope_bf16(
     Context& ctx,
     const bf16* src,
@@ -854,7 +973,8 @@ void dflash2_selector_tree_host(
     int max_nodes,
     DFlash2DraftTree& out_tree,
     const std::vector<int>* banned_tokens,
-    int max_children_per_node) {
+    int max_children_per_node,
+    DFlash2TreeScratch* scratch) {
     out_tree = {};
     if (slots <= 0 || top_k <= 0 || rank <= 0 || max_nodes < 1) return;
     if (anchor_token_id < 0 || anchor_token_id >= vocab_size) {
@@ -878,20 +998,20 @@ void dflash2_selector_tree_host(
     if (target_nodes == 1) return;
 
     alignas(32) float ctx_stack[512];
-    std::vector<float> ctx_heap;
-    float* ctx_vec = (rank <= 512) ? ctx_stack : (ctx_heap.resize(static_cast<size_t>(rank)), ctx_heap.data());
-    std::vector<float> scores(static_cast<size_t>(top_k));
-    std::vector<int> order(static_cast<size_t>(top_k));
-
-    struct FrontierCand {
-        float cum_logp;
-        float margin;
-        int32_t token;
-        int8_t parent;
-        int8_t depth;
-    };
-    std::vector<FrontierCand> frontier;
-    frontier.reserve(static_cast<size_t>(target_nodes) * static_cast<size_t>(child_cap));
+    DFlash2TreeScratch local_scratch;
+    DFlash2TreeScratch& sc = scratch ? *scratch : local_scratch;
+    float* ctx_vec = (rank <= 512)
+        ? ctx_stack
+        : (sc.ctx_heap.resize(static_cast<size_t>(rank)), sc.ctx_heap.data());
+    auto& scores = sc.scores;
+    auto& order = sc.order;
+    auto& frontier = sc.frontier;
+    scores.resize(static_cast<size_t>(top_k));
+    order.resize(static_cast<size_t>(top_k));
+    frontier.clear();
+    const size_t want_frontier = static_cast<size_t>(target_nodes) * static_cast<size_t>(child_cap);
+    if (frontier.capacity() < want_frontier) frontier.reserve(want_frontier);
+    using FrontierCand = DFlash2TreeScratch::FrontierCand;
 
     auto expand_node = [&](int node_idx) {
         const int e = static_cast<int>(out_tree.depth[node_idx]);
@@ -1266,8 +1386,10 @@ void dflash2_pack_pred_rows_bf16(
     bf16* dst_pred,
     int c,
     int block_size,
-    int hidden_size) {
-    const int prop = block_size - 1;
+    int hidden_size,
+    int out_prop) {
+    const int max_prop = block_size - 1;
+    const int prop = (out_prop > 0 && out_prop < max_prop) ? out_prop : max_prop;
     if (c <= 0 || prop <= 0 || hidden_size <= 0) return;
     const int h8 = hidden_size >> 3;
     const size_t wg_c = 128;

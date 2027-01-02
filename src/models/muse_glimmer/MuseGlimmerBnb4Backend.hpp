@@ -687,7 +687,8 @@ private:
                                 bool keep_logits_on_tail_stage = false);
     Tensor& ForwardPrefillPipelinedHead(Context& ctx, Session& session,
                                         const int* tokenIdsDevice, int count,
-                                        int micro_chunk);
+                                        int micro_chunk,
+                                        const int* host_token_ids = nullptr);
     Tensor& ForwardVerifyPipelined(Context& ctx, Session& session,
                                    const int* tokenIdsDevice, int count,
                                    const int* hostTokenIds = nullptr);
@@ -703,7 +704,8 @@ private:
     // Lazy decode gather workspace for ring sliding layers: [kv_heads, rows,
     // head_dim] per K/V (rows = sliding_window).
     void ensure_ring_scratch(Context& ctx, int rows);
-    void run_embed_lookup(Context& ctx, const int* token_ids_device, int count, Tensor& dst);
+    void run_embed_lookup(Context& ctx, const int* token_ids_device, int count, Tensor& dst,
+                          const int* host_token_ids = nullptr);
     void run_verify_batch_stage(Context& ctx, const std::vector<Session*>& sessions,
                                 const std::vector<int>& counts,
                                 const int* host_token_ids,

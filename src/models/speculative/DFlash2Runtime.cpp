@@ -467,6 +467,11 @@ DFlash2Runtime::~DFlash2Runtime() {
             try { ctx_->free_host(greedy_host_); } catch (...) {}
             greedy_host_ = nullptr;
         }
+        if (batch_greedy_host_) {
+            try { ctx_->free_host(batch_greedy_host_); } catch (...) {}
+            batch_greedy_host_ = nullptr;
+            batch_greedy_host_cap_ = 0;
+        }
         if (sample_ids_host_) {
             try { ctx_->free_host(sample_ids_host_); } catch (...) {}
             sample_ids_host_ = nullptr;
@@ -5539,18 +5544,23 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchStageTailAndDra
                 dctx, {static_cast<int64_t>(cap) * static_cast<int64_t>(sizeof(::ops::GreedyResult))},
                 aila::DType::u8);
         }
+        if (batch_greedy_host_cap_ < total_rows) {
+            if (batch_greedy_host_) dctx.free_host(batch_greedy_host_);
+            const int cap = std::max(total_rows, 64);
+            batch_greedy_host_ = static_cast<::ops::GreedyResult*>(
+                dctx.alloc_host(static_cast<size_t>(cap) * sizeof(::ops::GreedyResult)));
+            batch_greedy_host_cap_ = cap;
+        }
         const auto tg0 = run_prof ? Clock::now() : Clock::time_point{};
         ::ops::greedy_bf16(
             dctx, verify_logits->data_as<bf16>(), V,
             batch_greedy_partials_.data_as<::ops::GreedyResult>(),
             batch_greedy_res_dev_.data_as<::ops::GreedyResult>(),
             total_rows);
-        std::vector<::ops::GreedyResult> res_host(static_cast<size_t>(total_rows));
-        dctx.queue().memcpy(res_host.data(), batch_greedy_res_dev_.data(), static_cast<size_t>(need_res_bytes));
-        dctx.synchronize();
+        dctx.memcpy_d2h(batch_greedy_host_, batch_greedy_res_dev_.data(), static_cast<size_t>(need_res_bytes));
         batch_top1_host.resize(static_cast<size_t>(total_rows));
         for (int r = 0; r < total_rows; ++r) {
-            const auto& gr = res_host[static_cast<size_t>(r)];
+            const auto& gr = batch_greedy_host_[r];
             if (gr.nonfinite || gr.index < 0 || gr.index >= V) {
                 throw std::runtime_error("DFlash2Runtime MuseVerifyBatch: non-finite or invalid greedy logits");
             }
@@ -5799,14 +5809,18 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchStageTailAndDra
             const auto* ns = next_samplings[s];
             const bool do_sample = (ns != nullptr && ns->do_sample && ns->rng != nullptr);
             bool hit_lookup = false;
+            int pl_best_pos = -1;
+            int pl_best_len = 0;
             if (can_batch_draft && draft_indices.size() >= 2 && s_pl_en > 0 && !do_sample && B >= 5) {
                 const int sp = sctx.muse_session->PipelineTailLength();
                 const auto& hist = sctx.state->lookup_tokens;
-                if (sctx.state->lookup_cooldown <= 0 &&
-                    hist.size() >= static_cast<size_t>(s_pl_min) &&
-                    sp > 0 && static_cast<size_t>(sp) <= hist.size()) {
+                if (sctx.state->lookup_cooldown > 0) {
+                    sctx.state->lookup_cooldown -= 1;
+                } else if (hist.size() >= static_cast<size_t>(s_pl_min) &&
+                           sp > 0 && static_cast<size_t>(sp) <= hist.size()) {
+                    const int min_avail = 4;
                     const int lo = std::max(s_pl_min - 1, sp - s_pl_win);
-                    for (int p = sp - 1 - 4; p >= lo; --p) {
+                    for (int p = sp - 1 - min_avail; p >= lo; --p) {
                         if (hist[static_cast<size_t>(p)] != res.next_anchor) continue;
                         int mlen = 1;
                         const int max_m = std::min({s_pl_max, p + 1, sp});
@@ -5814,21 +5828,50 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchStageTailAndDra
                                hist[static_cast<size_t>(p - mlen)] == hist[static_cast<size_t>(sp - mlen)]) {
                             ++mlen;
                         }
-                        if (mlen >= s_pl_min) { hit_lookup = true; break; }
+                        if (mlen >= s_pl_min && mlen > pl_best_len) {
+                            pl_best_len = mlen;
+                            pl_best_pos = p;
+                            if (pl_best_len == s_pl_max) break;
+                        }
+                    }
+                    if (pl_best_pos >= 0 && (sp - 1 - pl_best_pos) >= min_avail) {
+                        hit_lookup = true;
                     }
                 }
             }
             if (hit_lookup) {
-                DraftMuseSpecPingPong(head_target, *sctx.muse_session, *sctx.state,
-                                      res.next_anchor, ns, sctx);
+                const int sp = sctx.muse_session->PipelineTailLength();
+                const auto& hist = sctx.state->lookup_tokens;
+                const int avail = std::min(B - 1, sp - 1 - pl_best_pos);
+                sctx.anchor_token = res.next_anchor;
+                sctx.verify_ids.assign(static_cast<size_t>(B), res.next_anchor);
+                for (int j = 0; j < avail; ++j) {
+                    sctx.verify_ids[static_cast<size_t>(j + 1)] = hist[static_cast<size_t>(pl_best_pos + 1 + j)];
+                }
+                for (int j = avail; j < B - 1; ++j) {
+                    sctx.verify_ids[static_cast<size_t>(j + 1)] = hist[static_cast<size_t>(pl_best_pos + 1 + (j % avail))];
+                }
+                sctx.draft_margins.clear();
+                sctx.draft_dist = {};
+                sctx.block_off = 0;
+                sctx.used_l0_draft = true;
+                sctx.used_prompt_lookup = true;
+                sctx.has_draft = true;
+                sctx.has_tree = false;
             } else {
                 need_gpu_draft.push_back(s);
             }
         }
 
         if (can_batch_draft && need_gpu_draft.size() >= 2) {
+            static const int s_vb_max_chunk_d = std::clamp(
+                aila::env::read_int_raw("AILA_MUSE_VB_MAX_CHUNK", 12), 2, 16);
+            static const bool s_trim_tail_prop = aila::env::read_flag("AILA_DF2_TRIM_TAIL_PROP", true);
+            const int eff_prop = s_trim_tail_prop
+                ? std::min(prop, std::max(1, s_vb_max_chunk_d - 1))
+                : prop;
             const int cd = static_cast<int>(need_gpu_draft.size());
-            const int total_prop = cd * prop;
+            const int total_prop = cd * eff_prop;
             if (!muse_vb_pred_hidden_.valid() || muse_vb_pred_hidden_.shape(0) < 4 * prop) {
                 muse_vb_pred_hidden_ = Tensor::allocate(dctx, {4 * prop, H}, aila::DType::bf16);
                 muse_vb_logits_ = Tensor::allocate(dctx, {4 * prop, V}, aila::DType::bf16);
@@ -5848,7 +5891,7 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchStageTailAndDra
             const bf16* mask_dev = block_embeds_dev_.data_as<bf16>() + H;
             const auto tb0 = run_prof ? Clock::now() : Clock::time_point{};
             if (draft_.ForwardBlockBatch(dctx, d_states, d_anchors, mask_dev, d_pos,
-                                         muse_vb_pred_hidden_.data_as<bf16>())) {
+                                         muse_vb_pred_hidden_.data_as<bf16>(), eff_prop)) {
                 if (run_prof) dctx.synchronize();
                 const auto tb1 = run_prof ? Clock::now() : Clock::time_point{};
                 MuseGlimmerBnb4Backend& lm_target = muse_tail_target_ ? *muse_tail_target_ : head_target;
@@ -5884,22 +5927,22 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchStageTailAndDra
                 draft_.BatchSelectTokensFromLogits(
                     dctx, muse_vb_pred_hidden_.data_as<bf16>(), muse_vb_logits_.data_as<bf16>(),
                     b_anchors, b_props, b_samps, b_dists, b_margs,
-                    s_draft_trees ? &b_trees : nullptr, s_tree_children);
+                    s_draft_trees ? &b_trees : nullptr, s_tree_children, eff_prop);
                 for (size_t i = 0; i < need_gpu_draft.size(); ++i) {
                     const size_t s = need_gpu_draft[i];
                     auto& sctx = *ctxs[s];
                     const int anchor = b_anchors[i];
                     sctx.anchor_token = anchor;
-                    sctx.verify_ids.resize(static_cast<size_t>(B));
-                    sctx.verify_ids[0] = anchor;
-                    for (int j = 0; j < prop; ++j) {
+                    sctx.verify_ids.assign(static_cast<size_t>(B), anchor);
+                    const int copy_n = std::min(eff_prop, static_cast<int>(b_props[i].size()));
+                    for (int j = 0; j < copy_n; ++j) {
                         sctx.verify_ids[static_cast<size_t>(j + 1)] = b_props[i][static_cast<size_t>(j)];
                     }
                     sctx.block_off = 0;
                     sctx.used_l0_draft = false;
                     sctx.used_prompt_lookup = false;
                     sctx.has_draft = true;
-                    sctx.has_tree = (b_trees[i] != nullptr && sctx.draft_tree.num_nodes >= B);
+                    sctx.has_tree = (b_trees[i] != nullptr && sctx.draft_tree.num_nodes >= std::min(B, eff_prop + 1));
                 }
                 if (run_prof) {
                     const auto tb3 = Clock::now();

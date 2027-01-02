@@ -462,6 +462,8 @@ private:
     Tensor muse_vb_logits_;
     Tensor batch_greedy_partials_;
     Tensor batch_greedy_res_dev_;
+    ::ops::GreedyResult* batch_greedy_host_ = nullptr;
+    int batch_greedy_host_cap_ = 0;
     bool force_reject_all_ = false;
 };
 
