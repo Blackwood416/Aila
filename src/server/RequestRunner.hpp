@@ -290,7 +290,6 @@ public:
     void ObserveWorkerBound(const RequestRun* run, size_t workerIndex);
     void ObserveSession(const RequestRun* run, size_t workerIndex, uint64_t localSessionId, bool locked);
     bool SetSessionLock(uint64_t sessionId, bool locked, std::string& stateOut);
-    void ClearSmartCache();
     void ObserveCache(const RequestRun* run, uint64_t count);
     void ObserveRequestStart(const RequestRun* run, uint64_t promptTokens, uint64_t cachedTokens,
                              uint64_t maxNewTokens,

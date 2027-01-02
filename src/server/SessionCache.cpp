@@ -998,23 +998,4 @@ size_t SessionCache::CleanupExpired() {
     return removed;
 }
 
-void SessionCache::Clear() {
-    std::vector<std::filesystem::path> filesToDelete;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& [id, entry] : entries_) {
-            (void)id;
-            if (entry.onDisk && !entry.diskPath.empty()) filesToDelete.push_back(entry.diskPath);
-        }
-        entries_.clear();
-        frequency_.clear();
-        frequencyOrder_.clear();
-        ramBytesUsed_ = 0;
-        diskBytesUsed_ = 0;
-        // Pending disk writes keep their reserved bytes until their job finishes;
-        // they will be discarded because the entry no longer exists.
-    }
-    DeleteFiles(filesToDelete);
-}
-
 } // namespace aila::server

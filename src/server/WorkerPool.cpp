@@ -264,13 +264,6 @@ void WorkerPool::ReinsertCachedState(const SmartCacheMatch& match) {
     (void)smartCache_.Store(match.fingerprint, match.tokens, match.imageSpans, std::move(bytes));
 }
 
-void WorkerPool::ClearSmartCache() {
-    // Stop and discard queued spill work first so no pending export repopulates
-    // the cache after the clear; the spill thread restarts on the next enqueue.
-    StopSmartSpillThread(false);
-    smartCache_.Clear();
-}
-
 bool WorkerPool::HasPendingSmartSpillWork() const {
     std::lock_guard<std::mutex> lock(smartSpillMutex_);
     return !smartSpillQueue_.empty() || smartSpillInFlight_ > 0;

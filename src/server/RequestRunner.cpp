@@ -2818,10 +2818,6 @@ bool RequestRunner::SetSessionLock(uint64_t sessionId, bool locked, std::string&
     return false;
 }
 
-void RequestRunner::ClearSmartCache() {
-    workerPool_.ClearSmartCache();
-}
-
 void RequestRunner::ObserveCache(const RequestRun* run, uint64_t count) {
     std::optional<size_t> workerIdx;
     {

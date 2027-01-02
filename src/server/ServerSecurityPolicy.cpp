@@ -102,8 +102,7 @@ bool IsAuthorizedRequest(std::string_view authHeader, std::string_view xApiKeyHe
 }
 
 bool IsStateChangingApiPath(std::string_view path) noexcept {
-    return path == "/api/config" || path == "/api/restart" || path == "/api/cache/lock" ||
-           path == "/api/cache/smart/clear";
+    return path == "/api/config" || path == "/api/restart" || path == "/api/cache/lock";
 }
 
 bool RequiresHostHeaderValidation(std::string_view path) noexcept {

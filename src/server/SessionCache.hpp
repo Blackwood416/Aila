@@ -131,7 +131,6 @@ public:
     void FlushDisk();
     // Removes expired entries according to ttlMs. Returns entries removed.
     size_t CleanupExpired();
-    void Clear();
 
     // Exposed for unit tests / diagnostics.
     static std::string EntryFileName(uint64_t id);

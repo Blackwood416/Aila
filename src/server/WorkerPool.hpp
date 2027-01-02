@@ -262,7 +262,6 @@ public:
     // Puts a restored blob back into the cache when the worker could not use it
     // (for example a partial prefix with no matching recurrent snapshot).
     void ReinsertCachedState(const SmartCacheMatch& match);
-    void ClearSmartCache();
     bool HasPendingSmartSpillWork() const;
 
     bool SetCachedSessionLock(uint64_t publicSessionId, bool locked);

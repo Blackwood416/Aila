@@ -546,8 +546,6 @@ void TestCorsAndApiKeyAuth() {
     // Path-scoped Host header validation (blocks DNS rebinding across read-only admin,
     // health, /v1/* inference/media, and WebUI routes; keeps /healthz host-agnostic).
     Expect(!RequiresHostHeaderValidation("/healthz"), "/healthz remains exempt for minimal liveness probes");
-    Expect(IsStateChangingApiPath("/api/cache/smart/clear"),
-           "Smart Cache clear endpoint must require CSRF/auth like other state-changing admin paths");
     Expect(IsHostHeaderAllowedForPath("/healthz", "rebind.invalid:8080", "127.0.0.1", 8080),
            "/healthz allows foreign Host for liveness probes");
     for (const std::string_view protectedPath : {
@@ -556,7 +554,6 @@ void TestCorsAndApiKeyAuth() {
              std::string_view("/api/telemetry"),
              std::string_view("/api/restart"),
              std::string_view("/api/cache/lock"),
-             std::string_view("/api/cache/smart/clear"),
              std::string_view("/health"),
              std::string_view("/v1/models"),
              std::string_view("/v1/chat/completions"),

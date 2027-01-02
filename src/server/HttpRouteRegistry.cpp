@@ -651,27 +651,6 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
             }
         }, {drogon::Post});
 
-        app.registerHandler("/api/cache/smart/clear", [runner](const drogon::HttpRequestPtr&, HttpReply&& reply) {
-            try {
-                if (!runner->IsReady()) {
-                    throw ApiError(503, "server_initializing", "Models are still loading; please wait");
-                }
-                runner->ClearSmartCache();
-                const auto stats = runner->Pool().SmartCacheStatsSnapshot();
-                Json::Value out(Json::objectValue);
-                out["ok"] = true;
-                out["ram_entries"] = Json::UInt64(stats.ramEntries);
-                out["disk_entries"] = Json::UInt64(stats.diskEntries);
-                out["ram_bytes"] = Json::UInt64(stats.ramBytes);
-                out["disk_bytes"] = Json::UInt64(stats.diskBytes);
-                reply(JsonResponse(JsonText(out)));
-            } catch (const ApiError& error) {
-                reply(JsonResponse(error.ToJson(), error.httpStatus));
-            } catch (const std::exception& error) {
-                reply(JsonResponse(ApiError(400, "invalid_request", std::string(error.what()).substr(0, 512)).ToJson(), 400));
-            }
-        }, {drogon::Post});
-
         app.registerHandler("/api/config", [runner](const drogon::HttpRequestPtr&, HttpReply&& reply) {
             DefaultServerLog().Debug("http", "GET /api/config");
             Json::Value report = runner->GetConfigReport();
