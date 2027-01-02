@@ -30,6 +30,9 @@ public:
     virtual int MaxSequenceLength() const noexcept = 0;
     virtual size_t SessionReservationBytes() const noexcept = 0;
     virtual bool VisionEnabled() const noexcept { return false; }
+    virtual bool SupportsStateTransfer() const noexcept { return false; }
+    virtual std::string StateFingerprint() const { return {}; }
+    virtual std::optional<aila::state::StateTruncationMode> StateTruncationMode() const noexcept { return std::nullopt; }
     virtual std::optional<ipc::v2::ModelMemoryInfo> MemoryInfo() const { return {}; }
     virtual std::optional<ipc::v2::EngineTelemetryMetadata> TelemetryInfo() const { return {}; }
 };
@@ -76,9 +79,13 @@ public:
     // Runs on the lifecycle executor. Implementations must never initialize a
     // device for observation or wait for a busy execution lock.
     virtual ipc::v2::RuntimeMemoryInfo QueryRuntimeMemory() const { return {}; }
+    // Runs on the lifecycle executor when idle to trim transient device scratch.
+    virtual ipc::v2::RuntimeMemoryInfo TrimRuntimeMemory() { return QueryRuntimeMemory(); }
 };
 
 std::unique_ptr<InferenceModelFactory> MakeSharedInferenceModelFactory();
+// Sets process-wide allowed directory prefix for direct file state export/import confinement.
+void SetAllowedStateCacheDir(const std::string& dirUtf8);
 
 struct InferenceWorkerOutput {
     ipc::Frame frame;

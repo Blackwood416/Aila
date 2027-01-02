@@ -172,12 +172,17 @@ VisionEncodeResult SessionState::EncodeVisionImageBytes(const std::vector<std::v
     }
 }
 
+SessionState::StateSnapshotMeta SessionState::DescribeStateSnapshot() const {
+    std::lock_guard<std::mutex> lock(operationMutex);
+    return backend->DescribeStateSnapshot();
+}
+
 size_t SessionState::EstimateStateTransferBytes() const {
     std::lock_guard<std::mutex> lock(operationMutex);
     return backend->EstimateStateTransferBytes();
 }
 
-size_t SessionState::ExportState(void* dst, size_t capacity) {
+size_t SessionState::ExportState(void* dst, size_t capacity, StateSnapshotMeta* outMeta) {
     aila::ScopedLogDeferral deferLogs;
     Acquire();
     try {
@@ -185,7 +190,26 @@ size_t SessionState::ExportState(void* dst, size_t capacity) {
         if (!dst || capacity == 0) {
             throw Error(ErrorCode::InvalidArgument, "ExportState destination buffer must be non-empty");
         }
-        const size_t written = backend->ExportState(dst, capacity);
+        const size_t written = outMeta
+            ? backend->ExportStateWithMeta(dst, capacity, outMeta)
+            : backend->ExportState(dst, capacity);
+        Release();
+        return written;
+    } catch (...) {
+        Release();
+        throw;
+    }
+}
+
+size_t SessionState::ExportStateToFile(const std::string& filePath, StateSnapshotMeta* outMeta) {
+    aila::ScopedLogDeferral deferLogs;
+    Acquire();
+    try {
+        std::lock_guard<std::mutex> lock(operationMutex);
+        if (!aila::state::IsValidTransferFilePath(filePath)) {
+            throw Error(ErrorCode::InvalidArgument, "ExportStateToFile path is invalid");
+        }
+        const size_t written = backend->ExportStateToFile(filePath, outMeta);
         Release();
         return written;
     } catch (...) {
@@ -203,6 +227,23 @@ void SessionState::ImportState(const void* src, size_t size) {
             throw Error(ErrorCode::InvalidArgument, "ImportState source buffer must be non-empty");
         }
         backend->ImportState(src, size);
+        (void)CheckedContextLength(*backend, capacity);
+        Release();
+    } catch (...) {
+        Release();
+        throw;
+    }
+}
+
+void SessionState::ImportStateFromFile(const std::string& filePath) {
+    aila::ScopedLogDeferral deferLogs;
+    Acquire();
+    try {
+        std::lock_guard<std::mutex> lock(operationMutex);
+        if (!aila::state::IsValidTransferFilePath(filePath)) {
+            throw Error(ErrorCode::InvalidArgument, "ImportStateFromFile path is invalid");
+        }
+        backend->ImportStateFromFile(filePath);
         (void)CheckedContextLength(*backend, capacity);
         Release();
     } catch (...) {

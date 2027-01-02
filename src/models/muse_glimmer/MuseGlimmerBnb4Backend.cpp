@@ -1665,6 +1665,7 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
             topk, min_pos, sink_p, rec_p);
     }
     // C11-2: Optional Host-RAM 64-token-block Radix Prefix Cache (0.00 MiB VRAM).
+    // Coordinates budget with unified Server SessionStateStore when server cache is active.
     if (stage_cfg_.is_first_stage() && aila::env::read_flag("AILA_MUSE_PREFIX_CACHE", false)) {
         const int mb = std::max(64, aila::env::read_int_raw("AILA_MUSE_PREFIX_CACHE_MB", 4096));
         prefix_cache_ = std::make_unique<aila::muse::MusePrefixCache>(
@@ -5316,4 +5317,342 @@ bool MuseGlimmerBnb4Backend::LoadVisionEncoder(
     weights.erase_with_prefix("model.vision_adapter.");
     weights.erase_with_prefix("model.vision_projection.");
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// IStateSnapshotCapability (Muse-Glimmer: Ring+Global KV, Single-GPU & Multi-GPU PP)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr uint32_t kMuseSnapMagic = 0x4D555345u; // "MUSE"
+constexpr uint32_t kMuseSnapCodecVersion = 1u;
+
+struct MuseSnapMainHeader {
+    uint32_t magic = kMuseSnapMagic;
+    uint32_t version = kMuseSnapCodecVersion;
+    uint32_t currentLength = 0;
+    uint32_t numStages = 0;
+    uint32_t totalLayers = 0;
+    uint32_t kvHeads = 0;
+    uint32_t headDim = 0;
+    uint32_t tokenHistoryCount = 0;
+};
+
+struct MuseSnapLayerHeader {
+    uint32_t stageIndex = 0;
+    uint32_t localLayerIndex = 0;
+    uint32_t liveRows = 0;
+    uint32_t flags = 0; // bit0=ring, bit1=int8_kv, bit2=has_scales
+    uint64_t kBytes = 0;
+    uint64_t vBytes = 0;
+    uint64_t scaleBytes = 0; // each of k_scale and v_scale
+};
+
+} // namespace
+
+StateSnapshotDescriptor MuseGlimmerBnb4Backend::DescribeStateSnapshot(
+    const IBackendSession& baseSession) const {
+    const auto& session = dynamic_cast<const Session&>(baseSession);
+    auto& mutableSession = const_cast<Session&>(session);
+    const auto views = BuildPrefixCacheViews(mutableSession);
+
+    const int len = std::max(0, session.currentLen_);
+    bool hasRing = false;
+    int minRingWindow = std::numeric_limits<int>::max();
+    bool anyInt8 = false;
+    uint32_t totalLayers = 0;
+    size_t est = sizeof(MuseSnapMainHeader) + session.token_history_.size() * sizeof(int);
+
+    for (const auto& sv : views) {
+        for (const auto& kv : sv.layers) {
+            ++totalLayers;
+            if (kv.int8_kv) anyInt8 = true;
+            const size_t elemSz = kv.int8_kv ? sizeof(int8_t) : sizeof(uint16_t);
+            const size_t rowBytes = static_cast<size_t>(std::max(0, kv.head_dim)) * elemSz;
+            int liveRows = len;
+            if (kv.ring) {
+                hasRing = true;
+                const int w = kv.window > 0 ? kv.window : kv.rows;
+                minRingWindow = std::min(minRingWindow, w);
+                // Preserve full ring buffer (live + rewind window) so Truncate() after restore
+                // never exposes stale or uninitialized KV rows.
+                liveRows = std::min(len, kv.rows);
+            }
+            const size_t kvBytes = static_cast<size_t>(std::max(0, kv.kv_heads)) *
+                                   static_cast<size_t>(std::max(0, liveRows)) * rowBytes;
+            const size_t scBytes = (kv.int8_kv && kv.k_scale && kv.v_scale)
+                ? static_cast<size_t>(std::max(0, kv.kv_heads)) *
+                  static_cast<size_t>(std::max(0, liveRows)) * sizeof(float)
+                : 0u;
+            est = aila::state::CheckedAddSize(est, sizeof(MuseSnapLayerHeader));
+            est = aila::state::CheckedAddSize(est, kvBytes * 2u + scBytes * 2u);
+        }
+    }
+
+    const bool hasVision = session.has_vision_ || !session.embeddingOverridePositions_.empty();
+    StateSnapshotDescriptor desc;
+    desc.supported = (sessionOwner_ != nullptr) && !hasVision;
+    desc.supportsPipelineParallel = (views.size() > 1);
+    desc.modelFamilyId = static_cast<uint32_t>(ModelFamily::MuseGlimmer);
+    desc.familyCodecVersion = kMuseSnapCodecVersion;
+    desc.numLayers = totalLayers;
+    desc.kvDtype = anyInt8 ? aila::state::StateKvDtype::Int8Sym : aila::state::StateKvDtype::Bf16;
+    desc.truncationMode = (!hasRing || len <= minRingWindow)
+        ? aila::state::StateTruncationMode::Arbitrary
+        : aila::state::StateTruncationMode::ExactOnly;
+    desc.estimatedPayloadBytes = est;
+    return desc;
+}
+
+void MuseGlimmerBnb4Backend::ExportModelSections(Context& ctx,
+                                                 IBackendSession& baseSession,
+                                                 aila::state::StateEnvelopeBuilder& builder) {
+    auto& session = dynamic_cast<Session&>(baseSession);
+    ValidateSession(session);
+    if (session.has_vision_ || !session.embeddingOverridePositions_.empty()) {
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::ExportModelSections: vision sessions are not supported");
+    }
+    const auto views = BuildPrefixCacheViews(session);
+    for (const auto& sv : views) {
+        if (sv.ctx) sv.ctx->synchronize();
+    }
+
+    const int len = std::max(0, session.currentLen_);
+    uint32_t totalLayers = 0;
+    for (const auto& sv : views) totalLayers += static_cast<uint32_t>(sv.layers.size());
+
+    MuseSnapMainHeader hdr;
+    hdr.currentLength = static_cast<uint32_t>(len);
+    hdr.numStages = static_cast<uint32_t>(views.size());
+    hdr.totalLayers = totalLayers;
+    hdr.kvHeads = static_cast<uint32_t>(cfg_.num_key_value_heads);
+    hdr.headDim = static_cast<uint32_t>(cfg_.head_dim);
+    hdr.tokenHistoryCount = static_cast<uint32_t>(session.token_history_.size());
+
+    builder.BeginSection(aila::state::StateSectionKind::MainLayerState, 0);
+    builder.WriteSectionBytes(&hdr, sizeof(hdr));
+    if (!session.token_history_.empty()) {
+        builder.WriteSectionBytes(session.token_history_.data(),
+                                  session.token_history_.size() * sizeof(int));
+    }
+
+    std::vector<uint8_t> staging;
+    for (size_t si = 0; si < views.size(); ++si) {
+        const auto& sv = views[si];
+        if (!sv.ctx) continue;
+        for (size_t li = 0; li < sv.layers.size(); ++li) {
+            const auto& kv = sv.layers[li];
+            const size_t elemSz = kv.int8_kv ? sizeof(int8_t) : sizeof(uint16_t);
+            const size_t rowBytes = static_cast<size_t>(kv.head_dim) * elemSz;
+            const int live = kv.ring ? std::min(len, kv.rows) : len;
+            const size_t headBytes = static_cast<size_t>(live) * rowBytes;
+            const bool hasScales = kv.int8_kv && kv.k_scale && kv.v_scale;
+            const size_t headScaleBytes = hasScales ? static_cast<size_t>(live) * sizeof(float) : 0u;
+
+            MuseSnapLayerHeader lh;
+            lh.stageIndex = static_cast<uint32_t>(si);
+            lh.localLayerIndex = static_cast<uint32_t>(li);
+            lh.liveRows = static_cast<uint32_t>(live);
+            lh.flags = (kv.ring ? 1u : 0u) | (kv.int8_kv ? 2u : 0u) | (hasScales ? 4u : 0u);
+            lh.kBytes = static_cast<uint64_t>(kv.kv_heads) * headBytes;
+            lh.vBytes = static_cast<uint64_t>(kv.kv_heads) * headBytes;
+            lh.scaleBytes = static_cast<uint64_t>(kv.kv_heads) * headScaleBytes;
+            builder.WriteSectionBytes(&lh, sizeof(lh));
+
+            if (live <= 0) continue;
+
+            const size_t need = std::max(headBytes, headScaleBytes);
+            if (staging.size() < need) staging.resize(need);
+
+            auto writeTensorHeads = [&](const uint8_t* basePtr, size_t strideRowBytes, size_t elemRowBytes, bool onHost) {
+                if (!kv.ring) {
+                    for (int h = 0; h < kv.kv_heads; ++h) {
+                        const uint8_t* src = basePtr + static_cast<size_t>(h) * static_cast<size_t>(kv.rows) * strideRowBytes;
+                        const size_t bytes = static_cast<size_t>(live) * elemRowBytes;
+                        if (onHost) {
+                            builder.WriteSectionBytes(src, bytes);
+                        } else {
+                            sv.ctx->queue().memcpy(staging.data(), src, bytes).wait();
+                            builder.WriteSectionBytes(staging.data(), bytes);
+                        }
+                    }
+                } else {
+                    const int startTok = len - live;
+                    const int s0 = startTok % kv.rows;
+                    const int firstPart = std::min(live, kv.rows - s0);
+                    const int secondPart = live - firstPart;
+                    for (int h = 0; h < kv.kv_heads; ++h) {
+                        const size_t headBaseRow = static_cast<size_t>(h) * static_cast<size_t>(kv.rows);
+                        const size_t bytes1 = static_cast<size_t>(firstPart) * elemRowBytes;
+                        const size_t bytes2 = static_cast<size_t>(secondPart) * elemRowBytes;
+                        if (onHost) {
+                            builder.WriteSectionBytes(basePtr + (headBaseRow + s0) * strideRowBytes, bytes1);
+                            if (bytes2 > 0) builder.WriteSectionBytes(basePtr + headBaseRow * strideRowBytes, bytes2);
+                        } else {
+                            sv.ctx->queue().memcpy(staging.data(), basePtr + (headBaseRow + s0) * strideRowBytes, bytes1).wait();
+                            if (bytes2 > 0) {
+                                sv.ctx->queue().memcpy(staging.data() + bytes1, basePtr + headBaseRow * strideRowBytes, bytes2).wait();
+                            }
+                            builder.WriteSectionBytes(staging.data(), bytes1 + bytes2);
+                        }
+                    }
+                }
+            };
+
+            writeTensorHeads(static_cast<const uint8_t*>(kv.k), rowBytes, rowBytes, kv.on_host);
+            writeTensorHeads(static_cast<const uint8_t*>(kv.v), rowBytes, rowBytes, kv.on_host);
+            if (hasScales) {
+                writeTensorHeads(reinterpret_cast<const uint8_t*>(kv.k_scale), sizeof(float), sizeof(float), kv.on_host);
+                writeTensorHeads(reinterpret_cast<const uint8_t*>(kv.v_scale), sizeof(float), sizeof(float), kv.on_host);
+            }
+        }
+    }
+    builder.EndSection();
+    (void)ctx;
+}
+
+int MuseGlimmerBnb4Backend::ImportModelSections(Context& ctx,
+                                                IBackendSession& baseSession,
+                                                const aila::state::StateEnvelopeReader& reader) {
+    auto& session = dynamic_cast<Session&>(baseSession);
+    ValidateSession(session);
+    const auto* mainSec = reader.FindSection(aila::state::StateSectionKind::MainLayerState, 0);
+    if (!mainSec) {
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::ImportModelSections: missing MainLayerState section");
+    }
+    const auto views = BuildPrefixCacheViews(session);
+    uint32_t expectedTotalLayers = 0;
+    for (const auto& sv : views) expectedTotalLayers += static_cast<uint32_t>(sv.layers.size());
+
+    struct SliceStream {
+        const aila::state::StateEnvelopeReader& r;
+        const aila::state::StateSectionDesc& sec;
+        size_t pos = 0;
+        void ReadExact(void* dst, size_t n) {
+            if (n == 0) return;
+            r.ReadSectionSlice(sec, pos, dst, n);
+            pos += n;
+        }
+    };
+    SliceStream stream{reader, *mainSec, 0};
+    MuseSnapMainHeader hdr{};
+    stream.ReadExact(&hdr, sizeof(hdr));
+    if (hdr.magic != kMuseSnapMagic || hdr.version != kMuseSnapCodecVersion) {
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::ImportStateSections: invalid header magic/version");
+    }
+    if (hdr.numStages != static_cast<uint32_t>(views.size()) ||
+        hdr.totalLayers != expectedTotalLayers ||
+        hdr.kvHeads != static_cast<uint32_t>(cfg_.num_key_value_heads) ||
+        hdr.headDim != static_cast<uint32_t>(cfg_.head_dim)) {
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::ImportStateSections: model geometry/PP topology mismatch");
+    }
+    if (session.capacity_ < 0 ||
+        hdr.currentLength > static_cast<uint32_t>(session.capacity_) ||
+        hdr.tokenHistoryCount > hdr.currentLength ||
+        hdr.tokenHistoryCount > static_cast<uint32_t>(session.capacity_)) {
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::ImportStateSections: snapshot exceeds session capacity");
+    }
+
+    Reset(session);
+    session.has_vision_ = false;
+    session.embeddingOverridePositions_.clear();
+    session.embeddingOverrideValues_.clear();
+    session.embeddingOverrideHiddenSize_ = 0;
+    for (const auto& sv : views) {
+        if (sv.ctx) sv.ctx->synchronize();
+    }
+
+    std::vector<int> restoredHistory(hdr.tokenHistoryCount);
+    if (hdr.tokenHistoryCount > 0) {
+        stream.ReadExact(restoredHistory.data(), restoredHistory.size() * sizeof(int));
+    }
+
+    const int len = static_cast<int>(hdr.currentLength);
+    std::vector<uint8_t> staging;
+    for (size_t si = 0; si < views.size(); ++si) {
+        const auto& sv = views[si];
+        if (!sv.ctx) continue;
+        for (size_t li = 0; li < sv.layers.size(); ++li) {
+            const auto& kv = sv.layers[li];
+            MuseSnapLayerHeader lh{};
+            stream.ReadExact(&lh, sizeof(lh));
+            const size_t elemSz = kv.int8_kv ? sizeof(int8_t) : sizeof(uint16_t);
+            const size_t rowBytes = static_cast<size_t>(kv.head_dim) * elemSz;
+            const int expectedLive = kv.ring ? std::min(len, kv.rows) : len;
+            const bool hasScales = kv.int8_kv && kv.k_scale && kv.v_scale;
+            const uint32_t expectedFlags = (kv.ring ? 1u : 0u) | (kv.int8_kv ? 2u : 0u) | (hasScales ? 4u : 0u);
+            const size_t headBytes = static_cast<size_t>(expectedLive) * rowBytes;
+            const size_t headScaleBytes = hasScales ? static_cast<size_t>(expectedLive) * sizeof(float) : 0u;
+            if (lh.stageIndex != si || lh.localLayerIndex != li ||
+                lh.liveRows != static_cast<uint32_t>(expectedLive) ||
+                lh.flags != expectedFlags ||
+                lh.kBytes != static_cast<uint64_t>(kv.kv_heads) * headBytes ||
+                lh.vBytes != static_cast<uint64_t>(kv.kv_heads) * headBytes ||
+                lh.scaleBytes != static_cast<uint64_t>(kv.kv_heads) * headScaleBytes) {
+                throw std::invalid_argument("MuseGlimmerBnb4Backend::ImportStateSections: layer layout/dtype mismatch");
+            }
+            if (expectedLive <= 0) continue;
+
+            const size_t need = std::max(headBytes, headScaleBytes);
+            if (staging.size() < need) staging.resize(need);
+
+            auto readTensorHeads = [&](uint8_t* basePtr, size_t strideRowBytes, size_t elemRowBytes, bool onHost) {
+                if (!kv.ring) {
+                    for (int h = 0; h < kv.kv_heads; ++h) {
+                        uint8_t* dst = basePtr + static_cast<size_t>(h) * static_cast<size_t>(kv.rows) * strideRowBytes;
+                        const size_t bytes = static_cast<size_t>(expectedLive) * elemRowBytes;
+                        if (onHost) {
+                            stream.ReadExact(dst, bytes);
+                        } else {
+                            stream.ReadExact(staging.data(), bytes);
+                            sv.ctx->queue().memcpy(dst, staging.data(), bytes).wait();
+                        }
+                    }
+                } else {
+                    const int startTok = len - expectedLive;
+                    const int s0 = startTok % kv.rows;
+                    const int firstPart = std::min(expectedLive, kv.rows - s0);
+                    const int secondPart = expectedLive - firstPart;
+                    for (int h = 0; h < kv.kv_heads; ++h) {
+                        const size_t headBaseRow = static_cast<size_t>(h) * static_cast<size_t>(kv.rows);
+                        const size_t bytes1 = static_cast<size_t>(firstPart) * elemRowBytes;
+                        const size_t bytes2 = static_cast<size_t>(secondPart) * elemRowBytes;
+                        if (onHost) {
+                            stream.ReadExact(basePtr + (headBaseRow + s0) * strideRowBytes, bytes1);
+                            if (bytes2 > 0) stream.ReadExact(basePtr + headBaseRow * strideRowBytes, bytes2);
+                        } else {
+                            stream.ReadExact(staging.data(), bytes1 + bytes2);
+                            sv.ctx->queue().memcpy(basePtr + (headBaseRow + s0) * strideRowBytes, staging.data(), bytes1).wait();
+                            if (bytes2 > 0) {
+                                sv.ctx->queue().memcpy(basePtr + headBaseRow * strideRowBytes, staging.data() + bytes1, bytes2).wait();
+                            }
+                        }
+                    }
+                }
+            };
+
+            readTensorHeads(static_cast<uint8_t*>(kv.k), rowBytes, rowBytes, kv.on_host);
+            readTensorHeads(static_cast<uint8_t*>(kv.v), rowBytes, rowBytes, kv.on_host);
+            if (hasScales) {
+                readTensorHeads(reinterpret_cast<uint8_t*>(kv.k_scale), sizeof(float), sizeof(float), kv.on_host);
+                readTensorHeads(reinterpret_cast<uint8_t*>(kv.v_scale), sizeof(float), sizeof(float), kv.on_host);
+            }
+        }
+        sv.ctx->synchronize();
+    }
+
+    session.currentLen_ = len;
+    session.token_history_ = std::move(restoredHistory);
+    session.DestroyL0Plan();
+    session.kvqsa_state_.reset();
+    for (std::size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
+        if (session.peer_sessions_[p]) {
+            session.peer_sessions_[p]->currentLen_ = len;
+            session.peer_sessions_[p]->DestroyL0Plan();
+            session.peer_sessions_[p]->kvqsa_state_.reset();
+        }
+    }
+    (void)ctx;
+    return len;
 }

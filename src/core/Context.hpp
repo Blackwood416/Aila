@@ -408,6 +408,7 @@ public:
         std::lock_guard<std::mutex> lock(aurex_mu_);
         return static_cast<bool>(aurex_ctx_);
     }
+    size_t trim_aurex_scratch() noexcept;
     void detach_aurex_context() noexcept;
 
     // USM Device memory allocation
@@ -627,6 +628,18 @@ public:
         scratchpad_ = nullptr;
         scratchpad_capacity_ = 0;
         stage.Complete();
+    }
+
+    // Level 1 VRAM Yield trim: releases scratch buffers and trims Aurex scratch
+    // while keeping compiled Aurex L0 pipelines and model weights hot for fast resume.
+    // Caller must destroy all active/cached sessions before invoking.
+    void trim_execution_resources() {
+        clear_precomputed_argmax();
+        clear_cached_device_token();
+        (void)trim_aurex_scratch();
+        free_device(scratchpad_);
+        scratchpad_ = nullptr;
+        scratchpad_capacity_ = 0;
     }
 
     // Zero-allocation 1-shot handoff between native L0 Decode Graph in-graph argmax

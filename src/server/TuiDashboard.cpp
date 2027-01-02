@@ -21,6 +21,9 @@ bool HandleTuiKey(int keyCode, TuiViewState& state, TuiSnapshot* demoTarget) {
     if (keyCode != 'r' && keyCode != 'R') {
         state.confirmRestartPending = false;
     }
+    if (keyCode != 'y' && keyCode != 'Y' && keyCode != 'v' && keyCode != 'V') {
+        state.confirmYieldLevelPending = 0;
+    }
     switch (keyCode) {
     case 'q':
     case 'Q':
@@ -45,6 +48,12 @@ bool HandleTuiKey(int keyCode, TuiViewState& state, TuiSnapshot* demoTarget) {
     case '4':
         state.activeTab = TuiTab::Config;
         state.confirmRestartPending = false;
+        state.statusNotice.clear();
+        return true;
+    case '5':
+        state.activeTab = TuiTab::Cache;
+        state.confirmRestartPending = false;
+        state.confirmYieldLevelPending = 0;
         state.statusNotice.clear();
         return true;
     case ' ':
@@ -101,6 +110,8 @@ bool HandleTuiKey(int keyCode, TuiViewState& state, TuiSnapshot* demoTarget) {
             if (demoTarget) state.logScrollOffset = std::min(state.logScrollOffset, static_cast<int>(demoTarget->logs.size()));
         } else if (state.activeTab == TuiTab::Config) {
             state.configSelectedIndex = std::max(0, state.configSelectedIndex - 1);
+        } else if (state.activeTab == TuiTab::Cache) {
+            state.cacheSelectedIndex = std::max(0, state.cacheSelectedIndex - 1);
         }
         return true;
     case 'j':
@@ -118,6 +129,11 @@ bool HandleTuiKey(int keyCode, TuiViewState& state, TuiSnapshot* demoTarget) {
             ++state.configSelectedIndex;
             if (demoTarget && !demoTarget->config.items.empty()) {
                 state.configSelectedIndex = std::min(state.configSelectedIndex, static_cast<int>(demoTarget->config.items.size()) - 1);
+            }
+        } else if (state.activeTab == TuiTab::Cache) {
+            ++state.cacheSelectedIndex;
+            if (demoTarget && !demoTarget->stateCache.entries.empty()) {
+                state.cacheSelectedIndex = std::min(state.cacheSelectedIndex, static_cast<int>(demoTarget->stateCache.entries.size()) - 1);
             }
         }
         return true;

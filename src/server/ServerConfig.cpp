@@ -128,6 +128,11 @@ bool RestartRequiredConfig::operator==(const RestartRequiredConfig& other) const
            maxDeviceBytes == other.maxDeviceBytes &&
            maxPinnedHostBytes == other.maxPinnedHostBytes &&
            maxSessionHostBytes == other.maxSessionHostBytes &&
+           cacheRamMb == other.cacheRamMb &&
+           cacheDiskMb == other.cacheDiskMb &&
+           cacheDiskMinTokens == other.cacheDiskMinTokens &&
+           cacheDir == other.cacheDir &&
+           vramYieldAutoResume == other.vramYieldAutoResume &&
            env == other.env;
 }
 
@@ -571,6 +576,11 @@ RestartRequiredConfig ExtractRestartRequiredConfig(const ServerOptions& options)
     config.maxDeviceBytes = options.maxDeviceBytes;
     config.maxPinnedHostBytes = options.maxPinnedHostBytes;
     config.maxSessionHostBytes = options.maxSessionHostBytes;
+    config.cacheRamMb = options.cacheRamMb;
+    config.cacheDiskMb = options.cacheDiskMb;
+    config.cacheDiskMinTokens = options.cacheDiskMinTokens;
+    config.cacheDir = options.cacheDir.u8string();
+    config.vramYieldAutoResume = options.vramYieldAutoResume;
     config.env = options.env;
     return config;
 }

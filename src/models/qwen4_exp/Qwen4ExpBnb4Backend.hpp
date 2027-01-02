@@ -277,7 +277,8 @@ class Qwen4ExpBnb4Backend : public IModelBackend,
                             public IResidencyCapability,
                             public IVisionCapability,
                             public IAuxiliaryModelCapability,
-                            public IPipelineParallelCapability {
+                            public IPipelineParallelCapability,
+                            public IStateSnapshotCapability {
     struct SessionOwner {};
 
     struct LayerStateSnapshot {
@@ -546,6 +547,8 @@ public:
     const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
     IPipelineParallelCapability* AsPipelineParallelCapability() noexcept override { return this; }
     const IPipelineParallelCapability* AsPipelineParallelCapability() const noexcept override { return this; }
+    IStateSnapshotCapability* AsStateSnapshotCapability() noexcept override { return this; }
+    const IStateSnapshotCapability* AsStateSnapshotCapability() const noexcept override { return this; }
 
     // ISessionCapability
     bool ValidateAndEstimateSessionMemory(
@@ -622,6 +625,18 @@ public:
         ResumeSession(ctx, static_cast<Session&>(session));
     }
     bool SupportsStateTransfer() const noexcept override { return !is_pipeline_stage(); }
+    // IStateSnapshotCapability (single-GPU + multi-GPU PP logical layer-indexed)
+    bool SupportsStateSnapshot() const noexcept override {
+        return !layers_.empty() && (!is_pipeline_stage() || stage_cfg_.is_first_stage());
+    }
+    aila::state::StateTruncationMode StateSnapshotTruncationMode() const noexcept override {
+        return aila::state::StateTruncationMode::Checkpoints;
+    }
+    StateSnapshotDescriptor DescribeStateSnapshot(const IBackendSession& session) const override;
+    void ExportModelSections(Context& ctx, IBackendSession& session,
+                             aila::state::StateEnvelopeBuilder& builder) override;
+    int ImportModelSections(Context& ctx, IBackendSession& session,
+                            const aila::state::StateEnvelopeReader& reader) override;
     size_t EstimateStateTransferBytes(const IBackendSession& session) const override {
         return EstimateStateTransferBytes(static_cast<const Session&>(session));
     }

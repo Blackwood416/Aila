@@ -3,6 +3,7 @@
 #include "ipc/IpcProtocol.hpp"
 #include "base/ThinkingBudget.hpp"
 #include "base/ToolCallGuard.hpp"
+#include "base/SessionStateEnvelope.hpp"
 #include "base/VisionLimits.hpp"
 
 #include <cstddef>
@@ -29,6 +30,7 @@ enum class Method {
     SessionReset, SessionTruncate,
     WorkerSetLogLevel,
     WorkerMemoryQuery,
+    WorkerTrimMemory,
     SessionVisionEncode, SessionVisionApply,
     SessionExportState, SessionImportState, SessionReleaseTransfer,
 };
@@ -311,6 +313,7 @@ struct Command {
     std::vector<uint32_t> imageByteLengths; // Optional vision_inline_bytes_v1: per-image byte lengths in imageBytes.
     std::vector<std::byte> imageBytes; // Optional vision_inline_bytes_v1: packed encoded image payloads.
     std::string transferKey; // Optional session_state_transfer_v1: named shared memory key.
+    std::string transferFilePath; // Optional state_snapshot_v2: controlled streaming file path.
     uint64_t transferBytes = 0; // Optional session_state_transfer_v1: shared memory payload size.
     uint64_t inferenceId = 0;
     uint32_t prefillChunkSize = 512;
@@ -351,6 +354,8 @@ struct ModelInfo {
     std::vector<std::string> capabilities;
     std::optional<ModelMemoryInfo> memory;
     std::optional<EngineTelemetryMetadata> telemetry;
+    std::string stateFingerprint; // Optional state_snapshot_v2: 64-hex SHA-256 fingerprint.
+    std::optional<aila::state::StateTruncationMode> stateTruncationMode;
 };
 struct SessionInfo {
     uint64_t sessionId = 0;
@@ -374,7 +379,12 @@ struct VisionEncodeInfo {
 struct StateTransferInfo {
     SessionInfo session;
     std::string transferKey;
+    std::string transferFilePath;
     uint64_t transferBytes = 0;
+    std::string stateFingerprint;
+    std::optional<aila::state::StateTruncationMode> truncationMode;
+    std::vector<uint32_t> checkpointLengths;
+    bool hasDraftState = false;
 };
 struct RequestInfo {
     Summary summary;

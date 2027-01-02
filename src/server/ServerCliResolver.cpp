@@ -210,6 +210,16 @@ constexpr CliOptionDef kCliOptions[] = {
      "Reuse exact completed token prefixes, 0/1 (1)"},
     {"--sessions", {}, CliArgKind::Required, "--sessions N",
      "Concurrent request slots, 1..8 (4; up to 8 for multi-GPU PP)"},
+    {"--cache-ram-mb", {}, CliArgKind::Required, "--cache-ram-mb N",
+     "State cache host-RAM budget in MiB, 0..1048576 (8192)"},
+    {"--cache-disk-mb", {}, CliArgKind::Required, "--cache-disk-mb N",
+     "State cache disk persistence budget in MiB, 0..1048576 (16384)"},
+    {"--cache-disk-min-tokens", {}, CliArgKind::Required, "--cache-disk-min-tokens N",
+     "Minimum cached tokens for normal disk persistence, 0..1048576 (32768)"},
+    {"--cache-dir", {}, CliArgKind::Required, "--cache-dir PATH",
+     "State cache disk persistence directory (default: state-cache beside aila-server.json)"},
+    {"--vram-yield-auto-resume", {}, CliArgKind::Required, "--vram-yield-auto-resume 0|1",
+     "Auto-resume workers on inference when suspended without an active lease, 0/1 (1)"},
     {"--decode-batch-size", {}, CliArgKind::Required, "--decode-batch-size N",
      "Compatible decode rows, 1..4 and <= sessions (4)"},
     {"--max-new-tokens", {}, CliArgKind::Required, "--max-new-tokens N",
@@ -616,6 +626,28 @@ CliParseResult ParseServerCliArgs(const std::vector<std::string>& args, ServerOp
         } else if (name == "--decode-batch-size") {
             options.maxDecodeBatchSize = static_cast<uint32_t>(ParseCliUnsigned(value, 1, 4, name));
             result.cliProvided.decodeBatchSize = true;
+        } else if (name == "--cache-ram-mb") {
+            options.cacheRamMb = ParseCliUnsigned(value, 0, 1048576, name);
+            result.cliProvided.cacheRamMb = true;
+        } else if (name == "--cache-disk-mb") {
+            options.cacheDiskMb = ParseCliUnsigned(value, 0, 1048576, name);
+            result.cliProvided.cacheDiskMb = true;
+        } else if (name == "--cache-disk-min-tokens") {
+            options.cacheDiskMinTokens = ParseCliUnsigned(value, 0, 1048576, name);
+            result.cliProvided.cacheDiskMinTokens = true;
+        } else if (name == "--cache-dir") {
+            if (value.empty()) throw std::invalid_argument("Invalid --cache-dir (path cannot be empty)");
+            options.cacheDir = std::filesystem::u8path(std::string(value));
+            result.cliProvided.cacheDir = true;
+        } else if (name == "--vram-yield-auto-resume") {
+            if (value == "1" || value == "on" || value == "true" || value == "yes") {
+                options.vramYieldAutoResume = true;
+            } else if (value == "0" || value == "off" || value == "false" || value == "no") {
+                options.vramYieldAutoResume = false;
+            } else {
+                throw std::invalid_argument("Invalid --vram-yield-auto-resume (expected 0|1|on|off|true|false)");
+            }
+            result.cliProvided.vramYieldAutoResume = true;
         } else if (name == "--max-new-tokens") {
             if (value == "auto") {
                 options.maxNewTokens = 0;
@@ -795,6 +827,13 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
             if (!cliProvided.maxDeviceBytes && filePresence.maxDeviceBytes) options.maxDeviceBytes = fileConfig.restartRequired.maxDeviceBytes;
             if (!cliProvided.maxPinnedHostBytes && filePresence.maxPinnedHostBytes) options.maxPinnedHostBytes = fileConfig.restartRequired.maxPinnedHostBytes;
             if (!cliProvided.maxSessionHostBytes && filePresence.maxSessionHostBytes) options.maxSessionHostBytes = fileConfig.restartRequired.maxSessionHostBytes;
+            if (!cliProvided.cacheRamMb && filePresence.cacheRamMb) options.cacheRamMb = fileConfig.restartRequired.cacheRamMb;
+            if (!cliProvided.cacheDiskMb && filePresence.cacheDiskMb) options.cacheDiskMb = fileConfig.restartRequired.cacheDiskMb;
+            if (!cliProvided.cacheDiskMinTokens && filePresence.cacheDiskMinTokens) options.cacheDiskMinTokens = fileConfig.restartRequired.cacheDiskMinTokens;
+            if (!cliProvided.cacheDir && filePresence.cacheDir && !fileConfig.restartRequired.cacheDir.empty()) {
+                options.cacheDir = std::filesystem::u8path(fileConfig.restartRequired.cacheDir);
+            }
+            if (!cliProvided.vramYieldAutoResume && filePresence.vramYieldAutoResume) options.vramYieldAutoResume = fileConfig.restartRequired.vramYieldAutoResume;
 
             if (!cliProvided.modelId && filePresence.modelId) options.modelId = fileConfig.immediate.modelId;
             if (!cliProvided.logLevel && filePresence.logLevel) options.logLevel = fileConfig.immediate.logLevel;
@@ -890,6 +929,9 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
     if (!IsValidMemorySampleMs(static_cast<uint64_t>(options.memorySampleInterval.count()))) {
         throw std::invalid_argument("--memory-sample-ms must be 0 or 100..60000");
     }
+    if (options.cacheRamMb > 1048576) throw std::invalid_argument("--cache-ram-mb must be in 0..1048576");
+    if (options.cacheDiskMb > 1048576) throw std::invalid_argument("--cache-disk-mb must be in 0..1048576");
+    if (options.cacheDiskMinTokens > 1048576) throw std::invalid_argument("--cache-disk-min-tokens must be in 0..1048576");
     if (!IsValidBackend(options.configuredBackend)) {
         throw std::invalid_argument(
             "--backend must be " + runtime::FormatBackendIdList(true, true));
@@ -1404,6 +1446,11 @@ void ResolveServerStartupOptions(const CliParseResult& parsed, ServerOptions& op
         if (filePresence.maxDeviceBytes) saved.restartRequired.maxDeviceBytes = fileConfig.restartRequired.maxDeviceBytes;
         if (filePresence.maxPinnedHostBytes) saved.restartRequired.maxPinnedHostBytes = fileConfig.restartRequired.maxPinnedHostBytes;
         if (filePresence.maxSessionHostBytes) saved.restartRequired.maxSessionHostBytes = fileConfig.restartRequired.maxSessionHostBytes;
+        if (filePresence.cacheRamMb) saved.restartRequired.cacheRamMb = fileConfig.restartRequired.cacheRamMb;
+        if (filePresence.cacheDiskMb) saved.restartRequired.cacheDiskMb = fileConfig.restartRequired.cacheDiskMb;
+        if (filePresence.cacheDiskMinTokens) saved.restartRequired.cacheDiskMinTokens = fileConfig.restartRequired.cacheDiskMinTokens;
+        if (filePresence.cacheDir) saved.restartRequired.cacheDir = fileConfig.restartRequired.cacheDir;
+        if (filePresence.vramYieldAutoResume) saved.restartRequired.vramYieldAutoResume = fileConfig.restartRequired.vramYieldAutoResume;
         if (filePresence.env) saved.restartRequired.env = fileConfig.restartRequired.env;
 
         options.initialSavedConfig = std::move(saved);
