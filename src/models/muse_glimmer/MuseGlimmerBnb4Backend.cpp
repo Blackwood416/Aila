@@ -2289,14 +2289,40 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
     if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.attn_sdpa += prof_ms(pt0, pt1); pt0 = pt1; }
     forward_proj(layer.o_proj, layer.int4_o_proj, buf_.attn_out, buf_.proj_out);
     if (prof) { ctx.synchronize(); pt1 = ProfClock::now(); s_vp.o_proj += prof_ms(pt0, pt1); pt0 = pt1; }
-    if (!use_fused_norm ||
-        !ops::post_norm_residual_and_rmsnorm_rows_bf16(
-            ctx.queue(),
-            hidden_state.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
-            layer.post_attn_ln_weight->data_as<bf16>(),
-            layer.pre_ff_ln_weight->data_as<bf16>(),
-            buf_.normed.data_as<bf16>(),
-            rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps)) {
+    bool swiglu_q_ready = false;
+    if (use_fused_norm && layer.int4_gate_up_proj.valid()) {
+        const auto& gu = layer.int4_gate_up_proj;
+        const int sw_min = aila::muse::w4a8_int4sym_swiglu_min_rows(81);
+        const bool gu_w4a8_ok =
+            aila::muse::w4a8_int4sym_prefill_enabled() &&
+            rows >= sw_min && gu.group_size == 64 && gu.in_features == H && (H % 64) == 0 &&
+            (gu.scales.dtype() == aila::DType::bf16 || gu.scales.dtype() == aila::DType::f32);
+        if (gu_w4a8_ok) {
+            if (!w4a8_scratch_) w4a8_scratch_ = std::make_unique<aila::muse::W4A8Scratch>();
+            int8_t* s8_ptr = nullptr;
+            float* sc_ptr = nullptr;
+            if (aila::muse::prepare_w4a8_quant_buffers(ctx, *w4a8_scratch_, rows, H, s8_ptr, sc_ptr) &&
+                ops::post_norm_residual_and_rmsnorm_quant_s8_rows_bf16(
+                    ctx.queue(),
+                    hidden_state.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
+                    layer.post_attn_ln_weight->data_as<bf16>(),
+                    layer.pre_ff_ln_weight->data_as<bf16>(),
+                    /*norm_out=*/nullptr, s8_ptr, sc_ptr,
+                    rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps)) {
+                aila::muse::mark_w4a8_quantized(*w4a8_scratch_, buf_.normed.data(), rows, H);
+                swiglu_q_ready = true;
+            }
+        }
+    }
+    if (!swiglu_q_ready &&
+        (!use_fused_norm ||
+         !ops::post_norm_residual_and_rmsnorm_rows_bf16(
+             ctx.queue(),
+             hidden_state.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
+             layer.post_attn_ln_weight->data_as<bf16>(),
+             layer.pre_ff_ln_weight->data_as<bf16>(),
+             buf_.normed.data_as<bf16>(),
+             rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps))) {
         ops::post_norm_residual(ctx, hidden_state, buf_.proj_out, *layer.post_attn_ln_weight,
                                 cfg_.post_norm_eps, buf_.norm_scratch, rows, H);
 
@@ -2331,7 +2357,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
         if (aila::muse::try_w4a8_int4sym_gate_up_swiglu(
                 ctx, *w4a8_scratch_, buf_.normed, gu.packed, gu.scales, buf_.gate,
                 rows, FF, gu.in_features, gu.group_size,
-                /*reuse_quantized_src=*/false, /*min_rows=*/81)) {
+                /*reuse_quantized_src=*/swiglu_q_ready, /*min_rows=*/81)) {
             swiglu_done = true;
         } else if (rows <= kMaxPrefillRowsPerChunk &&
                    gu.group_size == 64 &&
@@ -4232,6 +4258,7 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
 
     const int l_begin = stage_layer_begin();
     const int l_end = stage_layer_end();
+    bool prev_qkv_q_ready = false;
     if (s_vb_lprof) { ctx.synchronize(); lt0 = VbClk::now(); }
     for (int layerIndex = l_begin; layerIndex < l_end; ++layerIndex) {
         auto& layer = layers_[static_cast<std::size_t>(layerIndex)];
@@ -4242,11 +4269,12 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
         if (!skip_in) {
             ops::rms_norm(ctx, buf_.hidden, *layer.input_ln_weight, cfg_.rms_norm_eps,
                           buf_.normed, total_rows, H);
+            prev_qkv_q_ready = false;
         }
         lp_mark(0);
 
         // 1. QKV + attn_gate (Aurex native W4A8, sharing single BF16->S8 quantization across both).
-        forward_proj_vb(layer.int4_qkv_proj, buf_.normed, buf_.qkv, /*reuse=*/false);
+        forward_proj_vb(layer.int4_qkv_proj, buf_.normed, buf_.qkv, /*reuse=*/prev_qkv_q_ready);
         lp_mark(1);
         forward_proj_vb(layer.int4_attn_gate_proj, buf_.normed, buf_.attn_gate, /*reuse=*/true);
         lp_mark(2);
@@ -4421,14 +4449,39 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
         // 3. o_proj + fused post_attn_norm / pre_ff_norm.
         forward_proj_vb(layer.int4_o_proj, buf_.attn_out, buf_.proj_out, /*reuse=*/false);
         lp_mark(4);
-        if (!can_fused_norm ||
-            !ops::post_norm_residual_and_rmsnorm_rows_bf16(
-                ctx.queue(),
-                buf_.hidden.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
-                layer.post_attn_ln_weight->data_as<bf16>(),
-                layer.pre_ff_ln_weight->data_as<bf16>(),
-                buf_.normed.data_as<bf16>(),
-                total_rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps)) {
+        bool vb_gu_q_ready = false;
+        if (can_fused_norm && s_vb_fused_swiglu) {
+            const auto& gu = layer.int4_gate_up_proj;
+            const int sw_min = aila::muse::w4a8_int4sym_swiglu_min_rows(81);
+            const bool gu_w4a8_ok =
+                gu.valid() && total_rows >= sw_min && gu.group_size == 64 &&
+                gu.in_features == H && (H % 64) == 0 &&
+                (gu.scales.dtype() == aila::DType::bf16 || gu.scales.dtype() == aila::DType::f32);
+            if (gu_w4a8_ok) {
+                int8_t* s8_ptr = nullptr;
+                float* sc_ptr = nullptr;
+                if (aila::muse::prepare_w4a8_quant_buffers(ctx, *w4a8_scratch_, total_rows, H, s8_ptr, sc_ptr) &&
+                    ops::post_norm_residual_and_rmsnorm_quant_s8_rows_bf16(
+                        ctx.queue(),
+                        buf_.hidden.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
+                        layer.post_attn_ln_weight->data_as<bf16>(),
+                        layer.pre_ff_ln_weight->data_as<bf16>(),
+                        /*norm_out=*/nullptr, s8_ptr, sc_ptr,
+                        total_rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps)) {
+                    aila::muse::mark_w4a8_quantized(*w4a8_scratch_, buf_.normed.data(), total_rows, H);
+                    vb_gu_q_ready = true;
+                }
+            }
+        }
+        if (!vb_gu_q_ready &&
+            (!can_fused_norm ||
+             !ops::post_norm_residual_and_rmsnorm_rows_bf16(
+                 ctx.queue(),
+                 buf_.hidden.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
+                 layer.post_attn_ln_weight->data_as<bf16>(),
+                 layer.pre_ff_ln_weight->data_as<bf16>(),
+                 buf_.normed.data_as<bf16>(),
+                 total_rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps))) {
             ops::post_norm_residual(ctx, buf_.hidden, buf_.proj_out, *layer.post_attn_ln_weight,
                                     cfg_.post_norm_eps, buf_.norm_scratch, total_rows, H);
             ops::rms_norm(ctx, buf_.hidden, *layer.pre_ff_ln_weight, cfg_.rms_norm_eps,
@@ -4436,14 +4489,14 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
         }
         lp_mark(0);
 
-        // 4-5. Fused Gate+Up+SwiGLU (W4A8 at M>=81, Aurex fused W4A16 at M<=80) -> mlp_down.
+        // 4-5. Fused Gate+Up+SwiGLU (W4A8 at M>=sw_min, Aurex fused W4A16 otherwise) -> mlp_down.
         bool swiglu_done = false;
         if (s_vb_fused_swiglu) {
             const auto& gu = layer.int4_gate_up_proj;
             swiglu_done = aila::muse::try_w4a8_int4sym_gate_up_swiglu(
                 ctx, *w4a8_scratch_, buf_.normed, gu.packed, gu.scales,
                 buf_.gate, total_rows, FF, H, gu.group_size,
-                /*reuse_quantized_src=*/false, /*min_rows=*/81);
+                /*reuse_quantized_src=*/vb_gu_q_ready, /*min_rows=*/81);
             if (!swiglu_done && gu.group_size == 64 &&
                 (gu.out_features % 256) == 0 && (gu.in_features % 64) == 0 &&
                 (reinterpret_cast<std::uintptr_t>(buf_.normed.data()) & 63u) == 0 &&
@@ -4484,25 +4537,49 @@ void MuseGlimmerBnb4Backend::run_verify_batch_stage(
         }
         lp_mark(6);
 
-        // 6. post_ff_norm + residual (+ fused next input_ln_weight).
+        // 6. post_ff_norm + residual (+ fused next input_ln_weight [+ INT8 quant for next QKV/gate]).
         const bool has_next = (layerIndex + 1 < l_end);
         const Tensor* next_in_ln =
             (can_fused_norm && has_next) ? layers_[static_cast<size_t>(layerIndex + 1)].input_ln_weight : nullptr;
+        prev_qkv_q_ready = false;
+        if (can_fused_norm && next_in_ln) {
+            const auto& nqkv = layers_[static_cast<std::size_t>(layerIndex + 1)].int4_qkv_proj;
+            const bool nqkv_w4a8_ok =
+                nqkv.valid() && total_rows >= 16 && nqkv.group_size == 64 &&
+                nqkv.in_features == H && (H % 64) == 0 &&
+                (nqkv.scales.dtype() == aila::DType::bf16 || nqkv.scales.dtype() == aila::DType::f32);
+            if (nqkv_w4a8_ok) {
+                int8_t* s8_ptr = nullptr;
+                float* sc_ptr = nullptr;
+                if (aila::muse::prepare_w4a8_quant_buffers(ctx, *w4a8_scratch_, total_rows, H, s8_ptr, sc_ptr) &&
+                    ops::post_norm_residual_and_rmsnorm_quant_s8_rows_bf16(
+                        ctx.queue(),
+                        buf_.hidden.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
+                        layer.post_ff_ln_weight->data_as<bf16>(),
+                        next_in_ln->data_as<bf16>(),
+                        /*norm_out=*/nullptr, s8_ptr, sc_ptr,
+                        total_rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps)) {
+                    aila::muse::mark_w4a8_quantized(*w4a8_scratch_, buf_.normed.data(), total_rows, H);
+                    prev_qkv_q_ready = true;
+                }
+            }
+        }
         const bool fused_post_ff =
-            can_fused_norm &&
-            (next_in_ln
-                 ? ops::post_norm_residual_and_rmsnorm_rows_bf16(
-                       ctx.queue(),
-                       buf_.hidden.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
-                       layer.post_ff_ln_weight->data_as<bf16>(),
-                       next_in_ln->data_as<bf16>(),
-                       buf_.normed.data_as<bf16>(),
-                       total_rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps)
-                 : ops::post_norm_residual_rows_bf16(
-                       ctx.queue(),
-                       buf_.hidden.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
-                       layer.post_ff_ln_weight->data_as<bf16>(),
-                       total_rows, H, cfg_.post_norm_eps));
+            prev_qkv_q_ready ||
+            (can_fused_norm &&
+             (next_in_ln
+                  ? ops::post_norm_residual_and_rmsnorm_rows_bf16(
+                        ctx.queue(),
+                        buf_.hidden.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
+                        layer.post_ff_ln_weight->data_as<bf16>(),
+                        next_in_ln->data_as<bf16>(),
+                        buf_.normed.data_as<bf16>(),
+                        total_rows, H, cfg_.post_norm_eps, cfg_.rms_norm_eps)
+                  : ops::post_norm_residual_rows_bf16(
+                        ctx.queue(),
+                        buf_.hidden.data_as<bf16>(), buf_.proj_out.data_as<bf16>(),
+                        layer.post_ff_ln_weight->data_as<bf16>(),
+                        total_rows, H, cfg_.post_norm_eps)));
         if (!fused_post_ff) {
             ops::post_norm_residual(ctx, buf_.hidden, buf_.proj_out, *layer.post_ff_ln_weight,
                                     cfg_.post_norm_eps, buf_.norm_scratch, total_rows, H);

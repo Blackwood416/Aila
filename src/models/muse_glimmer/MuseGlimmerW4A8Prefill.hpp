@@ -32,6 +32,28 @@ private:
 // Controlled by AILA_MUSE_W4A8_PREFILL (default 1).
 bool w4a8_int4sym_prefill_enabled() noexcept;
 
+// Controlled by AILA_MUSE_FUSE_NORM_QUANT (default 1).
+bool w4a8_fuse_norm_quant_enabled() noexcept;
+
+// Controlled by AILA_MUSE_W4A8_SWIGLU_MIN_M (default 33).
+int w4a8_int4sym_swiglu_min_rows(int fallback_min_rows) noexcept;
+
+// Ensures 64B-aligned activation scratch buffers for fused norm+quant_s8 producers.
+bool prepare_w4a8_quant_buffers(
+    Context& ctx,
+    W4A8Scratch& scratch,
+    int rows,
+    int in_features,
+    int8_t*& out_s8,
+    float*& out_scales);
+
+// Records that scratch now holds fresh quantized activations for (src_ptr, rows, in_features).
+void mark_w4a8_quantized(
+    W4A8Scratch& scratch,
+    const void* src_ptr,
+    int rows,
+    int in_features) noexcept;
+
 // Runs Aurex native W4A8 (s8 x s4 g64) GEMM:
 //   out_bf16[rows, out_features] = in_bf16[rows, in_features] @ w_packed^T * scales.
 // When reuse_quantized_src is true and scratch holds the quantized activation for

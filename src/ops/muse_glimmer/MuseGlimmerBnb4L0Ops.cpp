@@ -2509,6 +2509,145 @@ struct MusePostNormResidualRowsL0Kernel {
     }
 };
 
+struct MusePostNormResidualAndRmsNormQuantS8RowsL0Kernel {
+    bf16* hidden;
+    const bf16* sublayer;
+    const bf16* post_w;
+    const bf16* next_w;
+    bf16* norm_out;     // optional: may be nullptr when caller consumes s8_out only
+    int8_t* s8_out;
+    float* row_scales;
+    int H;
+    float post_eps;
+    float next_eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const size_t row = item.get_group(0);
+        const size_t roff = row * static_cast<size_t>(H);
+        bf16* hr = hidden + roff;
+        const bf16* sr = sublayer + roff;
+        bf16* or_ = norm_out ? (norm_out + roff) : nullptr;
+        int8_t* qr = s8_out + roff;
+
+        auto grp = item.get_group();
+        auto sg = item.get_sub_group();
+        auto smem = sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(grp);
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int sg_lane = static_cast<int>(sg.get_local_linear_id());
+
+        auto wg_rsqrt = [&](float sum_sq, float eps) -> float {
+            sum_sq = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+            if (sg_lane == 0) (*smem)[sg_id] = sum_sq;
+            item.barrier(sycl::access::fence_space::local_space);
+            if (sg_id == 0) {
+                const float total = sycl::reduce_over_group(sg, (*smem)[sg_lane], sycl::plus<float>());
+                if (sg_lane == 0) (*smem)[0] = sycl::rsqrt(total / static_cast<float>(H) + eps);
+            }
+            item.barrier(sycl::access::fence_space::local_space);
+            return (*smem)[0];
+        };
+
+        auto wg_max = [&](float v) -> float {
+            v = sycl::reduce_over_group(sg, v, sycl::maximum<float>());
+            if (sg_lane == 0) (*smem)[sg_id] = v;
+            item.barrier(sycl::access::fence_space::local_space);
+            if (sg_id == 0) {
+                const float total = sycl::reduce_over_group(sg, (*smem)[sg_lane], sycl::maximum<float>());
+                if (sg_lane == 0) (*smem)[0] = total;
+            }
+            item.barrier(sycl::access::fence_space::local_space);
+            return (*smem)[0];
+        };
+
+        using vec8_t = sycl::vec<bf16, 8>;
+        using vec8_i8_t = sycl::vec<int8_t, 8>;
+        const int n8 = H >> 3;
+        auto* h8 = reinterpret_cast<vec8_t*>(hr);
+        const auto* s8 = reinterpret_cast<const vec8_t*>(sr);
+        const auto* pw8 = reinterpret_cast<const vec8_t*>(post_w);
+        const auto* nw8 = reinterpret_cast<const vec8_t*>(next_w);
+        auto* o8 = or_ ? reinterpret_cast<vec8_t*>(or_) : nullptr;
+        auto* q8 = reinterpret_cast<vec8_i8_t*>(qr);
+
+        constexpr int kMaxV = 4; // supports H <= 8192 (Muse-Glimmer H=6656 -> n8=832)
+        vec8_t sv_reg[kMaxV];
+        vec8_t hv_reg[kMaxV];
+        vec8_t ov_reg[kMaxV];
+        float sum_s = 0.0f;
+        #pragma unroll
+        for (int t = 0; t < kMaxV; ++t) {
+            const int i = lid + t * 256;
+            if (i < n8) {
+                sv_reg[t] = s8[i];
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const float f = static_cast<float>(sv_reg[t][k]);
+                    sum_s = sycl::fma(f, f, sum_s);
+                }
+            }
+        }
+        const float inv_post = wg_rsqrt(sum_s, post_eps);
+        float sum_h = 0.0f;
+        #pragma unroll
+        for (int t = 0; t < kMaxV; ++t) {
+            const int i = lid + t * 256;
+            if (i < n8) {
+                const vec8_t hv = h8[i];
+                const vec8_t pw = pw8[i];
+                vec8_t nh;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const bf16 nrm = bf16(static_cast<float>(sv_reg[t][k]) * inv_post * static_cast<float>(pw[k]));
+                    const bf16 res = bf16(static_cast<float>(hv[k]) + static_cast<float>(nrm));
+                    nh[k] = res;
+                    const float f = static_cast<float>(res);
+                    sum_h = sycl::fma(f, f, sum_h);
+                }
+                hv_reg[t] = nh;
+                h8[i] = nh;
+            }
+        }
+        const float inv_next = wg_rsqrt(sum_h, next_eps);
+        float local_max = 0.0f;
+        #pragma unroll
+        for (int t = 0; t < kMaxV; ++t) {
+            const int i = lid + t * 256;
+            if (i < n8) {
+                const vec8_t nw = nw8[i];
+                vec8_t ov;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const bf16 y = bf16(static_cast<float>(hv_reg[t][k]) * inv_next * static_cast<float>(nw[k]));
+                    ov[k] = y;
+                    const float af = sycl::fabs(static_cast<float>(y));
+                    local_max = (af > local_max) ? af : local_max;
+                }
+                ov_reg[t] = ov;
+                if (o8) o8[i] = ov;
+            }
+        }
+        const float row_max = wg_max(local_max);
+        const float scale = (row_max > 0.0f) ? (row_max / 127.0f) : 1.0f;
+        const float inv_scale = (row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+        if (lid == 0) row_scales[row] = scale;
+        #pragma unroll
+        for (int t = 0; t < kMaxV; ++t) {
+            const int i = lid + t * 256;
+            if (i < n8) {
+                vec8_i8_t qv;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    float q = sycl::rint(static_cast<float>(ov_reg[t][k]) * inv_scale);
+                    q = sycl::fmin(sycl::fmax(q, -127.0f), 127.0f);
+                    qv[k] = static_cast<int8_t>(static_cast<int32_t>(q));
+                }
+                q8[i] = qv;
+            }
+        }
+    }
+};
+
 struct MusePostNormResidualAndRmsNormRowsL0Kernel {
     bf16* hidden;
     const bf16* sublayer;
@@ -3440,6 +3579,34 @@ bool post_norm_residual_and_rmsnorm_rows_bf16(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * 256u), sycl::range<1>(256u)),
         MusePostNormResidualAndRmsNormRowsL0Kernel{
             hidden, sublayer, post_w, next_w, norm_out, hidden_size, post_eps, next_eps});
+    return true;
+}
+
+bool post_norm_residual_and_rmsnorm_quant_s8_rows_bf16(
+    sycl::queue& q,
+    bf16* hidden, const bf16* sublayer, const bf16* post_w,
+    const bf16* next_w, bf16* norm_out, int8_t* s8_out, float* row_scales,
+    int rows, int hidden_size, float post_eps, float next_eps) {
+    if (!hidden || !sublayer || !post_w || !next_w || !s8_out || !row_scales ||
+        rows < 1 || hidden_size <= 0 || hidden_size > 8192 || (hidden_size & 63) != 0) {
+        return false;
+    }
+    const std::uintptr_t mask =
+        reinterpret_cast<std::uintptr_t>(hidden) |
+        reinterpret_cast<std::uintptr_t>(sublayer) |
+        reinterpret_cast<std::uintptr_t>(post_w) |
+        reinterpret_cast<std::uintptr_t>(next_w) |
+        reinterpret_cast<std::uintptr_t>(norm_out) |
+        reinterpret_cast<std::uintptr_t>(s8_out) |
+        reinterpret_cast<std::uintptr_t>(row_scales);
+    if ((mask & 15u) != 0u) {
+        return false;
+    }
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * 256u), sycl::range<1>(256u)),
+        MusePostNormResidualAndRmsNormQuantS8RowsL0Kernel{
+            hidden, sublayer, post_w, next_w, norm_out, s8_out, row_scales,
+            hidden_size, post_eps, next_eps});
     return true;
 }
 

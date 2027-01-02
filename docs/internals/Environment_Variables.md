@@ -691,6 +691,7 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_MUSE_FAST_PREFILL_ATTN` | bool | `1` | Use fused GQA16 prefill attention kernel on MuseGlimmerBnb4Backend. |
 | `AILA_MUSE_FAST_VERIFY_ATTN` | bool | `1` | Use fused GQA16 verify attention kernel on MuseGlimmerBnb4Backend. |
 | `AILA_MUSE_FUSED_NORM` | bool | `1` | Fuse post-norm and residual add in MuseGlimmerBnb4Backend verify batch. |
+| `AILA_MUSE_FUSE_NORM_QUANT` | bool | `1` | Fuse per-row symmetric INT8 activation quantization into `post_norm_residual_and_rmsnorm` for W4A8 `VerifyBatch` and prefill. |
 | `AILA_MUSE_FUSED_PREFILL_NORM` | bool | `1` | Fuse post-norm and residual add in MuseGlimmerBnb4Backend prefill. |
 | `AILA_MUSE_FUSED_PREFILL_PREP` | bool | `1` | Fuse QK-norm, RoPE, and KV write during MuseGlimmerBnb4Backend prefill. |
 | `AILA_MUSE_HOST_EMBED` | bool | `auto` | Keep MuseGlimmer embedding table in host RAM for large models. |

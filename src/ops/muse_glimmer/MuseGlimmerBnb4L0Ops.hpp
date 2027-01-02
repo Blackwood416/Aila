@@ -187,6 +187,15 @@ bool post_norm_residual_and_rmsnorm_rows_bf16(
     const bf16* next_w, bf16* norm_out,
     int rows, int hidden_size, float post_eps, float next_eps);
 
+// Fused post_norm_residual + next rms_norm + per-row symmetric INT8 quantization
+// (bit-exact with Aurex quantize_bf16_to_s8_per_row: rint(x * 127 / max|x|)).
+// norm_out may be nullptr when callers only consume s8_out + row_scales.
+bool post_norm_residual_and_rmsnorm_quant_s8_rows_bf16(
+    sycl::queue& q,
+    bf16* hidden, const bf16* sublayer, const bf16* post_w,
+    const bf16* next_w, bf16* norm_out, int8_t* s8_out, float* row_scales,
+    int rows, int hidden_size, float post_eps, float next_eps);
+
 struct MuseVerifyBatchBf16Slots {
     static constexpr int kMaxSlots = 4;
     static constexpr int kMaxTreeNodes = 16;
