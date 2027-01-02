@@ -2050,13 +2050,7 @@
       let buffer = '';
       let streamDone = false;
 
-      while (!streamDone) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() || '';
-
+      const processSseLines = (lines) => {
         let batchDirty = false;
         for (const rawLine of lines) {
           const line = rawLine.trim();
@@ -2109,6 +2103,23 @@
         if (batchDirty) {
           scheduleLiveAssistantDom(session.id, streamCtx);
         }
+      };
+
+      while (!streamDone) {
+        const { value, done } = await reader.read();
+        if (done) {
+          buffer += decoder.decode();
+          if (buffer) {
+            const trailingLines = buffer.split(/\r?\n/);
+            buffer = '';
+            processSseLines(trailingLines);
+          }
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || '';
+        processSseLines(lines);
       }
     } catch (err) {
       if (err && err.name === 'AbortError') {
