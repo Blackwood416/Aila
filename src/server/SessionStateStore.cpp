@@ -824,6 +824,27 @@ uint64_t SessionStateStore::AdoptStagedFile(StateStoreRequest req,
     DeleteOrDeferFiles(filesToDelete);
     if (entryId == 0) return 0;
 
+    // RAII guard ensures diskPendingBytes_ is never leaked on exception and never
+    // underflows/corrupts a newer storeGeneration_ after concurrent Configure/Clear.
+    struct PendingBytesGuard {
+        SessionStateStore* self;
+        uint64_t expectedGen;
+        size_t bytes;
+        bool active = true;
+        void ReleaseLocked() noexcept {
+            if (!active) return;
+            if (self->storeGeneration_ == expectedGen) {
+                self->diskPendingBytes_ -= (std::min)(self->diskPendingBytes_, bytes);
+            }
+            active = false;
+        }
+        ~PendingBytesGuard() {
+            if (!active) return;
+            std::lock_guard<std::mutex> lock(self->mutex_);
+            ReleaseLocked();
+        }
+    } pendingGuard{this, adoptGen, payloadBytes};
+
     if (!AtomicRenameReplace(stagingFilePath, finalStatePath) ||
         !WriteMetaFileAtomic(metaTmpPath, finalMetaPath, entryId, req.fingerprint, req.tokens,
                              req.imageSpans, req.truncationMode, req.checkpointLengths,
@@ -832,7 +853,7 @@ uint64_t SessionStateStore::AdoptStagedFile(StateStoreRequest req,
                              req.hasDraftState, payloadBytes, checksum, nowMs)) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            diskPendingBytes_ -= (std::min)(diskPendingBytes_, payloadBytes);
+            pendingGuard.ReleaseLocked();
         }
         DeleteOrDeferFiles({finalStatePath, metaTmpPath, finalMetaPath});
         NoteSpillFailure();
@@ -843,7 +864,7 @@ uint64_t SessionStateStore::AdoptStagedFile(StateStoreRequest req,
     bool committed = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        diskPendingBytes_ -= (std::min)(diskPendingBytes_, payloadBytes);
+        pendingGuard.ReleaseLocked();
         if (adoptGen != storeGeneration_ || !config_.enabled) {
             postFilesToDelete.push_back(finalStatePath);
             postFilesToDelete.push_back(finalMetaPath);
@@ -1203,7 +1224,7 @@ bool SessionStateStore::SetPinned(uint64_t id, bool pinned) {
             rw.needed = true;
             rw.metaFinal = it->second.diskMetaPath;
             rw.metaTmp = it->second.diskMetaPath;
-            rw.metaTmp += ".pin.tmp";
+            rw.metaTmp += ".pin." + std::to_string(stagingSeq_.fetch_add(1, std::memory_order_relaxed) + 1) + ".tmp";
             rw.id = it->second.id;
             rw.fingerprint = it->second.fingerprint;
             rw.tokens = it->second.tokens;
@@ -1220,10 +1241,26 @@ bool SessionStateStore::SetPinned(uint64_t id, bool pinned) {
         }
     }
     if (rw.needed) {
-        (void)WriteMetaFileAtomic(rw.metaTmp, rw.metaFinal, rw.id, rw.fingerprint, rw.tokens,
-                                  rw.spans, rw.truncMode, rw.checkpoints, rw.priority, rw.pinned,
-                                  rw.yieldPreserved, rw.hasDraftState, rw.payloadBytes,
-                                  rw.payloadChecksum, rw.createdAtMs);
+        // Serialize metadata rewrites and re-verify entry is still live on disk before publishing,
+        // preventing concurrent SetPinned collisions or resurrecting an evicted entry's .meta file.
+        std::lock_guard<std::mutex> metaLock(metaWriteMutex_);
+        bool stillLive = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = entries_.find(rw.id);
+            if (it != entries_.end() && it->second.onDisk && it->second.diskMetaPath == rw.metaFinal) {
+                rw.pinned = it->second.pinned;
+                rw.priority = it->second.priority;
+                rw.yieldPreserved = it->second.yieldPreserved;
+                stillLive = true;
+            }
+        }
+        if (stillLive) {
+            (void)WriteMetaFileAtomic(rw.metaTmp, rw.metaFinal, rw.id, rw.fingerprint, rw.tokens,
+                                      rw.spans, rw.truncMode, rw.checkpoints, rw.priority, rw.pinned,
+                                      rw.yieldPreserved, rw.hasDraftState, rw.payloadBytes,
+                                      rw.payloadChecksum, rw.createdAtMs);
+        }
     }
     return true;
 }

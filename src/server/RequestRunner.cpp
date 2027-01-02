@@ -1485,8 +1485,10 @@ void RequestRun::Execute() noexcept {
                     service->ObserveWorkerBound(this, *boundWorkerIndex);
                     session = std::move(acquired.session);
                     if (session) {
-                        // Spill displaced L1 victim to L2/L3 before Reset destroys its KV state.
-                        if (acquired.commonPrefix == 0 && !acquired.cachedTokenIds.empty() &&
+                        // Spill displaced L1 victim to L2/L3 before Reset/Truncate destroys significant KV state.
+                        const bool significantLoss = (acquired.commonPrefix == 0) ||
+                            (acquired.cachedTokenIds.size() > acquired.commonPrefix + 128);
+                        if (significantLoss && !acquired.cachedTokenIds.empty() &&
                             service->Pool().ShouldAttemptSpill(
                                 *boundWorkerIndex, acquired.cachedTokenIds.size(), !acquired.cachedImageSpans.empty())) {
                             const auto spillPrio = acquired.locked
@@ -1567,10 +1569,14 @@ void RequestRun::Execute() noexcept {
                                     truncRestored = 0;
                                     service->Pool().NoteStateRestoreFailure();
                                 }
-                            } else if (cachedPromptTokens == 0) {
+                            } else {
+                                // Backend import may have reset or partially overwritten the session before
+                                // failing; unconditionally reset and drop any prior L1 prefix accounting.
                                 try { (void)session->Reset(budget); } catch (...) {}
+                                cachedPromptTokens = 0;
                                 lcpTokens = 0;
                                 truncRestored = 0;
+                                SetSessionLocked(false);
                             }
                         }
                     }
@@ -2199,6 +2205,7 @@ bool RequestRunner::LaunchWorkersForScope(YieldScope scope,
                 : 1;
             clientOptions.limits.maxGeneratedTokens = negotiatedMaxGenerated;
             clientOptions.limits.maxPrefillChunkSize = std::min(options.prefillChunkSize, options.contextTokens);
+            clientOptions.stateCacheDir = workerPool_.StateCacheConfigSnapshot().diskDir;
             clientOptions.limits.maxOutstandingTokens = std::max(clientOptions.limits.maxOutstandingTokens,
                 uint64_t(options.maxSessions) * (options.contextTokens + negotiatedMaxGenerated));
             if (options.contextTokens > wire::hard_limits().maxPromptTokens) {
@@ -4313,14 +4320,15 @@ LifecycleOpResult RequestRunner::HandleRuntimeYield(std::string_view body) {
             req.cancelOnDrainTimeout = json["cancel_on_drain_timeout"].asBool();
         }
         if (json.isMember("drain_timeout_ms")) {
-            if (!json["drain_timeout_ms"].isUInt64() && !json["drain_timeout_ms"].isInt64()) {
-                throw ApiError(400, "invalid_parameter", "drain_timeout_ms must be integer", "drain_timeout_ms");
+            const auto& v = json["drain_timeout_ms"];
+            if (!v.isUInt64()) {
+                throw ApiError(400, "invalid_parameter", "drain_timeout_ms must be a non-negative integer", "drain_timeout_ms");
             }
-            const int64_t rawMs = json["drain_timeout_ms"].asInt64();
-            if (rawMs < 0 || rawMs > 600000) {
+            const uint64_t rawMs = v.asUInt64();
+            if (rawMs > 600000u) {
                 throw ApiError(400, "invalid_parameter", "drain_timeout_ms must be between 0 and 600000", "drain_timeout_ms");
             }
-            req.drainTimeoutMs = static_cast<uint64_t>(rawMs);
+            req.drainTimeoutMs = rawMs;
         }
         if (json.isMember("allow_state_loss")) {
             if (!json["allow_state_loss"].isBool()) throw ApiError(400, "invalid_parameter", "allow_state_loss must be boolean", "allow_state_loss");
@@ -4337,14 +4345,16 @@ LifecycleOpResult RequestRunner::HandleRuntimeYield(std::string_view body) {
             req.autoResume = json["auto_resume"].asBool();
         }
         if (json.isMember("lease_ttl_ms")) {
-            if (!json["lease_ttl_ms"].isUInt64() && !json["lease_ttl_ms"].isInt64()) {
-                throw ApiError(400, "invalid_parameter", "lease_ttl_ms must be integer", "lease_ttl_ms");
+            const auto& v = json["lease_ttl_ms"];
+            if (!v.isUInt64()) {
+                throw ApiError(400, "invalid_parameter", "lease_ttl_ms must be a non-negative integer", "lease_ttl_ms");
             }
-            const int64_t rawTtl = json["lease_ttl_ms"].asInt64();
-            if (rawTtl < 0 || rawTtl > 86400000) {
+            const uint64_t rawTtl = v.asUInt64();
+            if (rawTtl > 86400000u) {
                 throw ApiError(400, "invalid_parameter", "lease_ttl_ms must be between 0 and 86400000", "lease_ttl_ms");
             }
-            req.leaseTtlMs = static_cast<uint64_t>(rawTtl);
+            req.leaseTtlMs = rawTtl;
+            req.leaseTtlExplicit = true;
         }
         if (json.isMember("reason")) {
             if (!json["reason"].isString()) throw ApiError(400, "invalid_parameter", "reason must be string", "reason");
@@ -4375,14 +4385,15 @@ LifecycleOpResult RequestRunner::HandleRuntimeResume(std::string_view body) {
             req.restoreSessions = *parsed;
         }
         if (json.isMember("timeout_ms")) {
-            if (!json["timeout_ms"].isUInt64() && !json["timeout_ms"].isInt64()) {
-                throw ApiError(400, "invalid_parameter", "timeout_ms must be integer", "timeout_ms");
+            const auto& v = json["timeout_ms"];
+            if (!v.isUInt64()) {
+                throw ApiError(400, "invalid_parameter", "timeout_ms must be a non-negative integer", "timeout_ms");
             }
-            const int64_t rawTo = json["timeout_ms"].asInt64();
-            if (rawTo < 1000 || rawTo > 600000) {
+            const uint64_t rawTo = v.asUInt64();
+            if (rawTo < 1000u || rawTo > 600000u) {
                 throw ApiError(400, "invalid_parameter", "timeout_ms must be between 1000 and 600000", "timeout_ms");
             }
-            req.timeoutMs = static_cast<uint64_t>(rawTo);
+            req.timeoutMs = rawTo;
         }
     }
     return runtimeLifecycle_.Resume(req);

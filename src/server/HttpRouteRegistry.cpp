@@ -239,6 +239,11 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
                         (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspended", ensure.detail.empty() ? "Runtime unavailable" : ensure.detail).ToJson(), 503));
                         return;
                     }
+                    if (runner->MediaJobs().IsCancelRequested(jobId)) {
+                        runner->MediaJobs().MarkCancelled(jobId, "runtime_suspending");
+                        (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspending", "Request cancelled for VRAM yield").ToJson(), 503));
+                        return;
+                    }
                     asr = runner->AsrWorker();
                     if (!asr) {
                         runner->MediaJobs().MarkFailed(jobId, "model_not_loaded");
@@ -327,6 +332,11 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
                     if (ensure.outcome != EnsureActiveOutcome::Ready) {
                         runner->MediaJobs().MarkFailed(jobId, "runtime_suspended");
                         (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspended", ensure.detail.empty() ? "Runtime unavailable" : ensure.detail).ToJson(), 503));
+                        return;
+                    }
+                    if (runner->MediaJobs().IsCancelRequested(jobId)) {
+                        runner->MediaJobs().MarkCancelled(jobId, "runtime_suspending");
+                        (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspending", "Request cancelled for VRAM yield").ToJson(), 503));
                         return;
                     }
                     align = runner->AlignWorker();
@@ -420,6 +430,11 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
                         (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspended", ensure.detail.empty() ? "Runtime unavailable" : ensure.detail).ToJson(), 503));
                         return;
                     }
+                    if (runner->MediaJobs().IsCancelRequested(jobId)) {
+                        runner->MediaJobs().MarkCancelled(jobId, "runtime_suspending");
+                        (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspending", "Request cancelled for VRAM yield").ToJson(), 503));
+                        return;
+                    }
                     tts = runner->TtsWorker();
                     if (!tts) {
                         runner->MediaJobs().MarkFailed(jobId, "model_not_loaded");
@@ -497,6 +512,11 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
                     if (ensure.outcome != EnsureActiveOutcome::Ready) {
                         runner->MediaJobs().MarkFailed(jobId, "runtime_suspended");
                         (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspended", ensure.detail.empty() ? "Runtime unavailable" : ensure.detail).ToJson(), 503));
+                        return;
+                    }
+                    if (runner->MediaJobs().IsCancelRequested(jobId)) {
+                        runner->MediaJobs().MarkCancelled(jobId, "runtime_suspending");
+                        (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspending", "Request cancelled for VRAM yield").ToJson(), 503));
                         return;
                     }
                     yolo = runner->YoloWorker();

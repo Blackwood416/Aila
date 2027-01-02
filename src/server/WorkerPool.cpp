@@ -560,6 +560,7 @@ SessionPreserveSummary WorkerPool::PreserveAllCachedSessionsForYield(const Yield
     }
     if (req.snapshotTier == YieldSnapshotTier::Disk) {
         (void)stateStore_.FlushAllToDisk(/*includeShort=*/true);
+        stateStore_.WaitDiskIdle();
         // Only drop RAM copies for entries that are durably present on disk; never discard un-flushed entries.
         (void)stateStore_.DemoteDiskBackedRam();
     } else if (summary.preservedSessions > 0) {

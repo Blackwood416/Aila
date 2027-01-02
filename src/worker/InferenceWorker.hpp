@@ -84,6 +84,8 @@ public:
 };
 
 std::unique_ptr<InferenceModelFactory> MakeSharedInferenceModelFactory();
+// Sets process-wide allowed directory prefix for direct file state export/import confinement.
+void SetAllowedStateCacheDir(const std::string& dirUtf8);
 
 struct InferenceWorkerOutput {
     ipc::Frame frame;

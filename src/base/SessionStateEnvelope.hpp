@@ -491,10 +491,14 @@ inline bool IsValidTransferFilePath(std::string_view path) noexcept {
     if (path.find('\0') != std::string_view::npos) return false;
     try {
         const auto p = std::filesystem::u8path(std::string(path));
+#ifdef _WIN32
         const bool looksWinAbs = path.size() >= 3 &&
             ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
             path[1] == ':' && (path[2] == '/' || path[2] == '\\');
         if (!p.is_absolute() && !looksWinAbs) return false;
+#else
+        if (!p.is_absolute()) return false;
+#endif
         for (const auto& part : p) {
             if (part == "..") return false;
         }
@@ -510,6 +514,34 @@ inline bool IsAllowedStateFileExtension(std::string_view path) noexcept {
     try {
         const auto ext = std::filesystem::u8path(std::string(path)).extension().u8string();
         return ext == ".state" || ext == ".tmp";
+    } catch (...) {
+        return false;
+    }
+}
+
+inline bool IsPathWithinDirectory(const std::filesystem::path& filePath,
+                                  const std::filesystem::path& allowedDir) noexcept {
+    if (allowedDir.empty()) return true;
+    try {
+        std::error_code ec1, ec2;
+        const auto canonDir = std::filesystem::weakly_canonical(allowedDir, ec1);
+        const auto canonFile = std::filesystem::weakly_canonical(filePath, ec2);
+        if (ec1 || ec2 || canonDir.empty() || canonFile.empty()) return false;
+        auto dit = canonDir.begin();
+        auto fit = canonFile.begin();
+        for (; dit != canonDir.end(); ++dit, ++fit) {
+            if (fit == canonFile.end()) return false;
+#ifdef _WIN32
+            auto a = dit->u8string();
+            auto b = fit->u8string();
+            for (char& ch : a) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            for (char& ch : b) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            if (a != b) return false;
+#else
+            if (*dit != *fit) return false;
+#endif
+        }
+        return fit != canonFile.end();
     } catch (...) {
         return false;
     }

@@ -2330,6 +2330,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             fp.Update("|");
             fp.Update(aila::env::read_string("AILA_MUSE_GLOBAL_KV_INT8", ""));
             fp.Update("|");
+            fp.Update(aila::env::read_string("AILA_QSA_COMPRESSED_K", ""));
+            fp.Update("|");
             const std::string loraDirStr = aila::env::read_string("AILA_LORA_DIR", "");
             fp.Update(loraDirStr);
             fp.Update("\n");
@@ -2340,6 +2342,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 const auto fsz = std::filesystem::file_size(filePath, ec);
                 if (ec) return;
                 fp.Update(filePath.filename().u8string());
+                fp.Update("\0");
                 fp.UpdateU64(static_cast<uint64_t>(fsz));
                 std::ifstream in(filePath, std::ios::binary);
                 if (!in.is_open()) return;
@@ -2406,7 +2409,8 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 }
                 std::sort(loraShards.begin(), loraShards.end());
                 for (const auto& shard : loraShards) {
-                    hashSafetensorsHeader(shard);
+                    // Hash actual LoRA weight payload (not just JSON header) so same-rank adapters never collide.
+                    hashFileSmall(shard, 64u << 20);
                 }
             }
             loaded->stateFingerprintBytes = fp.FinalBytes();

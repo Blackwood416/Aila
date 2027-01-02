@@ -82,6 +82,8 @@ struct InferenceClientOptions {
     // Per-child environment deltas (explicit set and unset) applied in order
     // after environmentOverrides without mutating the parent process environment.
     std::vector<EnvironmentDelta> environmentDeltas;
+    // Optional state cache directory passed via --state-cache-dir to confine worker file transfers.
+    std::filesystem::path stateCacheDir;
 };
 
 struct InferenceModelOptions {

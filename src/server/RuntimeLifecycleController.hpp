@@ -136,6 +136,7 @@ struct YieldRequest {
     YieldSnapshotTier snapshotTier = YieldSnapshotTier::Auto;
     std::optional<bool> autoResume; // nullopt -> inherits server default
     uint64_t leaseTtlMs = 1800000;  // 30 minutes default; 0 = unlimited
+    bool leaseTtlExplicit = false;
     std::string reason;
     bool allowStateLoss = false;
 };

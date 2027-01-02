@@ -3128,13 +3128,13 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
             if (lhdr.state_elems > 0) {
                 const size_t bytes = static_cast<size_t>(lhdr.state_elems) * sizeof(float);
                 reader.ReadSectionSlice(*mainSec, off, cache.host_linear_state.data(), bytes);
-                off += bytes;
+                off = aila::state::CheckedAddSize(off, bytes);
                 owner.ctx->memcpy_h2d(cache.linear_state.data(), cache.host_linear_state.data(), bytes);
             }
             if (lhdr.conv_elems > 0) {
                 const size_t bytes = static_cast<size_t>(lhdr.conv_elems) * sizeof(float);
                 reader.ReadSectionSlice(*mainSec, off, cache.host_linear_conv_state.data(), bytes);
-                off += bytes;
+                off = aila::state::CheckedAddSize(off, bytes);
                 owner.ctx->memcpy_h2d(cache.linear_conv_state.data(), cache.host_linear_conv_state.data(), bytes);
             }
             cache.linear_conv_head = lhdr.linear_conv_head;
@@ -3144,8 +3144,9 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
                 throw std::invalid_argument("Qwen4Exp snapshot full layer header mismatch");
             }
             const int compBlocks = lhdr.num_compressed_blocks;
+            const int maxBlocks = std::max(1, owner.session->capacity_ / 4);
             const int expectedIdxRows = lhdr.indexer_k_tail_only ? (valid_toks % 4) : valid_toks;
-            if (compBlocks < 0 ||
+            if (compBlocks < 0 || compBlocks > valid_toks / 4 || compBlocks > maxBlocks ||
                 lhdr.conv_elems != static_cast<uint64_t>(compBlocks) * 128u ||
                 lhdr.state_elems != static_cast<uint64_t>(expectedIdxRows) * 128u) {
                 throw std::invalid_argument("Qwen4Exp snapshot full layer indexer geometry mismatch");
@@ -3153,16 +3154,22 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
             cache.num_compressed_blocks = compBlocks;
             if (compBlocks > 0) {
                 const size_t bytes = static_cast<size_t>(compBlocks) * 128u * sizeof(sycl::ext::oneapi::bfloat16);
+                if (off > mainSec->storedBytes || bytes > mainSec->storedBytes - off) {
+                    throw std::invalid_argument("Qwen4Exp snapshot compressed_k slice out of bounds");
+                }
                 scratchBuf.resize(bytes);
                 reader.ReadSectionSlice(*mainSec, off, scratchBuf.data(), bytes);
-                off += bytes;
+                off = aila::state::CheckedAddSize(off, bytes);
                 owner.ctx->memcpy_h2d(cache.indexer_compressed_k.data(), scratchBuf.data(), bytes);
             }
             if (expectedIdxRows > 0) {
                 const size_t bytes = static_cast<size_t>(expectedIdxRows) * 128u * sizeof(sycl::ext::oneapi::bfloat16);
+                if (off > mainSec->storedBytes || bytes > mainSec->storedBytes - off) {
+                    throw std::invalid_argument("Qwen4Exp snapshot indexer_k slice out of bounds");
+                }
                 scratchBuf.resize(bytes);
                 reader.ReadSectionSlice(*mainSec, off, scratchBuf.data(), bytes);
-                off += bytes;
+                off = aila::state::CheckedAddSize(off, bytes);
                 if (cache.indexer_k_tail_only) {
                     const int tailRows = valid_toks % 4;
                     const size_t tailBytes = static_cast<size_t>(tailRows) * 128u * sizeof(sycl::ext::oneapi::bfloat16);
@@ -3193,9 +3200,9 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
                 std::vector<uint8_t> kBuf(kvTotalBytes);
                 std::vector<uint8_t> vBuf(kvTotalBytes);
                 reader.ReadSectionSlice(*mainSec, off, kBuf.data(), kvTotalBytes);
-                off += kvTotalBytes;
+                off = aila::state::CheckedAddSize(off, kvTotalBytes);
                 reader.ReadSectionSlice(*mainSec, off, vBuf.data(), kvTotalBytes);
-                off += kvTotalBytes;
+                off = aila::state::CheckedAddSize(off, kvTotalBytes);
                 std::vector<float> ksBuf;
                 std::vector<float> vsBuf;
                 if (session.kv_host_int8_) {
@@ -3203,9 +3210,9 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
                     ksBuf.resize(size_t(2) * static_cast<size_t>(valid_toks));
                     vsBuf.resize(size_t(2) * static_cast<size_t>(valid_toks));
                     reader.ReadSectionSlice(*mainSec, off, ksBuf.data(), scaleTotalBytes);
-                    off += scaleTotalBytes;
+                    off = aila::state::CheckedAddSize(off, scaleTotalBytes);
                     reader.ReadSectionSlice(*mainSec, off, vsBuf.data(), scaleTotalBytes);
-                    off += scaleTotalBytes;
+                    off = aila::state::CheckedAddSize(off, scaleTotalBytes);
                 }
                 if (cache.kv_stream_enabled) {
                     int copied = 0;
@@ -3279,7 +3286,7 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
     if (phdr.conv_floats > 0) {
         const size_t bytes = static_cast<size_t>(phdr.conv_floats) * sizeof(float);
         reader.ReadSectionSlice(*mainSec, off, pleSnap.conv_state.data(), bytes);
-        off += bytes;
+        off = aila::state::CheckedAddSize(off, bytes);
     }
 
     // Reset extra snapshot slots on head & peers before restoring RecurrentCheckpoints.

@@ -4503,6 +4503,7 @@ void TestRuntimeLifecycleController() {
     }
 
     // 2. DrainPolicy::Cancel cancels active requests and succeeds Level 2 yield with Lease
+    std::string activeLeaseId;
     {
         YieldRequest req;
         req.level = YieldLevel::FullVramYield;
@@ -4516,19 +4517,24 @@ void TestRuntimeLifecycleController() {
         Expect(res.status.preservedSessions == 2, "Preserved session count must be recorded");
         Expect(res.status.vramReclaimedBytes > (9ull << 30), "Reclaimed VRAM must be measured");
         Expect(!res.status.leaseId.empty(), "Lease ID must be generated");
+        activeLeaseId = res.status.leaseId;
     }
 
-    // 3. Lease blocks auto-resume at request admission
+    // 3. Lease blocks auto-resume at request admission and rejects Resume without matching lease_id
     {
         const auto ensure = ctrl.EnsureActiveForRequest(std::chrono::milliseconds(500));
         Expect(ensure.outcome == EnsureActiveOutcome::LeaseHeld,
                "Active lease with auto_resume=false must block auto-resume");
+        const auto noLeaseRes = ctrl.Resume(ResumeRequest{});
+        Expect(!noLeaseRes.ok && noLeaseRes.httpStatus == 409 && noLeaseRes.errorCode == "lease_mismatch",
+               "Resume without lease_id under an active blocking lease must return 409 lease_mismatch");
     }
 
     // 4. VRAM preflight rejects Resume when ComfyUI is still occupying VRAM, unless force=true
     fakeVramUsed.store(13ull << 30); // Only 2 GiB free vs ~9.8 GiB required
     {
         ResumeRequest rreq;
+        rreq.leaseId = activeLeaseId;
         rreq.force = false;
         const auto res = ctrl.Resume(rreq);
         Expect(!res.ok && res.errorCode == "insufficient_vram" && res.httpStatus == 409,
@@ -4536,13 +4542,15 @@ void TestRuntimeLifecycleController() {
         Expect(ctrl.StateFast() == RuntimePowerState::Suspended, "State must stay Suspended after preflight failure");
     }
 
-    // 5. Release VRAM -> Resume succeeds (with single-flight coalescing across concurrent callers)
+    // 5. Release VRAM -> Resume succeeds with matching lease_id (single-flight coalescing across concurrent callers)
     fakeVramUsed.store(200ull << 20);
     {
         const int beforeRespawns = respawnCalls.load();
+        ResumeRequest rreq;
+        rreq.leaseId = activeLeaseId;
         LifecycleOpResult r1, r2;
-        std::thread t1([&] { r1 = ctrl.Resume(ResumeRequest{}); });
-        std::thread t2([&] { r2 = ctrl.Resume(ResumeRequest{}); });
+        std::thread t1([&] { r1 = ctrl.Resume(rreq); });
+        std::thread t2([&] { r2 = ctrl.Resume(rreq); });
         t1.join();
         t2.join();
         Expect(r1.ok && r2.ok, "Both coalesced concurrent Resume calls must succeed");
@@ -4599,6 +4607,23 @@ void TestRuntimeLifecycleController() {
         const auto ensureAfterTtl = ctrl.EnsureActiveForRequest(std::chrono::milliseconds(5000));
         Expect(ensureAfterTtl.outcome == EnsureActiveOutcome::Ready && ctrl.StateFast() == RuntimePowerState::Active,
                "Auto-resume must wake runtime once lease TTL expires");
+
+        // L1 with active blocking lease must reject L1->L2 upgrade attempting auto_resume=true.
+        YieldRequest l1LockReq;
+        l1LockReq.level = YieldLevel::KvOnly;
+        l1LockReq.reason = "comfyui_l1_lock";
+        l1LockReq.leaseTtlMs = 60000;
+        const auto l1LockRes = ctrl.YieldRuntime(l1LockReq);
+        Expect(l1LockRes.ok && !l1LockRes.status.autoResume, "L1 yield with reason must hold blocking lease");
+        YieldRequest l2Weaken;
+        l2Weaken.level = YieldLevel::FullVramYield;
+        l2Weaken.autoResume = true;
+        const auto l2WeakenRes = ctrl.YieldRuntime(l2Weaken);
+        Expect(!l2WeakenRes.ok && l2WeakenRes.httpStatus == 409 && l2WeakenRes.errorCode == "lease_held",
+               "L1->L2 upgrade must not weaken an active blocking lease");
+        ResumeRequest unlockL1;
+        unlockL1.leaseId = l1LockRes.status.leaseId;
+        Expect(ctrl.Resume(unlockL1).ok, "Resume with matching L1 lease_id must succeed");
 
         // L1 -> L2 upgrade preserve failure must roll back to Suspended (not Active).
         YieldRequest l1Req;

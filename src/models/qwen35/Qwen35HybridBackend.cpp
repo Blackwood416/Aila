@@ -5001,24 +5001,36 @@ int Qwen35HybridBackend::ImportModelSections(Context& ctx,
         if (ckCount > aila::state::kMaxEnvelopeCheckpoints) {
             throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: checkpoint count exceeds limit");
         }
+        std::vector<uint8_t> isDeltaLayer(layers_.size(), 0);
+        uint32_t expectedDeltaLayers = 0;
+        for (const auto& plan : decoderPlan_->layers) {
+            if (plan.kind == LayerKind::DeltaNet &&
+                static_cast<size_t>(plan.cacheIndex) < isDeltaLayer.size()) {
+                isDeltaLayer[static_cast<size_t>(plan.cacheIndex)] = 1;
+                ++expectedDeltaLayers;
+            }
+        }
         std::vector<std::pair<int, StateSnapshot>> parsed;
         parsed.reserve(ckCount);
         for (uint32_t ci = 0; ci < ckCount; ++ci) {
             Q35SnapCheckpointHeader ch{};
             ckStream.ReadExact(&ch, sizeof(ch));
             if (ch.length == 0 || ch.length > static_cast<uint32_t>(validToks) ||
-                ch.numDeltaLayers > layers_.size()) {
+                ch.numDeltaLayers != expectedDeltaLayers) {
                 throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: invalid checkpoint header");
             }
             StateSnapshot snap;
             snap.layers.resize(layers_.size());
+            std::vector<uint8_t> seenDelta(layers_.size(), 0);
             for (uint32_t di = 0; di < ch.numDeltaLayers; ++di) {
                 Q35SnapCheckpointLayerHeader clh{};
                 ckStream.ReadExact(&clh, sizeof(clh));
                 if (clh.layerIndex >= snap.layers.size() ||
-                    clh.layerIndex >= session.layerCaches_.size()) {
-                    throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: corrupt checkpoint layer index");
+                    clh.layerIndex >= session.layerCaches_.size() ||
+                    !isDeltaLayer[clh.layerIndex] || seenDelta[clh.layerIndex]) {
+                    throw std::invalid_argument("Qwen35HybridBackend::ImportStateSections: corrupt or duplicate checkpoint layer index");
                 }
+                seenDelta[clh.layerIndex] = 1;
                 const auto& expectedCache = session.layerCaches_[clh.layerIndex];
                 const uint64_t expectedStateBytes =
                     static_cast<uint64_t>(expectedCache.host_linear_state.size()) * sizeof(float);

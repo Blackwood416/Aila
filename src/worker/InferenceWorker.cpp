@@ -26,6 +26,21 @@
 #include <utility>
 
 namespace aila::worker {
+
+namespace {
+std::mutex gAllowedStateCacheDirMutex;
+std::filesystem::path gAllowedStateCacheDir;
+
+std::filesystem::path GetAllowedStateCacheDir() {
+    std::lock_guard<std::mutex> lock(gAllowedStateCacheDirMutex);
+    return gAllowedStateCacheDir;
+}
+} // namespace
+
+void SetAllowedStateCacheDir(const std::string& dirUtf8) {
+    std::lock_guard<std::mutex> lock(gAllowedStateCacheDirMutex);
+    gAllowedStateCacheDir = dirUtf8.empty() ? std::filesystem::path{} : std::filesystem::u8path(dirUtf8);
+}
 namespace {
 
 namespace wire = ipc::v2;
@@ -960,6 +975,10 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                 if (std::filesystem::is_symlink(p, symEc)) {
                     throw CommandFailure(wire::ErrorCode::InvalidArgument, "Refusing to export state to symlink");
                 }
+                const auto allowedDir = GetAllowedStateCacheDir();
+                if (!allowedDir.empty() && !aila::state::IsPathWithinDirectory(p, allowedDir)) {
+                    throw CommandFailure(wire::ErrorCode::InvalidArgument, "Export transfer_file_path outside allowed state cache directory");
+                }
             }
         }
         auto self = shared_from_this();
@@ -1192,10 +1211,20 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
 
     void ImportState(const std::shared_ptr<Input>& input, wire::Command command) {
         RequireReady();
-        if (!command.transferFilePath.empty() &&
-            (!aila::state::IsValidTransferFilePath(command.transferFilePath) ||
-             !aila::state::IsAllowedStateFileExtension(command.transferFilePath))) {
-            throw CommandFailure(wire::ErrorCode::InvalidArgument, "Invalid transfer_file_path for import");
+        if (!command.transferFilePath.empty()) {
+            if (!aila::state::IsValidTransferFilePath(command.transferFilePath) ||
+                !aila::state::IsAllowedStateFileExtension(command.transferFilePath)) {
+                throw CommandFailure(wire::ErrorCode::InvalidArgument, "Invalid transfer_file_path for import");
+            }
+            std::error_code symEc;
+            const auto p = std::filesystem::u8path(command.transferFilePath);
+            if (std::filesystem::is_symlink(p, symEc)) {
+                throw CommandFailure(wire::ErrorCode::InvalidArgument, "Refusing to import state from symlink");
+            }
+            const auto allowedDir = GetAllowedStateCacheDir();
+            if (!allowedDir.empty() && !aila::state::IsPathWithinDirectory(p, allowedDir)) {
+                throw CommandFailure(wire::ErrorCode::InvalidArgument, "Import transfer_file_path outside allowed state cache directory");
+            }
         }
         auto record = Session(command.sessionId);
         if (record->contextPending || record->session->Busy())

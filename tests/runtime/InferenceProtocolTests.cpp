@@ -2300,8 +2300,23 @@ void TestStateSnapshotV2AndEnvelope() {
     // 4. Hardening regressions: path validation, invalid_argument on corrupt envelopes, newest checkpoints retained.
     Expect(!IsValidTransferFilePath("relative/path.state"), "Relative transfer path must be rejected");
     Expect(!IsValidTransferFilePath("C:/tmp/../evil.state"), "Traversal transfer path must be rejected");
+#ifdef _WIN32
     Expect(IsValidTransferFilePath("C:/tmp/ok.state") && IsAllowedStateFileExtension("C:/tmp/ok.state"),
-           "Valid absolute .state path must be accepted");
+           "Valid absolute .state path must be accepted on Windows");
+    Expect(IsPathWithinDirectory("C:/cache/sub/ok.state", "C:/cache"),
+           "Child file under cache dir must pass confinement");
+    Expect(!IsPathWithinDirectory("C:/other/ok.state", "C:/cache"),
+           "File outside cache dir must fail confinement");
+#else
+    Expect(!IsValidTransferFilePath("C:/tmp/ok.state"),
+           "Windows drive-letter path must not pass as absolute on POSIX");
+    Expect(IsValidTransferFilePath("/tmp/ok.state") && IsAllowedStateFileExtension("/tmp/ok.state"),
+           "Valid absolute .state path must be accepted on POSIX");
+    Expect(IsPathWithinDirectory("/tmp/cache/sub/ok.state", "/tmp/cache"),
+           "Child file under cache dir must pass confinement");
+    Expect(!IsPathWithinDirectory("/tmp/other/ok.state", "/tmp/cache"),
+           "File outside cache dir must fail confinement");
+#endif
     Expect(!IsAllowedStateFileExtension("C:/tmp/config.json"), "Non-state file extension must be rejected");
 
     {

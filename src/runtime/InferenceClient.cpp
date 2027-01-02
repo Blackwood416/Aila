@@ -1219,7 +1219,8 @@ private:
 std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
     const std::filesystem::path&, const std::filesystem::path&,
     const std::string&, ExpectedInferenceIdentity&,
-    const std::vector<EnvironmentDelta>& environmentDeltas);
+    const std::vector<EnvironmentDelta>& environmentDeltas,
+    const std::filesystem::path& stateCacheDir);
 
 InferenceClient::InferenceClient(std::shared_ptr<detail::InferenceConnection> connection)
     : connection_(std::move(connection)) { connection_->AddOwner(); }
@@ -1238,7 +1239,7 @@ std::shared_ptr<InferenceClient> InferenceClient::Start(
         deltas.push_back(EnvironmentDelta::Set(name, value));
     }
     deltas.insert(deltas.end(), options.environmentDeltas.begin(), options.environmentDeltas.end());
-    auto transport = StartInferencePipeTransport(runtime, executable, buildId, expected, deltas);
+    auto transport = StartInferencePipeTransport(runtime, executable, buildId, expected, deltas, options.stateCacheDir);
     return Connect(std::move(transport), std::move(expected), std::move(options));
 }
 

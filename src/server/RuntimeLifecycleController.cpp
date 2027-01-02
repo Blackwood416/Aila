@@ -128,11 +128,11 @@ LifecycleOpResult RuntimeLifecycleController::YieldRuntime(const YieldRequest& r
     bool upgradingFromL1 = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        // When an explicit external reason (e.g. "comfyui") is provided without an explicit
-        // auto_resume override, default to blocking auto-resume to protect the external GPU user.
+        // When an explicit external reason (e.g. "comfyui") or explicit positive lease_ttl_ms
+        // is provided without an explicit auto_resume override, default to blocking auto-resume.
         if (req.autoResume.has_value()) {
             effectiveAutoResume = *req.autoResume;
-        } else if (!req.reason.empty()) {
+        } else if (!req.reason.empty() || (req.leaseTtlExplicit && req.leaseTtlMs > 0)) {
             effectiveAutoResume = false;
         } else {
             effectiveAutoResume = defaultAutoResume_;
@@ -154,28 +154,33 @@ LifecycleOpResult RuntimeLifecycleController::YieldRuntime(const YieldRequest& r
         if (status_.state == RuntimePowerState::Suspended) {
             const uint64_t nowSteady = NowSteadyMs();
             const bool activeBlockingLease = IsLeaseBlockingAutoResumeLocked(nowSteady);
+            // Never allow any repeat or upgrade call to weaken an active blocking lease.
+            if (activeBlockingLease && effectiveAutoResume) {
+                return {false, 409, "lease_held",
+                        "Cannot relax auto_resume while an active VRAM yield lease is held",
+                        status_, elapsedMs(), 0, 0};
+            }
             // Idempotent when already suspended at equal or deeper yield level.
             if (static_cast<uint8_t>(status_.yieldLevel) >= static_cast<uint8_t>(req.level)) {
-                // Never allow an idempotent repeat call to weaken an active blocking lease.
-                if (activeBlockingLease && effectiveAutoResume) {
-                    return {false, 409, "lease_held",
-                            "Cannot relax auto_resume while an active VRAM yield lease is held",
-                            status_, elapsedMs(), 0, 0};
+                if (activeBlockingLease) {
+                    if (!req.reason.empty() && !status_.reason.empty() && req.reason != status_.reason) {
+                        return {false, 409, "lease_held",
+                                "Another active VRAM yield lease is already held",
+                                status_, elapsedMs(), 0, 0};
+                    }
+                    // Idempotent read-only return: do not allow unauthenticated TTL extension.
+                    auto out = status_;
+                    out.leaseRemainingMs = (leaseExpiresAtSteadyMs_ > nowSteady)
+                        ? (leaseExpiresAtSteadyMs_ - nowSteady) : 0;
+                    return {true, 200, {}, {}, std::move(out), elapsedMs(), 0, 0};
                 }
-                if (!activeBlockingLease) {
-                    status_.autoResume = effectiveAutoResume;
-                }
-                if (!req.reason.empty() && (!activeBlockingLease || status_.reason.empty())) {
-                    status_.reason = req.reason;
-                }
+                status_.autoResume = effectiveAutoResume;
+                if (!req.reason.empty()) status_.reason = req.reason;
                 const uint64_t nowEpoch = NowEpochMs();
                 if (req.leaseTtlMs > 0) {
-                    const uint64_t proposedSteady = nowSteady + req.leaseTtlMs;
-                    if (!activeBlockingLease || proposedSteady > leaseExpiresAtSteadyMs_) {
-                        leaseExpiresAtSteadyMs_ = proposedSteady;
-                        status_.leaseExpiresAtMs = nowEpoch + req.leaseTtlMs;
-                    }
-                } else if (!activeBlockingLease) {
+                    leaseExpiresAtSteadyMs_ = nowSteady + req.leaseTtlMs;
+                    status_.leaseExpiresAtMs = nowEpoch + req.leaseTtlMs;
+                } else {
                     leaseExpiresAtSteadyMs_ = 0;
                     status_.leaseExpiresAtMs = 0;
                 }
@@ -231,6 +236,7 @@ LifecycleOpResult RuntimeLifecycleController::YieldRuntime(const YieldRequest& r
                 break;
             }
             if (StateFast() == RuntimePowerState::Stopping) {
+                yieldGuard.active = false;
                 return {false, 503, "server_stopping", "Server stopped while draining", Status(), elapsedMs(), 0, 0};
             }
             if (std::chrono::steady_clock::now() >= deadline) {
@@ -459,13 +465,16 @@ LifecycleOpResult RuntimeLifecycleController::RunResumeInternal(const ResumeRequ
         }
         if (status_.state == RuntimePowerState::Suspended) {
             const uint64_t nowSteady = NowSteadyMs();
-            if (!isAutoWake && !req.force && !req.leaseId.empty() &&
-                !status_.leaseId.empty() && req.leaseId != status_.leaseId) {
-                return {false, 409, "lease_mismatch",
-                        "Provided lease_id does not match the active VRAM yield lease",
-                        status_, elapsedMs(), 0, 0};
+            const bool activeBlockingLease = IsLeaseBlockingAutoResumeLocked(nowSteady);
+            if (!isAutoWake && !req.force && !status_.leaseId.empty()) {
+                if ((!req.leaseId.empty() && req.leaseId != status_.leaseId) ||
+                    (activeBlockingLease && req.leaseId.empty())) {
+                    return {false, 409, "lease_mismatch",
+                            "Active VRAM yield lease requires matching lease_id or force=true",
+                            status_, elapsedMs(), 0, 0};
+                }
             }
-            if (isAutoWake && IsLeaseBlockingAutoResumeLocked(nowSteady)) {
+            if (isAutoWake && activeBlockingLease) {
                 return {false, 503, "runtime_suspended",
                         "Runtime is suspended under an active VRAM yield lease",
                         status_, elapsedMs(), 0, 0};
@@ -516,7 +525,9 @@ LifecycleOpResult RuntimeLifecycleController::RunResumeInternal(const ResumeRequ
         const uint64_t needed = requiredVram + marginBytes;
         const uint64_t externalDelta = (obs.usedBytes > vramAfterBaseline)
             ? (obs.usedBytes - vramAfterBaseline) : 0;
-        const bool baselineElevated = (obs.budgetBytes > 0 && vramAfterBaseline > obs.budgetBytes / 4);
+        // Only treat baseline itself as externally occupied when over half the GPU budget
+        // was already occupied right after yield (avoids false positives from WDDM desktop/IDE).
+        const bool baselineElevated = (obs.budgetBytes > 0 && vramAfterBaseline > obs.budgetBytes / 2);
         const bool gpuOccupiedByExternal = (externalDelta > marginBytes) || baselineElevated;
         if (obs.valid && obs.budgetBytes > 0 && gpuOccupiedByExternal && obs.availableBytes < needed) {
             LifecycleOpResult res;

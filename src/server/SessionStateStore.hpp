@@ -329,6 +329,7 @@ private:
     std::deque<uint64_t> frequencyOrder_;
     std::atomic<uint64_t> stagingSeq_{0};
 
+    std::mutex metaWriteMutex_;
     std::mutex diskMutex_;
     std::condition_variable diskCv_;
     std::deque<DiskWriteJob> diskQueue_;
