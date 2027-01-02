@@ -17,6 +17,7 @@ enum class TuiTab {
     Requests = 1,
     Logs = 2,
     Config = 3,
+    Cache = 4,
 };
 
 enum class TuiDemoScenario {
@@ -118,6 +119,70 @@ struct TuiConfigSnapshot {
     bool initializing = false;
     std::string configPath;
     std::vector<TuiConfigItem> items;
+};
+
+struct TuiRuntimeLifecycleInfo {
+    bool available = false;
+    std::string state = "active";
+    std::string level = "none";
+    bool autoResume = true;
+    std::string leaseId;
+    std::string reason;
+    uint64_t leaseExpiresAtMs = 0;
+    uint64_t leaseRemainingMs = 0;
+    uint64_t suspendedAtMs = 0;
+    uint64_t preservedSessions = 0;
+    uint64_t lastRestoredSessions = 0;
+    uint64_t exportedBytes = 0;
+    uint64_t vramBeforeBytes = 0;
+    uint64_t vramAfterBytes = 0;
+    uint64_t vramReclaimedBytes = 0;
+    uint64_t yieldCount = 0;
+    uint64_t resumeCount = 0;
+    std::string lastError;
+};
+
+struct TuiStateCacheEntry {
+    uint64_t id = 0;
+    std::string tier; // "ram" | "disk" | "ram+disk"
+    std::string truncationMode;
+    uint64_t tokenCount = 0;
+    uint64_t byteSize = 0;
+    uint64_t hitCount = 0;
+    bool pinned = false;
+    bool yieldPreserved = false;
+    bool hasDraftState = false;
+    uint64_t checkpointCount = 0;
+};
+
+struct TuiStateCacheInfo {
+    bool available = false;
+    bool enabled = false;
+    bool ramEnabled = false;
+    bool diskEnabled = false;
+    uint64_t ramMaxBytes = 0;
+    uint64_t ramUsedBytes = 0;
+    uint64_t ramEntries = 0;
+    uint64_t diskMaxBytes = 0;
+    uint64_t diskUsedBytes = 0;
+    uint64_t diskEntries = 0;
+    uint64_t diskMinTokens = 0;
+    std::string diskDir;
+    uint64_t pinnedEntries = 0;
+    uint64_t yieldPreservedEntries = 0;
+    uint64_t restoreHits = 0;
+    uint64_t partialRestoreHits = 0;
+    uint64_t restoreMisses = 0;
+    uint64_t spillsStored = 0;
+    uint64_t directFileSpills = 0;
+    uint64_t ramEvictions = 0;
+    uint64_t diskEvictions = 0;
+    uint64_t checksumFailures = 0;
+    uint64_t restoreFailures = 0;
+    uint64_t diskWrites = 0;
+    uint64_t diskReads = 0;
+    uint64_t diskPendingBytes = 0;
+    std::vector<TuiStateCacheEntry> entries;
 };
 
 struct TuiSnapshot {
@@ -239,6 +304,8 @@ struct TuiSnapshot {
     std::vector<TuiRequestRecord> recentRequests;
     std::vector<TuiLogEntry> logs;
     TuiConfigSnapshot config;
+    TuiRuntimeLifecycleInfo runtime;
+    TuiStateCacheInfo stateCache;
 };
 
 struct TuiViewState {
@@ -255,7 +322,10 @@ struct TuiViewState {
     int requestScrollOffset = 0;
     int configSelectedIndex = 0;
     int configScrollOffset = 0;
+    int cacheSelectedIndex = 0;
+    int cacheScrollOffset = 0;
     bool confirmRestartPending = false;
+    int confirmYieldLevelPending = 0; // 0=none, 1=L1 kv_only, 2=L2 full_vram_yield
     std::string statusNotice;
     uint64_t tick = 0;
 };

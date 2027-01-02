@@ -74,6 +74,17 @@ inline void TrimProcessWorkingSet() noexcept {
 #endif
 }
 
+inline uint64_t QueryHostAvailableRamBytes() noexcept {
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) {
+        return static_cast<uint64_t>(st.ullAvailPhys);
+    }
+#endif
+    return 0;
+}
+
 struct ProcessMemorySample {
     double working_set_mib = 0.0;
     double private_mib = 0.0;

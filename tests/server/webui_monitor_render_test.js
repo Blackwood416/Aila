@@ -31,6 +31,7 @@ function createHarness({ withResizeObserver = false, initialCanvasWidth = 480 } 
   const timers = new Map();
   let nextTimerId = 1;
   const fetches = [];
+  const fetchInits = [];
   const deferreds = [];
   const events = []; // chronological log of { type: 'style.width' | 'canvas.clientWidth', id }
   let lang = 'en';
@@ -154,8 +155,9 @@ function createHarness({ withResizeObserver = false, initialCanvasWidth = 480 } 
         escapeHtml: (s) => String(s),
       },
       AilaAuth: {
-        apiFetch(url) {
+        apiFetch(url, init) {
           fetches.push(url);
+          fetchInits.push({ url, init: init || {} });
           return new Promise((resolve) => deferreds.push(resolve));
         },
       },
@@ -205,6 +207,7 @@ function createHarness({ withResizeObserver = false, initialCanvasWidth = 480 } 
     monApi,
     getEl,
     fetches,
+    fetchInits,
     deferreds,
     events,
     resizeObservers,
@@ -482,8 +485,96 @@ async function testResizeObserverCachesCanvasWidth() {
   assert.equal(h.events.filter((ev) => ev.type === 'canvas.clientWidth').length, 0, 'ResizeObserver resize must not read canvas.clientWidth');
 }
 
+async function testRuntimeYieldAndStateCachePanel() {
+  const h = createHarness({ withResizeObserver: true, initialCanvasWidth: 480 });
+  h.monApi.init({
+    onTelemetryUpdate() {},
+    getLastHealth: () => null,
+    isStreaming: () => false,
+  });
+  h.resizeObservers[0].trigger(512);
+
+  const payload = makeSampleTelemetry();
+  payload.runtime = {
+    state: 'suspended',
+    level: 'full_vram_yield',
+    auto_resume: false,
+    lease_id: 'lease-comfy-42',
+    reason: 'comfyui',
+    lease_remaining_ms: 95000,
+    preserved_sessions: 2,
+    last_restored_sessions: 1,
+    exported_bytes: 256 * 1024 * 1024,
+    vram_before_bytes: 14 * 1024 ** 3,
+    vram_after_bytes: 64 * 1024 ** 2,
+    vram_reclaimed_bytes: 13900 * 1024 ** 2,
+    yield_count: 2,
+    resume_count: 1,
+  };
+  payload.state_cache = {
+    enabled: true,
+    ram_enabled: true,
+    disk_enabled: true,
+    ram_max_bytes: 4 * 1024 ** 3,
+    ram_used_bytes: 512 * 1024 ** 2,
+    ram_entries: 1,
+    disk_max_bytes: 16 * 1024 ** 3,
+    disk_used_bytes: 1024 * 1024 ** 2,
+    disk_entries: 1,
+    restore_hits: 5,
+    partial_restore_hits: 2,
+    restore_misses: 1,
+    spills_stored: 3,
+    disk_writes: 2,
+    disk_reads: 4,
+    restore_failures: 0,
+    checksum_failures: 0,
+    entries: [
+      { id: 77, tier: 'ram+disk', token_count: 4096, byte_size: 128 * 1024 ** 2, hit_count: 3, pinned: true, yield_preserved: true },
+    ],
+  };
+
+  h.monApi.setActive(true);
+  await deliverTelemetryTick(h, payload);
+
+  assert.equal(h.getEl('mon-yield-card').classList.contains('hidden'), false, 'yield card should be visible');
+  assert.equal(h.getEl('mon-sc-card').classList.contains('hidden'), false, 'state cache card should be visible');
+  assert.equal(h.getEl('mon-yield-state-badge').getAttribute('data-yield-state'), 'suspended');
+  assert.ok(h.getEl('mon-sc-entries-body').innerHTML.includes('#77'), 'cache table should render entry #77');
+  assert.equal(h.getEl('mon-sc-entries-body').innerHTMLWrites, 1, 'initial tick writes state cache tbody once');
+
+  // Steady ticks must produce 0 DOM churn on state cache table
+  for (let i = 0; i < 10; i++) {
+    h.fireTimer();
+    await deliverTelemetryTick(h, payload);
+  }
+  assert.equal(h.getEl('mon-sc-entries-body').innerHTMLWrites, 1, 'steady ticks must not overwrite state cache tbody');
+
+  // Click Resume button: must POST /api/runtime/resume with current lease_id and application/json
+  const fetchCountBefore = h.fetchInits.length;
+  h.getEl('mon-yield-resume-btn').dispatchEvent({ type: 'click' });
+  assert.equal(h.fetchInits.length, fetchCountBefore + 1);
+  const resumeCall = h.fetchInits[fetchCountBefore];
+  assert.equal(resumeCall.url, '/api/runtime/resume');
+  assert.equal(resumeCall.init.method, 'POST');
+  assert.equal(resumeCall.init.headers['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(resumeCall.init.body), { lease_id: 'lease-comfy-42' });
+  const resolveResume = h.deferreds.shift();
+  resolveResume({ ok: true, status: 200, async json() { return { ok: true }; } });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // Click Flush button: must POST /api/cache/flush
+  const flushIdx = h.fetchInits.length;
+  h.getEl('mon-sc-flush-btn').dispatchEvent({ type: 'click' });
+  assert.equal(h.fetchInits.length, flushIdx + 1);
+  assert.equal(h.fetchInits[flushIdx].url, '/api/cache/flush');
+  assert.equal(h.fetchInits[flushIdx].init.headers['Content-Type'], 'application/json');
+}
+
 (async () => {
   await testIdle60TicksNoForcedLayoutNoDomChurn();
   await testResizeObserverCachesCanvasWidth();
+  await testRuntimeYieldAndStateCachePanel();
   console.log('All webui monitor render and layout-order tests passed.');
 })();
