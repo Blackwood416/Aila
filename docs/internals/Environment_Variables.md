@@ -670,6 +670,12 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_MG_DFLASH2_CONF_T` | float | `0.45` | Sampling draft confidence `q(chosen)` threshold used to truncate `V_len` to `{4, 8, 12, 16}` when `AILA_MG_DFLASH2_DYN_VLEN=1`. |
 | `AILA_MG_PREFILL_CHUNK` | int | `512` | Deprecated alias (prefer `AILA_PREFILL_CHUNK`). Maximum prompt tokens processed per prefill chunk under `DFlash2Runtime::PrefillMuseGlimmer`. |
 | `AILA_MG_PROFILE` | bool | `0` | Print per-forward timing breakdown (`embed`, `d2h`, `cpu_mlp`, `copy_wait`, `slot_wait`, `lmhead`, `total` ms) in `MuseGlimmerBackend::Forward`, plus `[MG DynVlen]` bucket info when DFlash 2 is active. |
+| `AILA_MUSE_ONEDNN_PREFILL` | bool | `1` | Enable optional oneDNN `s4_ba` prefill path when built with `AILA_ENABLE_ONEDNN_PREFILL=ON`. |
+| `AILA_MUSE_ONEDNN_S4_INPLACE` | bool | `1` | Allow one-shot in-place repack of Aurex INT4Sym weights into oneDNN `s4` `format_tag::ba` layout. |
+| `AILA_MUSE_ONEDNN_W4A8` | int | `1` | oneDNN W4A8 prefill mode (`0`=bf16xs4, `1`=s8xs4 per-token, `2`=s8xs4 per-group64, `3`=hybrid). |
+| `AILA_MUSE_ONEDNN_M1_BF16_SCALES` | bool | `0` | Use BF16 weight scales instead of F32 in oneDNN `s8xs4` per-token prefill mode. |
+| `AILA_MUSE_ONEDNN_TAIL_MIN_M` | int | `384` | Skip oneDNN cold-JIT compilation for uncached non-multiple-of-64 tails below this M (`0` disables). |
+| `AILA_MUSE_FUSED_SWIGLU_QUANT` | bool | `1` | Fuse SwiGLU activation with dynamic INT8 quantization into oneDNN `s8xs4` `down_proj` prefill. |
 
 ---
 
