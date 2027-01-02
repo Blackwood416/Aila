@@ -246,6 +246,75 @@ bool ParseTelemetryJson(const Json::Value& root, TuiSnapshot& out) {
             out.recentRequests.push_back(std::move(rec));
         }
     }
+
+    out.runtime = TuiRuntimeLifecycleInfo{};
+    if (const auto& rt = root["runtime"]; rt.isObject()) {
+        out.runtime.available = true;
+        out.runtime.state = SanitizeTuiText(rt.get("state", "active").asString());
+        out.runtime.level = SanitizeTuiText(rt.get("level", "none").asString());
+        out.runtime.autoResume = rt.get("auto_resume", true).asBool();
+        out.runtime.leaseId = SanitizeTuiText(rt.get("lease_id", "").asString());
+        out.runtime.reason = SanitizeTuiText(rt.get("reason", "").asString());
+        out.runtime.leaseExpiresAtMs = rt.get("lease_expires_at_ms", Json::UInt64(0)).asUInt64();
+        out.runtime.leaseRemainingMs = rt.get("lease_remaining_ms", Json::UInt64(0)).asUInt64();
+        out.runtime.suspendedAtMs = rt.get("suspended_at_ms", Json::UInt64(0)).asUInt64();
+        out.runtime.preservedSessions = rt.get("preserved_sessions", Json::UInt64(0)).asUInt64();
+        out.runtime.lastRestoredSessions = rt.get("last_restored_sessions", Json::UInt64(0)).asUInt64();
+        out.runtime.exportedBytes = rt.get("exported_bytes", Json::UInt64(0)).asUInt64();
+        out.runtime.vramBeforeBytes = rt.get("vram_before_bytes", Json::UInt64(0)).asUInt64();
+        out.runtime.vramAfterBytes = rt.get("vram_after_bytes", Json::UInt64(0)).asUInt64();
+        out.runtime.vramReclaimedBytes = rt.get("vram_reclaimed_bytes", Json::UInt64(0)).asUInt64();
+        out.runtime.yieldCount = rt.get("yield_count", Json::UInt64(0)).asUInt64();
+        out.runtime.resumeCount = rt.get("resume_count", Json::UInt64(0)).asUInt64();
+        out.runtime.lastError = SanitizeTuiText(rt.get("last_error", "").asString());
+    }
+
+    out.stateCache = TuiStateCacheInfo{};
+    if (const auto& sc = root["state_cache"]; sc.isObject()) {
+        out.stateCache.available = true;
+        out.stateCache.enabled = sc.get("enabled", false).asBool();
+        out.stateCache.ramEnabled = sc.get("ram_enabled", false).asBool();
+        out.stateCache.diskEnabled = sc.get("disk_enabled", false).asBool();
+        out.stateCache.ramMaxBytes = sc.get("ram_max_bytes", Json::UInt64(0)).asUInt64();
+        out.stateCache.ramUsedBytes = sc.get("ram_used_bytes", Json::UInt64(0)).asUInt64();
+        out.stateCache.ramEntries = sc.get("ram_entries", Json::UInt64(0)).asUInt64();
+        out.stateCache.diskMaxBytes = sc.get("disk_max_bytes", Json::UInt64(0)).asUInt64();
+        out.stateCache.diskUsedBytes = sc.get("disk_used_bytes", Json::UInt64(0)).asUInt64();
+        out.stateCache.diskEntries = sc.get("disk_entries", Json::UInt64(0)).asUInt64();
+        out.stateCache.diskMinTokens = sc.get("disk_min_tokens", Json::UInt64(0)).asUInt64();
+        out.stateCache.diskDir = SanitizeTuiText(sc.get("disk_dir", "").asString());
+        out.stateCache.pinnedEntries = sc.get("pinned_entries", Json::UInt64(0)).asUInt64();
+        out.stateCache.yieldPreservedEntries = sc.get("yield_preserved_entries", Json::UInt64(0)).asUInt64();
+        out.stateCache.restoreHits = sc.get("restore_hits", Json::UInt64(0)).asUInt64();
+        out.stateCache.partialRestoreHits = sc.get("partial_restore_hits", Json::UInt64(0)).asUInt64();
+        out.stateCache.restoreMisses = sc.get("restore_misses", Json::UInt64(0)).asUInt64();
+        out.stateCache.spillsStored = sc.get("spills_stored", Json::UInt64(0)).asUInt64();
+        out.stateCache.directFileSpills = sc.get("direct_file_spills", Json::UInt64(0)).asUInt64();
+        out.stateCache.ramEvictions = sc.get("ram_evictions", Json::UInt64(0)).asUInt64();
+        out.stateCache.diskEvictions = sc.get("disk_evictions", Json::UInt64(0)).asUInt64();
+        out.stateCache.checksumFailures = sc.get("checksum_failures", Json::UInt64(0)).asUInt64();
+        out.stateCache.restoreFailures = sc.get("restore_failures", Json::UInt64(0)).asUInt64();
+        out.stateCache.diskWrites = sc.get("disk_writes", Json::UInt64(0)).asUInt64();
+        out.stateCache.diskReads = sc.get("disk_reads", Json::UInt64(0)).asUInt64();
+        out.stateCache.diskPendingBytes = sc.get("disk_pending_bytes", Json::UInt64(0)).asUInt64();
+        if (const auto& arr = sc["entries"]; arr.isArray()) {
+            for (const auto& item : arr) {
+                if (!item.isObject()) continue;
+                TuiStateCacheEntry e;
+                e.id = item.get("id", Json::UInt64(0)).asUInt64();
+                e.tier = SanitizeTuiText(item.get("tier", "ram").asString());
+                e.truncationMode = SanitizeTuiText(item.get("truncation_mode", "").asString());
+                e.tokenCount = item.get("token_count", Json::UInt64(0)).asUInt64();
+                e.byteSize = item.get("byte_size", Json::UInt64(0)).asUInt64();
+                e.hitCount = item.get("hit_count", Json::UInt64(0)).asUInt64();
+                e.pinned = item.get("pinned", false).asBool();
+                e.yieldPreserved = item.get("yield_preserved", false).asBool();
+                e.hasDraftState = item.get("has_draft_state", false).asBool();
+                e.checkpointCount = item.get("checkpoint_count", Json::UInt64(0)).asUInt64();
+                out.stateCache.entries.push_back(std::move(e));
+            }
+        }
+    }
     return true;
 }
 
@@ -528,6 +597,50 @@ TuiSnapshot GenerateDemoSnapshot(uint64_t tick, TuiDemoScenario scenario) {
         {"restart_required", "sessions", "4", "4", false},
         {"restart_required", "reuse_sessions", "true", "true", false},
         {"restart_required", "mtp", "off (dflash2)", "auto", true},
+    };
+
+    // Runtime lifecycle & tiered state cache preview
+    s.runtime.available = true;
+    s.runtime.state = (scenario == TuiDemoScenario::Alert) ? "suspended" : "active";
+    s.runtime.level = (scenario == TuiDemoScenario::Alert) ? "full_vram_yield" : "none";
+    s.runtime.autoResume = true;
+    s.runtime.leaseId = (scenario == TuiDemoScenario::Alert) ? "lease-demo-comfyui" : "";
+    s.runtime.reason = (scenario == TuiDemoScenario::Alert) ? "comfyui_image_gen" : "";
+    s.runtime.leaseRemainingMs = (scenario == TuiDemoScenario::Alert) ? 142000u : 0u;
+    s.runtime.preservedSessions = 2u;
+    s.runtime.lastRestoredSessions = 2u;
+    s.runtime.exportedBytes = 384ULL * 1024ULL * 1024ULL;
+    s.runtime.vramBeforeBytes = 14300ULL * 1024ULL * 1024ULL;
+    s.runtime.vramAfterBytes = 180ULL * 1024ULL * 1024ULL;
+    s.runtime.vramReclaimedBytes = 14120ULL * 1024ULL * 1024ULL;
+    s.runtime.yieldCount = 3u;
+    s.runtime.resumeCount = 2u;
+
+    s.stateCache.available = true;
+    s.stateCache.enabled = true;
+    s.stateCache.ramEnabled = true;
+    s.stateCache.diskEnabled = true;
+    s.stateCache.ramMaxBytes = 4096ULL * 1024ULL * 1024ULL;
+    s.stateCache.ramUsedBytes = 640ULL * 1024ULL * 1024ULL;
+    s.stateCache.ramEntries = 2u;
+    s.stateCache.diskMaxBytes = 16384ULL * 1024ULL * 1024ULL;
+    s.stateCache.diskUsedBytes = 1420ULL * 1024ULL * 1024ULL;
+    s.stateCache.diskEntries = 3u;
+    s.stateCache.diskMinTokens = 512u;
+    s.stateCache.diskDir = "state-cache";
+    s.stateCache.pinnedEntries = 1u;
+    s.stateCache.yieldPreservedEntries = 1u;
+    s.stateCache.restoreHits = 11u;
+    s.stateCache.partialRestoreHits = 3u;
+    s.stateCache.restoreMisses = 2u;
+    s.stateCache.spillsStored = 6u;
+    s.stateCache.directFileSpills = 2u;
+    s.stateCache.diskWrites = 4u;
+    s.stateCache.diskReads = 5u;
+    s.stateCache.entries = {
+        {101u, "ram+disk", "checkpoint", 6144u, 288ULL * 1024ULL * 1024ULL, 5u, true, true, true, 6u},
+        {102u, "ram", "checkpoint", 3072u, 152ULL * 1024ULL * 1024ULL, 3u, false, false, false, 3u},
+        {103u, "disk", "exact_only", 12288u, 590ULL * 1024ULL * 1024ULL, 2u, false, false, false, 0u},
     };
     return s;
 }

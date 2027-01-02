@@ -380,7 +380,8 @@ private:
 std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
     const fs::path& runtimeDirectory, const fs::path& workerExecutable,
     const std::string& buildId, ExpectedInferenceIdentity& expected,
-    const std::vector<EnvironmentDelta>& environmentDeltas) {
+    const std::vector<EnvironmentDelta>& environmentDeltas,
+    const fs::path& stateCacheDir) {
     // RuntimeDirectory supplies the conventional Worker path when requested;
     // validate_paths additionally enforces the v1 handle/path isolation rules.
     const auto selectedWorker = workerExecutable.empty() ? require_worker_executable(runtimeDirectory) : workerExecutable;
@@ -411,6 +412,10 @@ std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
     append(command, std::to_wstring(reinterpret_cast<uintptr_t>(responseWrite.Get())));
     append(command, L"--event-write-handle");
     append(command, std::to_wstring(reinterpret_cast<uintptr_t>(eventWrite.Get())));
+    if (!stateCacheDir.empty()) {
+        append(command, L"--state-cache-dir");
+        append(command, stateCacheDir.wstring());
+    }
     std::vector<wchar_t> mutableCommand(command.begin(), command.end());
     mutableCommand.push_back(L'\0');
     STARTUPINFOEXW startup{};
@@ -766,7 +771,8 @@ public:
 std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
     const fs::path& runtimeDirectory, const fs::path& workerExecutable,
     const std::string& buildId, ExpectedInferenceIdentity& expected,
-    const std::vector<EnvironmentDelta>& environmentDeltas) {
+    const std::vector<EnvironmentDelta>& environmentDeltas,
+    const fs::path& stateCacheDir) {
     const auto selectedWorker = workerExecutable.empty() ? require_worker_executable(runtimeDirectory) : workerExecutable;
     const auto validated = validate_paths(runtimeDirectory, selectedWorker);
     PosixIsolatedEnvironment isolated = build_isolated_posix_environment(environmentDeltas);
@@ -818,6 +824,10 @@ std::shared_ptr<InferenceTransport> StartInferencePipeTransport(
         "--command-read-handle", std::to_string(kCommandFd),
         "--response-write-handle", std::to_string(kResponseFd),
         "--event-write-handle", std::to_string(kEventFd)};
+    if (!stateCacheDir.empty()) {
+        arguments.push_back("--state-cache-dir");
+        arguments.push_back(stateCacheDir.string());
+    }
     std::vector<char*> argv;
     for (auto& argument : arguments) argv.push_back(argument.data());
     argv.push_back(nullptr);

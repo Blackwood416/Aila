@@ -46,6 +46,15 @@ public:
     bool Poll(TuiSnapshot& snap, bool forceConfig = false, int timeoutMs = 1500);
     bool PostConfigPatch(const Json::Value& patch, TuiSnapshot& snap, std::string& noticeOut, int timeoutMs = 2000);
     bool PostRestart(std::string& noticeOut, int timeoutMs = 2000);
+    bool PostRuntimeYield(int level,
+                          std::string_view reason,
+                          bool autoResume,
+                          std::string& noticeOut,
+                          int timeoutMs = 30000);
+    bool PostRuntimeResume(std::string_view leaseId, std::string& noticeOut, int timeoutMs = 60000);
+    bool PostCacheFlush(std::string& noticeOut, int timeoutMs = 15000);
+    bool PostCachePin(uint64_t entryId, bool pinned, std::string& noticeOut, int timeoutMs = 5000);
+    bool PostCacheEvict(uint64_t entryId, bool includePinned, std::string& noticeOut, int timeoutMs = 5000);
 
 private:
     TuiHttpEndpoint endpoint_;

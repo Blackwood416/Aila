@@ -42,6 +42,8 @@ public:
     // drain. Lifecycle/reaper callers forward it to Scheduler::ReportRuntimeFault.
     // Takes the execution mutex; do not call it on a transport reader thread.
     std::optional<std::string> FaultMessage() const;
+    // Releases transient device scratch/workspace buffers while idle (Level 1 VRAM yield).
+    void TrimExecutionResources();
 
 private:
     friend class LoadedModel;
@@ -118,6 +120,9 @@ public:
     int VocabSize() const noexcept;
     int MaxSequenceLength() const noexcept;
     bool VisionEnabled() const noexcept;
+    bool SupportsStateTransfer() const noexcept;
+    const std::string& StateFingerprint() const noexcept;
+    aila::state::StateTruncationMode StateTruncationMode() const noexcept;
     int VisionImageTokenId() const noexcept;
     size_t ActiveSessions() const;
     size_t SessionReservationBytes() const noexcept;

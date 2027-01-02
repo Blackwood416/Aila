@@ -1,5 +1,6 @@
 #pragma once
 
+#include "base/SessionStateEnvelope.hpp"
 #include "models/DecodeWindowTypes.hpp"
 #include "types/Types.hpp"
 #include "ops/HostSampling.hpp"
@@ -181,7 +182,20 @@ public:
     virtual bool IsLeased() const noexcept { return false; }
     virtual bool IsGpuSuspended() const noexcept { return false; }
     virtual bool SuspendGpuStateLocked() { return false; }
+    struct StateSnapshotMeta {
+        bool supported = false;
+        bool supportsVisionMrope = false;
+        bool supportsPipelineParallel = false;
+        bool hasDraftState = false;
+        aila::state::StateTruncationMode truncationMode = aila::state::StateTruncationMode::ExactOnly;
+        size_t estimatedBytes = 0;
+        std::string stateFingerprint;
+        std::vector<uint32_t> checkpointLengths;
+    };
     virtual bool SupportsStateTransfer() const noexcept { return false; }
+    virtual StateSnapshotMeta DescribeStateSnapshot() const {
+        return {};
+    }
     virtual size_t EstimateStateTransferBytes() const {
         throw Error(ErrorCode::UnsupportedModel, "Session backend does not support state transfer");
     }
@@ -189,9 +203,21 @@ public:
         (void)dst; (void)capacity;
         throw Error(ErrorCode::UnsupportedModel, "Session backend does not support state transfer");
     }
+    virtual size_t ExportStateWithMeta(void* dst, size_t capacity, StateSnapshotMeta* outMeta) {
+        if (outMeta) *outMeta = DescribeStateSnapshot();
+        return ExportState(dst, capacity);
+    }
+    virtual size_t ExportStateToFile(const std::string& filePath, StateSnapshotMeta* outMeta = nullptr) {
+        (void)filePath; (void)outMeta;
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support file state export");
+    }
     virtual void ImportState(const void* src, size_t size) {
         (void)src; (void)size;
         throw Error(ErrorCode::UnsupportedModel, "Session backend does not support state transfer");
+    }
+    virtual void ImportStateFromFile(const std::string& filePath) {
+        (void)filePath;
+        throw Error(ErrorCode::UnsupportedModel, "Session backend does not support file state import");
     }
 };
 
@@ -236,10 +262,14 @@ public:
     bool SupportsPipelineSpecBatchVerify() const noexcept { return backend->SupportsPipelineSpecBatchVerify(); }
     bool IsSpecWindowValid() const noexcept { return backend->IsSpecWindowValid(); }
     int MaxDecodeWindowWidth() const noexcept { return backend->MaxDecodeWindowWidth(); }
+    using StateSnapshotMeta = SessionBackend::StateSnapshotMeta;
     bool SupportsStateTransfer() const noexcept { return backend->SupportsStateTransfer(); }
+    StateSnapshotMeta DescribeStateSnapshot() const;
     size_t EstimateStateTransferBytes() const;
-    size_t ExportState(void* dst, size_t capacity);
+    size_t ExportState(void* dst, size_t capacity, StateSnapshotMeta* outMeta = nullptr);
+    size_t ExportStateToFile(const std::string& filePath, StateSnapshotMeta* outMeta = nullptr);
     void ImportState(const void* src, size_t size);
+    void ImportStateFromFile(const std::string& filePath);
 
     void Reset();
     int Truncate(int length);

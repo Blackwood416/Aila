@@ -120,6 +120,13 @@ struct ServerOptions {
     uint64_t maxDeviceBytes = 0;
     uint64_t maxPinnedHostBytes = 0;
     uint64_t maxSessionHostBytes = 0;
+    // Unified L2 Host-RAM and L3 Disk session state cache budgets (MiB; 0 disables a tier).
+    uint64_t cacheRamMb = 8192;
+    uint64_t cacheDiskMb = 16384;
+    uint64_t cacheDiskMinTokens = 32768;
+    std::filesystem::path cacheDir;
+    // Allow transparent auto-resume on incoming inference when suspended without an active lease.
+    bool vramYieldAutoResume = true;
     std::chrono::milliseconds streamStallTimeout{30000};
     // 0 means unlimited (disabled); non-zero is the per-request inactivity timeout.
     std::chrono::milliseconds requestTimeout{0};

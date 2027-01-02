@@ -26,6 +26,21 @@
 #include <utility>
 
 namespace aila::worker {
+
+namespace {
+std::mutex gAllowedStateCacheDirMutex;
+std::filesystem::path gAllowedStateCacheDir;
+
+std::filesystem::path GetAllowedStateCacheDir() {
+    std::lock_guard<std::mutex> lock(gAllowedStateCacheDirMutex);
+    return gAllowedStateCacheDir;
+}
+} // namespace
+
+void SetAllowedStateCacheDir(const std::string& dirUtf8) {
+    std::lock_guard<std::mutex> lock(gAllowedStateCacheDirMutex);
+    gAllowedStateCacheDir = dirUtf8.empty() ? std::filesystem::path{} : std::filesystem::u8path(dirUtf8);
+}
 namespace {
 
 namespace wire = ipc::v2;
@@ -589,6 +604,49 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         SendResponse(std::move(response), input);
     }
 
+    void TrimRuntimeMemory(const std::shared_ptr<Input>& input) {
+        RequireReady();
+        if (liveSessions > 0 || !requests.empty() || lifecyclePending > 0 || transferPending.load() > 0) {
+            throw CommandFailure(
+                wire::ErrorCode::Busy,
+                "Cannot trim runtime memory while sessions, transfers, or requests are active");
+        }
+        auto self = shared_from_this();
+        Lifecycle([self, input] {
+            wire::RuntimeMemoryInfo memory;
+            std::exception_ptr failure;
+            try {
+                self->RequireReady();
+                memory = self->factory->TrimRuntimeMemory();
+                self->CheckLifecycleFault();
+                self->RequireReady();
+            } catch (...) {
+                failure = std::current_exception();
+                bool runtimeCause = false;
+                try { std::rethrow_exception(failure); }
+                catch (const core::Error& error) {
+                    runtimeCause = error.Code() == core::ErrorCode::RuntimeFault;
+                    if (runtimeCause) self->PublishFault(error.what());
+                } catch (...) {}
+                try {
+                    self->CheckLifecycleFault();
+                    if (!runtimeCause && self->domainFaulted.load()) self->RequireReady();
+                } catch (...) { failure = std::current_exception(); }
+            }
+            self->Post([self, input, memory = std::move(memory), failure] {
+                if (failure) { self->RejectException(input, failure); return; }
+                if (self->stopping.load() || self->domainFaulted.load()) {
+                    self->Reject(input, self->domainFaulted.load() ? wire::ErrorCode::RuntimeFault : wire::ErrorCode::SchedulerStopped,
+                                 "Worker stopped before memory trim completion");
+                    return;
+                }
+                auto response = self->ResponseFor(*input);
+                response.runtimeMemory = std::move(memory);
+                self->SendResponse(std::move(response), input);
+            });
+        });
+    }
+
     void QueryRuntimeMemory(const std::shared_ptr<Input>& input) {
         RequireReady();
         if (lifecyclePending) {
@@ -702,6 +760,12 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     }
                     if (record->model->VisionEnabled()) {
                         response.model.capabilities.emplace_back("vision_input_v1");
+                    }
+                    if (record->model->SupportsStateTransfer()) {
+                        response.model.capabilities.emplace_back("state_transfer_v1");
+                        response.model.capabilities.emplace_back("state_snapshot_v2");
+                        response.model.stateFingerprint = record->model->StateFingerprint();
+                        response.model.stateTruncationMode = record->model->StateTruncationMode();
                     }
                     self->SendResponse(std::move(response), input);
                 });
@@ -893,27 +957,52 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
             throw CommandFailure(wire::ErrorCode::Busy, "Session already has an active context operation or request");
         {
             std::lock_guard<std::mutex> lock(exportedTransfersMutex);
-            if (exportedTransfers.size() + activePooledTransfers.size() >= 32) {
-                throw CommandFailure(wire::ErrorCode::ResourceLimit, "Too many unreleased exported state transfers");
-            }
-            if (exportedTransfers.count(command.transferKey) != 0 ||
-                activePooledTransfers.count(command.transferKey) != 0) {
-                throw CommandFailure(wire::ErrorCode::InvalidArgument, "Duplicate state transfer key");
+            if (command.transferFilePath.empty()) {
+                if (exportedTransfers.size() + activePooledTransfers.size() >= 32) {
+                    throw CommandFailure(wire::ErrorCode::ResourceLimit, "Too many unreleased exported state transfers");
+                }
+                if (exportedTransfers.count(command.transferKey) != 0 ||
+                    activePooledTransfers.count(command.transferKey) != 0) {
+                    throw CommandFailure(wire::ErrorCode::InvalidArgument, "Duplicate state transfer key");
+                }
+            } else {
+                if (!aila::state::IsValidTransferFilePath(command.transferFilePath) ||
+                    !aila::state::IsAllowedStateFileExtension(command.transferFilePath)) {
+                    throw CommandFailure(wire::ErrorCode::InvalidArgument, "Invalid transfer_file_path for export");
+                }
+                std::error_code symEc;
+                const auto p = std::filesystem::u8path(command.transferFilePath);
+                if (std::filesystem::is_symlink(p, symEc)) {
+                    throw CommandFailure(wire::ErrorCode::InvalidArgument, "Refusing to export state to symlink");
+                }
+                const auto allowedDir = GetAllowedStateCacheDir();
+                if (!allowedDir.empty() && !aila::state::IsPathWithinDirectory(p, allowedDir)) {
+                    throw CommandFailure(wire::ErrorCode::InvalidArgument, "Export transfer_file_path outside allowed state cache directory");
+                }
             }
         }
         auto self = shared_from_this();
         record->contextPending = true;
         try {
-            Transfer([self, input, record, transferKey = std::move(command.transferKey)]() mutable {
+            Transfer([self, input, record, transferKey = std::move(command.transferKey),
+                      transferFilePath = std::move(command.transferFilePath)]() mutable {
                 std::exception_ptr failure;
                 uint64_t transferBytes = 0;
                 uint32_t contextLength = 0;
                 std::string effectiveKey = transferKey;
+                core::SessionState::StateSnapshotMeta exportedMeta;
                 ipc::SharedMemorySegment oneShotSegment;
                 bool usedPool = false;
                 size_t poolIdx = 0;
                 try {
                     self->RequireReady();
+                    if (!transferFilePath.empty()) {
+                        const size_t written = record->session->ExportStateToFile(transferFilePath, &exportedMeta);
+                        transferBytes = static_cast<uint64_t>(written);
+                        contextLength = static_cast<uint32_t>(record->session->ContextLength());
+                        self->CheckLifecycleFault();
+                        self->RequireReady();
+                    } else {
                     const size_t required = record->session->EstimateStateTransferBytes();
                     constexpr size_t kDefaultPoolSlotBytes = 256ull << 20;
                     constexpr size_t kPoolGranularityBytes = 64ull << 20;
@@ -1012,7 +1101,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                                 dstSize = seg.Size();
                                 effectiveKey = seg.Key();
                             }
-                            const size_t written = record->session->ExportState(dstPtr, dstSize);
+                            const size_t written = record->session->ExportState(dstPtr, dstSize, &exportedMeta);
                             transferBytes = static_cast<uint64_t>(written);
                             contextLength = static_cast<uint32_t>(record->session->ContextLength());
                             self->CheckLifecycleFault();
@@ -1031,7 +1120,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
 
                     if (!usedPool) {
                         oneShotSegment = ipc::SharedMemorySegment::Create(transferKey, required);
-                        const size_t written = record->session->ExportState(oneShotSegment.Data(), oneShotSegment.Size());
+                        const size_t written = record->session->ExportState(oneShotSegment.Data(), oneShotSegment.Size(), &exportedMeta);
                         oneShotSegment.Unmap();
                         transferBytes = static_cast<uint64_t>(written);
                         contextLength = static_cast<uint32_t>(record->session->ContextLength());
@@ -1051,6 +1140,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                             self->RequireReady();
                         }
                     }
+                    } // end SHM vs File branch
                 } catch (...) {
                     if (usedPool) {
                         std::lock_guard<std::mutex> lock(self->exportedTransfersMutex);
@@ -1072,7 +1162,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                         if (!runtimeCause && self->domainFaulted.load()) self->RequireReady();
                     } catch (...) { failure = std::current_exception(); }
                 }
-                self->Post([self, input, record, effectiveKey = std::move(effectiveKey), usedPool, transferBytes, contextLength, failure] {
+                self->Post([self, input, record, effectiveKey = std::move(effectiveKey), transferFilePath = std::move(transferFilePath), exportedMeta = std::move(exportedMeta), usedPool, transferBytes, contextLength, failure] {
                     record->contextPending = false;
                     if (failure) { self->RejectException(input, failure); return; }
                     if (self->stopping.load() || self->domainFaulted.load()) {
@@ -1101,8 +1191,18 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     auto response = self->ResponseFor(*input);
                     response.stateTransfer.session = {record->id, record->model->id,
                         static_cast<uint32_t>(record->session->Capacity()), record->session->CacheBytes(), false, contextLength};
-                    response.stateTransfer.transferKey = effectiveKey;
+                    if (!transferFilePath.empty()) {
+                        response.stateTransfer.transferFilePath = transferFilePath;
+                    } else {
+                        response.stateTransfer.transferKey = effectiveKey;
+                    }
                     response.stateTransfer.transferBytes = transferBytes;
+                    if (exportedMeta.supported) {
+                        response.stateTransfer.stateFingerprint = exportedMeta.stateFingerprint;
+                        response.stateTransfer.truncationMode = exportedMeta.truncationMode;
+                        response.stateTransfer.checkpointLengths = exportedMeta.checkpointLengths;
+                        response.stateTransfer.hasDraftState = exportedMeta.hasDraftState;
+                    }
                     self->SendResponse(std::move(response), input);
                 });
             });
@@ -1111,6 +1211,21 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
 
     void ImportState(const std::shared_ptr<Input>& input, wire::Command command) {
         RequireReady();
+        if (!command.transferFilePath.empty()) {
+            if (!aila::state::IsValidTransferFilePath(command.transferFilePath) ||
+                !aila::state::IsAllowedStateFileExtension(command.transferFilePath)) {
+                throw CommandFailure(wire::ErrorCode::InvalidArgument, "Invalid transfer_file_path for import");
+            }
+            std::error_code symEc;
+            const auto p = std::filesystem::u8path(command.transferFilePath);
+            if (std::filesystem::is_symlink(p, symEc)) {
+                throw CommandFailure(wire::ErrorCode::InvalidArgument, "Refusing to import state from symlink");
+            }
+            const auto allowedDir = GetAllowedStateCacheDir();
+            if (!allowedDir.empty() && !aila::state::IsPathWithinDirectory(p, allowedDir)) {
+                throw CommandFailure(wire::ErrorCode::InvalidArgument, "Import transfer_file_path outside allowed state cache directory");
+            }
+        }
         auto record = Session(command.sessionId);
         if (record->contextPending || record->session->Busy())
             throw CommandFailure(wire::ErrorCode::Busy, "Session already has an active context operation or request");
@@ -1118,12 +1233,15 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         record->contextPending = true;
         try {
             Transfer([self, input, record, transferKey = std::move(command.transferKey),
+                      transferFilePath = std::move(command.transferFilePath),
                       transferBytes = command.transferBytes]() mutable {
                 std::exception_ptr failure;
                 uint32_t contextLength = 0;
                 try {
                     self->RequireReady();
-                    if (self->PdShmPoolEnabled() && transferKey.rfind("aila_pd_pool_", 0) == 0) {
+                    if (!transferFilePath.empty()) {
+                        record->session->ImportStateFromFile(transferFilePath);
+                    } else if (self->PdShmPoolEnabled() && transferKey.rfind("aila_pd_pool_", 0) == 0) {
                         std::shared_ptr<ipc::SharedMemorySegment> cachedSeg;
                         std::vector<std::shared_ptr<ipc::SharedMemorySegment>> evicted;
                         {
@@ -1464,6 +1582,7 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     SendResponse(std::move(response), input); break;
                 }
                 case wire::Method::WorkerMemoryQuery: QueryRuntimeMemory(input); break;
+                case wire::Method::WorkerTrimMemory: TrimRuntimeMemory(input); break;
                 case wire::Method::WorkerSetLogLevel: {
                     // Profiling's threshold is synchronized independently of
                     // GPU execution. No lifecycle/GPU work or caller callback.

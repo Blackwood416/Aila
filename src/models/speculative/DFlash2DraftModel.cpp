@@ -941,6 +941,10 @@ bool DFlash2DraftModel::ImportPdDraftState(
     state.suspended_kv.clear();
     state.suspended_start_pos = 0;
     state.suspended_count = 0;
+    state.lookup_tokens.clear();
+    state.lookup_cooldown = 0;
+    state.lookup_full_streak = 0;
+    state.ClearSpecS0();
     ++state.alloc_gen;
     SaveSnapshot(ctx, state);
 
@@ -1112,7 +1116,7 @@ bool DFlash2DraftModel::RestoreSnapshot(Context& ctx, State& state, int target_l
     WaitPendingContextSync();
     WaitPendingL0ContextSync();
     if (target_len <= 0) {
-        state.prefix_len = 0;
+        state.Reset();
         state.snapshots.clear();
         state.suspended_kv.clear();
         state.suspended_start_pos = 0;
@@ -1138,6 +1142,7 @@ bool DFlash2DraftModel::RestoreSnapshot(Context& ctx, State& state, int target_l
             last_ctx_ev_.wait_and_throw();
             has_pending_ctx_ev_ = false;
             state.prefix_len = target_len;
+            state.TruncateTokens(target_len);
             prune_snapshots(target_len);
             return true;
         }
@@ -1147,6 +1152,7 @@ bool DFlash2DraftModel::RestoreSnapshot(Context& ctx, State& state, int target_l
          (cfg_.sliding_window > 0 && target_len >= cfg_.sliding_window &&
           (state.prefix_len - target_len) <= (state.kv_capacity - cfg_.sliding_window)));
     state.prefix_len = target_len;
+    state.TruncateTokens(target_len);
     prune_snapshots(target_len);
     return ring_intact;
 }
@@ -3483,7 +3489,9 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
             ::ops::swiglu(ctx, batch_gate_buf_, batch_up_buf_, batch_gate_buf_, M * I);
         }
         dmark(6);
-        if (M <= 64 && lw.down_proj_nf4.in_features >= 16384) {
+        static const int s_df2_down_min_m = std::max(
+            1, aila::env::read_int_raw("AILA_MUSE_W4A8_DOWN_MIN_M", 17));
+        if (M < s_df2_down_min_m && lw.down_proj_nf4.in_features >= 16384) {
             const auto& dn = lw.down_proj_nf4;
             const aurex::DType sc_dt = (dn.absmax.dtype() == aila::DType::bf16)
                 ? aurex::DType::BF16 : aurex::DType::F32;

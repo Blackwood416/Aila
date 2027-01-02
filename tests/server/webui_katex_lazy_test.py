@@ -197,6 +197,105 @@ class WebUiKatexLazyLoadTests(unittest.TestCase):
         finally:
             context.close()
 
+    def test_failed_katex_load_removes_failed_tags_and_recovers_on_retry(self) -> None:
+        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        katex_requests: list[str] = []
+        page_errors: list[str] = []
+        aborted = {"js": False, "css": False}
+
+        def on_request(req) -> None:
+            url = req.url
+            if "/vendor/katex/" in url:
+                path_part = url.split(f":{self.port}", 1)[-1]
+                katex_requests.append(path_part)
+
+        def intercept_js(route) -> None:
+            if not aborted["js"]:
+                aborted["js"] = True
+                route.abort("failed")
+            else:
+                route.continue_()
+
+        def intercept_css(route) -> None:
+            if not aborted["css"]:
+                aborted["css"] = True
+                route.abort("failed")
+            else:
+                route.continue_()
+
+        page.on("request", on_request)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.route("**/vendor/katex/katex.min.js", intercept_js)
+        page.route("**/vendor/katex/katex.min.css", intercept_css)
+
+        try:
+            page.goto(self.base_url, wait_until="networkidle")
+            page.wait_for_function("() => Boolean(window.AilaMarkdown && typeof window.AilaMarkdown.render === 'function')")
+
+            # 1. First math render triggers KaTeX fetch, which is aborted.
+            first_result = page.evaluate(
+                """async () => {
+                    const host = document.createElement('div');
+                    host.id = 'retry-katex-test-host';
+                    host.innerHTML = window.AilaMarkdown.render(
+                        'Inline $a^2 + b^2 = c^2$ and display:\\n\\n$$\\n\\\\sum_{i=1}^{n} i = \\\\frac{n(n+1)}{2}\\n$$'
+                    );
+                    document.body.appendChild(host);
+                    const loaded = await window.AilaMarkdown.ensureKatexLoaded();
+                    return {
+                        loaded: Boolean(loaded),
+                        hasKatexGlobal: Boolean(window.katex),
+                        pendingCount: host.querySelectorAll('[data-katex-pending]').length,
+                        fallbackCount: host.querySelectorAll('.md-math-fallback').length,
+                        scriptTags: document.head.querySelectorAll('script[src="/vendor/katex/katex.min.js"]').length,
+                    };
+                }"""
+            )
+            self.assertFalse(first_result["loaded"], f"First aborted load must resolve null: {first_result}")
+            self.assertFalse(first_result["hasKatexGlobal"], "window.katex must remain unset after failed load")
+            self.assertGreaterEqual(first_result["pendingCount"], 2, f"Expected pending math nodes: {first_result}")
+            self.assertGreaterEqual(first_result["fallbackCount"], 2, f"Expected fallback math nodes: {first_result}")
+            self.assertEqual(first_result["scriptTags"], 0, "Failed KaTeX script tag must be removed from document.head")
+
+            # Wait for the aborted stylesheet link error handler to clean up the failed <link> tag as well.
+            page.wait_for_function(
+                """() => document.head.querySelectorAll('link[href="/vendor/katex/katex.min.css"]').length === 0""",
+                timeout=5000,
+            )
+
+            # 2. Retry ensureKatexLoaded: must re-fetch KaTeX CSS+JS, settle, and hydrate pending math.
+            retry_result = page.evaluate(
+                """async () => {
+                    const loaded = await window.AilaMarkdown.ensureKatexLoaded();
+                    const host = document.getElementById('retry-katex-test-host');
+                    return {
+                        loaded: Boolean(loaded && typeof loaded.renderToString === 'function'),
+                        hasKatexGlobal: Boolean(window.katex && typeof window.katex.renderToString === 'function'),
+                        katexCount: host.querySelectorAll('.katex').length,
+                        pendingCount: host.querySelectorAll('[data-katex-pending]').length,
+                        fallbackCount: host.querySelectorAll('.md-math-fallback').length,
+                        scriptTags: document.head.querySelectorAll('script[src="/vendor/katex/katex.min.js"]').length,
+                        linkTags: document.head.querySelectorAll('link[href="/vendor/katex/katex.min.css"]').length,
+                    };
+                }"""
+            )
+            self.assertTrue(retry_result["loaded"], f"Retry must settle with KaTeX loaded: {retry_result}")
+            self.assertTrue(retry_result["hasKatexGlobal"], f"window.katex must be available after retry: {retry_result}")
+            self.assertGreaterEqual(retry_result["katexCount"], 2, f"Pending math must hydrate into .katex: {retry_result}")
+            self.assertEqual(retry_result["pendingCount"], 0, f"No pending attrs should remain: {retry_result}")
+            self.assertEqual(retry_result["fallbackCount"], 0, f"No fallback nodes should remain: {retry_result}")
+            self.assertEqual(retry_result["scriptTags"], 1, f"Expected 1 KaTeX script tag after retry: {retry_result}")
+            self.assertEqual(retry_result["linkTags"], 1, f"Expected 1 KaTeX link tag after retry: {retry_result}")
+
+            js_fetches = [p for p in katex_requests if p == "/vendor/katex/katex.min.js"]
+            css_fetches = [p for p in katex_requests if p == "/vendor/katex/katex.min.css"]
+            self.assertEqual(len(js_fetches), 2, f"Expected 2 KaTeX JS fetches (failed + retry), got {js_fetches}")
+            self.assertEqual(len(css_fetches), 2, f"Expected 2 KaTeX CSS fetches (failed + retry), got {css_fetches}")
+            self.assertEqual(page_errors, [], f"Unexpected page errors: {page_errors}")
+        finally:
+            context.close()
+
 
 if __name__ == "__main__":
     unittest.main()

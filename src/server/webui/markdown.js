@@ -10,6 +10,18 @@
       .replace(/'/g, '&#39;');
   }
 
+  const HTML_UNESCAPE_MAP = {
+    '&amp;': '&',
+    '&lt;': '<',
+    '&gt;': '>',
+    '&quot;': '"',
+    '&#39;': "'",
+  };
+
+  function unescapeHtml(text) {
+    return String(text).replace(/&(?:amp|lt|gt|quot|#39);/g, (entity) => HTML_UNESCAPE_MAP[entity]);
+  }
+
   const KW_SET = new Set([
     'const', 'let', 'var', 'function', 'return', 'if', 'else', 'for', 'while', 'do',
     'switch', 'case', 'break', 'continue', 'default', 'try', 'catch', 'finally', 'throw',
@@ -107,6 +119,15 @@
     return upgraded;
   }
 
+  function removeElement(el) {
+    if (!el) return;
+    if (typeof el.remove === 'function') {
+      el.remove();
+    } else if (el.parentNode && typeof el.parentNode.removeChild === 'function') {
+      el.parentNode.removeChild(el);
+    }
+  }
+
   function ensureKatexLoaded() {
     if (typeof window !== 'undefined' && window.katex && typeof window.katex.renderToString === 'function') {
       return Promise.resolve(window.katex);
@@ -122,19 +143,27 @@
         const link = document.createElement('link');
         link.rel = 'stylesheet';
         link.href = KATEX_CSS_HREF;
+        if (typeof link.addEventListener === 'function') {
+          link.addEventListener('error', () => {
+            removeElement(link);
+          }, { once: true });
+        }
         document.head.appendChild(link);
       }
 
+      let activeScript = null;
       const onReady = () => {
         if (typeof window !== 'undefined' && window.katex && typeof window.katex.renderToString === 'function') {
           hydratePendingMath();
           resolve(window.katex);
         } else {
+          removeElement(activeScript);
           katexLoadPromise = null;
           resolve(null);
         }
       };
       const onError = () => {
+        removeElement(activeScript);
         katexLoadPromise = null;
         resolve(null);
       };
@@ -143,6 +172,7 @@
         ? document.querySelector('script[src="' + KATEX_JS_SRC + '"]')
         : null;
       if (existingScript) {
+        activeScript = existingScript;
         if (typeof existingScript.addEventListener === 'function') {
           existingScript.addEventListener('load', onReady, { once: true });
           existingScript.addEventListener('error', onError, { once: true });
@@ -153,6 +183,7 @@
       const script = document.createElement('script');
       script.src = KATEX_JS_SRC;
       script.async = true;
+      activeScript = script;
       if (typeof script.addEventListener === 'function') {
         script.addEventListener('load', onReady, { once: true });
         script.addEventListener('error', onError, { once: true });
@@ -382,9 +413,9 @@
           if (destEnd > destStart) {
             const label = s.slice(pos + 1, closeBracket);
             const href = s.slice(destStart, destEnd);
-            const resolvedHref = href
-              .replace(/\x00E(\d+)\x00/g, (_, idx) => escapes[Number(idx)])
-              .replace(/&amp;/g, '&');
+            const resolvedHref = unescapeHtml(
+              href.replace(/\x00E(\d+)\x00/g, (_, idx) => escapes[Number(idx)])
+            );
             const clean = safeUrl(resolvedHref);
             const formattedLabel = applyEmphasis(label);
             const linkIdx = links.length;

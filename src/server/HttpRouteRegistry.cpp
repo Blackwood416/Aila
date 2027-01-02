@@ -70,12 +70,16 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
         const bool allowWebUiApi = opts.enableWebUi &&
             (path == "/api/config" || path == "/api/logs" || path == "/api/restart" || path == "/api/telemetry" ||
              path == "/api/cache/lock");
+        const bool allowRuntimeAndCacheApi =
+            path == "/api/runtime/status" || path == "/api/runtime/yield" || path == "/api/runtime/resume" || path == "/api/runtime/prefetch" ||
+            path == "/api/cache/status" || path == "/api/cache/entries" || path == "/api/cache/flush" ||
+            path == "/api/cache/pin" || path == "/api/cache/evict";
         const bool allowMediaPath =
             path == "/v1/audio/transcriptions" || path == "/v1/audio/alignments" ||
             path == "/v1/audio/speech" || path == "/v1/vision/detections";
         if (path != "/health" && path != "/healthz" && path != "/v1/models" &&
             path != "/v1/chat/completions" && path != "/v1/completions" &&
-            !allowMediaPath && !allowWebUiAsset && !allowWebUiApi) {
+            !allowMediaPath && !allowWebUiAsset && !allowWebUiApi && !allowRuntimeAndCacheApi) {
             reply(JsonResponse(ApiError(404, "not_found", "Unknown endpoint").ToJson(), 404));
             return;
         }
@@ -84,7 +88,7 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
             reply(JsonResponse(ApiError(403, "invalid_host", "Host header does not match server listener").ToJson(), 403));
             return;
         }
-        if (request->method() == drogon::Post && IsStateChangingApiPath(path)) {
+        if ((request->method() == drogon::Post || request->method() == drogon::Delete) && IsStateChangingApiPath(path)) {
             const std::string originHeader = request->getHeader("origin");
             bool originExplicitlyAllowed = false;
             if (!originHeader.empty()) {
@@ -135,7 +139,7 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
                     response->addHeader("Vary", existingVary + ", Origin");
                 }
             }
-            response->addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            response->addHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
             response->addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Requested-With");
             response->addHeader("Access-Control-Max-Age", "86400");
         }
@@ -144,7 +148,7 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
     app.registerHandler("/health", [runner](const drogon::HttpRequestPtr&, HttpReply&& reply) {
         auto report = runner->Report();
         const std::string healthState = report["status"].asString();
-        const int status = (healthState == "ok" || healthState == "degraded") ? 200 : 503;
+        const int status = (healthState == "ok" || healthState == "degraded" || healthState == "suspended") ? 200 : 503;
         if (status >= 400) {
             if (report["initializing"].asBool()) {
                 DefaultServerLog().Debug("http", "GET /health status=503 (initializing: " + report["init_stage"].asString() + ")");
@@ -160,7 +164,7 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
     app.registerHandler("/healthz", [runner](const drogon::HttpRequestPtr&, HttpReply&& reply) {
         auto report = runner->Report();
         const std::string healthState = report["status"].asString();
-        const int status = (healthState == "ok" || healthState == "degraded") ? 200 : 503;
+        const int status = (healthState == "ok" || healthState == "degraded" || healthState == "suspended") ? 200 : 503;
         Json::Value out(Json::objectValue);
         out["status"] = healthState;
         out["initializing"] = report["initializing"].asBool();
@@ -212,16 +216,41 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
             if (!runner->IsReady()) {
                 throw ApiError(503, "server_initializing", "Models are still loading; please wait");
             }
-            const auto asr = runner->AsrWorker();
-            if (!asr) {
+            runner->CheckMediaAdmissionOrThrow();
+            auto asr = runner->AsrWorker();
+            if (!asr && !runner->HasPlannedMediaModality(MediaKind::Asr)) {
                 throw ApiError(503, "model_not_loaded", "No ASR model is loaded (--asr-model)");
             }
             auto parsed = std::make_shared<ParsedAsrHttp>(ParseAsrHttpRequest(request));
             const size_t audioBytesCount = parsed->audioBytes.size();
             auto sharedReply = std::make_shared<HttpReply>(std::move(reply));
             const auto jobId = runner->MediaJobs().Reserve(MediaKind::Asr, "/v1/audio/transcriptions");
-            if (!runner->PostMediaJob([runner, asr, parsed, sharedReply, audioBytesCount, jobId] {
+            if (!runner->PostMediaJob([runner, asr, parsed, sharedReply, audioBytesCount, jobId]() mutable {
+                if (runner->MediaJobs().IsCancelRequested(jobId)) {
+                    runner->MediaJobs().MarkCancelled(jobId, "runtime_suspending");
+                    (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspending", "Request cancelled for VRAM yield").ToJson(), 503));
+                    return;
+                }
                 runner->MediaJobs().MarkRunning(jobId);
+                if (!asr) {
+                    const auto ensure = runner->EnsureRuntimeActiveForRequest(std::chrono::seconds(120));
+                    if (ensure.outcome != EnsureActiveOutcome::Ready) {
+                        runner->MediaJobs().MarkFailed(jobId, "runtime_suspended");
+                        (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspended", ensure.detail.empty() ? "Runtime unavailable" : ensure.detail).ToJson(), 503));
+                        return;
+                    }
+                    if (runner->MediaJobs().IsCancelRequested(jobId)) {
+                        runner->MediaJobs().MarkCancelled(jobId, "runtime_suspending");
+                        (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspending", "Request cancelled for VRAM yield").ToJson(), 503));
+                        return;
+                    }
+                    asr = runner->AsrWorker();
+                    if (!asr) {
+                        runner->MediaJobs().MarkFailed(jobId, "model_not_loaded");
+                        (*sharedReply)(JsonResponse(ApiError(503, "model_not_loaded", "No ASR model is loaded (--asr-model)").ToJson(), 503));
+                        return;
+                    }
+                }
                 const auto t0 = Clock::now();
                 DefaultServerLog().Info("http",
                     "admitted POST /v1/audio/transcriptions bytes=" + std::to_string(audioBytesCount) +
@@ -281,8 +310,9 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
             if (!runner->IsReady()) {
                 throw ApiError(503, "server_initializing", "Models are still loading; please wait");
             }
-            const auto align = runner->AlignWorker();
-            if (!align) {
+            runner->CheckMediaAdmissionOrThrow();
+            auto align = runner->AlignWorker();
+            if (!align && !runner->HasPlannedMediaModality(MediaKind::Align)) {
                 throw ApiError(503, "model_not_loaded", "No ForcedAligner model is loaded (--align-model)");
             }
             auto parsed = std::make_shared<ParsedAlignHttp>(ParseAlignHttpRequest(request));
@@ -290,8 +320,32 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
             const size_t textLen = parsed->text.size();
             auto sharedReply = std::make_shared<HttpReply>(std::move(reply));
             const auto jobId = runner->MediaJobs().Reserve(MediaKind::Align, "/v1/audio/alignments");
-            if (!runner->PostMediaJob([runner, align, parsed, sharedReply, audioBytesCount, textLen, jobId] {
+            if (!runner->PostMediaJob([runner, align, parsed, sharedReply, audioBytesCount, textLen, jobId]() mutable {
+                if (runner->MediaJobs().IsCancelRequested(jobId)) {
+                    runner->MediaJobs().MarkCancelled(jobId, "runtime_suspending");
+                    (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspending", "Request cancelled for VRAM yield").ToJson(), 503));
+                    return;
+                }
                 runner->MediaJobs().MarkRunning(jobId);
+                if (!align) {
+                    const auto ensure = runner->EnsureRuntimeActiveForRequest(std::chrono::seconds(120));
+                    if (ensure.outcome != EnsureActiveOutcome::Ready) {
+                        runner->MediaJobs().MarkFailed(jobId, "runtime_suspended");
+                        (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspended", ensure.detail.empty() ? "Runtime unavailable" : ensure.detail).ToJson(), 503));
+                        return;
+                    }
+                    if (runner->MediaJobs().IsCancelRequested(jobId)) {
+                        runner->MediaJobs().MarkCancelled(jobId, "runtime_suspending");
+                        (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspending", "Request cancelled for VRAM yield").ToJson(), 503));
+                        return;
+                    }
+                    align = runner->AlignWorker();
+                    if (!align) {
+                        runner->MediaJobs().MarkFailed(jobId, "model_not_loaded");
+                        (*sharedReply)(JsonResponse(ApiError(503, "model_not_loaded", "No ForcedAligner model is loaded (--align-model)").ToJson(), 503));
+                        return;
+                    }
+                }
                 const auto t0 = Clock::now();
                 DefaultServerLog().Info("http",
                     "admitted POST /v1/audio/alignments bytes=" + std::to_string(audioBytesCount) +
@@ -353,16 +407,41 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
             if (!runner->IsReady()) {
                 throw ApiError(503, "server_initializing", "Models are still loading; please wait");
             }
-            const auto tts = runner->TtsWorker();
-            if (!tts) {
+            runner->CheckMediaAdmissionOrThrow();
+            auto tts = runner->TtsWorker();
+            if (!tts && !runner->HasPlannedMediaModality(MediaKind::Tts)) {
                 throw ApiError(503, "model_not_loaded", "No TTS model is loaded (--tts-model)");
             }
             auto params = std::make_shared<TtsRequestParams>(ParseTtsHttpRequest(request));
             const size_t textLen = params->text.size();
             auto sharedReply = std::make_shared<HttpReply>(std::move(reply));
             const auto jobId = runner->MediaJobs().Reserve(MediaKind::Tts, "/v1/audio/speech");
-            if (!runner->PostMediaJob([runner, tts, params, sharedReply, textLen, jobId] {
+            if (!runner->PostMediaJob([runner, tts, params, sharedReply, textLen, jobId]() mutable {
+                if (runner->MediaJobs().IsCancelRequested(jobId)) {
+                    runner->MediaJobs().MarkCancelled(jobId, "runtime_suspending");
+                    (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspending", "Request cancelled for VRAM yield").ToJson(), 503));
+                    return;
+                }
                 runner->MediaJobs().MarkRunning(jobId);
+                if (!tts) {
+                    const auto ensure = runner->EnsureRuntimeActiveForRequest(std::chrono::seconds(120));
+                    if (ensure.outcome != EnsureActiveOutcome::Ready) {
+                        runner->MediaJobs().MarkFailed(jobId, "runtime_suspended");
+                        (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspended", ensure.detail.empty() ? "Runtime unavailable" : ensure.detail).ToJson(), 503));
+                        return;
+                    }
+                    if (runner->MediaJobs().IsCancelRequested(jobId)) {
+                        runner->MediaJobs().MarkCancelled(jobId, "runtime_suspending");
+                        (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspending", "Request cancelled for VRAM yield").ToJson(), 503));
+                        return;
+                    }
+                    tts = runner->TtsWorker();
+                    if (!tts) {
+                        runner->MediaJobs().MarkFailed(jobId, "model_not_loaded");
+                        (*sharedReply)(JsonResponse(ApiError(503, "model_not_loaded", "No TTS model is loaded (--tts-model)").ToJson(), 503));
+                        return;
+                    }
+                }
                 const auto t0 = Clock::now();
                 DefaultServerLog().Info("http",
                     "admitted POST /v1/audio/speech chars=" + std::to_string(textLen) +
@@ -412,16 +491,41 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
             if (!runner->IsReady()) {
                 throw ApiError(503, "server_initializing", "Models are still loading; please wait");
             }
-            const auto yolo = runner->YoloWorker();
-            if (!yolo) {
+            runner->CheckMediaAdmissionOrThrow();
+            auto yolo = runner->YoloWorker();
+            if (!yolo && !runner->HasPlannedMediaModality(MediaKind::Vision)) {
                 throw ApiError(503, "model_not_loaded", "No YOLO vision model is loaded (--yolo-model)");
             }
             auto parsed = std::make_shared<ParsedVisionHttp>(ParseVisionHttpRequest(request));
             const size_t imgBytes = parsed->imageBytes.size();
             auto sharedReply = std::make_shared<HttpReply>(std::move(reply));
             const auto jobId = runner->MediaJobs().Reserve(MediaKind::Vision, "/v1/vision/detections");
-            if (!runner->PostMediaJob([runner, yolo, parsed, sharedReply, imgBytes, jobId] {
+            if (!runner->PostMediaJob([runner, yolo, parsed, sharedReply, imgBytes, jobId]() mutable {
+                if (runner->MediaJobs().IsCancelRequested(jobId)) {
+                    runner->MediaJobs().MarkCancelled(jobId, "runtime_suspending");
+                    (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspending", "Request cancelled for VRAM yield").ToJson(), 503));
+                    return;
+                }
                 runner->MediaJobs().MarkRunning(jobId);
+                if (!yolo) {
+                    const auto ensure = runner->EnsureRuntimeActiveForRequest(std::chrono::seconds(120));
+                    if (ensure.outcome != EnsureActiveOutcome::Ready) {
+                        runner->MediaJobs().MarkFailed(jobId, "runtime_suspended");
+                        (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspended", ensure.detail.empty() ? "Runtime unavailable" : ensure.detail).ToJson(), 503));
+                        return;
+                    }
+                    if (runner->MediaJobs().IsCancelRequested(jobId)) {
+                        runner->MediaJobs().MarkCancelled(jobId, "runtime_suspending");
+                        (*sharedReply)(JsonResponse(ApiError(503, "runtime_suspending", "Request cancelled for VRAM yield").ToJson(), 503));
+                        return;
+                    }
+                    yolo = runner->YoloWorker();
+                    if (!yolo) {
+                        runner->MediaJobs().MarkFailed(jobId, "model_not_loaded");
+                        (*sharedReply)(JsonResponse(ApiError(503, "model_not_loaded", "No YOLO vision model is loaded (--yolo-model)").ToJson(), 503));
+                        return;
+                    }
+                }
                 const auto t0 = Clock::now();
                 DefaultServerLog().Info("http",
                     "admitted POST /v1/vision/detections bytes=" + std::to_string(imgBytes) +
@@ -477,6 +581,199 @@ void HttpRouteRegistry::RegisterRoutes(drogon::HttpAppFramework& app,
             reply(JsonResponse(error.ToJson(), error.httpStatus));
         } catch (const std::exception& err) {
             reply(JsonResponse(ApiError(500, "vision_failed", err.what()).ToJson(), 500));
+        }
+    }, {drogon::Post});
+
+    // Runtime VRAM Yield / Resume & Session State Cache APIs (available with or without --webui).
+    auto formatLifecycleOpResponse = [](const LifecycleOpResult& res) {
+        Json::Value out(Json::objectValue);
+        out["ok"] = res.ok;
+        out["elapsed_ms"] = Json::UInt64(res.elapsedMs);
+        if (!res.ok) {
+            out["error"]["code"] = res.errorCode.empty() ? "runtime_lifecycle_error" : res.errorCode;
+            out["error"]["message"] = res.errorMessage;
+        }
+        if (res.vramAvailableBytes > 0 || res.vramRequiredBytes > 0) {
+            out["vram_available_bytes"] = Json::UInt64(res.vramAvailableBytes);
+            out["vram_required_bytes"] = Json::UInt64(res.vramRequiredBytes);
+        }
+        out["runtime"]["state"] = std::string(ToString(res.status.state));
+        out["runtime"]["yield_level"] = static_cast<int>(res.status.yieldLevel);
+        out["runtime"]["yield_level_name"] = std::string(ToString(res.status.yieldLevel));
+        out["runtime"]["yield_scope"] = std::string(ToString(res.status.yieldScope));
+        out["runtime"]["snapshot_tier"] = std::string(ToString(res.status.snapshotTier));
+        out["runtime"]["auto_resume"] = res.status.autoResume;
+        out["runtime"]["lease_id"] = res.status.leaseId;
+        out["runtime"]["reason"] = res.status.reason;
+        out["runtime"]["lease_expires_at_ms"] = Json::UInt64(res.status.leaseExpiresAtMs);
+        out["runtime"]["lease_remaining_ms"] = Json::UInt64(res.status.leaseRemainingMs);
+        out["runtime"]["suspended_at_ms"] = Json::UInt64(res.status.suspendedAtMs);
+        out["runtime"]["preserved_sessions"] = Json::UInt64(res.status.preservedSessions);
+        out["runtime"]["last_restored_sessions"] = Json::UInt64(res.status.lastRestoredSessions);
+        out["runtime"]["exported_bytes"] = Json::UInt64(res.status.exportedBytes);
+        out["runtime"]["vram_before_bytes"] = Json::UInt64(res.status.vramBeforeBytes);
+        out["runtime"]["vram_after_bytes"] = Json::UInt64(res.status.vramAfterBytes);
+        out["runtime"]["vram_reclaimed_bytes"] = Json::UInt64(res.status.vramReclaimedBytes);
+        out["runtime"]["yield_count"] = Json::UInt64(res.status.yieldCount);
+        out["runtime"]["resume_count"] = Json::UInt64(res.status.resumeCount);
+        if (!res.status.lastError.empty()) {
+            out["runtime"]["last_error"] = res.status.lastError;
+        }
+        return JsonResponse(JsonText(out), res.httpStatus);
+    };
+
+    app.registerHandler("/api/runtime/status", [runner](const drogon::HttpRequestPtr&, HttpReply&& reply) {
+        reply(JsonResponse(JsonText(runner->GetRuntimeStatusJson()), 200));
+    }, {drogon::Get});
+
+    app.registerHandler("/api/runtime/yield", [runner, formatLifecycleOpResponse](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
+        try {
+            if (!runner->IsReady()) {
+                throw ApiError(503, "server_initializing", "Models are still loading; please wait");
+            }
+            if (runner->IsStopping()) {
+                throw ApiError(503, "server_stopping", "Server is stopping");
+            }
+            if (ContentTypeBase(request->getHeader("content-type")) != "application/json") {
+                throw ApiError(415, "unsupported_media_type", "Use application/json");
+            }
+            const std::string body(request->body());
+            auto sharedReply = std::make_shared<HttpReply>(std::move(reply));
+            if (!runner->PostControlJob([runner, formatLifecycleOpResponse, body, sharedReply] {
+                try {
+                    const auto res = runner->HandleRuntimeYield(body);
+                    (*sharedReply)(formatLifecycleOpResponse(res));
+                } catch (const ApiError& err) {
+                    (*sharedReply)(JsonResponse(err.ToJson(), err.httpStatus));
+                } catch (const std::exception& err) {
+                    (*sharedReply)(JsonResponse(ApiError(500, "yield_failed", err.what()).ToJson(), 500));
+                }
+            })) {
+                throw ApiError(503, "server_stopping", "Control plane is shutting down");
+            }
+        } catch (const ApiError& err) {
+            reply(JsonResponse(err.ToJson(), err.httpStatus));
+        } catch (const std::exception& err) {
+            reply(JsonResponse(ApiError(500, "yield_failed", err.what()).ToJson(), 500));
+        }
+    }, {drogon::Post});
+
+    app.registerHandler("/api/runtime/resume", [runner, formatLifecycleOpResponse](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
+        try {
+            if (!runner->IsReady()) {
+                throw ApiError(503, "server_initializing", "Models are still loading; please wait");
+            }
+            if (runner->IsStopping()) {
+                throw ApiError(503, "server_stopping", "Server is stopping");
+            }
+            if (ContentTypeBase(request->getHeader("content-type")) != "application/json") {
+                throw ApiError(415, "unsupported_media_type", "Use application/json");
+            }
+            const std::string body(request->body());
+            auto sharedReply = std::make_shared<HttpReply>(std::move(reply));
+            if (!runner->PostControlJob([runner, formatLifecycleOpResponse, body, sharedReply] {
+                try {
+                    const auto res = runner->HandleRuntimeResume(body);
+                    (*sharedReply)(formatLifecycleOpResponse(res));
+                } catch (const ApiError& err) {
+                    (*sharedReply)(JsonResponse(err.ToJson(), err.httpStatus));
+                } catch (const std::exception& err) {
+                    (*sharedReply)(JsonResponse(ApiError(500, "resume_failed", err.what()).ToJson(), 500));
+                }
+            })) {
+                throw ApiError(503, "server_stopping", "Control plane is shutting down");
+            }
+        } catch (const ApiError& err) {
+            reply(JsonResponse(err.ToJson(), err.httpStatus));
+        } catch (const std::exception& err) {
+            reply(JsonResponse(ApiError(500, "resume_failed", err.what()).ToJson(), 500));
+        }
+    }, {drogon::Post});
+
+    app.registerHandler("/api/runtime/prefetch", [runner](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
+        try {
+            if (runner->IsStopping()) {
+                throw ApiError(503, "server_stopping", "Server is stopping");
+            }
+            if (ContentTypeBase(request->getHeader("content-type")) != "application/json") {
+                throw ApiError(415, "unsupported_media_type", "Use application/json");
+            }
+            int httpStatus = 202;
+            const Json::Value out = runner->HandleRuntimePrefetch(request->body(), httpStatus);
+            reply(JsonResponse(JsonText(out), httpStatus));
+        } catch (const ApiError& err) {
+            reply(JsonResponse(err.ToJson(), err.httpStatus));
+        } catch (const std::exception& err) {
+            reply(JsonResponse(ApiError(500, "prefetch_failed", err.what()).ToJson(), 500));
+        }
+    }, {drogon::Post});
+
+    app.registerHandler("/api/cache/status", [runner](const drogon::HttpRequestPtr&, HttpReply&& reply) {
+        reply(JsonResponse(JsonText(runner->GetCacheStatusJson()), 200));
+    }, {drogon::Get});
+
+    app.registerHandler("/api/cache/entries", [runner](const drogon::HttpRequestPtr&, HttpReply&& reply) {
+        reply(JsonResponse(JsonText(runner->GetCacheEntriesJson()), 200));
+    }, {drogon::Get});
+
+    app.registerHandler("/api/cache/entries", [runner](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
+        try {
+            const std::string key = request->getParameter("key");
+            const std::string inc = request->getParameter("include_pinned");
+            const bool includePinned = (inc == "1" || inc == "true" || inc == "yes");
+            reply(JsonResponse(JsonText(runner->HandleCacheDelete(key, includePinned)), 200));
+        } catch (const ApiError& err) {
+            reply(JsonResponse(err.ToJson(), err.httpStatus));
+        } catch (const std::exception& err) {
+            reply(JsonResponse(ApiError(500, "cache_delete_failed", err.what()).ToJson(), 500));
+        }
+    }, {drogon::Delete});
+
+    app.registerHandler("/api/cache/flush", [runner](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
+        try {
+            if (ContentTypeBase(request->getHeader("content-type")) != "application/json") {
+                throw ApiError(415, "unsupported_media_type", "Use application/json");
+            }
+            auto sharedReply = std::make_shared<HttpReply>(std::move(reply));
+            if (!runner->PostControlJob([runner, sharedReply] {
+                try {
+                    (*sharedReply)(JsonResponse(JsonText(runner->HandleCacheFlush()), 200));
+                } catch (const ApiError& err) {
+                    (*sharedReply)(JsonResponse(err.ToJson(), err.httpStatus));
+                } catch (const std::exception& err) {
+                    (*sharedReply)(JsonResponse(ApiError(500, "cache_flush_failed", err.what()).ToJson(), 500));
+                }
+            })) {
+                throw ApiError(503, "server_stopping", "Control plane is shutting down");
+            }
+        } catch (const ApiError& err) {
+            reply(JsonResponse(err.ToJson(), err.httpStatus));
+        }
+    }, {drogon::Post});
+
+    app.registerHandler("/api/cache/pin", [runner](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
+        try {
+            if (ContentTypeBase(request->getHeader("content-type")) != "application/json") {
+                throw ApiError(415, "unsupported_media_type", "Use application/json");
+            }
+            reply(JsonResponse(JsonText(runner->HandleCachePin(request->body())), 200));
+        } catch (const ApiError& err) {
+            reply(JsonResponse(err.ToJson(), err.httpStatus));
+        } catch (const std::exception& err) {
+            reply(JsonResponse(ApiError(500, "cache_pin_failed", err.what()).ToJson(), 500));
+        }
+    }, {drogon::Post});
+
+    app.registerHandler("/api/cache/evict", [runner](const drogon::HttpRequestPtr& request, HttpReply&& reply) {
+        try {
+            if (ContentTypeBase(request->getHeader("content-type")) != "application/json") {
+                throw ApiError(415, "unsupported_media_type", "Use application/json");
+            }
+            reply(JsonResponse(JsonText(runner->HandleCacheEvict(request->body())), 200));
+        } catch (const ApiError& err) {
+            reply(JsonResponse(err.ToJson(), err.httpStatus));
+        } catch (const std::exception& err) {
+            reply(JsonResponse(ApiError(500, "cache_evict_failed", err.what()).ToJson(), 500));
         }
     }, {drogon::Post});
 
