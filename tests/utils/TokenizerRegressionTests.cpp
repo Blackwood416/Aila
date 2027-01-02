@@ -165,13 +165,20 @@ std::vector<int> reference_encode_chunk(
 }
 
 std::string json_escape(const std::string& s) {
+    static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
     out.reserve(s.size());
-    for (char c : s) {
+    for (unsigned char c : s) {
         if (c == '\\' || c == '"') {
             out.push_back('\\');
+            out.push_back(static_cast<char>(c));
+        } else if (c < 0x20) {
+            out += "\\u00";
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        } else {
+            out.push_back(static_cast<char>(c));
         }
-        out.push_back(c);
     }
     return out;
 }
@@ -1728,6 +1735,255 @@ int main() {
 
             std::filesystem::remove_all(dir);
             dir.clear();
+        }
+
+        // 9. Single-pass tokenizer.json / vocab.json loader & direct GPT-2 decode-table parity.
+        {
+            const std::string sp = "\xe2\x96\x81";
+
+            // 9a. Reordered tokenizer.json keys: added_tokens and normalizer appear BEFORE model,
+            //     merges appears BEFORE vocab inside model, extra top-level keys are skipped, and
+            //     added_tokens overrides an existing model.vocab entry identically to canonical order.
+            auto dir_canon = std::filesystem::temp_directory_path() /
+                             ("aila-tokenizer-order-canon-" + std::to_string(current_pid()));
+            auto dir_reord = std::filesystem::temp_directory_path() /
+                             ("aila-tokenizer-order-reord-" + std::to_string(current_pid()));
+            std::filesystem::create_directories(dir_canon);
+            std::filesystem::create_directories(dir_reord);
+
+            const std::string vocab_obj =
+                "{\"" + sp + "\":0,\"h\":1,\"i\":2,\"hi\":3,\"" + sp + "hi\":4,\"<override>\":5}";
+            const std::string merges_arr =
+                "[\"h i\",[\"" + sp + "\",\"hi\"]]";
+            const std::string added_arr =
+                "[{\"id\":5,\"content\":\"<override>\",\"special\":true},"
+                "{\"id\":7,\"content\":\"<custom>\",\"special\":false}]";
+            const std::string norm_obj =
+                "{\"content\":\"" + sp + "\",\"pattern\":{\"String\":\" \"},\"type\":\"Replace\"}";
+
+            write_file(dir_canon / "tokenizer.json",
+                       "{\"version\":\"1.0\","
+                       "\"normalizer\":" + norm_obj + ","
+                       "\"model\":{\"type\":\"BPE\",\"vocab\":" + vocab_obj + ",\"merges\":" + merges_arr + "},"
+                       "\"added_tokens\":" + added_arr + "}");
+
+            write_file(dir_reord / "tokenizer.json",
+                       "{\"added_tokens\":" + added_arr + ","
+                       "\"decoder\":{\"type\":\"ByteFallback\"},"
+                       "\"normalizer\":" + norm_obj + ","
+                       "\"pre_tokenizer\":null,"
+                       "\"model\":{\"merges\":" + merges_arr + ",\"type\":\"BPE\",\"vocab\":" + vocab_obj + "},"
+                       "\"version\":\"1.0\"}");
+
+            Tokenizer tok_canon;
+            Tokenizer tok_reord;
+            check("Canonical and reordered tokenizer.json both load",
+                  tok_canon.load(dir_canon.string()) && tok_reord.load(dir_reord.string()),
+                  "load");
+
+            const std::string probe_text = "hi hi<override><custom> hi";
+            const auto ids_canon = tok_canon.encode(probe_text);
+            const auto ids_reord = tok_reord.encode(probe_text);
+            check("Reordered tokenizer.json matches canonical encode/decode and added_tokens override",
+                  ids_canon == ids_reord &&
+                      ids_reord == std::vector<int>({3, 4, 5, 7, 4}) &&
+                      tok_reord.decode(ids_reord) == tok_canon.decode(ids_canon) &&
+                      tok_reord.decode(5).empty() &&
+                      tok_reord.decode(7) == "<custom>" &&
+                      tok_reord.vocab_size() == 8,
+                  "ids=" + ids_to_string(ids_reord));
+
+            std::filesystem::remove_all(dir_canon);
+            std::filesystem::remove_all(dir_reord);
+
+            // 9b. Normalizer Sequence (normalizers array) enables SentencePiece BPE, while null
+            //     and non-matching Replace normalizers stay in GPT-2 BPE mode.
+            auto dir_seq = std::filesystem::temp_directory_path() /
+                           ("aila-tokenizer-norm-seq-" + std::to_string(current_pid()));
+            auto dir_null = std::filesystem::temp_directory_path() /
+                            ("aila-tokenizer-norm-null-" + std::to_string(current_pid()));
+            std::filesystem::create_directories(dir_seq);
+            std::filesystem::create_directories(dir_null);
+
+            write_file(dir_seq / "tokenizer.json",
+                       "{\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":["
+                       "{\"type\":\"NFC\"},"
+                       "{\"pattern\":{\"Regex\":\"x\"},\"type\":\"Replace\",\"content\":\"y\"},"
+                       "{\"content\":\"" + sp + "\",\"type\":\"Replace\",\"pattern\":{\"String\":\" \"}}"
+                       "]},"
+                       "\"model\":{\"type\":\"BPE\",\"vocab\":" + vocab_obj + ",\"merges\":" + merges_arr + "},"
+                       "\"added_tokens\":[]}");
+
+            write_file(dir_null / "tokenizer.json",
+                       "{\"normalizer\":null,"
+                       "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"\xc4\xa0\":2},\"merges\":[]},"
+                       "\"added_tokens\":[]}");
+
+            Tokenizer tok_seq;
+            Tokenizer tok_null;
+            check("Normalizer Sequence and null normalizer fixtures load",
+                  tok_seq.load(dir_seq.string()) && tok_null.load(dir_null.string()),
+                  "load");
+            check("Normalizer Sequence activates SentencePiece BPE mode",
+                  tok_seq.encode(" hi") == std::vector<int>({4}) && tok_seq.decode(4) == " hi",
+                  ids_to_string(tok_seq.encode(" hi")));
+            check("Null normalizer preserves GPT-2 BPE mode",
+                  tok_null.encode(" a") == std::vector<int>({2, 0}) && tok_null.decode(2) == " ",
+                  ids_to_string(tok_null.encode(" a")));
+
+            std::filesystem::remove_all(dir_seq);
+            std::filesystem::remove_all(dir_null);
+
+            // 9c. Legacy vocab.json + merges.txt alongside tokenizer.json: legacy model is used
+            //     while tokenizer.json normalizer and added_tokens are applied and model is skipped.
+            auto dir_legacy = std::filesystem::temp_directory_path() /
+                              ("aila-tokenizer-legacy-plus-tj-" + std::to_string(current_pid()));
+            std::filesystem::create_directories(dir_legacy);
+
+            write_file(dir_legacy / "vocab.json",
+                       "{\"" + sp + "\":0,\"a\":1,\"b\":2,\"ab\":3,\"" + sp + "ab\":4}");
+            write_file(dir_legacy / "merges.txt",
+                       "#version: 0.2\n"
+                       "a b\n" +
+                       sp + " ab\n");
+            // Conflicting model inside tokenizer.json must be ignored in legacy mode.
+            write_file(dir_legacy / "tokenizer.json",
+                       "{\"added_tokens\":[{\"id\":9,\"content\":\"<leg_sp>\",\"special\":true}],"
+                       "\"model\":{\"type\":\"BPE\",\"vocab\":{\"WRONG\":0,\"a\":99},\"merges\":[]},"
+                       "\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":["
+                       "{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"" + sp + "\"}]}}");
+
+            Tokenizer tok_legacy;
+            check("Legacy vocab.json + merges.txt with tokenizer.json loads",
+                  tok_legacy.load(dir_legacy.string()), "load");
+            const auto legacy_ids = tok_legacy.encode("ab ab<leg_sp>");
+            check("Legacy mode keeps vocab.json/merges.txt and applies tokenizer.json normalizer+added_tokens",
+                  legacy_ids == std::vector<int>({3, 4, 9}) &&
+                      tok_legacy.decode(legacy_ids) == "ab ab" &&
+                      tok_legacy.token_id("WRONG") == -1 &&
+                      tok_legacy.special_token_id("<leg_sp>") == 9,
+                  ids_to_string(legacy_ids));
+
+            std::filesystem::remove_all(dir_legacy);
+
+            // 9d. GPT-2 direct 512-entry decode table parity across all 256 mapped bytes plus
+            //     unmapped 1-byte, 2-byte (U+00AD, U+0180, Cyrillic), 3-byte, and 4-byte UTF-8.
+            auto dir_dec = std::filesystem::temp_directory_path() /
+                           ("aila-tokenizer-decode-lut-" + std::to_string(current_pid()));
+            std::filesystem::create_directories(dir_dec);
+
+            std::unordered_map<uint8_t, std::string> ref_b2u;
+            std::unordered_map<std::string, uint8_t> ref_u2b;
+            {
+                std::vector<int> bs;
+                for (int i = 33; i <= 126; ++i) bs.push_back(i);
+                for (int i = 161; i <= 172; ++i) bs.push_back(i);
+                for (int i = 174; i <= 255; ++i) bs.push_back(i);
+                std::vector<int> cs(bs.begin(), bs.end());
+                int n = 0;
+                for (int b = 0; b < 256; ++b) {
+                    if (std::find(bs.begin(), bs.end(), b) == bs.end()) {
+                        bs.push_back(b);
+                        cs.push_back(256 + n++);
+                    }
+                }
+                for (size_t i = 0; i < bs.size(); ++i) {
+                    const uint8_t bv = static_cast<uint8_t>(bs[i]);
+                    const int cp = cs[i];
+                    std::string u;
+                    if (cp < 0x80) {
+                        u.push_back(static_cast<char>(cp));
+                    } else {
+                        u.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                        u.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    }
+                    ref_b2u[bv] = u;
+                    ref_u2b[u] = bv;
+                }
+            }
+            auto ref_decode = [&](const std::string& tok) {
+                std::string out;
+                size_t i = 0;
+                while (i < tok.size()) {
+                    bool matched = false;
+                    for (int len = 4; len >= 1; --len) {
+                        if (i + static_cast<size_t>(len) <= tok.size()) {
+                            auto it = ref_u2b.find(tok.substr(i, static_cast<size_t>(len)));
+                            if (it != ref_u2b.end()) {
+                                out.push_back(static_cast<char>(it->second));
+                                i += static_cast<size_t>(len);
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched) {
+                        out.push_back(tok[i]);
+                        ++i;
+                    }
+                }
+                return out;
+            };
+
+            std::vector<std::string> dec_tokens;
+            dec_tokens.reserve(270);
+            for (int b = 0; b < 256; ++b) {
+                dec_tokens.push_back(ref_b2u[static_cast<uint8_t>(b)]);
+            }
+            // Mixed mapped + unmapped tokens:
+            // - raw space / newline / control bytes (1-byte misses)
+            // - U+00AD (\xC2\xAD, soft hyphen: 2-byte cp=173, unmapped in GPT-2 table)
+            // - U+0180 (\xC6\x80, 2-byte cp=384, unmapped < 512)
+            // - U+0410 (\xD0\x90, 2-byte cp=1040, >= 512)
+            // - U+2581 (\xE2\x96\x81, 3-byte) and U+1F600 (\xF0\x9F\x98\x80, 4-byte)
+            dec_tokens.push_back(" ");
+            dec_tokens.push_back("\n\t\x01\x7f");
+            dec_tokens.push_back("\xc2\xad");
+            dec_tokens.push_back("\xc6\x80");
+            dec_tokens.push_back("\xd0\x90");
+            dec_tokens.push_back("\xe2\x96\x81");
+            dec_tokens.push_back("\xf0\x9f\x98\x80");
+            dec_tokens.push_back(ref_b2u[' '] + "A\xc2\xad" + ref_b2u['\n'] + "\xc6\x80\xd0\x90\xf0\x9f\x98\x80!");
+
+            std::string dec_vocab = "{";
+            for (size_t i = 0; i < dec_tokens.size(); ++i) {
+                if (i > 0) dec_vocab += ",";
+                dec_vocab += "\"" + json_escape(dec_tokens[i]) + "\":" + std::to_string(i);
+            }
+            dec_vocab += "}";
+            write_file(dir_dec / "vocab.json", dec_vocab);
+            write_file(dir_dec / "merges.txt", "#version: 0.2\n");
+
+            Tokenizer tok_dec;
+            check("GPT-2 decode-table parity fixture loads", tok_dec.load(dir_dec.string()), "load");
+
+            bool all_bytes_ok = true;
+            std::string byte_err;
+            for (int b = 0; b < 256; ++b) {
+                const std::string got = tok_dec.decode(b);
+                if (got.size() != 1 || static_cast<unsigned char>(got[0]) != static_cast<unsigned char>(b)) {
+                    all_bytes_ok = false;
+                    byte_err = "byte=" + std::to_string(b);
+                    break;
+                }
+            }
+            check("GPT-2 512-entry decode table maps all 256 bytes accurately", all_bytes_ok, byte_err);
+
+            bool all_unmapped_ok = true;
+            std::string unmapped_err;
+            for (size_t i = 256; i < dec_tokens.size(); ++i) {
+                const std::string expected = ref_decode(dec_tokens[i]);
+                const std::string actual = tok_dec.decode(static_cast<int>(i));
+                if (actual != expected || tok_dec.decode_view(static_cast<int>(i)) != expected) {
+                    all_unmapped_ok = false;
+                    unmapped_err = "id=" + std::to_string(i);
+                    break;
+                }
+            }
+            check("GPT-2 512-entry decode table matches reference u2b on unmapped 1/2/3/4-byte UTF-8",
+                  all_unmapped_ok, unmapped_err);
+
+            std::filesystem::remove_all(dir_dec);
         }
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());
