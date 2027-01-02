@@ -139,9 +139,48 @@ bool w4a8_int4sym_prefill_enabled() noexcept {
     return s_en;
 }
 
+bool w4a8_fuse_norm_quant_enabled() noexcept {
+    static const bool s_en = aila::env::read_flag("AILA_MUSE_FUSE_NORM_QUANT", true);
+    return s_en;
+}
+
 int w4a8_int4sym_swiglu_min_rows(int fallback_min_rows) noexcept {
     static const int s_min = aila::env::read_int_raw("AILA_MUSE_W4A8_SWIGLU_MIN_M", 33);
     return (s_min > 0) ? s_min : fallback_min_rows;
+}
+
+bool prepare_w4a8_quant_buffers(
+    Context& ctx,
+    W4A8Scratch& scratch,
+    int rows,
+    int in_features,
+    int8_t*& out_s8,
+    float*& out_scales) {
+    out_s8 = nullptr;
+    out_scales = nullptr;
+    if (!w4a8_int4sym_prefill_enabled() || !w4a8_fuse_norm_quant_enabled()) return false;
+    if (rows <= 0 || in_features <= 0 || (in_features % 64) != 0) return false;
+    auto* st = scratch.impl();
+    if (!st) return false;
+    const std::size_t s8_bytes =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(in_features);
+    st->ensure(ctx.queue(), s8_bytes, static_cast<std::size_t>(rows));
+    out_s8 = st->src_s8;
+    out_scales = st->row_scales;
+    return out_s8 != nullptr && out_scales != nullptr;
+}
+
+void mark_w4a8_quantized(
+    W4A8Scratch& scratch,
+    const void* src_ptr,
+    int rows,
+    int in_features) noexcept {
+    if (auto* st = scratch.impl()) {
+        st->last_q_valid = true;
+        st->last_q_src_ptr = src_ptr;
+        st->last_q_rows = rows;
+        st->last_q_in_features = in_features;
+    }
 }
 
 namespace {

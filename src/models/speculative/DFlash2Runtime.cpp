@@ -3254,10 +3254,21 @@ void DFlash2Runtime::CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& st
         } else if (muse_head_target_ && muse_stages_.size() > 1) {
             MergeMusePeerAuxTapsToTail(*muse_head_target_, src, cap_rows);
         }
-        draft_.AppendTargetContext(dctx, state, src, start_pos + cap_off, cap_rows);
+        bool used_l0 = false;
+        if (cap_rows <= 16) {
+            dctx.synchronize();
+            if (&dctx != &ctx) {
+                ctx.synchronize();
+            }
+            used_l0 = draft_.TryAppendTargetContextL0(dctx, state, src, start_pos + cap_off, cap_rows);
+        }
+        if (!used_l0) {
+            draft_.AppendTargetContext(dctx, state, src, start_pos + cap_off, cap_rows);
+        }
     }
     if (aux_capture_tmp_.valid()) {
         draft_.WaitPendingContextSync();
+        draft_.WaitPendingL0ContextSync();
         aux_capture_tmp_ = Tensor{};
     }
     for (auto& st : q4_stages_) {
