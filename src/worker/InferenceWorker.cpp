@@ -1359,12 +1359,41 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
         auto self = shared_from_this();
         record->contextPending = true;
         try {
-            Lifecycle([self, input, record, paths = std::move(command.imagePaths)] {
+            const bool inlineBytes = !command.imageByteLengths.empty();
+            std::vector<std::vector<uint8_t>> unpackedImages;
+            if (inlineBytes) {
+                unpackedImages.reserve(command.imageByteLengths.size());
+                size_t offset = 0;
+                for (const uint32_t length : command.imageByteLengths) {
+                    if (length == 0 || offset > command.imageBytes.size() ||
+                        length > command.imageBytes.size() - offset) {
+                        record->contextPending = false;
+                        throw CommandFailure(wire::ErrorCode::InvalidArgument,
+                                             "Inline vision image attachment length mismatch");
+                    }
+                    std::vector<uint8_t> image(length);
+                    std::memcpy(image.data(), command.imageBytes.data() + offset, length);
+                    offset += length;
+                    unpackedImages.push_back(std::move(image));
+                }
+                if (offset != command.imageBytes.size()) {
+                    record->contextPending = false;
+                    throw CommandFailure(wire::ErrorCode::InvalidArgument,
+                                         "Inline vision image attachment has trailing bytes");
+                }
+                command.imageBytes.clear();
+                command.imageBytes.shrink_to_fit();
+            }
+            Lifecycle([self, input, record, inlineBytes,
+                       paths = std::move(command.imagePaths),
+                       images = std::move(unpackedImages)] {
                 std::exception_ptr failure;
                 core::VisionEncodeResult encoded;
                 try {
                     self->RequireReady();
-                    encoded = record->session->EncodeVisionImages(paths);
+                    encoded = inlineBytes
+                        ? record->session->EncodeVisionImageBytes(images)
+                        : record->session->EncodeVisionImages(paths);
                     self->CheckLifecycleFault();
                     self->RequireReady();
                 } catch (...) {

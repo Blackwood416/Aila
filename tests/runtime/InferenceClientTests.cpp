@@ -179,7 +179,9 @@ public:
         case wire::Method::SessionVisionEncode:
             response.vision.sessionId = command.sessionId;
             response.vision.imageTokenId = 248056;
-            response.vision.segments.assign(command.imagePaths.size(), {4, 1, 2, 2});
+            response.vision.segments.assign(
+                !command.imageByteLengths.empty() ? command.imageByteLengths.size() : command.imagePaths.size(),
+                {4, 1, 2, 2});
             break;
         case wire::Method::SessionVisionApply:
             response.session = sessions_.at(command.sessionId);
@@ -1379,11 +1381,18 @@ void ExtendedContextNegotiation() {
         if (field == 2) options.limits.maxPrefillChunkSize = wire::kExtendedMaxPrefillChunkSize;
         if (field == 3) options.limits.maxOutstandingTokens = wire::kExtendedMaxOutstandingTokens;
         if (field == 4) options.limits.maxIngressBytes = wire::kExtendedMaxIngressBytes;
-        // The prompt and attachment fields are independent but must stay
-        // mutually consistent: the attachment must be able to carry the prompt.
+        // The prompt, attachment, and ingress fields are independent but must stay
+        // mutually consistent: attachment must carry the prompt, and ingress must
+        // cover Worker::Enqueue's worst-case single-frame reservation.
         options.limits.maxAttachmentBytes = std::max(
             options.limits.maxAttachmentBytes,
             options.limits.maxPromptTokens * static_cast<uint32_t>(sizeof(int32_t)));
+        const uint64_t minIngress =
+            2048ULL + 3ULL * static_cast<uint64_t>(options.limits.maxHeaderBytes) +
+            2ULL * static_cast<uint64_t>(options.limits.maxAttachmentBytes);
+        if (options.limits.maxIngressBytes < minIngress) {
+            options.limits.maxIngressBytes = wire::kExtendedMaxIngressBytes;
+        }
         options.limits.maxPrefillChunkSize = std::min(options.limits.maxPrefillChunkSize,
                                                       options.limits.maxPromptTokens);
     };
@@ -1433,6 +1442,7 @@ void ExtendedContextNegotiation() {
         InferenceClientOptions options;
         options.limits.maxPromptTokens = wire::kExtendedMaxPromptTokens;
         options.limits.maxAttachmentBytes = wire::kExtendedMaxAttachmentBytes;
+        options.limits.maxIngressBytes = wire::kExtendedMaxIngressBytes;
         options.limits.maxPrefillChunkSize = 512;
         ExpectError([&] { InferenceClient::Connect(transport, ExpectedIdentity(), options); },
                     ClientErrorCode::RemoteError, wire::ErrorCode::InvalidArgument);
@@ -1982,6 +1992,94 @@ void HandshakeAndReusedObjectIds() {
     }
 }
 
+void VisionInlineBytesNegotiationAndFallback() {
+    // Worker advertising vision_inline_bytes_v1 accepts inline packed image bytes.
+    {
+        auto hello = Hello();
+        hello.capabilities = wire::supported_capabilities();
+        auto transport = std::make_shared<ControlledTransport>(hello);
+        InferenceClientOptions options;
+        options.requiredCapabilities = wire::default_capabilities();
+        options.requiredCapabilities.emplace_back("vision_chat_v1");
+        options.limits.maxAttachmentBytes = wire::kExtendedMaxAttachmentBytes;
+        options.limits.maxIngressBytes = wire::kExtendedMaxIngressBytes;
+        auto client = InferenceClient::Connect(transport, ExpectedIdentity(), options);
+        Expect(client->SupportsVisionInlineBytes(), "Client should detect vision_inline_bytes_v1");
+        Expect(client->MaxAttachmentBytes() == wire::kExtendedMaxAttachmentBytes,
+               "Client should expose negotiated maxAttachmentBytes");
+        auto model = client->LoadQwen3("models/fake");
+        auto session = model->CreateSession();
+        Expect(session->SupportsVisionInlineBytes(), "Session should detect vision_inline_bytes_v1");
+        Expect(session->MaxAttachmentBytes() == wire::kExtendedMaxAttachmentBytes,
+               "Session should expose negotiated maxAttachmentBytes");
+        // With maxSessions == 4 and maxIngressBytes == 32 MiB, MaxInlineVisionBytes()
+        // must be strictly below 4 MiB so 4 concurrent inline requests fit safely.
+        const uint32_t maxInline = session->MaxInlineVisionBytes();
+        Expect(client->MaxInlineVisionBytes() == maxInline &&
+                   maxInline > 0 && maxInline < wire::kExtendedMaxAttachmentBytes,
+               "MaxInlineVisionBytes() must reserve per-session ingress margin for 4 concurrent sessions");
+
+        std::vector<std::byte> packed(12, std::byte{0x5a});
+        const auto encoded = session->EncodeVisionBytes(packed, {5, 7});
+        Expect(encoded.segments.size() == 2 && encoded.imageTokenId == 248056,
+               "Inline EncodeVisionBytes returned unexpected segments");
+        (void)transport->Take(wire::Method::SessionVisionEncode);
+
+        // Verify 4 concurrent sessions encoding at MaxInlineVisionBytes() simultaneously
+        // do not trip ClientErrorCode::ResourceLimit on the 32 MiB ingress budget.
+        std::vector<std::shared_ptr<InferenceSession>> sessions;
+        sessions.push_back(session);
+        for (int i = 1; i < 4; ++i) sessions.push_back(model->CreateSession());
+        transport->Hold(wire::Method::SessionVisionEncode);
+        std::vector<std::future<wire::VisionEncodeInfo>> pending;
+        for (int i = 0; i < 4; ++i) {
+            pending.push_back(std::async(std::launch::async, [&, i] {
+                std::vector<std::byte> payload(maxInline, std::byte{static_cast<unsigned char>(0x20 + i)});
+                return sessions[static_cast<size_t>(i)]->EncodeVisionBytes(std::move(payload), {maxInline});
+            }));
+        }
+        std::vector<wire::Command> held;
+        for (int i = 0; i < 4; ++i) {
+            held.push_back(transport->Take(wire::Method::SessionVisionEncode));
+        }
+        for (const auto& cmd : held) transport->ReplyHeld(cmd);
+        for (auto& fut : pending) {
+            const auto res = Get(fut);
+            Expect(res.segments.size() == 1 && res.imageTokenId == 248056,
+                   "Concurrent inline EncodeVisionBytes returned unexpected segments");
+        }
+        client->Shutdown();
+    }
+
+    // Legacy worker advertising vision_chat_v1 without vision_inline_bytes_v1 rejects inline
+    // bytes with UnsupportedCapability while still accepting legacy imagePaths.
+    {
+        auto hello = Hello();
+        hello.capabilities = wire::default_capabilities();
+        hello.capabilities.emplace_back("vision_chat_v1");
+        auto transport = std::make_shared<ControlledTransport>(hello);
+        InferenceClientOptions options;
+        options.requiredCapabilities = wire::default_capabilities();
+        options.requiredCapabilities.emplace_back("vision_chat_v1");
+        auto client = InferenceClient::Connect(transport, ExpectedIdentity(), options);
+        Expect(!client->SupportsVisionInlineBytes(),
+               "Legacy worker without vision_inline_bytes_v1 must report false");
+        auto model = client->LoadQwen3("models/fake");
+        auto session = model->CreateSession();
+        Expect(!session->SupportsVisionInlineBytes(),
+               "Session on legacy worker must report SupportsVisionInlineBytes() == false");
+
+        std::vector<std::byte> packed(8, std::byte{0x11});
+        ExpectError([&] { (void)session->EncodeVisionBytes(packed, {8}); },
+                    ClientErrorCode::RemoteError, wire::ErrorCode::UnsupportedCapability);
+
+        const auto fallback = session->EncodeVision({"C:/tmp/legacy.png"});
+        Expect(fallback.segments.size() == 1 && fallback.imageTokenId == 248056,
+               "Legacy EncodeVision(imagePaths) fallback failed");
+        client->Shutdown();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2018,6 +2116,7 @@ int main() {
         {"Session mutations preserve reserved control admission", SessionContextPreservesControlReserve},
         {"runtime memory capability, exact response and reserved control", RuntimeMemoryCapabilityAndControlReserve},
         {"engine telemetry v1 negotiation, streaming and legacy compatibility", EngineTelemetryNegotiationAndStreaming},
+        {"vision inline bytes negotiation and legacy fallback", VisionInlineBytesNegotiationAndFallback},
         {"handshake rejection and stale object IDs", HandshakeAndReusedObjectIds},
     };
     for (const auto& test : tests) {

@@ -216,6 +216,29 @@ target_link_libraries(AilaServerChatCodec PUBLIC
     AilaServerClient
     JsonCpp::JsonCpp
     AilaServerBuildOptions)
+if(WIN32)
+    target_link_libraries(AilaServerChatCodec PRIVATE bcrypt)
+else()
+    find_package(OpenSSL COMPONENTS Crypto QUIET)
+    if(TARGET OpenSSL::Crypto)
+        target_link_libraries(AilaServerChatCodec PRIVATE OpenSSL::Crypto)
+        target_compile_definitions(AilaServerChatCodec PRIVATE AILA_HAS_OPENSSL_SHA256=1)
+        message(STATUS "AilaServerChatCodec SHA-256 backend: OpenSSL::Crypto")
+    else()
+        # Official build scripts may set -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON to keep
+        # Drogon/Trantor TLS disabled; still locate libcrypto directly for EVP SHA-256.
+        find_path(AILA_CRYPTO_INCLUDE_DIR NAMES openssl/evp.h)
+        find_library(AILA_CRYPTO_LIBRARY NAMES crypto)
+        if(AILA_CRYPTO_INCLUDE_DIR AND AILA_CRYPTO_LIBRARY)
+            target_include_directories(AilaServerChatCodec PRIVATE "${AILA_CRYPTO_INCLUDE_DIR}")
+            target_link_libraries(AilaServerChatCodec PRIVATE "${AILA_CRYPTO_LIBRARY}")
+            target_compile_definitions(AilaServerChatCodec PRIVATE AILA_HAS_OPENSSL_SHA256=1)
+            message(STATUS "AilaServerChatCodec SHA-256 backend: libcrypto (${AILA_CRYPTO_LIBRARY})")
+        else()
+            message(STATUS "AilaServerChatCodec SHA-256 backend: scalar fallback")
+        endif()
+    endif()
+endif()
 
 set(AILA_WEBUI_INPUT_DIR "${AILA_REPO_ROOT}/src/server/webui")
 set(AILA_WEBUI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")

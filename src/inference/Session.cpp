@@ -44,6 +44,10 @@ VisionEncodeResult SessionBackend::EncodeVisionImages(const std::vector<std::str
     throw Error(ErrorCode::UnsupportedModel, "Session backend does not support vision inputs");
 }
 
+VisionEncodeResult SessionBackend::EncodeVisionImageBytes(const std::vector<std::vector<uint8_t>>&) {
+    throw Error(ErrorCode::UnsupportedModel, "Session backend does not support vision inputs");
+}
+
 void SessionBackend::ApplyVisionPrompt(const std::vector<int>&) {
     throw Error(ErrorCode::UnsupportedModel, "Session backend does not support vision inputs");
 }
@@ -135,6 +139,31 @@ VisionEncodeResult SessionState::EncodeVisionImages(const std::vector<std::strin
                         std::to_string(aila::vision::kMaxVisionImages) + " image paths");
         }
         auto result = backend->EncodeVisionImages(imagePaths);
+        Release();
+        return result;
+    } catch (...) {
+        Release();
+        throw;
+    }
+}
+
+VisionEncodeResult SessionState::EncodeVisionImageBytes(const std::vector<std::vector<uint8_t>>& imageBytes) {
+    aila::ScopedLogDeferral deferLogs;
+    Acquire();
+    try {
+        std::lock_guard<std::mutex> lock(operationMutex);
+        if (imageBytes.empty() || imageBytes.size() > aila::vision::kMaxVisionImages) {
+            throw Error(ErrorCode::InvalidArgument,
+                        "Vision encoding requires between 1 and " +
+                        std::to_string(aila::vision::kMaxVisionImages) + " inline image payloads");
+        }
+        for (const auto& payload : imageBytes) {
+            if (payload.empty()) {
+                throw Error(ErrorCode::InvalidArgument,
+                            "Inline vision image payload must not be empty");
+            }
+        }
+        auto result = backend->EncodeVisionImageBytes(imageBytes);
         Release();
         return result;
     } catch (...) {

@@ -124,7 +124,7 @@ std::string BuildDiffusionMessagesJson(const PreparedChat& prepared,
 void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tokenCounts,
                         const Tokenizer& tokenizer, const ChatSettings& settings);
 
-// Lowercase hex SHA-256 digest of raw bytes (used for vision image identity in prefix reuse).
+// Lowercase hex SHA-256 digest of raw bytes.
 std::string ComputeSha256Hex(std::string_view data);
 
 // Compute the longest common reusable prefix between a cached session and a new

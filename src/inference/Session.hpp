@@ -176,6 +176,7 @@ public:
         throw Error(ErrorCode::UnsupportedModel, "Session backend does not support PP spec batch pair ping-pong");
     }
     virtual VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths);
+    virtual VisionEncodeResult EncodeVisionImageBytes(const std::vector<std::vector<uint8_t>>& imageBytes);
     virtual void ApplyVisionPrompt(const std::vector<int>& promptIds);
     virtual void OnLeaseAcquired() noexcept {}
     virtual void OnLeaseReleased() noexcept {}
@@ -274,6 +275,7 @@ public:
     void Reset();
     int Truncate(int length);
     VisionEncodeResult EncodeVisionImages(const std::vector<std::string>& imagePaths);
+    VisionEncodeResult EncodeVisionImageBytes(const std::vector<std::vector<uint8_t>>& imageBytes);
     void ApplyVisionPrompt(const std::vector<int>& promptIds);
     std::vector<float> ForwardLogits(const std::vector<int>& tokenIds);
     // Explicit diagnostic/model API: acquires every idle session atomically

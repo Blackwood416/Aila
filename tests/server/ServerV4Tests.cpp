@@ -1959,14 +1959,50 @@ void TestProcessPriorityConfigAndPrecedence() {
 void TestMultimodalPrefixReuseHelpers() {
     using namespace aila::server;
 
-    // FIPS 180-4 test vectors for SHA-256.
+    // FIPS 180-4 test vectors for SHA-256 (empty, short, and multi-block).
     Expect(ComputeSha256Hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
            "SHA-256 empty string mismatch");
     Expect(ComputeSha256Hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
            "SHA-256 'abc' mismatch");
+    Expect(ComputeSha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+               "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+           "SHA-256 multi-block vector mismatch");
     const std::string hashA = ComputeSha256Hex("fake-png-image-A");
     const std::string hashB = ComputeSha256Hex("fake-png-image-B");
     Expect(hashA != hashB && hashA.size() == 64 && hashB.size() == 64, "Distinct image hashes expected");
+
+    // Cryptographic SHA-256: determinism, avalanche, and multi-thread safety.
+    {
+        std::string buf(16384, '\x5a');
+        const std::string baseHash = ComputeSha256Hex(buf);
+        Expect(baseHash.size() == 64 && baseHash == ComputeSha256Hex(buf),
+               "ComputeSha256Hex must be deterministic 64-char lowercase hex");
+        for (const char ch : baseHash) {
+            Expect((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'),
+                   "ComputeSha256Hex emitted non-hex character");
+        }
+        for (size_t pos : {size_t{0}, size_t{15}, size_t{16}, size_t{8191}, size_t{16383}}) {
+            buf[pos] ^= '\x01';
+            const std::string flipped = ComputeSha256Hex(buf);
+            Expect(flipped != baseHash, "Single-bit flip must change ComputeSha256Hex");
+            buf[pos] ^= '\x01';
+        }
+        // Concurrent calls across threads must agree with single-threaded results.
+        std::vector<std::thread> workers;
+        std::atomic<bool> ok{true};
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&] {
+                for (int iter = 0; iter < 16; ++iter) {
+                    if (ComputeSha256Hex(buf) != baseHash ||
+                        ComputeSha256Hex("abc") != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
+                        ok.store(false);
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        Expect(ok.load(), "Concurrent SHA-256 calls produced inconsistent results");
+    }
 
     constexpr int32_t kVisStart = 151652;
     constexpr int32_t kImgPad = 151655;

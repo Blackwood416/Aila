@@ -2204,6 +2204,144 @@ void VisionChatPrepareAndFinalize(const Fixture& fixture) {
     Expect(!prepared.promptIds.empty() && prepared.renderedPromptTemplate.empty(),
            "FinalizeVisionChat did not produce promptIds");
 
+    // Verify piecewise token splicing matches legacy string-expansion reference bit-for-bit
+    // across single-image, multi-image, adjacent-image, literal-pad, and cached-prefix prompts.
+    {
+        auto referenceExpandAndEncode = [](const std::string& tmpl,
+                                           const std::string& sentinelPrefix,
+                                           const std::vector<std::optional<uint32_t>>& counts,
+                                           const Tokenizer& tok,
+                                           std::vector<int32_t>& refIds,
+                                           std::vector<std::pair<size_t, size_t>>& refSpans) {
+            std::string expanded = tmpl;
+            const bool muse = tok.special_token_id("<|image_start|>") >= 0 &&
+                              tok.special_token_id("<|patch|>") >= 0 &&
+                              tok.special_token_id("<|image_end|>") >= 0;
+            const char* tStart = muse ? "<|image_start|>" : "<|vision_start|>";
+            const char* tPad = muse ? "<|patch|>" : "<|image_pad|>";
+            const char* tEnd = muse ? "<|image_end|>" : "<|vision_end|>";
+            std::vector<uint32_t> presentCounts;
+            for (size_t i = 0; i < counts.size(); ++i) {
+                const std::string sentinel = sentinelPrefix + std::to_string(i) + ">>";
+                const size_t pos = expanded.find(sentinel);
+                if (pos == std::string::npos || !counts[i].has_value()) continue;
+                std::string rep = tStart;
+                for (uint32_t t = 0; t < *counts[i]; ++t) rep += tPad;
+                rep += tEnd;
+                expanded.replace(pos, sentinel.size(), rep);
+                presentCounts.push_back(*counts[i]);
+            }
+            const auto raw = tok.encode(expanded);
+            refIds.assign(raw.begin(), raw.end());
+            refSpans.clear();
+            const int padId = tok.special_token_id(tPad);
+            if (padId >= 0) {
+                std::vector<std::pair<size_t, size_t>> runs;
+                for (size_t i = 0; i < refIds.size();) {
+                    if (refIds[i] != padId) { ++i; continue; }
+                    size_t j = i + 1;
+                    while (j < refIds.size() && refIds[j] == padId) ++j;
+                    runs.emplace_back(i, j);
+                    i = j;
+                }
+                bool ok = (runs.size() == presentCounts.size());
+                for (size_t i = 0; ok && i < runs.size(); ++i) {
+                    ok = (runs[i].second - runs[i].first == presentCounts[i]);
+                }
+                if (ok) refSpans = std::move(runs);
+            }
+        };
+
+        // 1. Single-image parity
+        {
+            auto p = PrepareChat(Serialize(body), fixture.hybrid, visionSettings);
+            std::vector<int32_t> refIds;
+            std::vector<std::pair<size_t, size_t>> refSpans;
+            referenceExpandAndEncode(p.renderedPromptTemplate, p.visionSentinelPrefix, {17},
+                                     fixture.hybrid, refIds, refSpans);
+            FinalizeVisionChat(p, {17}, fixture.hybrid, visionSettings);
+            Expect(p.promptIds == refIds, "Single-image spliced promptIds diverged from reference");
+            Expect(p.visionTokenSpans == refSpans, "Single-image spliced spans diverged from reference");
+        }
+
+        // 2. Multi-image with interleaved text parity
+        {
+            Json::Value multi = Request();
+            multi["messages"][0]["content"] = Json::arrayValue;
+            multi["messages"][0]["content"].append(txtPart);
+            multi["messages"][0]["content"].append(imgPart);
+            Json::Value midTxt(Json::objectValue);
+            midTxt["type"] = "text";
+            midTxt["text"] = " compare with ";
+            multi["messages"][0]["content"].append(midTxt);
+            multi["messages"][0]["content"].append(imgPart);
+            Json::Value endTxt(Json::objectValue);
+            endTxt["type"] = "text";
+            endTxt["text"] = " in detail.";
+            multi["messages"][0]["content"].append(endTxt);
+
+            auto p = PrepareChat(Serialize(multi), fixture.hybrid, visionSettings);
+            std::vector<int32_t> refIds;
+            std::vector<std::pair<size_t, size_t>> refSpans;
+            referenceExpandAndEncode(p.renderedPromptTemplate, p.visionSentinelPrefix, {12, 35},
+                                     fixture.hybrid, refIds, refSpans);
+            FinalizeVisionChat(p, {12, 35}, fixture.hybrid, visionSettings);
+            Expect(p.promptIds == refIds, "Multi-image spliced promptIds diverged from reference");
+            Expect(p.visionTokenSpans == refSpans, "Multi-image spliced spans diverged from reference");
+        }
+
+        // 3. Adjacent images (no text between images) + ExtractVisionProbePrefix cached-prefix parity
+        {
+            Json::Value adj = Request();
+            adj["messages"][0]["content"] = Json::arrayValue;
+            adj["messages"][0]["content"].append(imgPart);
+            adj["messages"][0]["content"].append(imgPart);
+            adj["messages"][0]["content"].append(imgPart);
+            adj["messages"][0]["content"].append(txtPart);
+
+            auto p = PrepareChat(Serialize(adj), fixture.hybrid, visionSettings);
+            const std::vector<std::string> hashes = {
+                ComputeSha256Hex("img-0"),
+                ComputeSha256Hex("img-1"),
+                ComputeSha256Hex("img-2"),
+            };
+
+            // Probe with first 2 images cached, 3rd image uncached
+            std::vector<int32_t> probeIds;
+            std::vector<VisionTokenSpan> probeSpans;
+            const bool probeOk = ExtractVisionProbePrefix(
+                p, hashes, {uint32_t{9}, uint32_t{14}, std::nullopt}, fixture.hybrid, probeIds, probeSpans);
+            Expect(probeOk, "ExtractVisionProbePrefix failed on adjacent cached images");
+
+            const std::string thirdSentinel = p.visionSentinelPrefix + "2>>";
+            const size_t missPos = p.renderedPromptTemplate.find(thirdSentinel);
+            Expect(missPos != std::string::npos, "Missing 3rd sentinel in renderedPromptTemplate");
+            std::vector<int32_t> refProbeIds;
+            std::vector<std::pair<size_t, size_t>> refProbeRawSpans;
+            referenceExpandAndEncode(p.renderedPromptTemplate.substr(0, missPos), p.visionSentinelPrefix,
+                                     {uint32_t{9}, uint32_t{14}, std::nullopt},
+                                     fixture.hybrid, refProbeIds, refProbeRawSpans);
+            Expect(probeIds == refProbeIds, "ExtractVisionProbePrefix promptIds diverged from reference");
+            Expect(probeSpans.size() == 2 && refProbeRawSpans.size() == 2 &&
+                   probeSpans[0].startToken == refProbeRawSpans[0].first &&
+                   probeSpans[0].endToken == refProbeRawSpans[0].second &&
+                   probeSpans[0].sha256 == hashes[0] &&
+                   probeSpans[1].startToken == refProbeRawSpans[1].first &&
+                   probeSpans[1].endToken == refProbeRawSpans[1].second &&
+                   probeSpans[1].sha256 == hashes[1],
+                   "ExtractVisionProbePrefix spans diverged from reference");
+
+            // Full FinalizeVisionChat parity for adjacent images
+            std::vector<int32_t> refIds;
+            std::vector<std::pair<size_t, size_t>> refSpans;
+            referenceExpandAndEncode(p.renderedPromptTemplate, p.visionSentinelPrefix, {9, 14, 21},
+                                     fixture.hybrid, refIds, refSpans);
+            FinalizeVisionChat(p, {9, 14, 21}, fixture.hybrid, visionSettings);
+            Expect(p.promptIds == refIds, "Adjacent-image spliced promptIds diverged from reference");
+            Expect(p.visionTokenSpans == refSpans, "Adjacent-image spliced spans diverged from reference");
+        }
+    }
+
     // Reject remote HTTP URLs (SSRF guard)
     auto ssrf = body;
     ssrf["messages"][0]["content"][0]["image_url"]["url"] = "https://example.com/a.png";
