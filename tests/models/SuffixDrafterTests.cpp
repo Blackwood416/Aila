@@ -2,11 +2,19 @@
 // Standalone host unit tests for aila::spec::SuffixDrafter (MIT, basalt port).
 #include "models/speculative/SuffixDrafter.hpp"
 
-#include <cassert>
+#include <cstdlib>
 #include <cstdio>
 #include <vector>
 
 namespace {
+
+void require(bool cond, const char* msg, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL (line %d): %s\n", line, msg);
+        std::exit(1);
+    }
+}
+#define REQUIRE(cond) require((cond), #cond, __LINE__)
 
 void TestExactCopyAndCursor() {
     aila::spec::SuffixDrafter sd(3, 32, 65536);
@@ -24,25 +32,26 @@ void TestExactCopyAndCursor() {
     int match_end = -1;
     bool hit_rename = false;
     int n = sd.propose_after(&anchor, 1, 15, out, &match, &match_end, &hit_rename);
-    assert(n == 15);
-    assert(match == 4);
-    assert(match_end == 10);
-    assert(!hit_rename);
+    REQUIRE(n == 15);
+    REQUIRE(match == 4);
+    REQUIRE(match_end == 10);
+    REQUIRE(!hit_rename);
     for (int j = 0; j < n; ++j) {
-        assert(out[j] == prompt[11 + j]);
+        REQUIRE(out[j] == prompt[11 + j]);
     }
-    assert(sd.has_cursor());
+    REQUIRE(sd.has_cursor());
 
     // Advance one accepted token and verify cursor keeps following exact source.
     std::vector<int32_t> step = {anchor};
     sd.record(static_cast<int>(sd.size()), step.data(), 1, false);
+    REQUIRE(sd.has_cursor());
     int32_t next_anchor = prompt[11];
     n = sd.propose_after(&next_anchor, 1, 8, out, &match, &match_end, &hit_rename);
-    assert(n == 8);
-    assert(match == 5);
-    assert(!hit_rename);
+    REQUIRE(n == 8);
+    REQUIRE(match == 5);
+    REQUIRE(!hit_rename);
     for (int j = 0; j < n; ++j) {
-        assert(out[j] == prompt[12 + j]);
+        REQUIRE(out[j] == prompt[12 + j]);
     }
     std::puts("[PASS] TestExactCopyAndCursor");
 }
@@ -70,11 +79,11 @@ void TestLongRangeBeyond4K() {
     int match = 0;
     int match_end = -1;
     int n = sd.propose_after(&anchor, 1, 10, out, &match, &match_end);
-    assert(n == 10);
-    assert(match == 8);
-    assert(match_end == 7);
+    REQUIRE(n == 10);
+    REQUIRE(match == 8);
+    REQUIRE(match_end == 7);
     for (int j = 0; j < 10; ++j) {
-        assert(out[j] == pattern[8 + j]);
+        REQUIRE(out[j] == pattern[8 + j]);
     }
     std::puts("[PASS] TestLongRangeBeyond4K");
 }
@@ -95,7 +104,7 @@ void TestLearnRename() {
     int match = 0;
     int32_t anchor = 4;
     int n = sd.propose_after(&anchor, 1, 8, out, &match);
-    assert(n >= 4 && out[0] == 777);
+    REQUIRE(n >= 4 && out[0] == 777);
 
     // Reply renames 777 -> 888, then resyncs on 3 tokens: 10, 11, 12!
     int32_t diverged[] = {4, 888, 10, 11, 12, 13, 14, 15};
@@ -108,13 +117,13 @@ void TestLearnRename() {
     bool hit_rename = false;
     int match_end = -1;
     n = sd.propose_after(&anchor, 1, 6, out, &match, &match_end, &hit_rename);
-    assert(n >= 4);
-    assert(hit_rename);
-    assert(match_end == -1);
-    assert(out[0] == 888);
-    assert(out[1] == 30);
-    assert(out[2] == 31);
-    assert(out[3] == 32);
+    REQUIRE(n >= 4);
+    REQUIRE(hit_rename);
+    REQUIRE(match_end == -1);
+    REQUIRE(out[0] == 888);
+    REQUIRE(out[1] == 30);
+    REQUIRE(out[2] == 31);
+    REQUIRE(out[3] == 32);
     std::puts("[PASS] TestLearnRename");
 }
 
@@ -123,15 +132,15 @@ void TestTruncateAndReset() {
     std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
     sd.record(0, prompt.data(), static_cast<int>(prompt.size()), true);
     sd.truncate(5);
-    assert(sd.size() == 5);
+    REQUIRE(sd.size() == 5);
     int32_t out[8]{};
     int32_t anchor = 4;
     // Match before truncate shouldn't read past index 4.
     int n = sd.propose_after(&anchor, 1, 5, out);
     (void)n;
     sd.reset();
-    assert(sd.size() == 0);
-    assert(!sd.has_cursor());
+    REQUIRE(sd.size() == 0);
+    REQUIRE(!sd.has_cursor());
     std::puts("[PASS] TestTruncateAndReset");
 }
 

@@ -407,9 +407,11 @@ int SuffixDrafter::propose_after(const int32_t* extra,
     // (only when extra_n <= 1, i.e., standard anchor query; read() uses the
     // local copy cleanly).
     if (extra_n == 1 && best_end + 1 <= cur) {
+        // extra[0] (anchor) is not yet appended to hist_; lock cursor onto best_end
+        // so the subsequent record(anchor) advances it cleanly to best_end + 1.
         cursor_ = {};
-        cursor_.next = best_end + 1;
-        cursor_.match = best_len;
+        cursor_.next = best_end;
+        cursor_.match = best_len - 1;
         renames_.prompt = local_renames.prompt;
     }
     if (match_out) *match_out = best_len;
