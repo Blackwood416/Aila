@@ -22,6 +22,7 @@ struct MoeNestedScaleDev {
 };
 
 inline constexpr int kMoeMlx4SentinelBlocksize = -4;
+inline constexpr int kMoeAwqG128SentinelBlocksize = -128;
 
 struct MoeExpertSlotDev {
     const uint8_t* gate_up_packed = nullptr; // [2 * intermediate_size, in_features / 2]
@@ -40,6 +41,12 @@ struct MoeExpertSlotDev {
     const uint32_t* mlx4_dn_weight() const noexcept { return reinterpret_cast<const uint32_t*>(down_packed); }
     const bf16* mlx4_dn_scales() const noexcept { return reinterpret_cast<const bf16*>(down_nested.codes); }
     const bf16* mlx4_dn_biases() const noexcept { return reinterpret_cast<const bf16*>(down_nested.nested_absmax); }
+    // Native compressed-tensors AWQ W4A16 (INT4 offset-binary g128, BF16 scales).
+    bool is_awq_g128() const noexcept { return gate_up_nested.blocksize == kMoeAwqG128SentinelBlocksize; }
+    const uint32_t* awq_gu_weight() const noexcept { return reinterpret_cast<const uint32_t*>(gate_up_packed); }
+    const bf16* awq_gu_scales() const noexcept { return reinterpret_cast<const bf16*>(gate_up_nested.codes); }
+    const uint32_t* awq_dn_weight() const noexcept { return reinterpret_cast<const uint32_t*>(down_packed); }
+    const bf16* awq_dn_scales() const noexcept { return reinterpret_cast<const bf16*>(down_nested.codes); }
 };
 
 // One expert's contiguous slice of the existing token/rank map. Each tile
@@ -73,6 +80,11 @@ struct MoeExpertSlotHost {
     const uint32_t* mlx4_dn_weight() const noexcept { return reinterpret_cast<const uint32_t*>(down_packed); }
     const bf16* mlx4_dn_scales() const noexcept { return reinterpret_cast<const bf16*>(down_nested.codes); }
     const bf16* mlx4_dn_biases() const noexcept { return reinterpret_cast<const bf16*>(down_nested.nested_absmax); }
+    bool is_awq_g128() const noexcept { return gate_up_nested.blocksize == kMoeAwqG128SentinelBlocksize; }
+    const uint32_t* awq_gu_weight() const noexcept { return reinterpret_cast<const uint32_t*>(gate_up_packed); }
+    const bf16* awq_gu_scales() const noexcept { return reinterpret_cast<const bf16*>(gate_up_nested.codes); }
+    const uint32_t* awq_dn_weight() const noexcept { return reinterpret_cast<const uint32_t*>(down_packed); }
+    const bf16* awq_dn_scales() const noexcept { return reinterpret_cast<const bf16*>(down_nested.codes); }
 };
 
 // 512-expert Top-K Router (Device)

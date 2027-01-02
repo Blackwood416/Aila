@@ -23,9 +23,9 @@ struct HostArenaConfig {
     int blocksize = 64;
     bool compact_nested = true;
     bool is_mlx_affine = false;
-    // compressed-tensors W4A16 INT4 g128 experts are expanded at load into the
-    // internal MLX4 group-64 slot layout (exact affine equivalence) so the
-    // existing ESIMD/XMX/AVX2 MLX4 expert kernels run unchanged.
+    // compressed-tensors W4A16 INT4 g128 experts keep their native slot layout
+    // (raw packed nibbles + one BF16 scale per 128 inputs, no biases) so the
+    // dedicated Aurex/AVX2 AWQ expert kernels run without g64 expansion.
     bool is_ct_int4_awq = false;
     size_t chunk_bytes = 256ULL * 1024 * 1024;
 };

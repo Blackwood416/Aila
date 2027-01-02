@@ -363,8 +363,33 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
                     d.down_biases = s.mlx4_dn_biases();
                     return d;
                 };
+                auto to_awq_desc = [](const ops::MoeExpertSlotDev& s) -> aurex::MoeAwqG128SlotDesc {
+                    aurex::MoeAwqG128SlotDesc d{};
+                    d.gate_up_weight = s.awq_gu_weight();
+                    d.gate_up_scales = s.awq_gu_scales();
+                    d.down_weight = s.awq_dn_weight();
+                    d.down_scales = s.awq_dn_scales();
+                    return d;
+                };
                 if (combined_hot_count > 0) {
-                    if (expert_is_mlx4_) {
+                    if (expert_is_awq_g128_) {
+                        static_assert(sizeof(aurex::MoeAwqG128SlotDesc) <= sizeof(aurex::MoeNf4NestedSlotDesc),
+                                      "MoeAwqG128SlotDesc size mismatch");
+                        const size_t bank = static_cast<size_t>((layer * 2) * 4) * 16;
+                        auto* dst_slots = reinterpret_cast<aurex::MoeAwqG128SlotDesc*>(esimd_moe_slots_host_ + bank);
+                        auto* dst_ranks = esimd_moe_ranks_host_ + bank;
+                        auto* dst_tokens = esimd_moe_tokens_host_ + bank;
+                        for (int i = 0; i < combined_hot_count; ++i) dst_slots[i] = to_awq_desc(combined_hot[i]);
+                        std::memcpy(dst_ranks, combined_ranks.data(), static_cast<size_t>(combined_hot_count) * sizeof(int));
+                        std::memcpy(dst_tokens, combined_tokens.data(), static_cast<size_t>(combined_hot_count) * sizeof(int));
+                        last = aurex::moe_awq_gate_up_swiglu_bf16(
+                            ctx.aurex(), dst_slots, nullptr, dst_tokens, x_base, h_base,
+                            combined_hot_count, hidden_size_, intermediate, adaptive_cache_.ResidentReady());
+                        last = aurex::moe_awq_down_to_rank_f32(
+                            ctx.aurex(), dst_slots, nullptr, dst_ranks, dst_tokens, h_base,
+                            verify_down_.data_as<float>(), combined_hot_count, top_k,
+                            intermediate, hidden_size_, &last);
+                    } else if (expert_is_mlx4_) {
                         static_assert(sizeof(aurex::MoeMlx4SlotDesc) <= sizeof(aurex::MoeNf4NestedSlotDesc),
                                       "MoeMlx4SlotDesc size mismatch");
                         const size_t bank = static_cast<size_t>((layer * 2) * 4) * 16;
@@ -403,7 +428,21 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
                 for (int i = 0; i < hit_count; ++i) {
                     hot[i] = adaptive_cache_.GetResidentSlotDev(hit_slots[i], &nested_meta);
                 }
-                if (expert_is_mlx4_) {
+                if (expert_is_awq_g128_) {
+                    static_assert(sizeof(aurex::MoeAwqG128SlotDesc) <= sizeof(aurex::MoeNf4NestedSlotDesc),
+                                  "MoeAwqG128SlotDesc size mismatch");
+                    const size_t bank = static_cast<size_t>((layer * 2) * 4 + (t & 3)) * 16;
+                    auto* dst_slots = reinterpret_cast<aurex::MoeAwqG128SlotDesc*>(esimd_moe_slots_host_ + bank);
+                    auto* dst_ranks = esimd_moe_ranks_host_ + bank;
+                    for (int i = 0; i < hit_count; ++i) dst_slots[i] = to_awq_desc(hot[i]);
+                    std::memcpy(dst_ranks, hit_ranks.data(), static_cast<size_t>(hit_count) * sizeof(int));
+                    last = aurex::moe_awq_gate_up_swiglu_bf16(
+                        ctx.aurex(), dst_slots, nullptr, nullptr, x_t, h_base,
+                        hit_count, hidden_size_, intermediate, adaptive_cache_.ResidentReady());
+                    last = aurex::moe_awq_down_to_rank_f32(
+                        ctx.aurex(), dst_slots, nullptr, dst_ranks, nullptr, h_base, row_down,
+                        hit_count, top_k, intermediate, hidden_size_, &last);
+                } else if (expert_is_mlx4_) {
                     static_assert(sizeof(aurex::MoeMlx4SlotDesc) <= sizeof(aurex::MoeNf4NestedSlotDesc),
                                   "MoeMlx4SlotDesc size mismatch");
                     const size_t bank = static_cast<size_t>((layer * 2) * 4 + (t & 3)) * 16;
@@ -463,7 +502,22 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
                     cold[i] = adaptive_cache_.GetStagingSlotDev(staging.ping_pong_index, staging.staging_slots[i], &nested_meta);
                 }
                 auto* cold_h = h_base + size_t(hit_count) * intermediate;
-                if (expert_is_mlx4_) {
+                if (expert_is_awq_g128_) {
+                    const size_t bank = static_cast<size_t>((layer * 2 + 1) * 4 + (t & 3)) * 16;
+                    auto* dst_slots = reinterpret_cast<aurex::MoeAwqG128SlotDesc*>(esimd_moe_slots_host_ + bank);
+                    auto* dst_ranks = esimd_moe_ranks_host_ + bank;
+                    for (int i = 0; i < staging.count; ++i) {
+                        dst_slots[i] = adaptive_cache_.GetStagingAwqSlotDesc(
+                            staging.ping_pong_index, staging.staging_slots[i]);
+                    }
+                    std::memcpy(dst_ranks, miss_ranks.data() + cpu_count, static_cast<size_t>(staging.count) * sizeof(int));
+                    last = aurex::moe_awq_gate_up_swiglu_bf16(
+                        ctx.aurex(), dst_slots, nullptr, nullptr, x_t, cold_h,
+                        staging.count, hidden_size_, intermediate, &staging.ready_event);
+                    last = aurex::moe_awq_down_to_rank_f32(
+                        ctx.aurex(), dst_slots, nullptr, dst_ranks, nullptr, cold_h, row_down,
+                        staging.count, top_k, intermediate, hidden_size_, &last);
+                } else if (expert_is_mlx4_) {
                     const size_t bank = static_cast<size_t>((layer * 2 + 1) * 4 + (t & 3)) * 16;
                     auto* dst_slots = reinterpret_cast<aurex::MoeMlx4SlotDesc*>(esimd_moe_slots_host_ + bank);
                     auto* dst_ranks = esimd_moe_ranks_host_ + bank;
@@ -593,7 +647,29 @@ sycl::event Qwen4ExpBnb4Backend::RunResidentDecode(Context& ctx, int layer, bool
 
         if (batch_split_gpu_join) {
             if (combined_hot_count > 0) {
-                if (expert_is_mlx4_) {
+                if (expert_is_awq_g128_) {
+                    const size_t bank = static_cast<size_t>((layer * 2) * 4) * 16;
+                    auto* dst_slots = reinterpret_cast<aurex::MoeAwqG128SlotDesc*>(esimd_moe_slots_host_ + bank);
+                    auto* dst_ranks = esimd_moe_ranks_host_ + bank;
+                    auto* dst_tokens = esimd_moe_tokens_host_ + bank;
+                    for (int i = 0; i < combined_hot_count; ++i) {
+                        const auto& s = combined_hot[i];
+                        dst_slots[i] = aurex::MoeAwqG128SlotDesc{
+                            s.awq_gu_weight(), s.awq_gu_scales(),
+                            s.awq_dn_weight(), s.awq_dn_scales()};
+                    }
+                    std::memcpy(dst_ranks, combined_ranks.data(),
+                                static_cast<size_t>(combined_hot_count) * sizeof(int));
+                    std::memcpy(dst_tokens, combined_tokens.data(),
+                                static_cast<size_t>(combined_hot_count) * sizeof(int));
+                    last = aurex::moe_awq_gate_up_swiglu_bf16(
+                        ctx.aurex(), dst_slots, nullptr, dst_tokens, x_base, h_base,
+                        combined_hot_count, hidden_size_, intermediate, adaptive_cache_.ResidentReady());
+                    last = aurex::moe_awq_down_to_rank_f32(
+                        ctx.aurex(), dst_slots, nullptr, dst_ranks, dst_tokens, h_base,
+                        verify_down_.data_as<float>(), combined_hot_count, top_k,
+                        intermediate, hidden_size_, &last);
+                } else if (expert_is_mlx4_) {
                     const size_t bank = static_cast<size_t>((layer * 2) * 4) * 16;
                     auto* dst_slots = reinterpret_cast<aurex::MoeMlx4SlotDesc*>(esimd_moe_slots_host_ + bank);
                     auto* dst_ranks = esimd_moe_ranks_host_ + bank;
@@ -1169,13 +1245,21 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
         auto* bases = reinterpret_cast<int*>(host_base);
         auto* tokens = reinterpret_cast<int*>(host_base + tok_off);
         auto* ranks = reinterpret_cast<int*>(host_base + rnk_off);
+        const bool use_online_awq =
+            expert_is_awq_g128_ && use_compact && !xmx_scratch_.c1_f32 && !xmx_scratch_.w_kn && !xmx_scratch_.w_f16 &&
+            (intermediate % 128 == 0) && (hidden % 128 == 0);
         const bool use_online_mlx4 =
-            expert_is_mlx4_ && use_compact && !xmx_scratch_.c1_f32 && !xmx_scratch_.w_kn && !xmx_scratch_.w_f16 &&
+            expert_is_mlx4_ && !expert_is_awq_g128_ && use_compact && !xmx_scratch_.c1_f32 && !xmx_scratch_.w_kn && !xmx_scratch_.w_f16 &&
             (intermediate % 64 == 0) && (hidden % 128 == 0);
         auto* slots = reinterpret_cast<ops::MoeExpertSlotDev*>(host_base + slt_off);
         auto* mlx4_slots = reinterpret_cast<aurex::MoeMlx4SlotDesc*>(host_base + slt_off);
+        auto* awq_slots = reinterpret_cast<aurex::MoeAwqG128SlotDesc*>(host_base + slt_off);
         auto pack_slot = [&](int b, const ops::MoeExpertSlotDev& src) {
-            if (use_online_mlx4) {
+            if (use_online_awq) {
+                awq_slots[b] = aurex::MoeAwqG128SlotDesc{
+                    src.awq_gu_weight(), src.awq_gu_scales(),
+                    src.awq_dn_weight(), src.awq_dn_scales()};
+            } else if (use_online_mlx4) {
                 mlx4_slots[b] = aurex::MoeMlx4SlotDesc{
                     src.mlx4_gu_weight(), src.mlx4_gu_scales(), src.mlx4_gu_biases(),
                     src.mlx4_dn_weight(), src.mlx4_dn_scales(), src.mlx4_dn_biases()};
@@ -1220,8 +1304,9 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
             }
         }
 
-        const size_t slot_elem_bytes = use_online_mlx4
-            ? sizeof(aurex::MoeMlx4SlotDesc) : sizeof(ops::MoeExpertSlotDev);
+        const size_t slot_elem_bytes = use_online_awq
+            ? sizeof(aurex::MoeAwqG128SlotDesc)
+            : (use_online_mlx4 ? sizeof(aurex::MoeMlx4SlotDesc) : sizeof(ops::MoeExpertSlotDev));
         if (use_compact_pinned) {
             ctx.queue().memcpy(dev_base, host_base, c_slots_off + size_t(b_count) * slot_elem_bytes);
             xmx_plan_cursor_ += int(c_total_bytes);
@@ -1238,12 +1323,14 @@ sycl::event Qwen4ExpBnb4Backend::RunGroupedExpertsXmx(Context& ctx, int layer, i
         chunk.top_k = top_k;
         chunk.rows_per_band = rows_per_band;
         chunk.total_rows = use_compact ? total_chunk_rows : 0;
-        chunk.is_mlx4 = expert_is_mlx4_;
+        chunk.is_mlx4 = expert_is_mlx4_ && !expert_is_awq_g128_;
+        chunk.is_awq_g128 = expert_is_awq_g128_;
         chunk.member_row_base = reinterpret_cast<const int*>(dev_base);
         chunk.member_token_ids = reinterpret_cast<const int*>(dev_base + tok_off);
         chunk.member_ranks = reinterpret_cast<const int*>(dev_base + rnk_off);
         chunk.slots = reinterpret_cast<const ops::MoeExpertSlotDev*>(dev_base + slt_off);
         chunk.mlx4_slots = use_online_mlx4 ? (dev_base + slt_off) : nullptr;
+        chunk.awq_slots = use_online_awq ? (dev_base + slt_off) : nullptr;
         last = ops::moe_expert_xmx_prefill_chunk(ctx, xmx_scratch_, chunk, bank, x_dev, down_dev,
                                                  hidden, intermediate, 64, &ready, &last_dequant);
         has_dequant_event = true;

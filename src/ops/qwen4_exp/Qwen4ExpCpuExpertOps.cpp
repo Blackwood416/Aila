@@ -2108,7 +2108,7 @@ static void quantize_bf16_q8_mlx4_64(
 // Weight nibbles are exact uint8 [0..15] (no LUT/sign/abs/unpack); max intermediate
 // |p_lo + p_hi| = 4 * 15 * 127 = 7620 << 32767 (overflow-free single madd_epi16).
 // Bias term b_g * x_gsum[g] is accumulated in exact vectorized FP32 outside the weight loop.
-template <int Columns>
+template <int Columns, bool AwqG128 = false>
 #if defined(_MSC_VER)
 static __forceinline void mlx4_q8_dot_rows4(
 #else
@@ -2119,30 +2119,42 @@ static inline __attribute__((always_inline)) void mlx4_q8_dot_rows4(
     const int8_t* xq_eo, const float* x_scales, const float* x_gsum,
     float* output) {
     static_assert(Columns > 0 && Columns % 64 == 0, "MLX4 Q8 requires Columns multiple of 64");
-    constexpr int G = Columns / 64;
+    constexpr int G64 = Columns / 64;
+    constexpr int GS = AwqG128 ? (G64 / 2) : G64;
     constexpr size_t stride = Columns / 2;
 
     const __m256i mask0f = _mm256_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
 
-    const uint16_t* s0 = reinterpret_cast<const uint16_t*>(scales + row0 * G);
-    const uint16_t* s1 = reinterpret_cast<const uint16_t*>(scales + row1 * G);
-    const uint16_t* s2 = reinterpret_cast<const uint16_t*>(scales + row2 * G);
-    const uint16_t* s3 = reinterpret_cast<const uint16_t*>(scales + row3 * G);
+    const uint16_t* s0 = reinterpret_cast<const uint16_t*>(scales + row0 * GS);
+    const uint16_t* s1 = reinterpret_cast<const uint16_t*>(scales + row1 * GS);
+    const uint16_t* s2 = reinterpret_cast<const uint16_t*>(scales + row2 * GS);
+    const uint16_t* s3 = reinterpret_cast<const uint16_t*>(scales + row3 * GS);
 
     auto init_bias_acc = [&](size_t row) -> __m256 {
-        const bf16* br = biases + row * G;
         __m256 acc = _mm256_setzero_ps();
-        int g = 0;
-        for (; g + 8 <= G; g += 8) {
-            const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(br + g));
-            const __m256 bv = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw16), 16));
-            acc = _mm256_fmadd_ps(bv, _mm256_loadu_ps(x_gsum + g), acc);
-        }
-        if (g < G) {
-            float tail = 0.0f;
-            for (; g < G; ++g) tail += static_cast<float>(br[g]) * x_gsum[g];
-            acc = _mm256_add_ps(acc, _mm256_castps128_ps256(_mm_set_ss(tail)));
+        if constexpr (AwqG128) {
+            const uint16_t* sr = reinterpret_cast<const uint16_t*>(scales + row * GS);
+            float total = 0.0f;
+            for (int k = 0; k < GS; ++k) {
+                const float sc = _mm_cvtss_f32(_mm_castsi128_ps(_mm_slli_epi32(_mm_cvtsi32_si128(sr[k]), 16)));
+                const float bi = -8.0f * sc;
+                total += bi * (x_gsum[2 * k] + x_gsum[2 * k + 1]);
+            }
+            acc = _mm256_castps128_ps256(_mm_set_ss(total));
+        } else {
+            const bf16* br = biases + row * G64;
+            int g = 0;
+            for (; g + 8 <= G64; g += 8) {
+                const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(br + g));
+                const __m256 bv = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw16), 16));
+                acc = _mm256_fmadd_ps(bv, _mm256_loadu_ps(x_gsum + g), acc);
+            }
+            if (g < G64) {
+                float tail = 0.0f;
+                for (; g < G64; ++g) tail += static_cast<float>(br[g]) * x_gsum[g];
+                acc = _mm256_add_ps(acc, _mm256_castps128_ps256(_mm_set_ss(tail)));
+            }
         }
         return acc;
     };
@@ -2160,9 +2172,9 @@ static inline __attribute__((always_inline)) void mlx4_q8_dot_rows4(
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
 #endif
-    for (int g = 0; g < G; ++g) {
-        if constexpr (G >= 16) {
-            if ((g & 1) == 0 && g + 4 < G) {
+    for (int g = 0; g < G64; ++g) {
+        if constexpr (G64 >= 16) {
+            if ((g & 1) == 0 && g + 4 < G64) {
                 const size_t pf = static_cast<size_t>(g) * 32 + 128;
                 _mm_prefetch(reinterpret_cast<const char*>(p0 + pf), _MM_HINT_T0);
                 _mm_prefetch(reinterpret_cast<const char*>(p1 + pf), _MM_HINT_T0);
@@ -2172,8 +2184,9 @@ static inline __attribute__((always_inline)) void mlx4_q8_dot_rows4(
         }
         const __m256i xq_even = _mm256_load_si256(reinterpret_cast<const __m256i*>(xq_eo + g * 64));
         const __m256i xq_odd  = _mm256_load_si256(reinterpret_cast<const __m256i*>(xq_eo + g * 64 + 32));
+        const int si = AwqG128 ? (g >> 1) : g;
         const __m128 s4 = _mm_castsi128_ps(_mm_slli_epi32(
-            _mm_set_epi32(s3[g], s2[g], s1[g], s0[g]), 16));
+            _mm_set_epi32(s3[si], s2[si], s1[si], s0[si]), 16));
         const __m128 factor4 = _mm_mul_ps(s4, _mm_set1_ps(x_scales[g]));
 
         auto step_row = [&](const uint8_t* p, __m256 fv, __m256 acc) -> __m256 {
@@ -2198,7 +2211,7 @@ static inline __attribute__((always_inline)) void mlx4_q8_dot_rows4(
 }
 
 // 2-row x 2-token weight-reuse pair dot product for grouped verification windows.
-template <int Columns>
+template <int Columns, bool AwqG128 = false>
 #if defined(_MSC_VER)
 static __forceinline void mlx4_q8_dot_rows2_pair(
 #else
@@ -2210,35 +2223,49 @@ static inline __attribute__((always_inline)) void mlx4_q8_dot_rows2_pair(
     const int8_t* xq_b, const float* xs_b, const float* xgs_b,
     float* out_a, float* out_b) {
     static_assert(Columns > 0 && Columns % 64 == 0, "MLX4 Q8 requires Columns multiple of 64");
-    constexpr int G = Columns / 64;
+    constexpr int G64 = Columns / 64;
+    constexpr int GS = AwqG128 ? (G64 / 2) : G64;
     constexpr size_t stride = Columns / 2;
 
     const __m256i mask0f = _mm256_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
 
-    const uint16_t* s0 = reinterpret_cast<const uint16_t*>(scales + row0 * G);
-    const uint16_t* s1 = reinterpret_cast<const uint16_t*>(scales + row1 * G);
+    const uint16_t* s0 = reinterpret_cast<const uint16_t*>(scales + row0 * GS);
+    const uint16_t* s1 = reinterpret_cast<const uint16_t*>(scales + row1 * GS);
 
     auto init_bias_pair = [&](size_t row, __m256& acc_a, __m256& acc_b) {
-        const bf16* br = biases + row * G;
         acc_a = _mm256_setzero_ps();
         acc_b = _mm256_setzero_ps();
-        int g = 0;
-        for (; g + 8 <= G; g += 8) {
-            const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(br + g));
-            const __m256 bv = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw16), 16));
-            acc_a = _mm256_fmadd_ps(bv, _mm256_loadu_ps(xgs_a + g), acc_a);
-            acc_b = _mm256_fmadd_ps(bv, _mm256_loadu_ps(xgs_b + g), acc_b);
-        }
-        if (g < G) {
+        if constexpr (AwqG128) {
+            const uint16_t* sr = reinterpret_cast<const uint16_t*>(scales + row * GS);
             float ta = 0.0f, tb = 0.0f;
-            for (; g < G; ++g) {
-                const float bv = static_cast<float>(br[g]);
-                ta += bv * xgs_a[g];
-                tb += bv * xgs_b[g];
+            for (int k = 0; k < GS; ++k) {
+                const float sc = _mm_cvtss_f32(_mm_castsi128_ps(_mm_slli_epi32(_mm_cvtsi32_si128(sr[k]), 16)));
+                const float bi = -8.0f * sc;
+                ta += bi * (xgs_a[2 * k] + xgs_a[2 * k + 1]);
+                tb += bi * (xgs_b[2 * k] + xgs_b[2 * k + 1]);
             }
-            acc_a = _mm256_add_ps(acc_a, _mm256_castps128_ps256(_mm_set_ss(ta)));
-            acc_b = _mm256_add_ps(acc_b, _mm256_castps128_ps256(_mm_set_ss(tb)));
+            acc_a = _mm256_castps128_ps256(_mm_set_ss(ta));
+            acc_b = _mm256_castps128_ps256(_mm_set_ss(tb));
+        } else {
+            const bf16* br = biases + row * G64;
+            int g = 0;
+            for (; g + 8 <= G64; g += 8) {
+                const __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(br + g));
+                const __m256 bv = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw16), 16));
+                acc_a = _mm256_fmadd_ps(bv, _mm256_loadu_ps(xgs_a + g), acc_a);
+                acc_b = _mm256_fmadd_ps(bv, _mm256_loadu_ps(xgs_b + g), acc_b);
+            }
+            if (g < G64) {
+                float ta = 0.0f, tb = 0.0f;
+                for (; g < G64; ++g) {
+                    const float bv = static_cast<float>(br[g]);
+                    ta += bv * xgs_a[g];
+                    tb += bv * xgs_b[g];
+                }
+                acc_a = _mm256_add_ps(acc_a, _mm256_castps128_ps256(_mm_set_ss(ta)));
+                acc_b = _mm256_add_ps(acc_b, _mm256_castps128_ps256(_mm_set_ss(tb)));
+            }
         }
     };
 
@@ -2252,9 +2279,9 @@ static inline __attribute__((always_inline)) void mlx4_q8_dot_rows2_pair(
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
 #endif
-    for (int g = 0; g < G; ++g) {
-        if constexpr (G >= 16) {
-            if ((g & 1) == 0 && g + 4 < G) {
+    for (int g = 0; g < G64; ++g) {
+        if constexpr (G64 >= 16) {
+            if ((g & 1) == 0 && g + 4 < G64) {
                 const size_t pf = static_cast<size_t>(g) * 32 + 128;
                 _mm_prefetch(reinterpret_cast<const char*>(p0 + pf), _MM_HINT_T0);
                 _mm_prefetch(reinterpret_cast<const char*>(p1 + pf), _MM_HINT_T0);
@@ -2264,8 +2291,9 @@ static inline __attribute__((always_inline)) void mlx4_q8_dot_rows2_pair(
         const __m256i xa_o = _mm256_load_si256(reinterpret_cast<const __m256i*>(xq_a + g * 64 + 32));
         const __m256i xb_e = _mm256_load_si256(reinterpret_cast<const __m256i*>(xq_b + g * 64));
         const __m256i xb_o = _mm256_load_si256(reinterpret_cast<const __m256i*>(xq_b + g * 64 + 32));
+        const int si = AwqG128 ? (g >> 1) : g;
         const __m128 s4 = _mm_castsi128_ps(_mm_slli_epi32(
-            _mm_set_epi32(s1[g], s0[g], s1[g], s0[g]), 16));
+            _mm_set_epi32(s1[si], s0[si], s1[si], s0[si]), 16));
         const __m128 xs_ab = _mm_set_ps(xs_b[g], xs_b[g], xs_a[g], xs_a[g]);
         const __m128 factor4 = _mm_mul_ps(s4, xs_ab);
 
@@ -2300,7 +2328,7 @@ static inline __attribute__((always_inline)) void mlx4_q8_dot_rows2_pair(
     out_b[1] = hsum256_ps(acc1_b);
 }
 
-template <int HiddenDim, int IntermediateDim>
+template <int HiddenDim, int IntermediateDim, bool AwqG128 = false>
 static void mlx4_q8_batch_forward_impl(
     const CpuExpertTask* tasks, int count,
     const bf16* x, int tokens, bf16* h, float* out,
@@ -2341,15 +2369,15 @@ static void mlx4_q8_batch_forward_impl(
         const float* xs = input_scales + static_cast<size_t>(tok) * kXGroups;
         const float* xgs = input_gsum + static_cast<size_t>(tok) * kXGroups;
         bf16* h_dst = h + static_cast<size_t>(c) * IntermediateDim;
-        const bf16* gu_s = slot.mlx4_gu_scales();
-        const bf16* gu_b = slot.mlx4_gu_biases();
+        const bf16* gu_s = AwqG128 ? slot.awq_gu_scales() : slot.mlx4_gu_scales();
+        const bf16* gu_b = AwqG128 ? nullptr : slot.mlx4_gu_biases();
 
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
 #endif
         for (int row = begin; row < begin + gate_tile; row += 2) {
             float dots[4];
-            mlx4_q8_dot_rows4<HiddenDim>(
+            mlx4_q8_dot_rows4<HiddenDim, AwqG128>(
                 slot.gate_up_packed, gu_s, gu_b,
                 row, row + IntermediateDim,
                 row + 1, row + 1 + IntermediateDim,
@@ -2376,15 +2404,15 @@ static void mlx4_q8_batch_forward_impl(
         const float* xgs1 = input_gsum + static_cast<size_t>(tok1) * kXGroups;
         bf16* h_dst0 = h + static_cast<size_t>(c0) * IntermediateDim;
         bf16* h_dst1 = h + static_cast<size_t>(c1) * IntermediateDim;
-        const bf16* gu_s = slot.mlx4_gu_scales();
-        const bf16* gu_b = slot.mlx4_gu_biases();
+        const bf16* gu_s = AwqG128 ? slot.awq_gu_scales() : slot.mlx4_gu_scales();
+        const bf16* gu_b = AwqG128 ? nullptr : slot.mlx4_gu_biases();
 
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) interleave(disable) unroll(disable)
 #endif
         for (int row = begin; row < begin + gate_tile; ++row) {
             float d0[2], d1[2];
-            mlx4_q8_dot_rows2_pair<HiddenDim>(
+            mlx4_q8_dot_rows2_pair<HiddenDim, AwqG128>(
                 slot.gate_up_packed, gu_s, gu_b,
                 row, row + IntermediateDim,
                 xq0, xs0, xgs0, xq1, xs1, xgs1, d0, d1);
@@ -2407,8 +2435,8 @@ static void mlx4_q8_batch_forward_impl(
         const float* hs = inter_scales + static_cast<size_t>(c) * kHGroups;
         const float* hgs = inter_gsum + static_cast<size_t>(c) * kHGroups;
         float* o_dst = out + static_cast<size_t>(c) * HiddenDim;
-        const bf16* dn_s = slot.mlx4_dn_scales();
-        const bf16* dn_b = slot.mlx4_dn_biases();
+        const bf16* dn_s = AwqG128 ? slot.awq_dn_scales() : slot.mlx4_dn_scales();
+        const bf16* dn_b = AwqG128 ? nullptr : slot.mlx4_dn_biases();
         constexpr size_t dn_stride = IntermediateDim / 2;
 
         for (int row = begin; row < begin + down_tile; row += 4) {
@@ -2419,7 +2447,7 @@ static void mlx4_q8_batch_forward_impl(
                 _mm_prefetch(reinterpret_cast<const char*>(nxt + 2 * dn_stride), _MM_HINT_T0);
                 _mm_prefetch(reinterpret_cast<const char*>(nxt + 3 * dn_stride), _MM_HINT_T0);
             }
-            mlx4_q8_dot_rows4<IntermediateDim>(
+            mlx4_q8_dot_rows4<IntermediateDim, AwqG128>(
                 slot.down_packed, dn_s, dn_b,
                 row, row + 1, row + 2, row + 3,
                 hq, hs, hgs, o_dst + row);
@@ -2436,11 +2464,11 @@ static void mlx4_q8_batch_forward_impl(
         const float* hgs1 = inter_gsum + static_cast<size_t>(c1) * kHGroups;
         float* o_dst0 = out + static_cast<size_t>(c0) * HiddenDim;
         float* o_dst1 = out + static_cast<size_t>(c1) * HiddenDim;
-        const bf16* dn_s = slot.mlx4_dn_scales();
-        const bf16* dn_b = slot.mlx4_dn_biases();
+        const bf16* dn_s = AwqG128 ? slot.awq_dn_scales() : slot.mlx4_dn_scales();
+        const bf16* dn_b = AwqG128 ? nullptr : slot.mlx4_dn_biases();
 
         for (int row = begin; row < begin + down_tile; row += 2) {
-            mlx4_q8_dot_rows2_pair<IntermediateDim>(
+            mlx4_q8_dot_rows2_pair<IntermediateDim, AwqG128>(
                 slot.down_packed, dn_s, dn_b,
                 row, row + 1,
                 hq0, hs0, hgs0, hq1, hs1, hgs1,
@@ -2596,6 +2624,7 @@ static void mlx4_q8_batch_forward_impl(
 
 #else
 
+template <bool AwqG128 = false>
 inline float mlx4_dot_row_scalar(
     const uint8_t* packed_row,
     const bf16* scales_row,
@@ -2603,22 +2632,40 @@ inline float mlx4_dot_row_scalar(
     const float* x_f32,
     const float* x_group_sum,
     int k_dim) {
-    const int num_groups = k_dim / 64;
     float total = 0.0f;
-    for (int g = 0; g < num_groups; ++g) {
-        const uint8_t* gp = packed_row + static_cast<size_t>(g) * 32;
-        const float* gx = x_f32 + static_cast<size_t>(g) * 64;
-        const float sc = static_cast<float>(scales_row[g]);
-        const float bi = static_cast<float>(biases_row[g]);
-        float dot = 0.0f;
-        for (int b = 0; b < 32; ++b) {
-            const uint8_t byte = gp[b];
-            dot += static_cast<float>(byte & 0x0Fu) * gx[2 * b] +
-                   static_cast<float>(byte >> 4) * gx[2 * b + 1];
+    if constexpr (AwqG128) {
+        const int num_groups = k_dim / 128;
+        for (int g = 0; g < num_groups; ++g) {
+            const uint8_t* gp = packed_row + static_cast<size_t>(g) * 64;
+            const float* gx = x_f32 + static_cast<size_t>(g) * 128;
+            const float sc = static_cast<float>(scales_row[g]);
+            const float bi = (-8.0f * sc);
+            float dot = 0.0f;
+            for (int b = 0; b < 64; ++b) {
+                const uint8_t byte = gp[b];
+                dot += static_cast<float>(byte & 0x0Fu) * gx[2 * b] +
+                       static_cast<float>(byte >> 4) * gx[2 * b + 1];
+            }
+            total += dot * sc + (x_group_sum[2 * g] + x_group_sum[2 * g + 1]) * bi;
         }
-        total += dot * sc + x_group_sum[g] * bi;
+        return total;
+    } else {
+        const int num_groups = k_dim / 64;
+        for (int g = 0; g < num_groups; ++g) {
+            const uint8_t* gp = packed_row + static_cast<size_t>(g) * 32;
+            const float* gx = x_f32 + static_cast<size_t>(g) * 64;
+            const float sc = static_cast<float>(scales_row[g]);
+            const float bi = static_cast<float>(biases_row[g]);
+            float dot = 0.0f;
+            for (int b = 0; b < 32; ++b) {
+                const uint8_t byte = gp[b];
+                dot += static_cast<float>(byte & 0x0Fu) * gx[2 * b] +
+                       static_cast<float>(byte >> 4) * gx[2 * b + 1];
+            }
+            total += dot * sc + x_group_sum[g] * bi;
+        }
+        return total;
     }
-    return total;
 }
 
 void compute_group_sums_64_scalar(const float* x, float* sums, int num_groups) {
@@ -2637,16 +2684,26 @@ void mlx4_cpu_batch_forward(
     const bf16* x, int tokens, bf16* h, float* out,
     CpuExpertPhaseTimings* timings,
     const CpuExpertGroup* groups, const int* members, int group_count,
-    int hidden_dim, int intermediate_dim) {
+    int hidden_dim, int intermediate_dim, bool awq_g128 = false) {
 #if defined(__AVX2__)
     if (hidden_dim == 2048 && intermediate_dim == 512) {
-        mlx4_q8_batch_forward_impl<2048, 512>(
-            tasks, count, x, tokens, h, out, timings, groups, members, group_count);
+        if (awq_g128) {
+            mlx4_q8_batch_forward_impl<2048, 512, true>(
+                tasks, count, x, tokens, h, out, timings, groups, members, group_count);
+        } else {
+            mlx4_q8_batch_forward_impl<2048, 512, false>(
+                tasks, count, x, tokens, h, out, timings, groups, members, group_count);
+        }
         return;
     }
     if (hidden_dim == 2560 && intermediate_dim == 640) {
-        mlx4_q8_batch_forward_impl<2560, 640>(
-            tasks, count, x, tokens, h, out, timings, groups, members, group_count);
+        if (awq_g128) {
+            mlx4_q8_batch_forward_impl<2560, 640, true>(
+                tasks, count, x, tokens, h, out, timings, groups, members, group_count);
+        } else {
+            mlx4_q8_batch_forward_impl<2560, 640, false>(
+                tasks, count, x, tokens, h, out, timings, groups, members, group_count);
+        }
         return;
     }
     throw std::invalid_argument("Unsupported MLX4 CPU expert geometry");
@@ -2659,6 +2716,8 @@ void mlx4_cpu_batch_forward(
 
     const int x_groups = hidden_dim / 64;
     const int h_groups = intermediate_dim / 64;
+    const int x_scale_groups = awq_g128 ? (hidden_dim / 128) : x_groups;
+    const int h_scale_groups = awq_g128 ? (intermediate_dim / 128) : h_groups;
     const int gu_half_k = hidden_dim / 2;
     const int dn_half_k = intermediate_dim / 2;
 
@@ -2680,20 +2739,30 @@ void mlx4_cpu_batch_forward(
             const float* xs = x_gsum + static_cast<size_t>(tok) * x_groups;
             bf16* h_dst = h + static_cast<size_t>(c) * intermediate_dim;
             float* hf_dst = h_f32 + static_cast<size_t>(c) * intermediate_dim;
-            const bf16* gu_s = slot.mlx4_gu_scales();
-            const bf16* gu_b = slot.mlx4_gu_biases();
+            const bf16* gu_s = awq_g128 ? slot.awq_gu_scales() : slot.mlx4_gu_scales();
+            const bf16* gu_b = awq_g128 ? nullptr : slot.mlx4_gu_biases();
 
             for (int r = row0; r < row0 + gate_tile; ++r) {
-                const float g = mlx4_dot_row_scalar(
-                    slot.gate_up_packed + static_cast<size_t>(r) * gu_half_k,
-                    gu_s + static_cast<size_t>(r) * x_groups,
-                    gu_b + static_cast<size_t>(r) * x_groups,
-                    xv, xs, hidden_dim);
-                const float u = mlx4_dot_row_scalar(
-                    slot.gate_up_packed + static_cast<size_t>(r + intermediate_dim) * gu_half_k,
-                    gu_s + static_cast<size_t>(r + intermediate_dim) * x_groups,
-                    gu_b + static_cast<size_t>(r + intermediate_dim) * x_groups,
-                    xv, xs, hidden_dim);
+                const float g = awq_g128
+                    ? mlx4_dot_row_scalar<true>(
+                          slot.gate_up_packed + static_cast<size_t>(r) * gu_half_k,
+                          gu_s + static_cast<size_t>(r) * x_scale_groups,
+                          nullptr, xv, xs, hidden_dim)
+                    : mlx4_dot_row_scalar<false>(
+                          slot.gate_up_packed + static_cast<size_t>(r) * gu_half_k,
+                          gu_s + static_cast<size_t>(r) * x_groups,
+                          gu_b + static_cast<size_t>(r) * x_groups,
+                          xv, xs, hidden_dim);
+                const float u = awq_g128
+                    ? mlx4_dot_row_scalar<true>(
+                          slot.gate_up_packed + static_cast<size_t>(r + intermediate_dim) * gu_half_k,
+                          gu_s + static_cast<size_t>(r + intermediate_dim) * x_scale_groups,
+                          nullptr, xv, xs, hidden_dim)
+                    : mlx4_dot_row_scalar<false>(
+                          slot.gate_up_packed + static_cast<size_t>(r + intermediate_dim) * gu_half_k,
+                          gu_s + static_cast<size_t>(r + intermediate_dim) * x_groups,
+                          gu_b + static_cast<size_t>(r + intermediate_dim) * x_groups,
+                          xv, xs, hidden_dim);
                 const float sw = (g / (1.0f + std::exp(-g))) * u;
                 const bf16 sw_b = bf16(sw);
                 h_dst[r] = sw_b;
@@ -2717,15 +2786,20 @@ void mlx4_cpu_batch_forward(
             const float* hv = h_f32 + static_cast<size_t>(c) * intermediate_dim;
             const float* hs = h_gsum + static_cast<size_t>(c) * h_groups;
             float* o_dst = out + static_cast<size_t>(c) * hidden_dim;
-            const bf16* dn_s = slot.mlx4_dn_scales();
-            const bf16* dn_b = slot.mlx4_dn_biases();
+            const bf16* dn_s = awq_g128 ? slot.awq_dn_scales() : slot.mlx4_dn_scales();
+            const bf16* dn_b = awq_g128 ? nullptr : slot.mlx4_dn_biases();
 
             for (int r = row0; r < row0 + down_tile; ++r) {
-                o_dst[r] = mlx4_dot_row_scalar(
-                    slot.down_packed + static_cast<size_t>(r) * dn_half_k,
-                    dn_s + static_cast<size_t>(r) * h_groups,
-                    dn_b + static_cast<size_t>(r) * h_groups,
-                    hv, hs, intermediate_dim);
+                o_dst[r] = awq_g128
+                    ? mlx4_dot_row_scalar<true>(
+                          slot.down_packed + static_cast<size_t>(r) * dn_half_k,
+                          dn_s + static_cast<size_t>(r) * h_scale_groups,
+                          nullptr, hv, hs, intermediate_dim)
+                    : mlx4_dot_row_scalar<false>(
+                          slot.down_packed + static_cast<size_t>(r) * dn_half_k,
+                          dn_s + static_cast<size_t>(r) * h_groups,
+                          dn_b + static_cast<size_t>(r) * h_groups,
+                          hv, hs, intermediate_dim);
             }
         }
     });
@@ -2754,9 +2828,9 @@ void cpu_expert_batch_forward(const CpuExpertTask* tasks, int count,
     for (int c = 0; c < count; ++c)
         if (tasks[c].token < 0 || tasks[c].token >= tokens || !tasks[c].slot.gate_up_packed || !tasks[c].slot.down_packed)
             throw std::invalid_argument("Invalid CPU expert batch task");
-    if (tasks[0].slot.is_mlx4()) {
+    if (tasks[0].slot.is_mlx4() || tasks[0].slot.is_awq_g128()) {
         mlx4_cpu_batch_forward(tasks, count, x, tokens, h, out, timings, nullptr, nullptr, 0,
-                               hidden_dim, intermediate_dim);
+                               hidden_dim, intermediate_dim, tasks[0].slot.is_awq_g128());
         return;
     }
 #if defined(__AVX2__)
@@ -2868,9 +2942,10 @@ void cpu_expert_batch_forward_groups(const CpuExpertGroup* groups, int group_cou
     }
     if (covered != pair_count)
         throw std::invalid_argument("Grouped CPU expert members must cover each pair exactly once");
-    if (tasks[0].slot.is_mlx4()) {
+    if (tasks[0].slot.is_mlx4() || tasks[0].slot.is_awq_g128()) {
         mlx4_cpu_batch_forward(tasks, pair_count, x, tokens, h, out, timings,
-                               groups, members, group_count, hidden_dim, intermediate_dim);
+                               groups, members, group_count, hidden_dim, intermediate_dim,
+                               tasks[0].slot.is_awq_g128());
         return;
     }
 #if defined(__AVX2__)

@@ -407,6 +407,7 @@ bool Qwen4ExpBnb4Backend::load(
     cfg_ = spec.qwen4exp_text;
     is_mlx_ = spec.is_mlx_affine();
     is_ct_int4_ = spec.is_ct_pack_int4();
+    expert_is_awq_g128_ = is_ct_int4_;
     expert_is_mlx4_ = is_mlx_ || is_ct_int4_;
     // MLX checkpoints store norms already shifted to standard scale; the
     // bitsandbytes and compressed-tensors checkpoints keep upstream Qwen4
@@ -1592,11 +1593,12 @@ bool Qwen4ExpBnb4Backend::load(
     cache_cfg.hidden_size=hidden_size_;
     cache_cfg.moe_intermediate_size=cfg_.moe_intermediate_size;
     cache_cfg.is_mlx_affine = expert_is_mlx4_;
+    cache_cfg.is_awq_g128 = expert_is_awq_g128_;
     cache_cfg.compact_nested = !expert_is_mlx4_;
     int staging_slots=aila::env::read_int_raw("AILA_Q4E_STAGING_SLOTS", 16);
     cache_cfg.staging_slots_per_buffer=std::clamp(
         staging_slots, 1, aila::AdaptiveCacheConfig::kMaxStagingSlots);
-    const size_t slot_bytes = expert_is_mlx4_
+    const size_t slot_bytes = (expert_is_mlx4_ && !expert_is_awq_g128_)
         ? (size_t(3) * hidden_size_ * cfg_.moe_intermediate_size * 9 / 16)
         : (size_t(3) * hidden_size_ * cfg_.moe_intermediate_size * 33 / 64);
     // The 32K session and prefill projections reserve more VRAM than the CLI's
@@ -1743,7 +1745,7 @@ bool Qwen4ExpBnb4Backend::load(
     arena_cfg.hidden_size=hidden_size_; arena_cfg.moe_intermediate_size=cfg_.moe_intermediate_size;
     arena_cfg.is_mlx_affine = expert_is_mlx4_;
     arena_cfg.compact_nested = !expert_is_mlx4_;
-    arena_cfg.is_ct_int4_awq = is_ct_int4_;
+    arena_cfg.is_ct_int4_awq = expert_is_awq_g128_;
     if (!host_arena_.Allocate(ctx,arena_cfg,error_message,gpu_owners)) return false;
     load_mark("host_arena.Allocate");
     AILA_LOG_INFO("[Qwen4Exp] Loading native RAM complement: %zu experts, %.2f GiB; GPU-only experts=%d (stage=%d)",
@@ -2482,12 +2484,27 @@ void Qwen4ExpBnb4Backend::WarmupPrefillKernels(Context& ctx) {
                     reinterpret_cast<const int*>(xmx_plan_dev_[0] + xmx_ranks_off_);
                 chunk.slots = reinterpret_cast<const ops::MoeExpertSlotDev*>(
                     xmx_plan_dev_[0] + xmx_slots_off_);
-                chunk.is_mlx4 = expert_is_mlx4_;
+                chunk.is_mlx4 = expert_is_mlx4_ && !expert_is_awq_g128_;
+                chunk.is_awq_g128 = expert_is_awq_g128_;
                 bf16* warm_x = reinterpret_cast<bf16*>(scratch);
                 float* warm_down = reinterpret_cast<float*>(scratch + down_off);
                 ctx.queue().memset(warm_x, 0, x_bytes);
                 ctx.queue().memset(warm_down, 0, down_bytes);
-                if (expert_is_mlx4_ && !xmx_scratch_.c1_f32 && !xmx_scratch_.w_kn && !xmx_scratch_.w_f16 &&
+                if (expert_is_awq_g128_ && !xmx_scratch_.c1_f32 && !xmx_scratch_.w_kn && !xmx_scratch_.w_f16 &&
+                    (intermediate % 128 == 0) && (hidden % 128 == 0)) {
+                    const ops::MoeExpertSlotDev src_slot = plan_slots[0];
+                    auto* awq_dst = reinterpret_cast<aurex::MoeAwqG128SlotDesc*>(plan_host + xmx_slots_off_);
+                    awq_dst[0] = aurex::MoeAwqG128SlotDesc{
+                        src_slot.awq_gu_weight(), src_slot.awq_gu_scales(),
+                        src_slot.awq_dn_weight(), src_slot.awq_dn_scales()};
+                    ctx.queue().memcpy(xmx_plan_dev_[0] + xmx_slots_off_, awq_dst, sizeof(aurex::MoeAwqG128SlotDesc));
+                    chunk.total_rows = 1;
+                    chunk.awq_slots = xmx_plan_dev_[0] + xmx_slots_off_;
+                    (void)ops::moe_expert_xmx_prefill_chunk(ctx, xmx_scratch_, chunk, 0, warm_x,
+                                                            warm_down, hidden, intermediate, 64,
+                                                            nullptr, nullptr);
+                    xmx_warmed = 1;
+                } else if (expert_is_mlx4_ && !expert_is_awq_g128_ && !xmx_scratch_.c1_f32 && !xmx_scratch_.w_kn && !xmx_scratch_.w_f16 &&
                     (intermediate % 64 == 0) && (hidden % 128 == 0)) {
                     const ops::MoeExpertSlotDev src_slot = plan_slots[0];
                     auto* mlx4_dst = reinterpret_cast<aurex::MoeMlx4SlotDesc*>(plan_host + xmx_slots_off_);

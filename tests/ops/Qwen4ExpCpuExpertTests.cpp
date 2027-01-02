@@ -1752,6 +1752,99 @@ void test_cpu_tile_pool_topology_and_pinning() {
     std::cout << "  => PASSED: Topology & thread pinning tests.\n";
 }
 
+void test_awq_g128_cpu() {
+    std::cout << "[Test] Native AWQ g128 CPU expert batch (AVX2/grouped)...\n";
+    constexpr int H = ops::cpu::kHiddenDim;
+    constexpr int I = ops::cpu::kIntermediateDim;
+    static_assert(H % 128 == 0 && I % 128 == 0, "AWQ test geometry must be g128-aligned");
+    const size_t gu_words = size_t(2 * I) * (H / 8);
+    const size_t dn_words = size_t(H) * (I / 8);
+    const int x_groups = H / 128;
+    const int h_groups = I / 128;
+    std::vector<uint32_t> gu_w(gu_words), dn_w(dn_words);
+    std::vector<bf16> gu_s(size_t(2 * I) * x_groups), dn_s(size_t(H) * h_groups);
+    std::mt19937 rng(20261006);
+    for (auto& w : gu_w) w = rng();
+    for (auto& w : dn_w) w = rng();
+    std::uniform_real_distribution<float> scale_dist(0.004f, 0.02f);
+    for (auto& s : gu_s) s = bf16(scale_dist(rng));
+    for (auto& s : dn_s) s = bf16(scale_dist(rng));
+    ops::MoeExpertSlotHost slot{};
+    slot.gate_up_packed = reinterpret_cast<const uint8_t*>(gu_w.data());
+    slot.down_packed = reinterpret_cast<const uint8_t*>(dn_w.data());
+    slot.gate_up_nested.codes = reinterpret_cast<const uint8_t*>(gu_s.data());
+    slot.gate_up_nested.blocksize = ops::kMoeAwqG128SentinelBlocksize;
+    slot.down_nested.codes = reinterpret_cast<const uint8_t*>(dn_s.data());
+    slot.down_nested.blocksize = ops::kMoeAwqG128SentinelBlocksize;
+    ops::cpu::CpuExpertTask tasks[2] = {{slot, 0}, {slot, 1}};
+    std::vector<bf16> x(2 * H);
+    std::normal_distribution<float> input_dist(0.0f, 1.0f);
+    for (auto& v : x) v = bf16(input_dist(rng));
+    std::vector<bf16> h(2 * I);
+    std::vector<float> out(2 * H);
+    ops::cpu::cpu_expert_batch_forward(tasks, 2, x.data(), 2, h.data(), out.data(), nullptr,
+                                       ops::cpu::CpuKernelBackend::Auto);
+    std::vector<bf16> grouped_h(2 * I);
+    std::vector<float> grouped_out(2 * H);
+    const ops::cpu::CpuExpertGroup group{slot, 0, 2};
+    const int members[2] = {0, 1};
+    ops::cpu::cpu_expert_batch_forward_groups(&group, 1, members, tasks, 2, x.data(), 2,
+                                              grouped_h.data(), grouped_out.data(), nullptr,
+                                              ops::cpu::CpuKernelBackend::Auto);
+    expect(std::memcmp(h.data(), grouped_h.data(), h.size() * sizeof(bf16)) == 0,
+           "AWQ g128 grouped h differs from ungrouped execution");
+    expect(std::memcmp(out.data(), grouped_out.data(), out.size() * sizeof(float)) == 0,
+           "AWQ g128 grouped out differs from ungrouped execution");
+
+    // Independent dequantized reference: w = (stored_nibble - 8) * g128_scale.
+    auto nibble = [](const std::vector<uint32_t>& words, int row, int k, int row_words) -> float {
+        const uint32_t w = words[size_t(row) * size_t(row_words) + size_t(k >> 3)];
+        return static_cast<float>(static_cast<int>((w >> ((k & 7) * 4)) & 0xFu) - 8);
+    };
+    std::vector<float> ref_h(2 * I, 0.0f), ref_out(2 * H, 0.0f);
+    for (int t = 0; t < 2; ++t) {
+        for (int r = 0; r < I; ++r) {
+            double gate = 0.0, up = 0.0;
+            for (int k = 0; k < H; ++k) {
+                const double xv = static_cast<double>(static_cast<float>(x[t * H + k]));
+                gate += static_cast<double>(nibble(gu_w, r, k, H / 8)) *
+                        static_cast<double>(static_cast<float>(gu_s[size_t(r) * x_groups + k / 128])) * xv;
+                up += static_cast<double>(nibble(gu_w, r + I, k, H / 8)) *
+                      static_cast<double>(static_cast<float>(gu_s[size_t(r + I) * x_groups + k / 128])) * xv;
+            }
+            const float sw = static_cast<float>(gate / (1.0 + std::exp(-gate)) * up);
+            ref_h[t * I + r] = static_cast<float>(bf16(sw));
+        }
+        for (int o = 0; o < H; ++o) {
+            double acc = 0.0;
+            for (int r = 0; r < I; ++r) {
+                acc += static_cast<double>(nibble(dn_w, o, r, I / 8)) *
+                       static_cast<double>(static_cast<float>(dn_s[size_t(o) * h_groups + r / 128])) *
+                       static_cast<double>(ref_h[t * I + r]);
+            }
+            ref_out[t * H + o] = static_cast<float>(acc);
+        }
+    }
+    double squared_error = 0.0, squared_reference = 0.0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        expect(std::isfinite(out[i]), "AWQ g128 CPU output is non-finite");
+        const double diff = static_cast<double>(out[i]) - ref_out[i];
+        squared_error += diff * diff;
+        squared_reference += double(ref_out[i]) * ref_out[i];
+    }
+    expect(squared_reference > 0.0, "AWQ g128 fixture has no reference signal");
+    const double nrmse = std::sqrt(squared_error / squared_reference);
+    expect(nrmse < 0.03, "AWQ g128 CPU output NRMSE exceeds 3% synthetic error budget");
+
+    std::fill(x.begin(), x.end(), bf16(0.0f));
+    std::vector<bf16> zero_h(2 * I, bf16(123.0f));
+    std::vector<float> zero_out(2 * H, 123.0f);
+    ops::cpu::cpu_expert_batch_forward(tasks, 2, x.data(), 2, zero_h.data(), zero_out.data(), nullptr,
+                                       ops::cpu::CpuKernelBackend::Auto);
+    for (const auto v : zero_h) expect(static_cast<float>(v) == 0.0f, "AWQ g128 x=0 h must be zero");
+    for (const auto v : zero_out) expect(v == 0.0f, "AWQ g128 x=0 out must be zero");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1790,6 +1883,10 @@ int main(int argc, char** argv) {
             test_nf4_q8_per_expert_dag();
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--awq-g128") {
+            test_awq_g128_cpu();
+            return 0;
+        }
         test_batch_scale(false);
         test_nf4_q8_batch();
         for (unsigned seed : {20261003u, 20261004u, 20261005u}) test_nf4_q8_batch(true, seed);
@@ -1802,6 +1899,7 @@ int main(int argc, char** argv) {
         test_edge_cases_and_robustness();
         test_nested_rounding_contract();
         test_cpu_self_consistency();
+        test_awq_g128_cpu();
 
         Context ctx;
         test_cpu_gpu_equivalence(ctx);

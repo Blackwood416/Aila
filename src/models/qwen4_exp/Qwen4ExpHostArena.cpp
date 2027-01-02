@@ -1,5 +1,4 @@
 #include "models/qwen4_exp/Qwen4ExpHostArena.hpp"
-#include "models/qwen4_exp/Qwen4ExpAwqInt4.hpp"
 #include "memory/moe_cache/HostMemoryOps.hpp"
 #include "base/ResourceConfig.hpp"
 #include "base/EnvUtils.hpp"
@@ -61,12 +60,27 @@ bool Qwen4ExpHostArena::AllocateStorage(const HostArenaConfig& cfg,
                                     (cfg.moe_intermediate_size % 128) != 0))) {
             throw std::invalid_argument("Qwen4Exp arena requires block-64 compact NF4 or MLX4 geometry");
         }
+        const int scale_groups = cfg.is_ct_int4_awq ? 128 : 64;
         geom_.gu_packed_bytes = size_t(2 * cfg.moe_intermediate_size) * cfg.hidden_size / 2;
-        geom_.gu_absmax_count = size_t(2 * cfg.moe_intermediate_size) * cfg.hidden_size / 64;
+        geom_.gu_absmax_count = size_t(2 * cfg.moe_intermediate_size) * cfg.hidden_size / scale_groups;
         geom_.dn_packed_bytes = size_t(cfg.hidden_size) * cfg.moe_intermediate_size / 2;
-        geom_.dn_absmax_count = size_t(cfg.hidden_size) * cfg.moe_intermediate_size / 64;
+        geom_.dn_absmax_count = size_t(cfg.hidden_size) * cfg.moe_intermediate_size / scale_groups;
         geom_.is_mlx_affine = cfg.is_mlx_affine;
-        if (cfg.is_mlx_affine) {
+        geom_.is_awq_g128 = cfg.is_ct_int4_awq;
+        if (cfg.is_ct_int4_awq) {
+            geom_.compact_nested = false;
+            geom_.gu_absmax_bytes = geom_.gu_absmax_count * sizeof(bf16);
+            geom_.gu_biases_bytes = 0;
+            geom_.dn_absmax_bytes = geom_.dn_absmax_count * sizeof(bf16);
+            geom_.dn_biases_bytes = 0;
+            geom_.gu_packed_offset = 0;
+            geom_.gu_absmax_offset = geom_.gu_packed_offset + geom_.gu_packed_bytes;
+            geom_.gu_biases_offset = geom_.gu_absmax_offset + geom_.gu_absmax_bytes;
+            geom_.dn_packed_offset = geom_.gu_biases_offset;
+            geom_.dn_absmax_offset = geom_.dn_packed_offset + geom_.dn_packed_bytes;
+            geom_.dn_biases_offset = geom_.dn_absmax_offset + geom_.dn_absmax_bytes;
+            geom_.slot_bytes = geom_.dn_biases_offset;
+        } else if (cfg.is_mlx_affine) {
             geom_.compact_nested = false;
             geom_.gu_absmax_bytes = geom_.gu_absmax_count * sizeof(bf16);
             geom_.gu_biases_bytes = geom_.gu_absmax_count * sizeof(bf16);
@@ -365,34 +379,23 @@ void Qwen4ExpHostArena::LoadLayerDirect(int layer, const Bnb4BitHostWeightRef& g
 bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::string* error) {
     try {
         if (config_.is_ct_int4_awq) {
-            // Convert compressed-tensors W4A16 pack-quantized INT4 (group 128,
-            // symmetric) into the existing MLX affine 4-bit group-64 slot
-            // layout at load time. This is an exact algebraic re-encoding:
-            //   w = q_signed * s,  q_signed in [-8, 7]
-            //     = (q_signed + 8) * s + (-8 * s)
-            // with two MLX g64 groups sharing each g128 scale. Nibble packing
-            // is already identical (LSB-first 4-bit stream), so packed words
-            // are copied verbatim.
+            // Native compressed-tensors W4A16 pack-quantized INT4 (group 128,
+            // symmetric, offset-binary nibbles) slot layout: packed nibbles are
+            // copied verbatim and each g128 BF16 scale is copied once (no g64
+            // expansion / duplicated bias).
             const int H = config_.hidden_size;
             const int I = config_.moe_intermediate_size;
-            const int dup = 2; // 128 -> 2 x 64
             const int src_groups_h = H / 128;
             const int src_groups_i = I / 128;
-            const int dst_groups_h = H / 64;
-            const int dst_groups_i = I / 64;
             const size_t experts = static_cast<size_t>(config_.num_experts_per_layer);
             const size_t gate_packed_bytes = geom_.gu_packed_bytes / 2;
-            const size_t gate_src_scale_bytes = static_cast<size_t>(I) * src_groups_h * sizeof(bf16);
-            const size_t dn_src_scale_bytes = static_cast<size_t>(H) * src_groups_i * sizeof(bf16);
-            const size_t gate_dst_scale_bytes = static_cast<size_t>(I) * dst_groups_h * sizeof(bf16);
-            const size_t gate_dst_bias_bytes = gate_dst_scale_bytes;
-            const size_t dn_dst_scale_bytes = static_cast<size_t>(H) * dst_groups_i * sizeof(bf16);
-            const size_t dn_dst_bias_bytes = dn_dst_scale_bytes;
-            if (gate_dst_scale_bytes * 2 != geom_.gu_absmax_bytes ||
-                gate_dst_bias_bytes * 2 != geom_.gu_biases_bytes ||
-                dn_dst_scale_bytes != geom_.dn_absmax_bytes ||
-                dn_dst_bias_bytes != geom_.dn_biases_bytes) {
-                throw std::logic_error("Qwen4Exp compressed-tensors slot geometry mismatch");
+            const size_t gate_scale_bytes = static_cast<size_t>(I) * src_groups_h * sizeof(bf16);
+            const size_t dn_scale_bytes = static_cast<size_t>(H) * src_groups_i * sizeof(bf16);
+            if (gate_scale_bytes * 2 != geom_.gu_absmax_bytes ||
+                geom_.gu_biases_bytes != 0 ||
+                dn_scale_bytes != geom_.dn_absmax_bytes ||
+                geom_.dn_biases_bytes != 0) {
+                throw std::logic_error("Qwen4Exp compressed-tensors AWQ g128 slot geometry mismatch");
             }
             const std::string base_prefix =
                 weights.has_host("model.layers.0.mlp.experts.0.gate_proj.weight_packed")
@@ -405,11 +408,6 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
 #endif
             arena_.WaitPendingDma();
             uint8_t* staging = arena_.LoadStagingPtr();
-            auto expand_scales = [](const bf16* src, int rows, int src_groups,
-                                    int dup_factor, bf16* dst_scale, bf16* dst_bias) {
-                qwen4exp::awq::expand_scales_to_mlx_g64(
-                    src, rows, src_groups, dup_factor, dst_scale, dst_bias);
-            };
             const int eff_begin = config_.eff_layer_begin();
             const int eff_end = config_.eff_layer_end();
             for (int layer = eff_begin; layer < eff_end; ++layer) {
@@ -429,23 +427,17 @@ bool Qwen4ExpHostArena::LoadFromModelWeights(const ModelWeights& weights, std::s
                 auto copy_expert = [&](uint8_t* dst, size_t e) {
                     const std::string ep = lp + std::to_string(e) + ".";
                     const HostTensorView gw = req(ep + "gate_proj.weight_packed", gate_packed_bytes);
-                    const HostTensorView gs = req(ep + "gate_proj.weight_scale", gate_src_scale_bytes);
+                    const HostTensorView gs = req(ep + "gate_proj.weight_scale", gate_scale_bytes);
                     const HostTensorView uw = req(ep + "up_proj.weight_packed", gate_packed_bytes);
-                    const HostTensorView us = req(ep + "up_proj.weight_scale", gate_src_scale_bytes);
+                    const HostTensorView us = req(ep + "up_proj.weight_scale", gate_scale_bytes);
                     const HostTensorView dw = req(ep + "down_proj.weight_packed", geom_.dn_packed_bytes);
-                    const HostTensorView ds = req(ep + "down_proj.weight_scale", dn_src_scale_bytes);
+                    const HostTensorView ds = req(ep + "down_proj.weight_scale", dn_scale_bytes);
                     std::memcpy(dst + geom_.gu_packed_offset, gw.ptr, gate_packed_bytes);
                     std::memcpy(dst + geom_.gu_packed_offset + gate_packed_bytes, uw.ptr, gate_packed_bytes);
+                    std::memcpy(dst + geom_.gu_absmax_offset, gs.ptr, gate_scale_bytes);
+                    std::memcpy(dst + geom_.gu_absmax_offset + gate_scale_bytes, us.ptr, gate_scale_bytes);
                     std::memcpy(dst + geom_.dn_packed_offset, dw.ptr, geom_.dn_packed_bytes);
-                    expand_scales(reinterpret_cast<const bf16*>(gs.ptr), I, src_groups_h, dup,
-                                  reinterpret_cast<bf16*>(dst + geom_.gu_absmax_offset),
-                                  reinterpret_cast<bf16*>(dst + geom_.gu_biases_offset));
-                    expand_scales(reinterpret_cast<const bf16*>(us.ptr), I, src_groups_h, dup,
-                                  reinterpret_cast<bf16*>(dst + geom_.gu_absmax_offset + gate_dst_scale_bytes),
-                                  reinterpret_cast<bf16*>(dst + geom_.gu_biases_offset + gate_dst_bias_bytes));
-                    expand_scales(reinterpret_cast<const bf16*>(ds.ptr), H, src_groups_i, dup,
-                                  reinterpret_cast<bf16*>(dst + geom_.dn_absmax_offset),
-                                  reinterpret_cast<bf16*>(dst + geom_.dn_biases_offset));
+                    std::memcpy(dst + geom_.dn_absmax_offset, ds.ptr, dn_scale_bytes);
                 };
                 auto fill_ram = [&](size_t begin, size_t end) {
                     for (size_t e = begin; e < end; ++e) {
@@ -887,6 +879,15 @@ ops::MoeExpertSlotHost Qwen4ExpHostArena::GetExpertSlotHost(int layer, int exper
     ops::MoeExpertSlotHost s{};
     const auto* p = GetExpertPointer(layer, expert);
     if (!p) return s;
+    if (geom_.is_awq_g128) {
+        s.gate_up_packed = p + geom_.gu_packed_offset;
+        s.down_packed = p + geom_.dn_packed_offset;
+        s.gate_up_nested.codes = p + geom_.gu_absmax_offset;
+        s.gate_up_nested.blocksize = ops::kMoeAwqG128SentinelBlocksize;
+        s.down_nested.codes = p + geom_.dn_absmax_offset;
+        s.down_nested.blocksize = ops::kMoeAwqG128SentinelBlocksize;
+        return s;
+    }
     if (geom_.is_mlx_affine) {
         s.gate_up_packed = p + geom_.gu_packed_offset;
         s.down_packed = p + geom_.dn_packed_offset;

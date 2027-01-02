@@ -146,6 +146,29 @@ int main(int argc,char** argv) {
         aila::test::set_env("AILA_Q4E_CPU_Q8_ACTIVATION64","1");
         aila::test::set_env("AILA_Q4E_CPU_SCALE_SHIFT","1");
         Context ctx;
+        {
+            // Native AWQ g128 GPU slot geometry and descriptor views (no g64 expansion).
+            aila::AdaptiveCacheConfig awq_cfg;
+            awq_cfg.num_layers = 1; awq_cfg.num_experts_per_layer = 4;
+            awq_cfg.num_gpu_slots = 2; awq_cfg.staging_slots_per_buffer = 2;
+            awq_cfg.hidden_size = 256; awq_cfg.moe_intermediate_size = 128;
+            awq_cfg.is_mlx_affine = true; awq_cfg.compact_nested = false; awq_cfg.is_awq_g128 = true;
+            aila::Qwen4ExpAdaptiveCache awq_cache;
+            std::string awq_error;
+            require(awq_cache.Allocate(ctx, awq_cfg, &awq_error), awq_error.c_str());
+            const auto& geom = awq_cache.Geometry();
+            require(geom.is_awq_g128 && geom.gu_biases_bytes == 0 && geom.dn_biases_bytes == 0,
+                    "AWQ adaptive cache geometry flags");
+            require(awq_cache.SlotBytes() == 50688, "AWQ adaptive cache slot bytes");
+            const auto resident = awq_cache.GetResidentAwqSlotDesc(0);
+            require(resident.gate_up_weight && resident.gate_up_scales &&
+                    resident.down_weight && resident.down_scales,
+                    "AWQ adaptive cache resident descriptor");
+            const auto staging = awq_cache.GetStagingAwqSlotDesc(0, 0);
+            require(staging.gate_up_weight && staging.gate_up_scales &&
+                    staging.down_weight && staging.down_scales,
+                    "AWQ adaptive cache staging descriptor");
+        }
         sycl::queue copy(ctx.queue().get_context(),ctx.queue().get_device(),sycl::property::queue::in_order{});
         constexpr int H=2560,I=640,E=4;
         Weight gu(E,2*I,H),dn(E,H,I);

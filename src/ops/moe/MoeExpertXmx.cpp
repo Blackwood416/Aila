@@ -127,6 +127,47 @@ sycl::event submit_dequant(Context& ctx, const MoeExpertXmxScratch& s,
                 });
         });
     }
+    if (chunk.is_awq_g128 && !w_kn && block_size == 64 && (gu_words % 4 == 0) && (dn_words % 4 == 0)) {
+        const size_t gu_qwords = gu_words / 4;
+        const size_t per_expert_q = per_expert / 4;
+        const size_t per_expert_q_padded = ((per_expert_q + kWg - 1) / kWg) * kWg;
+        return ctx.queue().submit([&](sycl::handler& cgh) {
+            if (have_ready) cgh.depends_on(ready_event);
+            cgh.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(size_t(experts), per_expert_q_padded),
+                                  sycl::range<2>(1, kWg)),
+                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const int expert = static_cast<int>(item.get_global_id(0));
+                    size_t qword = item.get_global_id(1);
+                    if (qword >= per_expert_q) return;
+                    const bool gate_up = qword < gu_qwords;
+                    if (!gate_up) qword -= gu_qwords;
+                    const size_t word_base = qword * 4;
+                    const MoeExpertSlotDev& slot = slots[expert];
+                    const uint8_t* packed = (gate_up ? slot.gate_up_packed : slot.down_packed) + word_base * 4;
+                    const bf16* scales = gate_up ? slot.awq_gu_scales() : slot.awq_dn_scales();
+                    const size_t grp = qword >> 2; // 32 elems/qword, 128 elems/group
+                    const float sc = static_cast<float>(scales[grp]);
+                    const float bi = (-8.0f * sc);
+                    const sycl::vec<uint32_t, 4> codes4 =
+                        *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(packed);
+                    w_t* out = (gate_up ? wgu + size_t(expert) * gu_elems
+                                        : wdn + size_t(expert) * dn_elems) + word_base * 8;
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const uint32_t codes = codes4[w];
+                        sycl::vec<w_t, 8> decoded;
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t byte = (codes >> (8 * b)) & 0xFFu;
+                            decoded[2 * b] = w_t(static_cast<float>(byte & 15u) * sc + bi);
+                            decoded[2 * b + 1] = w_t(static_cast<float>(byte >> 4) * sc + bi);
+                        }
+                        *reinterpret_cast<sycl::vec<w_t, 8>*>(out + size_t(w) * 8) = decoded;
+                    }
+                });
+        });
+    }
     if (!w_kn && block_size == 64 && (gu_words % 4 == 0) && (dn_words % 4 == 0)) {
         const size_t gu_qwords = gu_words / 4;
         const size_t per_expert_q = per_expert / 4;
@@ -829,6 +870,23 @@ sycl::event moe_expert_xmx_prefill_chunk(Context& ctx, MoeExpertXmxScratch& scra
                 B, rows, intermediate, hidden, weight_dep);
             sycl::event ev_down = aurex::grouped_gemm_mlx4_down_f32(
                 ctx.aurex(), static_cast<const bf16*>(scratch.a2), mlx4_slots,
+                chunk.member_row_base, static_cast<float*>(scratch.c2),
+                B, rows, hidden, intermediate);
+            if (dequant_done != nullptr) *dequant_done = ev_down;
+            return submit_scatter_compact(ctx, scratch, chunk, down_acc, hidden);
+        }
+        if (chunk.is_awq_g128 && chunk.awq_slots != nullptr && !scratch.c1_f32 && !scratch.w_kn &&
+            blocksize == 64 && (intermediate % 64 == 0) && (hidden % 128 == 0) &&
+            (intermediate % 128 == 0)) {
+            (void)submit_gather_compact<bf16>(ctx, scratch, chunk, x, hidden, sycl::event{});
+            const auto* awq_slots = static_cast<const aurex::MoeAwqG128SlotDesc*>(chunk.awq_slots);
+            const sycl::event* weight_dep = (ready != nullptr && *ready != sycl::event{}) ? ready : nullptr;
+            (void)aurex::grouped_swiglu_gemm_awq_g128_bf16(
+                ctx.aurex(), static_cast<const bf16*>(scratch.a1), awq_slots,
+                chunk.member_row_base, static_cast<bf16*>(scratch.a2),
+                B, rows, intermediate, hidden, weight_dep);
+            sycl::event ev_down = aurex::grouped_gemm_awq_g128_down_f32(
+                ctx.aurex(), static_cast<const bf16*>(scratch.a2), awq_slots,
                 chunk.member_row_base, static_cast<float*>(scratch.c2),
                 B, rows, hidden, intermediate);
             if (dequant_done != nullptr) *dequant_done = ev_down;

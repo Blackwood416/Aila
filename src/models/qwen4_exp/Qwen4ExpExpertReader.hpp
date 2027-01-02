@@ -33,6 +33,7 @@ struct ExpertSlotGeometry {
     size_t slot_bytes = 0;
     bool compact_nested = false;
     bool is_mlx_affine = false;
+    bool is_awq_g128 = false;
 };
 
 struct ExpertLayerSource {

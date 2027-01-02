@@ -1,5 +1,4 @@
 #include "models/qwen4_exp/Qwen4ExpHostArena.hpp"
-#include "models/qwen4_exp/Qwen4ExpAwqInt4.hpp"
 #include "base/EnvUtils.hpp"
 #include "base/LargePages.hpp"
 #include <cstring>
@@ -14,23 +13,7 @@
 static void require(bool ok,const char* message) { if (!ok) throw std::runtime_error(message); }
 int main() {
     try {
-        // compressed-tensors INT4 g128 -> MLX4 g64 scale/bias equivalence.
-        {
-            using bf16 = sycl::ext::oneapi::bfloat16;
-            const bf16 src[4] = {bf16(0.25f), bf16(0.03125f), bf16(0.0625f), bf16(0.125f)};
-            bf16 dst_s[8] = {}, dst_b[8] = {};
-            aila::qwen4exp::awq::expand_scales_to_mlx_g64(src, 1, 4, 2, dst_s, dst_b);
-            for (int g = 0; g < 4; ++g) {
-                const float expected_s = static_cast<float>(src[g]);
-                const float expected_b = expected_s * -8.0f;
-                for (int j = 0; j < 2; ++j) {
-                    require(static_cast<float>(dst_s[2 * g + j]) == expected_s,
-                            "AWQ g128 scale expansion mismatch");
-                    require(static_cast<float>(dst_b[2 * g + j]) == expected_b,
-                            "AWQ g128 bias expansion mismatch");
-                }
-            }
-        }
+        using bf16 = sycl::ext::oneapi::bfloat16;
         Context ctx;
         const size_t initial_host=ctx.current_pinned_host_bytes(), initial_device=ctx.current_allocated_bytes();
         aila::HostArenaConfig cfg;
@@ -80,7 +63,50 @@ int main() {
         require(!arena.IsAllocated() && moved.GetExpertPointer(1,3)==source,"move ownership");
         moved.Release(); ctx.free_device(device);
         require(ctx.current_pinned_host_bytes()==initial_host && ctx.current_allocated_bytes()==initial_device,"cleanup accounting");
-        std::cout << "PASS: native large pages, rounded accounting, DMA ownership/guard, invalid weights, move/release\n";
+
+        // Native compressed-tensors AWQ W4A16 g128 geometry: raw packed nibbles and one BF16
+        // scale per 128 inputs, with no g64 scale duplication or bias storage.
+        {
+            aila::HostArenaConfig awq_cfg;
+            awq_cfg.num_layers = 1;
+            awq_cfg.num_experts_per_layer = 1;
+            awq_cfg.hidden_size = 256;
+            awq_cfg.moe_intermediate_size = 128;
+            awq_cfg.is_mlx_affine = true;
+            awq_cfg.compact_nested = false;
+            awq_cfg.is_ct_int4_awq = true;
+            aila::Qwen4ExpHostArena awq_arena;
+            std::string awq_error;
+            require(awq_arena.Allocate(ctx, awq_cfg, &awq_error), awq_error.c_str());
+            const auto& geom = awq_arena.Geometry();
+            const size_t gu_packed = size_t(2) * 128 * (256 / 2);
+            const size_t gu_scales = size_t(2) * 128 * (256 / 128);
+            const size_t dn_packed = size_t(256) * (128 / 2);
+            const size_t dn_scales = size_t(256) * (128 / 128);
+            require(geom.is_awq_g128 && !geom.compact_nested, "AWQ geometry flags");
+            require(geom.gu_biases_bytes == 0 && geom.dn_biases_bytes == 0, "AWQ must store no biases");
+            require(awq_arena.SlotBytes() ==
+                        gu_packed + gu_scales * sizeof(bf16) + dn_packed + dn_scales * sizeof(bf16),
+                    "AWQ native slot bytes");
+            require(geom.gu_packed_offset == 0 &&
+                        geom.gu_absmax_offset == gu_packed &&
+                        geom.dn_packed_offset == gu_packed + gu_scales * sizeof(bf16) &&
+                        geom.dn_absmax_offset == geom.dn_packed_offset + dn_packed,
+                    "AWQ native layout offsets");
+            auto* base = awq_arena.GetExpertPointer(0, 0);
+            const auto slot = awq_arena.GetExpertSlotHost(0, 0);
+            require(slot.is_awq_g128() && !slot.is_mlx4(), "AWQ slot sentinel");
+            require(slot.gate_up_packed == base &&
+                        slot.down_packed == base + geom.dn_packed_offset &&
+                        slot.awq_gu_scales() == reinterpret_cast<const bf16*>(base + geom.gu_absmax_offset) &&
+                        slot.awq_dn_scales() == reinterpret_cast<const bf16*>(base + geom.dn_absmax_offset),
+                    "AWQ native slot accessors");
+            require(ctx.current_pinned_host_bytes() == initial_host + awq_arena.TotalAllocatedBytes() + awq_arena.SlotBytes(),
+                    "AWQ arena accounting");
+            awq_arena.Release();
+            require(ctx.current_pinned_host_bytes() == initial_host, "AWQ arena cleanup accounting");
+        }
+        std::cout << "PASS: native large pages, rounded accounting, DMA ownership/guard, invalid weights, move/release, native AWQ g128 geometry\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }
 }

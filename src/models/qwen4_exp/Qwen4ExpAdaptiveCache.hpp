@@ -42,6 +42,7 @@ struct AdaptiveCacheConfig {
     int blocksize = 64;
     bool compact_nested = true;
     bool is_mlx_affine = false;
+    bool is_awq_g128 = false;
     float hysteresis_threshold = 1.5f;
     float candidate_min_usage = 2.0f;
     float decay_factor = 0.7f;
@@ -173,6 +174,8 @@ public:
 
     aurex::MoeMlx4SlotDesc GetResidentMlx4SlotDesc(int slot_id) const noexcept;
     aurex::MoeMlx4SlotDesc GetStagingMlx4SlotDesc(int ping_pong_index, int staging_slot_idx) const noexcept;
+    aurex::MoeAwqG128SlotDesc GetResidentAwqSlotDesc(int slot_id) const noexcept;
+    aurex::MoeAwqG128SlotDesc GetStagingAwqSlotDesc(int ping_pong_index, int staging_slot_idx) const noexcept;
 
     std::vector<uint8_t*> InitializeResidency(
         const std::vector<std::pair<int, int>>* ranked_profile = nullptr);

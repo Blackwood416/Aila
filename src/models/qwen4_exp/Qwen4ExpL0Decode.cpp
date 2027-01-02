@@ -481,7 +481,8 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     plan->lm_head_q8 = lmHeadQ8Enabled_;
     plan->lm_head_nf4 = lmHeadNf4Enabled_;
     plan->lm_head_mlx = lmHeadMlxEnabled_;
-    plan->is_mlx4 = expert_is_mlx4_;
+    plan->is_mlx4 = expert_is_mlx4_ && !expert_is_awq_g128_;
+    plan->is_awq_g128 = expert_is_awq_g128_;
     static const bool s_head_argmax = aila::env::read_flag("AILA_Q4E_L0_HEAD_ARGMAX", true);
     static const bool s_monolithic = aila::env::read_flag("AILA_Q4E_L0_MONOLITHIC", true);
     plan->head_argmax_enabled = s_head_argmax && is_last;
@@ -507,7 +508,7 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         rows * cfg_.num_experts_per_tok <= ops::cpu::kMaxExpertBatchTasks &&
         cold_split_num_ == 0 &&
         (rows == 1 || expert_executor_.CanExecuteArenaColdRows(rows));
-    if (expert_is_mlx4_ && !plan->monolithic_enabled) return false;
+    if (expert_is_mlx4_ && !expert_is_awq_g128_ && !plan->monolithic_enabled) return false;
     plan->ple_conv_state_ptr = ple_l0_ok ? session.ple_state_.conv_state.data() : nullptr;
     plan->ple_workspace_gen = ple_l0_ok ? ple_.workspace_generation() : 0;
     plan->sparse_phase = sparse_phase;
@@ -548,9 +549,11 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
 
     const size_t ctrl_bytes = static_cast<size_t>(rows) * sizeof(aurex::GraphControl);
     const size_t conv_bytes = static_cast<size_t>(rows) * 48u * sizeof(int);
-    const size_t resident_slots_bytes = expert_is_mlx4_
-        ? (static_cast<size_t>(plan->num_resident_slots) * sizeof(aurex::MoeMlx4SlotDesc))
-        : (static_cast<size_t>(plan->num_resident_slots) * sizeof(aurex::MoeNf4NestedSlotDesc));
+    const size_t resident_slots_bytes = expert_is_awq_g128_
+        ? (static_cast<size_t>(plan->num_resident_slots) * sizeof(aurex::MoeAwqG128SlotDesc))
+        : (expert_is_mlx4_
+            ? (static_cast<size_t>(plan->num_resident_slots) * sizeof(aurex::MoeMlx4SlotDesc))
+            : (static_cast<size_t>(plan->num_resident_slots) * sizeof(aurex::MoeNf4NestedSlotDesc)));
     ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
     ze_host_mem_alloc_desc_t hdesc{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
 
@@ -568,7 +571,10 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     plan->d_ctrl = static_cast<aurex::GraphControl*>(alloc_dev(ctrl_bytes, "zeMemAllocDevice(d_ctrl)"));
     plan->d_conv_heads = static_cast<int*>(alloc_dev(conv_bytes, "zeMemAllocDevice(d_conv_heads)"));
     plan->d_ple_conv_head = static_cast<int*>(alloc_dev(64, "zeMemAllocDevice(d_ple_conv_head)"));
-    if (expert_is_mlx4_) {
+    if (expert_is_awq_g128_) {
+        plan->d_resident_awq_slots = static_cast<aurex::MoeAwqG128SlotDesc*>(
+            alloc_dev(resident_slots_bytes, "zeMemAllocDevice(d_resident_awq_slots)"));
+    } else if (expert_is_mlx4_) {
         plan->d_resident_mlx4_slots = static_cast<aurex::MoeMlx4SlotDesc*>(
             alloc_dev(resident_slots_bytes, "zeMemAllocDevice(d_resident_mlx4_slots)"));
     } else {
@@ -586,7 +592,10 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     plan->h_ctrl = static_cast<aurex::GraphControl*>(alloc_host(ctrl_bytes, "zeMemAllocHost(h_ctrl)"));
     plan->h_conv_heads = static_cast<int*>(alloc_host(conv_bytes, "zeMemAllocHost(h_conv_heads)"));
     plan->h_ple_conv_head = static_cast<int*>(alloc_host(64, "zeMemAllocHost(h_ple_conv_head)"));
-    if (expert_is_mlx4_) {
+    if (expert_is_awq_g128_) {
+        plan->h_resident_awq_slots = static_cast<aurex::MoeAwqG128SlotDesc*>(
+            alloc_host(resident_slots_bytes, "zeMemAllocHost(h_resident_awq_slots)"));
+    } else if (expert_is_mlx4_) {
         plan->h_resident_mlx4_slots = static_cast<aurex::MoeMlx4SlotDesc*>(
             alloc_host(resident_slots_bytes, "zeMemAllocHost(h_resident_mlx4_slots)"));
     } else {
@@ -643,13 +652,16 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
     {
         ze_command_list_handle_t cl = create_regular_cl(actx);
         plan->sync_slots_cl = cl;
+        void* dst_slots_ptr = expert_is_awq_g128_
+            ? static_cast<void*>(plan->d_resident_awq_slots)
+            : (expert_is_mlx4_ ? static_cast<void*>(plan->d_resident_mlx4_slots)
+                               : static_cast<void*>(plan->d_resident_slots));
+        const void* src_slots_ptr = expert_is_awq_g128_
+            ? static_cast<const void*>(plan->h_resident_awq_slots)
+            : (expert_is_mlx4_ ? static_cast<const void*>(plan->h_resident_mlx4_slots)
+                               : static_cast<const void*>(plan->h_resident_slots));
         l0_check(zeCommandListAppendMemoryCopy(
-                     cl,
-                     expert_is_mlx4_ ? static_cast<void*>(plan->d_resident_mlx4_slots)
-                             : static_cast<void*>(plan->d_resident_slots),
-                     expert_is_mlx4_ ? static_cast<const void*>(plan->h_resident_mlx4_slots)
-                             : static_cast<const void*>(plan->h_resident_slots),
-                     resident_slots_bytes,
+                     cl, dst_slots_ptr, src_slots_ptr, resident_slots_bytes,
                      nullptr, 0, nullptr),
                  "sync_slots_cl copy d_resident_slots");
         l0_barrier(cl);
@@ -808,7 +820,13 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
             actx, cl, layer.shared_gate_up_proj,
             buf_.x.data(), buf_.shared_inter_buf.data(),
             cfg_.shared_expert_intermediate_size, rows);
-        if (expert_is_mlx4_) {
+        if (expert_is_awq_g128_) {
+            aurex::l0::append_moe_awq_gate_up_swiglu_routed_bf16_l0(
+                actx, cl,
+                plan->d_resident_awq_slots, layer_slot_map, router_host_ids_,
+                buf_.x.data_as<bf16>(), buf_.moe_h.data_as<bf16>(),
+                rows, top_k, hidden_size_, intermediate);
+        } else if (expert_is_mlx4_) {
             aurex::l0::append_moe_mlx4_gate_up_swiglu_routed_bf16_l0(
                 actx, cl,
                 plan->d_resident_mlx4_slots, layer_slot_map, router_host_ids_,
@@ -827,7 +845,13 @@ bool Qwen4ExpBnb4Backend::BuildL0DecodePlan(Context& ctx, Session& session, int 
         append_quant_gemv_l0(
             actx, cl, layer.shared_down_proj,
             buf_.shared_inter_buf.data(), buf_.shared_out_buf.data(), rows);
-        if (expert_is_mlx4_) {
+        if (expert_is_awq_g128_) {
+            aurex::l0::append_moe_awq_down_to_rank_routed_f32_l0(
+                actx, cl,
+                plan->d_resident_awq_slots, layer_slot_map, router_host_ids_,
+                buf_.moe_h.data_as<bf16>(), down_base,
+                rows, top_k, intermediate, hidden_size_);
+        } else if (expert_is_mlx4_) {
             aurex::l0::append_moe_mlx4_down_to_rank_routed_f32_l0(
                 actx, cl,
                 plan->d_resident_mlx4_slots, layer_slot_map, router_host_ids_,
@@ -1358,7 +1382,8 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
         plan_slot->lm_head_q8 == lmHeadQ8Enabled_ &&
         plan_slot->lm_head_nf4 == lmHeadNf4Enabled_ &&
         plan_slot->lm_head_mlx == lmHeadMlxEnabled_ &&
-        plan_slot->is_mlx4 == expert_is_mlx4_ &&
+        plan_slot->is_mlx4 == (expert_is_mlx4_ && !expert_is_awq_g128_) &&
+        plan_slot->is_awq_g128 == expert_is_awq_g128_ &&
         (!plan_slot->ple_l0_enabled || (plan_slot->ple_conv_state_ptr == session.ple_state_.conv_state.data() &&
                                         plan_slot->ple_workspace_gen == ple_.workspace_generation() &&
                                         !session.ple_state_.conv_head_dev.valid())) &&
@@ -1477,7 +1502,16 @@ bool Qwen4ExpBnb4Backend::TryForwardL0Decode(
     bool need_sync_slots = false;
     const uint64_t cur_desc_gen = adaptive_cache_.DescriptorGeneration();
     if (plan.resident_desc_gen != cur_desc_gen) {
-        if (plan.is_mlx4) {
+        if (plan.is_awq_g128) {
+            for (int s = 0; s < plan.num_resident_slots; ++s) {
+                const auto entry = adaptive_cache_.GetResidentEntry(s);
+                if (entry.layer >= 0 && entry.expert_id >= 0) {
+                    plan.h_resident_awq_slots[s] = adaptive_cache_.GetResidentAwqSlotDesc(s);
+                } else {
+                    plan.h_resident_awq_slots[s] = aurex::MoeAwqG128SlotDesc{};
+                }
+            }
+        } else if (plan.is_mlx4) {
             for (int s = 0; s < plan.num_resident_slots; ++s) {
                 const auto entry = adaptive_cache_.GetResidentEntry(s);
                 if (entry.layer >= 0 && entry.expert_id >= 0) {

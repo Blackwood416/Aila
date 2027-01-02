@@ -49,6 +49,8 @@ struct MoeExpertXmxChunk {
     const MoeExpertSlotDev* slots = nullptr; // [B] NF4 or MLX4 slot descriptors
     const void* mlx4_slots = nullptr;        // optional [B] aurex::MoeMlx4SlotDesc for online-dequant MLX4 XMX
     bool is_mlx4 = false;                    // true when slots carry MLX affine 4-bit weights
+    const void* awq_slots = nullptr;         // optional [B] aurex::MoeAwqG128SlotDesc for native AWQ g128 XMX
+    bool is_awq_g128 = false;                // true when slots carry native AWQ W4A16 g128 weights
 };
 
 struct MoeExpertXmxScratch {
