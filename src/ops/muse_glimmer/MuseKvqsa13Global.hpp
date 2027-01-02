@@ -53,6 +53,10 @@ public:
         uint32_t* hist = nullptr;          // [kHistBins] uint32
         int32_t* active_blocks = nullptr;  // [max_active_blocks] int32 (compacted selected + pinned)
         int32_t* active_count = nullptr;   // [1] int32
+        uint32_t* compact_wg_counts = nullptr; // [32] uint32 for multi-WG deterministic compaction
+        float* compact_cutoff = nullptr;       // [1] float shared cutoff between count & scatter
+        uint64_t* prof_ts = nullptr;           // [7 * n_global] host-visible L0 timestamps (AILA_MUSE_KVQSA_PROF=1)
+        double ts_ns_per_tick = 0.0;
         int active_cap = 0;
         sycl::queue* q = nullptr;
 
