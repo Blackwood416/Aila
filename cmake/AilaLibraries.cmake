@@ -52,6 +52,7 @@ set(OPS_QWEN4EXP_SOURCES
     src/ops/qwen4_exp/QsaIndexerOps.cpp
     src/ops/qwen4_exp/QsaKvStreamOps.cpp
     src/ops/qwen4_exp/Qwen4ExpCpuExpertOps.cpp
+    src/ops/qwen4_exp/Qwen4ExpCpuExpertOpsAvx512.cpp
 )
 
 # Shared MoE expert cache & Host Arena storage substrate (zero src/ops or src/models deps)
@@ -383,10 +384,12 @@ target_include_directories(AilaOpsQwen4Exp PUBLIC
 
 if(MSVC)
     set_source_files_properties(src/ops/qwen4_exp/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
+    set_source_files_properties(src/ops/qwen4_exp/Qwen4ExpCpuExpertOpsAvx512.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX512")
     set_source_files_properties(src/ops/mistral_large5/MistralLarge5CpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
     set_source_files_properties(src/ops/MlxAffineCpuOps.cpp PROPERTIES COMPILE_FLAGS "/arch:AVX2")
 else()
     set_source_files_properties(src/ops/qwen4_exp/Qwen4ExpCpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
+    set_source_files_properties(src/ops/qwen4_exp/Qwen4ExpCpuExpertOpsAvx512.cpp PROPERTIES COMPILE_FLAGS "-mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi -mavx512vnni -mfma")
     set_source_files_properties(src/ops/mistral_large5/MistralLarge5CpuExpertOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
     set_source_files_properties(src/ops/MlxAffineCpuOps.cpp PROPERTIES COMPILE_FLAGS "-mavx2 -mfma")
 endif()
@@ -586,6 +589,7 @@ aila_enable_sycl_pch(AilaCoreOps SOURCES ${AILA_CORE_OPS_SYCL_PCH_SOURCES})
 set(AILA_OPS_QWEN4EXP_SYCL_PCH_SOURCES ${OPS_QWEN4EXP_SOURCES})
 list(REMOVE_ITEM AILA_OPS_QWEN4EXP_SYCL_PCH_SOURCES
     src/ops/qwen4_exp/Qwen4ExpCpuExpertOps.cpp
+    src/ops/qwen4_exp/Qwen4ExpCpuExpertOpsAvx512.cpp
 )
 aila_enable_sycl_pch(AilaOpsQwen4Exp SOURCES ${AILA_OPS_QWEN4EXP_SYCL_PCH_SOURCES})
 
