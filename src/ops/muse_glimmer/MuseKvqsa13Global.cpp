@@ -3,6 +3,7 @@
 // (rope_theta=0, rms_eps=1e-5, ReLU-sum block score, 1024-bin deterministic cutoff).
 #include "MuseKvqsa13Global.hpp"
 #include "MuseGlimmerBnb4L0Ops.hpp"
+#include "base/EnvUtils.hpp"
 #include "base/Profiling.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -10,7 +11,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -29,7 +32,23 @@ constexpr int kBlockSize = MuseKvqsa13Global::kBlockSize;                       
 constexpr int kPageSize = MuseKvqsa13Global::kPageSize;                         // 64
 constexpr int kRawRing = MuseKvqsa13Global::kRawRing;                           // 64
 constexpr int kHistBins = MuseKvqsa13Global::kHistBins;                         // 1024
+constexpr int kCompactWgs = 32;
 constexpr uint32_t kBinBaseBits = 0x3D000000u;                                 // 0.03125f
+
+bool kvqsa_fast_compact_enabled() noexcept {
+    static const bool v = aila::env::read_flag("AILA_MUSE_KVQSA_FAST_COMPACT", true);
+    return v;
+}
+
+int kvqsa_prefill_subrows() noexcept {
+    static const int v = std::max(64, std::min(768, aila::env::read_int_raw("AILA_MUSE_KVQSA_PREFILL_SUBROWS", 768)));
+    return v;
+}
+
+bool kvqsa_prof_enabled() noexcept {
+    static const bool v = aila::env::read_flag("AILA_MUSE_KVQSA_PROF", false);
+    return v;
+}
 constexpr uint32_t kBinShift = 17u;                                            // 64 bins/octave
 constexpr float kLog2e = 1.4426950408889634f;
 constexpr std::array<int, 13> kMuseGlobalLayers = {3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51};
@@ -224,6 +243,9 @@ MuseKvqsa13Global::SessionState::~SessionState() {
     if (hist) sycl::free(hist, *q);
     if (active_blocks) sycl::free(active_blocks, *q);
     if (active_count) sycl::free(active_count, *q);
+    if (compact_wg_counts) sycl::free(compact_wg_counts, *q);
+    if (compact_cutoff) sycl::free(compact_cutoff, *q);
+    if (prof_ts) sycl::free(prof_ts, *q);
 }
 
 MuseKvqsa13Global::SessionState::SessionState(SessionState&& o) noexcept
@@ -235,11 +257,16 @@ MuseKvqsa13Global::SessionState::SessionState(SessionState&& o) noexcept
       gather_ks(o.gather_ks), gather_vs(o.gather_vs),
       gather_cap(o.gather_cap), gather_kv_heads(o.gather_kv_heads),
       scores(o.scores), hist(o.hist), active_blocks(o.active_blocks),
-      active_count(o.active_count), active_cap(o.active_cap), q(o.q) {
+      active_count(o.active_count),
+      compact_wg_counts(o.compact_wg_counts), compact_cutoff(o.compact_cutoff),
+      prof_ts(o.prof_ts), ts_ns_per_tick(o.ts_ns_per_tick),
+      active_cap(o.active_cap), q(o.q) {
     o.q = nullptr; o.proj_f = nullptr; o.q_h = nullptr; o.q_h_prefill = nullptr; o.q_h_prefill_cap = 0;
     o.gather_k = nullptr; o.gather_v = nullptr; o.gather_ks = nullptr; o.gather_vs = nullptr;
     o.gather_cap = 0; o.gather_kv_heads = 0; o.scores = nullptr;
     o.hist = nullptr; o.active_blocks = nullptr; o.active_count = nullptr;
+    o.compact_wg_counts = nullptr; o.compact_cutoff = nullptr;
+    o.prof_ts = nullptr; o.ts_ns_per_tick = 0.0;
 }
 
 MuseKvqsa13Global::SessionState& MuseKvqsa13Global::SessionState::operator=(SessionState&& o) noexcept {
@@ -369,6 +396,21 @@ std::unique_ptr<MuseKvqsa13Global::SessionState> MuseKvqsa13Global::CreateSessio
     q.memset(st->hist, 0, kHistBins * sizeof(uint32_t));
     st->active_blocks = sycl::malloc_device<int32_t>(static_cast<size_t>(st->active_cap), q);
     st->active_count = sycl::malloc_device<int32_t>(1, q);
+    st->compact_wg_counts = sycl::malloc_device<uint32_t>(kCompactWgs, q);
+    st->compact_cutoff = sycl::malloc_device<float>(1, q);
+    if (kvqsa_prof_enabled() && n_global_ > 0) {
+        st->prof_ts = sycl::malloc_host<uint64_t>(static_cast<size_t>(n_global_) * 7u, q);
+        if (st->prof_ts) std::memset(st->prof_ts, 0, static_cast<size_t>(n_global_) * 7u * sizeof(uint64_t));
+        try {
+            auto zdev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_device());
+            ze_device_properties_t props{ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES};
+            if (zeDeviceGetProperties(zdev, &props) == ZE_RESULT_SUCCESS && props.timerResolution > 0) {
+                st->ts_ns_per_tick = (props.timerResolution > 1000000ULL)
+                    ? (1e9 / static_cast<double>(props.timerResolution))
+                    : static_cast<double>(props.timerResolution);
+            }
+        } catch (...) {}
+    }
     q.wait();
     return st;
 }
@@ -850,7 +892,10 @@ bool MuseKvqsa13Global::PrefillSparseAttentionInt8D128(
     const float eps = eps_;
     const int top_k = top_k_blocks_;
     const int active_cap = st.active_cap;
-    constexpr int kSubRows = 64;
+    const int kSubRows = kvqsa_prefill_subrows();
+    const bool fast_compact = kvqsa_fast_compact_enabled() && st.compact_wg_counts && st.compact_cutoff;
+    const bool prof_pf = kvqsa_prof_enabled();
+    double prof_score_ms = 0.0, prof_compact_ms = 0.0, prof_attn_ms = 0.0;
     const int max_recent_tail = recent_pages_ * kPageSize + rows + kBlockSize;
     const int need_gather = kv_on_host ? (active_cap * kBlockSize + max_recent_tail) : 0;
     if (kv_on_host && (st.gather_cap < need_gather || st.gather_kv_heads != num_kv_heads)) {
@@ -959,6 +1004,7 @@ bool MuseKvqsa13Global::PrefillSparseAttentionInt8D128(
     const int gcap = st.gather_cap;
     for (int r0 = 0; r0 < rows; r0 += kSubRows) {
         const int r_cnt = std::min(kSubRows, rows - r0);
+        const auto tp0 = prof_pf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // 3a. Score candidate blocks [b_lo, b_hi) + 1024-bin histogram (128 WGs x 16 SGs).
         q.submit([&](sycl::handler& cgh) {
             auto wg_hist = sycl::local_accessor<uint32_t, 1>(kHistBins, cgh);
@@ -1025,49 +1071,140 @@ bool MuseKvqsa13Global::PrefillSparseAttentionInt8D128(
                 });
         });
 
+        if (prof_pf) {
+            q.wait();
+            prof_score_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        }
+        const auto tp1 = prof_pf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // 3b. Parallel ordered compaction of [0, b_lo) + top_k in [b_lo, b_hi) + hist reset.
-        q.submit([&](sycl::handler& cgh) {
-            auto s_state = sycl::local_accessor<int, 1>(2, cgh);
-            auto s_cut = sycl::local_accessor<float, 1>(1, cgh);
-            cgh.parallel_for(
-                sycl::nd_range<1>(256u, 256u),
-                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                    auto grp = it.get_group();
-                    const int lid = static_cast<int>(it.get_local_id(0));
-                    if (lid == 0) {
-                        s_cut[0] = qsa_hist_cutoff(hist, top_k);
-                        s_state[0] = (b_lo < active_cap) ? b_lo : active_cap;
-                        s_state[1] = 0;
-                    }
-                    for (int i = lid; i < kHistBins; i += 256) hist[i] = 0u;
-                    for (int b = lid; b < b_lo; b += 256) {
-                        if (b < active_cap) active_blocks[b] = b;
-                    }
-                    sycl::group_barrier(grp);
-                    const float cutoff = s_cut[0];
-                    for (int b0 = b_lo; b0 < b_hi; b0 += 256) {
-                        const int cur_picked = s_state[1];
-                        const int cur_out = s_state[0];
-                        if (cur_picked >= top_k || cur_out >= active_cap) break;
-                        const int b = b0 + lid;
-                        const int hit = (b < b_hi && scores[b] >= cutoff) ? 1 : 0;
-                        const int off = sycl::exclusive_scan_over_group(grp, hit, sycl::plus<int>{});
-                        const int tot = sycl::reduce_over_group(grp, hit, sycl::plus<int>{});
-                        if (hit && cur_picked + off < top_k && cur_out + off < active_cap) {
-                            active_blocks[cur_out + off] = b;
-                        }
+        if (fast_compact) {
+            uint32_t* wg_counts = st.compact_wg_counts;
+            float* cut_ptr = st.compact_cutoff;
+            const int n_cand = b_hi - b_lo;
+            const int slice = (((n_cand + kCompactWgs - 1) / kCompactWgs) + 255) & ~255;
+            q.submit([&](sycl::handler& cgh) {
+                auto s_cut = sycl::local_accessor<float, 1>(1, cgh);
+                cgh.parallel_for(
+                    sycl::nd_range<1>(static_cast<size_t>(kCompactWgs) * 256u, 256u),
+                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                        auto grp = it.get_group();
+                        const int wg = static_cast<int>(it.get_group(0));
+                        const int lid = static_cast<int>(it.get_local_id(0));
                         if (lid == 0) {
-                            const int take = (tot < (top_k - cur_picked)) ? tot : (top_k - cur_picked);
-                            const int room = active_cap - cur_out;
-                            const int add = (take < room) ? take : room;
-                            s_state[1] = cur_picked + add;
-                            s_state[0] = cur_out + add;
+                            const float c = qsa_hist_cutoff(hist, top_k);
+                            s_cut[0] = c;
+                            if (wg == 0) *cut_ptr = c;
+                        }
+                        if (wg == 0) {
+                            for (int b = lid; b < b_lo; b += 256) {
+                                if (b < active_cap) active_blocks[b] = b;
+                            }
                         }
                         sycl::group_barrier(grp);
-                    }
-                    if (lid == 0) *active_count = s_state[0];
-                });
-        });
+                        const float cutoff = s_cut[0];
+                        const int s0 = b_lo + wg * slice;
+                        const int s1 = (s0 + slice < b_hi) ? (s0 + slice) : b_hi;
+                        int hits = 0;
+                        for (int b = s0 + lid; b < s1; b += 256) {
+                            if (scores[b] >= cutoff) ++hits;
+                        }
+                        const int wg_hits = sycl::reduce_over_group(grp, hits, sycl::plus<int>{});
+                        if (lid == 0) wg_counts[wg] = static_cast<uint32_t>(wg_hits);
+                    });
+            });
+            q.submit([&](sycl::handler& cgh) {
+                cgh.parallel_for(
+                    sycl::nd_range<1>(static_cast<size_t>(kCompactWgs) * 256u, 256u),
+                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                        auto grp = it.get_group();
+                        const int wg = static_cast<int>(it.get_group(0));
+                        const int lid = static_cast<int>(it.get_local_id(0));
+                        if (wg == 0) {
+                            for (int i = lid; i < kHistBins; i += 256) hist[i] = 0u;
+                        }
+                        int base_picked = 0;
+                        int tot_all = 0;
+                        for (int j = 0; j < kCompactWgs; ++j) {
+                            const int c = static_cast<int>(wg_counts[j]);
+                            if (j < wg) base_picked += c;
+                            tot_all += c;
+                        }
+                        const int base_sink = (b_lo < active_cap) ? b_lo : active_cap;
+                        if (wg == 0 && lid == 0) {
+                            const int room = active_cap - base_sink;
+                            const int take = (tot_all < top_k) ? tot_all : top_k;
+                            const int add = (take < room) ? take : ((room > 0) ? room : 0);
+                            *active_count = base_sink + add;
+                        }
+                        if (base_picked >= top_k || base_sink + base_picked >= active_cap) return;
+                        const float cutoff = *cut_ptr;
+                        const int s0 = b_lo + wg * slice;
+                        const int s1 = (s0 + slice < b_hi) ? (s0 + slice) : b_hi;
+                        int cur_picked = base_picked;
+                        int cur_out = base_sink + base_picked;
+                        for (int b0 = s0; b0 < s1; b0 += 256) {
+                            if (cur_picked >= top_k || cur_out >= active_cap) break;
+                            const int b = b0 + lid;
+                            const int hit = (b < s1 && scores[b] >= cutoff) ? 1 : 0;
+                            const int off = sycl::exclusive_scan_over_group(grp, hit, sycl::plus<int>{});
+                            const int tot = sycl::reduce_over_group(grp, hit, sycl::plus<int>{});
+                            if (hit && cur_picked + off < top_k && cur_out + off < active_cap) {
+                                active_blocks[cur_out + off] = b;
+                            }
+                            cur_picked += tot;
+                            cur_out += tot;
+                        }
+                    });
+            });
+        } else {
+            q.submit([&](sycl::handler& cgh) {
+                auto s_state = sycl::local_accessor<int, 1>(2, cgh);
+                auto s_cut = sycl::local_accessor<float, 1>(1, cgh);
+                cgh.parallel_for(
+                    sycl::nd_range<1>(256u, 256u),
+                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                        auto grp = it.get_group();
+                        const int lid = static_cast<int>(it.get_local_id(0));
+                        if (lid == 0) {
+                            s_cut[0] = qsa_hist_cutoff(hist, top_k);
+                            s_state[0] = (b_lo < active_cap) ? b_lo : active_cap;
+                            s_state[1] = 0;
+                        }
+                        for (int i = lid; i < kHistBins; i += 256) hist[i] = 0u;
+                        for (int b = lid; b < b_lo; b += 256) {
+                            if (b < active_cap) active_blocks[b] = b;
+                        }
+                        sycl::group_barrier(grp);
+                        const float cutoff = s_cut[0];
+                        for (int b0 = b_lo; b0 < b_hi; b0 += 256) {
+                            const int cur_picked = s_state[1];
+                            const int cur_out = s_state[0];
+                            if (cur_picked >= top_k || cur_out >= active_cap) break;
+                            const int b = b0 + lid;
+                            const int hit = (b < b_hi && scores[b] >= cutoff) ? 1 : 0;
+                            const int off = sycl::exclusive_scan_over_group(grp, hit, sycl::plus<int>{});
+                            const int tot = sycl::reduce_over_group(grp, hit, sycl::plus<int>{});
+                            if (hit && cur_picked + off < top_k && cur_out + off < active_cap) {
+                                active_blocks[cur_out + off] = b;
+                            }
+                            if (lid == 0) {
+                                const int take = (tot < (top_k - cur_picked)) ? tot : (top_k - cur_picked);
+                                const int room = active_cap - cur_out;
+                                const int add = (take < room) ? take : room;
+                                s_state[1] = cur_picked + add;
+                                s_state[0] = cur_out + add;
+                            }
+                            sycl::group_barrier(grp);
+                        }
+                        if (lid == 0) *active_count = s_state[0];
+                    });
+            });
+        }
+        if (prof_pf) {
+            q.wait();
+            prof_compact_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp1).count();
+        }
+        const auto tp2 = prof_pf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         // 3b2. C12-2c v4: When KV resides in Host RAM, gather selected blocks + recent/chunk tail ONCE
         //      into a tiny (~2 MiB) VRAM buffer so all 16*r_cnt query threads hit VRAM/L2 at 450 GB/s.
@@ -1202,6 +1339,15 @@ bool MuseKvqsa13Global::PrefillSparseAttentionInt8D128(
                 }
                 esimd::block_store<bf16, 128>(out_ptr + q_off, esimd::convert<bf16>(ov), kA16);
             });
+        if (prof_pf) {
+            q.wait();
+            prof_attn_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp2).count();
+        }
+    }
+    if (prof_pf && gi == 0) {
+        std::fprintf(stderr,
+            "[KVQSA PrefillProf] gi=%d pos=%d rows=%d sub=%d fast_c=%d score=%.2fms compact=%.2fms attn=%.2fms\n",
+            gi, start_pos, rows, kSubRows, fast_compact ? 1 : 0, prof_score_ms, prof_compact_ms, prof_attn_ms);
     }
     return true;
 }
@@ -1553,6 +1699,147 @@ struct KvqsaCompactCtrlKernel {
                 active_blocks[out_n++] = b;
             }
             *active_count = out_n;
+        }
+    }
+};
+
+// 5a. Multi-WG deterministic compaction phase 1: cutoff + sink copy + per-WG hit counts (grid=32*256, wg=256).
+struct KvqsaCompactCountCtrlKernel {
+    const float* scores;
+    const uint32_t* hist;
+    int32_t* active_blocks;
+    int32_t* active_count;
+    uint32_t* wg_counts;
+    float* cut_out;
+    const aurex::GraphControl* d_ctrl;
+    int max_b;
+    int min_sparse_pos;
+    int sink_pages;
+    int recent_pages;
+    int top_k;
+    int active_cap;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto grp = it.get_group();
+        const int wg = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        auto& s_cut = *sycl::ext::oneapi::group_local_memory_for_overwrite<float>(grp);
+
+        const int pos = d_ctrl->step;
+        const int seam_page = (pos + 1) / kPageSize;
+        const int sk = (sink_pages < seam_page) ? sink_pages : seam_page;
+        const int rc = (seam_page - recent_pages > sk) ? (seam_page - recent_pages) : sk;
+        const int b_lo = sk * (kPageSize / kBlockSize);
+        const int b_hi_raw = rc * (kPageSize / kBlockSize);
+        const int b_hi = (b_hi_raw < max_b) ? b_hi_raw : max_b;
+        const int n_cand = b_hi - b_lo;
+        const bool active = (pos >= min_sparse_pos) && (n_cand > top_k);
+
+        if (!active) {
+            if (lid == 0) {
+                wg_counts[wg] = 0u;
+                if (wg == 0) *active_count = -1;
+            }
+            return;
+        }
+        if (lid == 0) {
+            const float c = qsa_hist_cutoff(hist, top_k);
+            s_cut = c;
+            if (wg == 0) *cut_out = c;
+        }
+        if (wg == 0) {
+            for (int b = lid; b < b_lo; b += 256) {
+                if (b < active_cap) active_blocks[b] = b;
+            }
+        }
+        sycl::group_barrier(grp);
+
+        const float cutoff = s_cut;
+        const int slice = (((n_cand + kCompactWgs - 1) / kCompactWgs) + 255) & ~255;
+        const int s0 = b_lo + wg * slice;
+        const int s1 = (s0 + slice < b_hi) ? (s0 + slice) : b_hi;
+        int hits = 0;
+        for (int b = s0 + lid; b < s1; b += 256) {
+            if (scores[b] >= cutoff) ++hits;
+        }
+        const int wg_hits = sycl::reduce_over_group(grp, hits, sycl::plus<int>{});
+        if (lid == 0) wg_counts[wg] = static_cast<uint32_t>(wg_hits);
+    }
+};
+
+// 5b. Multi-WG deterministic compaction phase 2: hist reset + parallel scatter + recent/tail (grid=32*256, wg=256).
+struct KvqsaCompactScatterCtrlKernel {
+    const float* scores;
+    uint32_t* hist;
+    int32_t* active_blocks;
+    int32_t* active_count;
+    const uint32_t* wg_counts;
+    const float* cut_in;
+    const aurex::GraphControl* d_ctrl;
+    int max_b;
+    int min_sparse_pos;
+    int sink_pages;
+    int recent_pages;
+    int top_k;
+    int active_cap;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto grp = it.get_group();
+        const int wg = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+
+        const int pos = d_ctrl->step;
+        const int seam_page = (pos + 1) / kPageSize;
+        const int sk = (sink_pages < seam_page) ? sink_pages : seam_page;
+        const int rc = (seam_page - recent_pages > sk) ? (seam_page - recent_pages) : sk;
+        const int b_lo = sk * (kPageSize / kBlockSize);
+        const int b_hi_raw = rc * (kPageSize / kBlockSize);
+        const int b_hi = (b_hi_raw < max_b) ? b_hi_raw : max_b;
+        const int n_cand = b_hi - b_lo;
+        const bool active = (pos >= min_sparse_pos) && (n_cand > top_k);
+        if (!active) return;
+
+        if (wg == 0) {
+            for (int i = lid; i < kHistBins; i += 256) hist[i] = 0u;
+        }
+        int base_picked = 0;
+        int tot_all = 0;
+        for (int j = 0; j < kCompactWgs; ++j) {
+            const int c = static_cast<int>(wg_counts[j]);
+            if (j < wg) base_picked += c;
+            tot_all += c;
+        }
+        const int base_sink = (b_lo < active_cap) ? b_lo : active_cap;
+        if (wg == 0 && lid == 0) {
+            const int room = active_cap - base_sink;
+            const int take = (tot_all < top_k) ? tot_all : top_k;
+            const int add = (take < room) ? take : ((room > 0) ? room : 0);
+            int out_n = base_sink + add;
+            const int total_full_blocks = (pos + 1) / kBlockSize;
+            for (int b = b_hi; b < total_full_blocks && out_n < active_cap; ++b) {
+                active_blocks[out_n++] = b;
+            }
+            *active_count = out_n;
+        }
+        if (base_picked >= top_k || base_sink + base_picked >= active_cap) return;
+
+        const float cutoff = *cut_in;
+        const int slice = (((n_cand + kCompactWgs - 1) / kCompactWgs) + 255) & ~255;
+        const int s0 = b_lo + wg * slice;
+        const int s1 = (s0 + slice < b_hi) ? (s0 + slice) : b_hi;
+        int cur_picked = base_picked;
+        int cur_out = base_sink + base_picked;
+        for (int b0 = s0; b0 < s1; b0 += 256) {
+            if (cur_picked >= top_k || cur_out >= active_cap) break;
+            const int b = b0 + lid;
+            const int hit = (b < s1 && scores[b] >= cutoff) ? 1 : 0;
+            const int off = sycl::exclusive_scan_over_group(grp, hit, sycl::plus<int>{});
+            const int tot = sycl::reduce_over_group(grp, hit, sycl::plus<int>{});
+            if (hit && cur_picked + off < top_k && cur_out + off < active_cap) {
+                active_blocks[cur_out + off] = b;
+            }
+            cur_picked += tot;
+            cur_out += tot;
         }
     }
 };
@@ -2300,6 +2587,8 @@ bool MuseKvqsa13Global::AppendVerifyL0(
         actx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), KvqsaVerifyCloseBlocksCtrlKernel{});
         actx.sycl_queue().parallel_for(sycl::nd_range<1>(256, 256), KvqsaVerifyScoreHistCtrlKernel{});
         actx.sycl_queue().parallel_for(sycl::nd_range<1>(256, 256), KvqsaCompactCtrlKernel{});
+        actx.sycl_queue().parallel_for(sycl::nd_range<1>(256, 256), KvqsaCompactCountCtrlKernel{});
+        actx.sycl_queue().parallel_for(sycl::nd_range<1>(256, 256), KvqsaCompactScatterCtrlKernel{});
         actx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), KvqsaVerifyStage1EsimdDp4aCtrlKernel{});
         actx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), KvqsaVerifyStage1EsimdDp4aTreeCtrlKernel{});
     }
@@ -2324,6 +2613,10 @@ bool MuseKvqsa13Global::AppendVerifyL0(
     const int active_cap = st.active_cap;
 
     auto bar = [&]() { kvqsa_l0_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "vbar"); };
+    uint64_t* pts = (kvqsa_prof_enabled() && st.prof_ts)
+        ? (st.prof_ts + static_cast<size_t>(gi) * 7u)
+        : nullptr;
+    if (pts) (void)zeCommandListAppendWriteGlobalTimestamp(cl, pts + 0, nullptr, 0, nullptr);
 
     {
         ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaVerifyProjQkVec8CtrlKernel>(actx, "kvqsa_v_proj_qk_4x1", 5);
@@ -2364,6 +2657,7 @@ bool MuseKvqsa13Global::AppendVerifyL0(
         kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk3 launch");
     }
     bar();
+    if (pts) (void)zeCommandListAppendWriteGlobalTimestamp(cl, pts + 1, nullptr, 0, nullptr);
     {
         ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaVerifyScoreHistCtrlKernel>(actx, "kvqsa_v_score_hist", 11);
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(q_h), &q_h), "vk4 a0");
@@ -2382,7 +2676,50 @@ bool MuseKvqsa13Global::AppendVerifyL0(
         kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk4 launch");
     }
     bar();
-    {
+    if (pts) (void)zeCommandListAppendWriteGlobalTimestamp(cl, pts + 2, nullptr, 0, nullptr);
+    if (kvqsa_fast_compact_enabled() && st.compact_wg_counts && st.compact_cutoff) {
+        uint32_t* wg_counts = st.compact_wg_counts;
+        float* cut_ptr = st.compact_cutoff;
+        {
+            ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaCompactCountCtrlKernel>(actx, "kvqsa_compact_cnt", 13);
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(scores), &scores), "vk5a a0");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(hist), &hist), "vk5a a1");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(active_blocks), &active_blocks), "vk5a a2");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(active_count), &active_count), "vk5a a3");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(wg_counts), &wg_counts), "vk5a a4");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(cut_ptr), &cut_ptr), "vk5a a5");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_ctrl), &d_ctrl), "vk5a a6");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(max_b), &max_b), "vk5a a7");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(min_pos), &min_pos), "vk5a a8");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(sink_p), &sink_p), "vk5a a9");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(rec_p), &rec_p), "vk5a a10");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(top_k), &top_k), "vk5a a11");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(active_cap), &active_cap), "vk5a a12");
+            kvqsa_l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "vk5a gs");
+            ze_group_count_t g{static_cast<uint32_t>(kCompactWgs), 1, 1};
+            kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk5a launch");
+        }
+        bar();
+        {
+            ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaCompactScatterCtrlKernel>(actx, "kvqsa_compact_sct", 13);
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(scores), &scores), "vk5b a0");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(hist), &hist), "vk5b a1");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 2, sizeof(active_blocks), &active_blocks), "vk5b a2");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 3, sizeof(active_count), &active_count), "vk5b a3");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 4, sizeof(wg_counts), &wg_counts), "vk5b a4");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 5, sizeof(cut_ptr), &cut_ptr), "vk5b a5");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_ctrl), &d_ctrl), "vk5b a6");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 7, sizeof(max_b), &max_b), "vk5b a7");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 8, sizeof(min_pos), &min_pos), "vk5b a8");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 9, sizeof(sink_p), &sink_p), "vk5b a9");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 10, sizeof(rec_p), &rec_p), "vk5b a10");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 11, sizeof(top_k), &top_k), "vk5b a11");
+            kvqsa_l0_check(zeKernelSetArgumentValue(zk, 12, sizeof(active_cap), &active_cap), "vk5b a12");
+            kvqsa_l0_check(zeKernelSetGroupSize(zk, 256, 1, 1), "vk5b gs");
+            ze_group_count_t g{static_cast<uint32_t>(kCompactWgs), 1, 1};
+            kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk5b launch");
+        }
+    } else {
         ze_kernel_handle_t zk = get_or_load_kvqsa_l0<KvqsaCompactCtrlKernel>(actx, "kvqsa_compact", 11);
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 0, sizeof(scores), &scores), "vk5 a0");
         kvqsa_l0_check(zeKernelSetArgumentValue(zk, 1, sizeof(hist), &hist), "vk5 a1");
@@ -2400,6 +2737,7 @@ bool MuseKvqsa13Global::AppendVerifyL0(
         kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk5 launch");
     }
     bar();
+    if (pts) (void)zeCommandListAppendWriteGlobalTimestamp(cl, pts + 3, nullptr, 0, nullptr);
     {
         const size_t total_qh = static_cast<size_t>(rows) * static_cast<size_t>(num_heads);
         float* partial_o = partials;
@@ -2430,6 +2768,10 @@ bool MuseKvqsa13Global::AppendVerifyL0(
         kvqsa_l0_check(zeKernelSetGroupSize(zk, 16, 1, 1), "vk6 gs");
         ze_group_count_t g{static_cast<uint32_t>(rows * num_kv_heads * kKvqsaSplitK), 1, 1};
         kvqsa_l0_check(zeCommandListAppendLaunchKernel(cl, zk, &g, nullptr, 0, nullptr), "vk6 launch");
+    }
+    if (pts) {
+        bar();
+        (void)zeCommandListAppendWriteGlobalTimestamp(cl, pts + 4, nullptr, 0, nullptr);
     }
     return true;
 }
