@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import csv
 import dataclasses
+import http.client
 import json
 import os
 import platform
@@ -126,7 +128,7 @@ FAMILY_SPECS: dict[str, FamilySpec] = {
         default_context=4096,  # sliding_window=2048 requires kv_cap >= 2048
         default_batch=2,
         supports_server_batch=True,
-        fast_targets=("AilaMuseGlimmerTests",),
+        fast_targets=("AilaMuseGlimmerTests", "AilaMuseGlimmerW4A8PrefillTests"),
         real_targets=("Aila", "AilaMuseGlimmerTests"),
     ),
     "mistral_large5": FamilySpec(
@@ -242,18 +244,45 @@ def resolve_server_dir(
     return repo_root / "build-server"
 
 
+def _strip_diagnostic_env(env: dict[str, str]) -> list[str]:
+    """Remove diagnostic/tracing env vars that distort production timing measurements."""
+    cleared: list[str] = []
+    diag_q4e_parts = ("DIAGNOSTIC", "TRACE", "WORK_SUMMARY", "PROFILE_COMPONENTS", "HISTOGRAM")
+    diag_exact = {
+        "AILA_SERVER_WORKER_LOG",
+        "DNNL_VERBOSE",
+        "ONEDNN_VERBOSE",
+        "SYCL_PI_TRACE",
+        "UR_LOG_LEVEL",
+    }
+    for key in list(env):
+        if (
+            key.startswith(("AILA_DEBUG_", "AILA_PROFILE_"))
+            or (key.startswith("AILA_Q4E_") and any(part in key for part in diag_q4e_parts))
+            or key in diag_exact
+        ):
+            cleared.append(key)
+            env.pop(key, None)
+    return sorted(cleared)
+
+
 def build_gpu_env(
     base_env: dict[str, str] | None = None,
     gpu_mask: str | None = None,
     extra_env: dict[str, str] | None = None,
+    *,
+    production_timing: bool = False,
 ) -> dict[str, str]:
     """Build sanitized SYCL / Level Zero environment for real-GPU verification.
 
     - Forces SYCL_CACHE_PERSISTENT=0 unless AILA_KEEP_SYCL_CACHE_PERSISTENT=1.
     - Applies standard Level Zero Copy Engine and command-list defaults.
     - Never silently disables default warmup (rejects AILA_INIT_WARMUP=0 from env).
+    - Optionally strips diagnostic/trace env vars when production_timing=True.
     """
     env = dict(os.environ if base_env is None else base_env)
+    if production_timing:
+        _strip_diagnostic_env(env)
     if env.get("AILA_KEEP_SYCL_CACHE_PERSISTENT") != "1":
         env["SYCL_CACHE_PERSISTENT"] = "0"
     for k, v in STANDARD_GPU_ENV_DEFAULTS.items():
@@ -268,6 +297,37 @@ def build_gpu_env(
                 raise ValueError("Refusing to disable default warmup (AILA_INIT_WARMUP=0) in real-GPU verification.")
             env[k] = v
     return env
+
+
+def parse_int_list(values: list[str] | list[int] | None) -> list[int]:
+    """Parse comma-separated or repeated positive integer CLI arguments."""
+    if not values:
+        return []
+    parsed: list[int] = []
+    for item in values:
+        for token in str(item).split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+            val = int(tok)
+            if val <= 0:
+                raise ValueError(f"Expected positive integer, got: {tok}")
+            parsed.append(val)
+    return parsed
+
+
+def parse_env_overrides(entries: list[str] | None) -> dict[str, str]:
+    """Parse repeated KEY=VALUE CLI arguments into an environment override dict."""
+    overrides: dict[str, str] = {}
+    for raw in entries or []:
+        if "=" not in raw:
+            raise ValueError(f"Invalid --env value (expected KEY=VALUE): {raw}")
+        k, v = raw.split("=", 1)
+        k = k.strip()
+        if not k:
+            raise ValueError(f"Empty environment variable name in --env: {raw}")
+        overrides[k] = v
+    return overrides
 
 
 def infer_model_family(model_dir: Path) -> str | None:
@@ -322,7 +382,7 @@ def infer_model_family(model_dir: Path) -> str | None:
 
 
 def infer_model_quant(model_dir: Path | None) -> str:
-    """Classify model weight storage format: 'mlx', 'bnb_nf4', or 'dense'."""
+    """Classify model weight storage format: 'int4sym', 'mlx', 'bnb_nf4', or 'dense'."""
     if model_dir is None or not model_dir.is_dir():
         return "dense"
     cfg_path = model_dir / "config.json"
@@ -338,7 +398,10 @@ def infer_model_quant(model_dir: Path | None) -> str:
     qc = cfg.get("quantization_config")
     if isinstance(qc, dict):
         qm = str(qc.get("quant_method") or "").lower()
-        if qm == "bitsandbytes" or str(qc.get("bnb_4bit_quant_type") or "").lower() == "nf4":
+        qt = str(qc.get("quant_type") or qc.get("bnb_4bit_quant_type") or "").lower()
+        if "int4sym" in qm or "int4sym" in qt:
+            return "int4sym"
+        if qm == "bitsandbytes" or qt == "nf4":
             return "bnb_nf4"
         if "group_size" in qc and "bits" in qc:
             return "mlx"
@@ -432,11 +495,28 @@ def plan_steps(
     target_model_dir: Path | None = None,
     context: int | None = None,
     batch: int | None = None,
+    decode_batch_size: int | None = None,
     max_tokens: int = 32,
     bench_pp: int | None = None,
     bench_tg: int | None = None,
     bench_iters: int = 1,
     bench_warmup: int = 1,
+    prefill_ladder: list[int] | None = None,
+    prefill_chunk: int | None = None,
+    decode_ladder: list[int] | None = None,
+    decode_profile: bool = False,
+    context_probe: list[int] | None = None,
+    cancel_recover: bool = False,
+    skip_parity: bool = False,
+    pp_devices: str | None = None,
+    pp_split: str | None = None,
+    pp_prefill_micro_chunk: int | None = None,
+    dflash2_model: Path | None = None,
+    dflash2_quant: str | None = None,
+    kvqsa_model: Path | None = None,
+    kvqsa_topk: int | None = None,
+    vision: bool = False,
+    vision_image: Path | None = None,
     skip_heavy_tolerance: bool = False,
     is_win: bool = IS_WIN,
 ) -> list[VerificationStep]:
@@ -447,6 +527,29 @@ def plan_steps(
 
     def bin_path(name: str, directory: Path = build_dir) -> str:
         return str(directory / exe_name(name, is_win))
+
+    shared_cli_args: list[str] = []
+    if pp_devices:
+        shared_cli_args += ["--pp-devices", pp_devices]
+    if pp_split:
+        shared_cli_args += ["--pp-split", pp_split]
+    if pp_prefill_micro_chunk is not None:
+        shared_cli_args += ["--pp-prefill-micro-chunk", str(pp_prefill_micro_chunk)]
+    if dflash2_model is not None:
+        shared_cli_args += ["--dflash2-model", str(dflash2_model)]
+    if dflash2_quant:
+        shared_cli_args += ["--dflash2-quant", dflash2_quant]
+
+    shared_env_overrides: dict[str, str] = {}
+    if prefill_chunk is not None:
+        shared_env_overrides["AILA_Q35_PREFILL_CHUNK"] = str(prefill_chunk)
+    if kvqsa_model is not None:
+        shared_env_overrides["AILA_MUSE_KVQSA_MODEL"] = str(kvqsa_model)
+        shared_env_overrides["AILA_MUSE_KVQSA_PREFILL"] = "1"
+        if kvqsa_topk is not None:
+            shared_env_overrides["AILA_MUSE_KVQSA_TOPK"] = str(kvqsa_topk)
+    if vision or vision_image is not None:
+        shared_env_overrides["AILA_MUSE_VISION"] = "1"
 
     if tier in ("fast", "all"):
         for tgt in spec.fast_targets:
@@ -492,13 +595,14 @@ def plan_steps(
                     cmd=[bin_path("AilaQwen4ExpToleranceTests"), "--preset-model", mstr],
                 ))
         elif family == "muse_glimmer":
-            steps.append(VerificationStep(
-                name="muse_glimmer:real:AilaMuseGlimmerTests",
-                family=family,
-                tier="real",
-                kind="exec",
-                cmd=[bin_path("AilaMuseGlimmerTests"), "--real-only", "--model", mstr],
-            ))
+            if quant not in ("int4sym", "bnb_nf4"):
+                steps.append(VerificationStep(
+                    name="muse_glimmer:real:AilaMuseGlimmerTests",
+                    family=family,
+                    tier="real",
+                    kind="exec",
+                    cmd=[bin_path("AilaMuseGlimmerTests"), "--real-only", "--model", mstr],
+                ))
         elif family == "mistral_large5":
             steps.append(VerificationStep(
                 name="mistral_large5:real:AilaMistralLarge5Tests",
@@ -562,9 +666,34 @@ def plan_steps(
                     "--greedy",
                     "--max-new-tokens", str(max_tokens),
                     "--chat-output-json",
+                    *shared_cli_args,
                 ],
+                env_overrides=dict(shared_env_overrides),
                 meta={"model": mstr, "context": eff_context, "max_tokens": max_tokens},
             ))
+            if vision or vision_image is not None:
+                steps.append(VerificationStep(
+                    name=f"{family}:real:cli_vision_smoke",
+                    family=family,
+                    tier="real",
+                    kind="cli_vision_smoke",
+                    cmd=[
+                        bin_path("Aila"),
+                        "--model", mstr,
+                        "--max-seq", str(eff_context),
+                        "--greedy",
+                        "--max-new-tokens", str(max_tokens),
+                        "--chat-output-json",
+                        *shared_cli_args,
+                    ],
+                    env_overrides=dict(shared_env_overrides),
+                    meta={
+                        "model": mstr,
+                        "context": eff_context,
+                        "max_tokens": max_tokens,
+                        "vision_image": str(vision_image) if vision_image is not None else "",
+                    },
+                ))
         elif family == "voxcpm2":
             steps.append(VerificationStep(
                 name="voxcpm2:real:cli_tts_smoke",
@@ -590,19 +719,35 @@ def plan_steps(
                 f"Server tier for '{family}' requires a model directory. "
                 f"Pass --model <path> or set {' or '.join(spec.env_vars)}."
             )
+        clamped_batch = max(1, min(16, eff_batch))
+        eff_decode_batch = (
+            max(1, min(clamped_batch, decode_batch_size))
+            if decode_batch_size is not None
+            else (clamped_batch if spec.supports_server_batch else 1)
+        )
+        srv_context = eff_context
+        if context_probe:
+            srv_context = max(srv_context, max(context_probe) + max_tokens + 512)
         steps.append(VerificationStep(
-            name=f"{family}:server:http_batch(B={eff_batch})",
+            name=f"{family}:server:http_batch(B={clamped_batch})",
             family=family,
             tier="server",
             kind="server_batch",
+            env_overrides=dict(shared_env_overrides),
             meta={
                 "server_bin": bin_path("AilaServer", server_dir),
                 "worker_bin": bin_path("AilaWorker", build_dir),
                 "model": str(model_dir),
-                "context": eff_context,
-                "batch": max(1, min(4, eff_batch)),
+                "context": srv_context,
+                "batch": clamped_batch,
+                "decode_batch_size": eff_decode_batch,
                 "max_tokens": max_tokens,
                 "supports_server_batch": spec.supports_server_batch,
+                "skip_parity": bool(skip_parity or dflash2_model is not None),
+                "extra_server_args": list(shared_cli_args),
+                "context_probe": list(context_probe or []),
+                "cancel_recover": bool(cancel_recover),
+                "prefill_chunk": prefill_chunk,
             },
         ))
 
@@ -612,27 +757,55 @@ def plan_steps(
                 f"Bench tier for '{family}' requires a model directory. "
                 f"Pass --model <path> or set {' or '.join(spec.env_vars)}."
             )
-        pp = bench_pp if bench_pp is not None else spec.default_bench_pp
-        tg = bench_tg if bench_tg is not None else spec.default_bench_tg
-        bench_ctx = max(eff_context, pp + tg + 64)
-        steps.append(VerificationStep(
-            name=f"{family}:bench:pp{pp}_tg{tg}",
-            family=family,
-            tier="bench",
-            kind="bench",
-            cmd=[
-                bin_path("Aila"),
-                "--model", str(model_dir),
-                "--max-seq", str(bench_ctx),
-                "--bench",
-                "--bench-pp", str(pp),
-                "--bench-tg", str(tg),
-                "--bench-iters", str(bench_iters),
-                "--bench-warmup", str(bench_warmup),
-                "--bench-greedy",
-            ],
-            meta={"pp": pp, "tg": tg, "context": bench_ctx},
-        ))
+        if prefill_ladder:
+            ladder_ctx = max(eff_context, max(prefill_ladder) + 512)
+            steps.append(VerificationStep(
+                name=f"{family}:bench:prefill_ladder({','.join(str(x) for x in prefill_ladder)})",
+                family=family,
+                tier="bench",
+                kind="prefill_ladder",
+                cmd=[bin_path("Aila"), "--model", str(model_dir), "--max-seq", str(ladder_ctx), *shared_cli_args],
+                env_overrides=dict(shared_env_overrides),
+                meta={"tokens": list(prefill_ladder), "context": ladder_ctx, "prefill_chunk": prefill_chunk},
+            ))
+        if decode_ladder:
+            ladder_ctx = max(eff_context, max(decode_ladder) + 512)
+            dec_env = dict(shared_env_overrides)
+            if decode_profile or family == "qwen4_exp":
+                dec_env["AILA_Q4E_WORK_SUMMARY"] = "1"
+            steps.append(VerificationStep(
+                name=f"{family}:bench:decode_ladder({','.join(str(x) for x in decode_ladder)})",
+                family=family,
+                tier="bench",
+                kind="decode_ladder",
+                cmd=[bin_path("Aila"), "--model", str(model_dir), "--max-seq", str(ladder_ctx), *shared_cli_args],
+                env_overrides=dec_env,
+                meta={"max_tokens_list": list(decode_ladder), "context": ladder_ctx, "decode_profile": bool(decode_profile or family == "qwen4_exp")},
+            ))
+        if not prefill_ladder and not decode_ladder:
+            pp = bench_pp if bench_pp is not None else spec.default_bench_pp
+            tg = bench_tg if bench_tg is not None else spec.default_bench_tg
+            bench_ctx = max(eff_context, pp + tg + 64)
+            steps.append(VerificationStep(
+                name=f"{family}:bench:pp{pp}_tg{tg}",
+                family=family,
+                tier="bench",
+                kind="bench",
+                cmd=[
+                    bin_path("Aila"),
+                    "--model", str(model_dir),
+                    "--max-seq", str(bench_ctx),
+                    "--bench",
+                    "--bench-pp", str(pp),
+                    "--bench-tg", str(tg),
+                    "--bench-iters", str(bench_iters),
+                    "--bench-warmup", str(bench_warmup),
+                    "--bench-greedy",
+                    *shared_cli_args,
+                ],
+                env_overrides=dict(shared_env_overrides),
+                meta={"pp": pp, "tg": tg, "context": bench_ctx},
+            ))
 
     return steps
 
@@ -727,6 +900,89 @@ def _run_cli_smoke(step: VerificationStep, env: dict[str, str], artifact_dir: Pa
     )
 
 
+def _write_red_circle_bmp(path: Path, width: int = 256, height: int = 256) -> None:
+    """Write a 24-bit BGR BMP with a red background and centered white circle for vision smoke tests."""
+    row_stride = (width * 3 + 3) & ~3
+    pixel_bytes = row_stride * height
+    file_size = 14 + 40 + pixel_bytes
+    file_header = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, 54)
+    info_header = struct.pack("<IIIHHIIIIII", 40, width, height, 1, 24, 0, pixel_bytes, 2835, 2835, 0, 0)
+    cx, cy = width / 2.0, height / 2.0
+    r2 = (min(width, height) * 0.28) ** 2
+    buf = bytearray()
+    pad = bytes(row_stride - width * 3)
+    for y in range(height):
+        dy = y - cy
+        for x in range(width):
+            dx = x - cx
+            if dx * dx + dy * dy <= r2:
+                buf.extend((255, 255, 255))  # white (BGR)
+            else:
+                buf.extend((20, 20, 220))    # red (BGR)
+        buf.extend(pad)
+    path.write_bytes(file_header + info_header + bytes(buf))
+
+
+def _run_cli_vision_smoke(step: VerificationStep, env: dict[str, str], artifact_dir: Path) -> StepResult:
+    t0 = time.monotonic()
+    exe = Path(step.cmd[0])
+    if not exe.is_file():
+        return StepResult(step.name, step.family, step.tier, "FAIL", 0.0, f"Missing executable: {exe}")
+
+    img_raw = str(step.meta.get("vision_image") or "").strip()
+    if img_raw:
+        img_path = Path(img_raw).expanduser().resolve()
+        if not img_path.is_file():
+            return StepResult(step.name, step.family, step.tier, "FAIL", 0.0, f"Missing vision image: {img_path}")
+    else:
+        img_path = artifact_dir / f"{step.family}_vision_red_circle.bmp"
+        _write_red_circle_bmp(img_path, 256, 256)
+
+    msg_file = artifact_dir / f"{step.family}_vision_messages.json"
+    payload = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": str(img_path)}},
+                {"type": "text", "text": "Briefly describe the background color and shape in this image."},
+            ],
+        }
+    ]
+    msg_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    cmd = [*step.cmd, "--messages-json", str(msg_file)]
+    print(f"[verify.py] $ {' '.join(cmd)}", flush=True)
+    proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    elapsed = time.monotonic() - t0
+    if proc.returncode != 0:
+        tail = "\n".join((proc.stderr or proc.stdout).splitlines()[-25:])
+        return StepResult(step.name, step.family, step.tier, "FAIL", elapsed, f"exit={proc.returncode}\n{tail}")
+
+    parsed = None
+    for line in reversed(proc.stdout.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                break
+            except ValueError:
+                continue
+    if not isinstance(parsed, dict):
+        return StepResult(step.name, step.family, step.tier, "FAIL", elapsed, "No JSON payload found in --chat-output-json output")
+
+    text_out = str(parsed.get("content") or parsed.get("text") or parsed.get("reasoning_content") or "").strip()
+    if not text_out:
+        return StepResult(step.name, step.family, step.tier, "FAIL", elapsed, f"Empty vision assistant output: {parsed}")
+    return StepResult(
+        step.name,
+        step.family,
+        step.tier,
+        "PASS",
+        elapsed,
+        f"vision ok ({len(text_out)} chars)",
+        metrics={"output_chars": len(text_out), "image": str(img_path), "preview": text_out[:100]},
+    )
+
+
 def _run_voxcpm2_smoke(step: VerificationStep, env: dict[str, str], artifact_dir: Path) -> StepResult:
     t0 = time.monotonic()
     exe = Path(step.cmd[0])
@@ -812,6 +1068,7 @@ def _run_server_batch(step: VerificationStep, env: dict[str, str], artifact_dir:
     stdout_log = srv_dir / "stdout.log"
     stderr_log = srv_dir / "stderr.log"
 
+    decode_batch = int(m.get("decode_batch_size") or (batch if m.get("supports_server_batch") else 1))
     cmd = [
         str(server_bin),
         "--model", m["model"],
@@ -820,10 +1077,13 @@ def _run_server_batch(step: VerificationStep, env: dict[str, str], artifact_dir:
         "--port", str(port),
         "--context", str(context),
         "--sessions", str(max(batch, 1)),
-        "--decode-batch-size", str(batch if m.get("supports_server_batch") else 1),
+        "--decode-batch-size", str(decode_batch),
         "--worker", str(worker_bin),
         "--no-webui",
     ]
+    if m.get("prefill_chunk") is not None:
+        cmd += ["--prefill-chunk-size", str(int(m["prefill_chunk"]))]
+    cmd += [str(a) for a in (m.get("extra_server_args") or [])]
     print(f"[verify.py] $ {' '.join(cmd)}", flush=True)
 
     # Always bypass any system HTTP_PROXY for loopback 127.0.0.1 calls.
@@ -874,20 +1134,21 @@ def _run_server_batch(step: VerificationStep, env: dict[str, str], artifact_dir:
                 )
 
             prompts = [DEFAULT_SMOKE_PROMPTS[i % len(DEFAULT_SMOKE_PROMPTS)] for i in range(batch)]
+            skip_parity = bool(m.get("skip_parity", False))
 
-            def send_one(prompt_text: str) -> tuple[str, int, float]:
+            def send_messages(messages: list[dict[str, Any]], req_max_tokens: int = max_tokens) -> tuple[str, int, int, float]:
                 t_req = time.monotonic()
                 code, resp = _http_json(
                     opener,
                     f"{base_url}/v1/chat/completions",
                     {
                         "model": model_id,
-                        "messages": [{"role": "user", "content": prompt_text}],
+                        "messages": messages,
                         "temperature": 0.0,
-                        "max_tokens": max_tokens,
+                        "max_tokens": req_max_tokens,
                         "stream": False,
                     },
-                    timeout=180.0,
+                    timeout=360.0,
                 )
                 dt = time.monotonic() - t_req
                 if code != 200:
@@ -896,16 +1157,22 @@ def _run_server_batch(step: VerificationStep, env: dict[str, str], artifact_dir:
                 msg = choices[0].get("message", {}) if choices else {}
                 content = str(msg.get("content") or "") + str(msg.get("reasoning_content") or "")
                 usage = resp.get("usage") or {}
+                prompt_toks = int(usage.get("prompt_tokens") or 0)
                 comp_toks = int(usage.get("completion_tokens") or 0)
                 if not content.strip() and comp_toks <= 0:
                     raise RuntimeError(f"Empty completion payload: {resp}")
-                return content, comp_toks, dt
+                return content, prompt_toks, comp_toks, dt
 
-            # Round 1: Serial deterministic baseline
+            def send_one(prompt_text: str) -> tuple[str, int, float]:
+                txt, _pt, toks, dt = send_messages([{"role": "user", "content": prompt_text}])
+                return txt, toks, dt
+
+            # Round 1: Serial deterministic baseline (single probe when skip_parity and batch > 1)
             baseline_texts: list[str] = []
             baseline_toks = 0
             baseline_s = 0.0
-            for p_text in prompts:
+            serial_prompts = prompts[:1] if (skip_parity and batch > 1) else prompts
+            for p_text in serial_prompts:
                 txt, toks, dt = send_one(p_text)
                 baseline_texts.append(txt)
                 baseline_toks += toks
@@ -914,12 +1181,13 @@ def _run_server_batch(step: VerificationStep, env: dict[str, str], artifact_dir:
 
             metrics: dict[str, Any] = {
                 "batch": batch,
+                "decode_batch_size": decode_batch,
                 "single_tok_s": round(single_tps, 2),
                 "baseline_tokens": baseline_toks,
             }
             detail = f"serial={single_tps:.2f} tok/s"
 
-            # Round 2: Concurrent batch parity check when batch > 1
+            # Round 2: Concurrent batch parity / throughput check when batch > 1
             if batch > 1:
                 t_conc = time.monotonic()
                 with concurrent.futures.ThreadPoolExecutor(max_workers=batch) as pool:
@@ -928,22 +1196,89 @@ def _run_server_batch(step: VerificationStep, env: dict[str, str], artifact_dir:
                 conc_wall = time.monotonic() - t_conc
                 conc_toks = sum(r[1] for r in conc_results)
                 agg_tps = conc_toks / conc_wall if conc_wall > 0 else 0.0
-                exact_matches = sum(1 for i, r in enumerate(conc_results) if r[0] == baseline_texts[i])
                 speedup = (agg_tps / single_tps) if single_tps > 0 else 0.0
                 metrics.update({
                     "batch_agg_tok_s": round(agg_tps, 2),
+                    "batch_tokens": conc_toks,
+                    "batch_wall_s": round(conc_wall, 3),
                     "speedup": round(speedup, 2),
-                    "exact_parity": f"{exact_matches}/{batch}",
                 })
-                detail = (
-                    f"serial={single_tps:.2f} tok/s, batch(B={batch})={agg_tps:.2f} tok/s "
-                    f"({speedup:.2f}x), parity={exact_matches}/{batch}"
-                )
-                if exact_matches != batch:
-                    return StepResult(
-                        step.name, step.family, step.tier, "FAIL", time.monotonic() - t0,
-                        f"Batch parity mismatch ({detail})", metrics=metrics,
+                if skip_parity:
+                    detail = f"serial={single_tps:.2f} tok/s, batch(B={batch})={agg_tps:.2f} tok/s ({speedup:.2f}x)"
+                else:
+                    exact_matches = sum(1 for i, r in enumerate(conc_results) if r[0] == baseline_texts[i])
+                    metrics["exact_parity"] = f"{exact_matches}/{batch}"
+                    detail = (
+                        f"serial={single_tps:.2f} tok/s, batch(B={batch})={agg_tps:.2f} tok/s "
+                        f"({speedup:.2f}x), parity={exact_matches}/{batch}"
                     )
+                    if exact_matches != batch:
+                        return StepResult(
+                            step.name, step.family, step.tier, "FAIL", time.monotonic() - t0,
+                            f"Batch parity mismatch ({detail})", metrics=metrics,
+                        )
+
+            # Optional Round 3: Long-context + multi-turn prefix reuse probe
+            probe_targets = [int(x) for x in (m.get("context_probe") or [])]
+            if probe_targets:
+                probe_rows: list[dict[str, Any]] = []
+                for target_tok in probe_targets:
+                    long_prompt = _build_synthetic_prompt(target_tok)
+                    txt1, pt1, ct1, dt1 = send_messages([{"role": "user", "content": long_prompt}])
+                    txt2, pt2, ct2, dt2 = send_messages([
+                        {"role": "user", "content": long_prompt},
+                        {"role": "assistant", "content": txt1},
+                        {"role": "user", "content": "Summarize the topic above in one brief sentence."},
+                    ])
+                    probe_rows.append({
+                        "target_tokens": target_tok,
+                        "turn1_prompt_tokens": pt1,
+                        "turn1_completion_tokens": ct1,
+                        "turn1_wall_s": round(dt1, 3),
+                        "turn2_prompt_tokens": pt2,
+                        "turn2_completion_tokens": ct2,
+                        "turn2_wall_s": round(dt2, 3),
+                        "turn2_non_empty": bool(txt2.strip()),
+                    })
+                metrics["context_probe"] = probe_rows
+                detail += f", context_probe={len(probe_rows)} ok"
+
+            # Optional Round 4: Stream cancellation + recovery probe
+            if m.get("cancel_recover"):
+                body_bytes = json.dumps({
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "Count slowly from 1 to 200 with one number per line."}],
+                    "temperature": 0.0,
+                    "max_tokens": max(64, max_tokens),
+                    "stream": True,
+                }).encode("utf-8")
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120.0)
+                first_chunk_seen = False
+                try:
+                    conn.request("POST", "/v1/chat/completions", body=body_bytes, headers={"Content-Type": "application/json"})
+                    resp = conn.getresponse()
+                    if resp.status != 200:
+                        raise RuntimeError(f"cancel_recover stream HTTP {resp.status}")
+                    while True:
+                        line = resp.fp.readline()
+                        if not line:
+                            break
+                        if line.startswith(b"data:"):
+                            first_chunk_seen = True
+                            break
+                finally:
+                    conn.close()
+                rec_txt, _pt, rec_toks, rec_dt = send_messages(
+                    [{"role": "user", "content": "Reply with the single word OK."}],
+                    req_max_tokens=16,
+                )
+                metrics["cancel_recover"] = {
+                    "first_chunk_seen": first_chunk_seen,
+                    "recovery_tokens": rec_toks,
+                    "recovery_wall_s": round(rec_dt, 3),
+                    "recovery_preview": rec_txt[:40],
+                }
+                detail += ", cancel_recover=ok"
 
             return StepResult(step.name, step.family, step.tier, "PASS", time.monotonic() - t0, detail, metrics=metrics)
         except Exception as exc:
@@ -983,6 +1318,310 @@ def parse_bench_metrics(stdout: str) -> dict[str, float]:
     if ttft_row:
         metrics["ttft_ms"] = float(ttft_row.group(1))
     return metrics
+
+
+_SYNTHETIC_BENCH_SENTENCE = (
+    "The quick brown fox jumps over the lazy dog and then writes a long report about inference engines. "
+)
+
+
+def _build_synthetic_prompt(target_tokens: int) -> str:
+    """Construct a deterministic repeated-sentence prompt targeting approximately `target_tokens` tokens."""
+    reps = max(1, round(target_tokens / 19.3))
+    return _SYNTHETIC_BENCH_SENTENCE * reps
+
+
+def parse_generate_messages_metrics(output: str) -> dict[str, float]:
+    """Parse `[GenerateMessages]` prompt tokens, generated tokens, and wall ms from Aila CLI logs."""
+    metrics: dict[str, float] = {}
+    full_m = re.search(r"Full prefill:\s*(\d+)\s*tokens", output)
+    if full_m:
+        metrics["prefill_tokens"] = float(int(full_m.group(1)))
+    gen_matches = re.findall(
+        r"\[GenerateMessages\]\s*Prompt=(\d+)\s+Generated=(\d+)\s+in\s+([0-9]+(?:\.[0-9]+)?)\s*ms",
+        output,
+    )
+    if gen_matches:
+        p_tok, g_tok, wall_ms = gen_matches[-1]
+        metrics["prompt_tokens"] = float(int(p_tok))
+        metrics["generated_tokens"] = float(int(g_tok))
+        metrics["wall_ms"] = float(wall_ms)
+        if "prefill_tokens" not in metrics:
+            metrics["prefill_tokens"] = float(int(p_tok))
+    return metrics
+
+
+def compute_prefill_marginal(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """Compute marginal ms/token, marginal tok/s, and fixed overhead ms from first/last prefill ladder rows."""
+    if len(rows) < 2:
+        return {}
+    a, b = rows[0], rows[-1]
+    dtok = float(b["tokens"]) - float(a["tokens"])
+    if dtok <= 0:
+        return {}
+    slope_ms = (float(b["wall_ms"]) - float(a["wall_ms"])) / dtok
+    fixed_ms = float(a["wall_ms"]) - slope_ms * float(a["tokens"])
+    result: dict[str, float] = {
+        "marginal_ms_per_tok": round(slope_ms, 3),
+        "fixed_ms": round(fixed_ms, 1),
+    }
+    if slope_ms > 0:
+        result["marginal_tok_s"] = round(1000.0 / slope_ms, 1)
+    return result
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float | None:
+    if not sorted_vals:
+        return None
+    idx = int(round((pct / 100.0) * (len(sorted_vals) - 1)))
+    idx = max(0, min(len(sorted_vals) - 1, idx))
+    return sorted_vals[idx]
+
+
+def _segment_rate(samples_ms: list[float], start_1based: int, end_1based: int) -> float | None:
+    if len(samples_ms) < start_1based:
+        return None
+    end_idx = min(len(samples_ms), end_1based)
+    seg = samples_ms[start_1based - 1 : end_idx]
+    total_ms = sum(seg)
+    if not seg or total_ms <= 0:
+        return None
+    return len(seg) / (total_ms / 1000.0)
+
+
+def parse_decode_profile_log(output: str) -> dict[str, Any]:
+    """Parse `[Q4E AdaptiveWork]` / `[Q4E MTPWindow]` per-step decode latency distribution from Aila CLI logs."""
+    lines = output.splitlines()
+    banner_idx = -1
+    for i, line in enumerate(lines):
+        if "Engine ready!" in line:
+            banner_idx = i
+    active_lines = lines[banner_idx + 1 :] if banner_idx >= 0 else lines
+
+    def _field(line: str, name: str) -> float | None:
+        m = re.search(rf"\b{re.escape(name)}=([0-9]+(?:\.[0-9]+)?)", line)
+        return float(m.group(1)) if m else None
+
+    decode_ms: list[float] = []
+    prefill_ms = 0.0
+    router_wait_ms = 0.0
+    cpu_compute_ms = 0.0
+    cpu_join_ms = 0.0
+    hits = 0.0
+    misses = 0.0
+    last_verify_line: str | None = None
+    last_verify_pos = -1
+    last_verify_submitted = 0.0
+
+    for line in active_lines:
+        mtp = re.search(r"\[Q4E MTPWindow\]\s+pos=(\d+).*?emitted=(\d+).*?window_ms=([0-9]+(?:\.[0-9]+)?)", line)
+        if mtp:
+            win_pos = int(mtp.group(1))
+            emitted = int(mtp.group(2))
+            win_ms = float(mtp.group(3))
+            if emitted > 0:
+                if last_verify_line is not None and last_verify_pos == win_pos:
+                    prefill_ms = max(0.0, prefill_ms - last_verify_submitted)
+                    v = _field(last_verify_line, "router_wait_ms")
+                    if v is not None:
+                        router_wait_ms += v
+                    v = _field(last_verify_line, "cpu_compute_ms")
+                    if v is not None:
+                        cpu_compute_ms += v
+                    v = _field(last_verify_line, "cpu_join_ms")
+                    if v is not None:
+                        cpu_join_ms += v
+                    v = _field(last_verify_line, "hits")
+                    if v is not None:
+                        hits += v
+                    v = _field(last_verify_line, "misses")
+                    if v is not None:
+                        misses += v
+                    last_verify_line = None
+                per_tok = win_ms / emitted
+                decode_ms.extend([per_tok] * emitted)
+            continue
+
+        aw = re.search(r"\[Q4E AdaptiveWork\]\s+pos=(\d+)\s+count=(\d+)", line)
+        if not aw:
+            continue
+        pos = int(aw.group(1))
+        count = int(aw.group(2))
+        submitted = _field(line, "submitted_ms")
+        if submitted is None:
+            continue
+        if count != 1:
+            prefill_ms += submitted
+            last_verify_line = line
+            last_verify_pos = pos
+            last_verify_submitted = submitted
+            continue
+        decode_ms.append(submitted)
+        v = _field(line, "router_wait_ms")
+        if v is not None:
+            router_wait_ms += v
+        v = _field(line, "cpu_compute_ms")
+        if v is not None:
+            cpu_compute_ms += v
+        v = _field(line, "cpu_join_ms")
+        if v is not None:
+            cpu_join_ms += v
+        v = _field(line, "hits")
+        if v is not None:
+            hits += v
+        v = _field(line, "misses")
+        if v is not None:
+            misses += v
+
+    gm = parse_generate_messages_metrics(output)
+    row: dict[str, Any] = {
+        "prompt_tokens": int(gm.get("prompt_tokens", 0)),
+        "generated": int(gm.get("generated_tokens", 0)),
+        "wall_ms": round(gm["wall_ms"], 1) if "wall_ms" in gm else None,
+    }
+    if decode_ms:
+        sorted_ms = sorted(decode_ms)
+        decode_sum_ms = sum(decode_ms)
+        n = len(decode_ms)
+        mean_ms = decode_sum_ms / n
+        tok_s = n / (decode_sum_ms / 1000.0) if decode_sum_ms > 0 else 0.0
+        accesses = hits + misses
+        row.update({
+            "decode_steps": n,
+            "prefill_ms": round(prefill_ms, 1),
+            "decode_sum_ms": round(decode_sum_ms, 1),
+            "mean_ms_per_tok": round(mean_ms, 3),
+            "tok_s": round(tok_s, 1),
+            "p50_ms": round(_percentile(sorted_ms, 50) or 0.0, 3),
+            "p90_ms": round(_percentile(sorted_ms, 90) or 0.0, 3),
+            "min_ms": round(sorted_ms[0], 3),
+            "max_ms": round(sorted_ms[-1], 3),
+            "mean_router_wait_ms": round(router_wait_ms / n, 3),
+            "mean_cpu_compute_ms": round(cpu_compute_ms / n, 3),
+            "mean_cpu_join_ms": round(cpu_join_ms / n, 3),
+            "hit_rate_pct": round(100.0 * hits / accesses, 1) if accesses > 0 else None,
+            "tok_1_64": round(r, 1) if (r := _segment_rate(decode_ms, 1, 64)) is not None else None,
+            "tok_65_256": round(r, 1) if (r := _segment_rate(decode_ms, 65, 256)) is not None else None,
+            "tok_257_512": round(r, 1) if (r := _segment_rate(decode_ms, 257, 512)) is not None else None,
+        })
+    elif row["generated"] > 0 and row["wall_ms"] and row["wall_ms"] > 0:
+        row["tok_s"] = round(row["generated"] / (row["wall_ms"] / 1000.0), 1)
+        row["mean_ms_per_tok"] = round(row["wall_ms"] / row["generated"], 3)
+    return row
+
+
+def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    fieldnames: list[str] = []
+    for row in rows:
+        for k in row:
+            if k not in fieldnames:
+                fieldnames.append(k)
+    with path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _run_prefill_ladder(step: VerificationStep, env: dict[str, str], artifact_dir: Path) -> StepResult:
+    t0 = time.monotonic()
+    exe = Path(step.cmd[0])
+    if not exe.is_file():
+        return StepResult(step.name, step.family, step.tier, "FAIL", 0.0, f"Missing executable: {exe}")
+
+    targets = [int(x) for x in (step.meta.get("tokens") or [])]
+    rows: list[dict[str, Any]] = []
+    for target in targets:
+        prompt_file = artifact_dir / f"{step.family}_prefill_{target}.json"
+        body = {"messages": [{"role": "user", "content": _build_synthetic_prompt(target)}], "max_tokens": 1}
+        prompt_file.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
+        cmd = [
+            *step.cmd,
+            "--greedy",
+            "--thinking-budget", "0",
+            "--max-tokens", "1",
+            "--messages-json", str(prompt_file),
+            "--no-stream",
+            "--chat-output-json",
+            "--log-level", "info",
+        ]
+        print(f"[verify.py] $ {' '.join(cmd)}", flush=True)
+        proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        (artifact_dir / f"{step.family}_prefill_{target}.log").write_text(combined, encoding="utf-8")
+        if proc.returncode != 0:
+            tail = "\n".join(combined.splitlines()[-25:])
+            return StepResult(step.name, step.family, step.tier, "FAIL", time.monotonic() - t0, f"target={target} exit={proc.returncode}\n{tail}")
+        gm = parse_generate_messages_metrics(combined)
+        n_tok = int(gm.get("prefill_tokens", 0))
+        wall_ms = float(gm.get("wall_ms", 0.0))
+        if n_tok <= 0 or wall_ms <= 0:
+            return StepResult(step.name, step.family, step.tier, "FAIL", time.monotonic() - t0, f"Could not parse prefill metrics for target={target}")
+        rows.append({
+            "target": target,
+            "tokens": n_tok,
+            "wall_ms": round(wall_ms, 1),
+            "ms_per_tok": round(wall_ms / n_tok, 3),
+            "tok_s": round(n_tok / (wall_ms / 1000.0), 1),
+        })
+
+    _write_csv(artifact_dir / f"{step.family}_prefill_ladder.csv", rows)
+    marginal = compute_prefill_marginal(rows)
+    metrics: dict[str, Any] = {"rows": rows, **marginal}
+    parts = [f"pp{r['tokens']}={r['tok_s']:.1f} tok/s" for r in rows]
+    if "marginal_tok_s" in marginal:
+        parts.append(f"marginal={marginal['marginal_tok_s']:.1f} tok/s")
+    return StepResult(step.name, step.family, step.tier, "PASS", time.monotonic() - t0, ", ".join(parts), metrics=metrics)
+
+
+def _run_decode_ladder(step: VerificationStep, env: dict[str, str], artifact_dir: Path) -> StepResult:
+    t0 = time.monotonic()
+    exe = Path(step.cmd[0])
+    if not exe.is_file():
+        return StepResult(step.name, step.family, step.tier, "FAIL", 0.0, f"Missing executable: {exe}")
+
+    targets = [int(x) for x in (step.meta.get("max_tokens_list") or [])]
+    prompt_file = artifact_dir / f"{step.family}_decode_prompt.json"
+    prompt_text = (
+        "Write a detailed, well-structured technical essay explaining how modern GPU inference engines "
+        "schedule prefill, KV-cache paging, and autoregressive decode across multiple layers."
+    )
+    prompt_file.write_text(json.dumps({"messages": [{"role": "user", "content": prompt_text}]}, ensure_ascii=False), encoding="utf-8")
+
+    rows: list[dict[str, Any]] = []
+    for target in targets:
+        cmd = [
+            *step.cmd,
+            "--greedy",
+            "--thinking-budget", "0",
+            "--max-tokens", str(target),
+            "--messages-json", str(prompt_file),
+            "--no-stream",
+            "--chat-output-json",
+            "--log-level", "info",
+        ]
+        print(f"[verify.py] $ {' '.join(cmd)}", flush=True)
+        proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        (artifact_dir / f"{step.family}_decode_{target}.log").write_text(combined, encoding="utf-8")
+        if proc.returncode != 0:
+            tail = "\n".join(combined.splitlines()[-25:])
+            return StepResult(step.name, step.family, step.tier, "FAIL", time.monotonic() - t0, f"target={target} exit={proc.returncode}\n{tail}")
+        row = parse_decode_profile_log(combined)
+        row["target_tokens"] = target
+        if row.get("tok_s") is None:
+            return StepResult(step.name, step.family, step.tier, "FAIL", time.monotonic() - t0, f"Could not parse decode metrics for target={target}")
+        rows.append(row)
+
+    _write_csv(artifact_dir / f"{step.family}_decode_ladder.csv", rows)
+    parts = []
+    for r in rows:
+        seg = f"tg{r['target_tokens']}={r['tok_s']:.1f} tok/s"
+        if r.get("p50_ms") is not None and r.get("p90_ms") is not None:
+            seg += f" (p50={r['p50_ms']:.2f}ms, p90={r['p90_ms']:.2f}ms)"
+        parts.append(seg)
+    return StepResult(step.name, step.family, step.tier, "PASS", time.monotonic() - t0, ", ".join(parts), metrics={"rows": rows})
 
 
 def _run_exec_or_bench(step: VerificationStep, env: dict[str, str]) -> StepResult:
@@ -1031,12 +1670,18 @@ def execute_step(
     step_env = build_gpu_env(base_gpu_env, extra_env=step.env_overrides)
     if step.kind == "cli_smoke":
         return _run_cli_smoke(step, step_env, artifact_dir)
+    if step.kind == "cli_vision_smoke":
+        return _run_cli_vision_smoke(step, step_env, artifact_dir)
     if step.kind == "voxcpm2_smoke":
         return _run_voxcpm2_smoke(step, step_env, artifact_dir)
     if step.kind == "yolo26_smoke":
         return _run_yolo26_smoke(step, step_env, artifact_dir)
     if step.kind == "server_batch":
         return _run_server_batch(step, step_env, artifact_dir)
+    if step.kind == "prefill_ladder":
+        return _run_prefill_ladder(step, step_env, artifact_dir)
+    if step.kind == "decode_ladder":
+        return _run_decode_ladder(step, step_env, artifact_dir)
     return _run_exec_or_bench(step, step_env)
 
 
@@ -1109,6 +1754,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         if rc != 0:
             return rc
 
+    try:
+        prefill_ladder = parse_int_list(args.prefill_ladder)
+        decode_ladder = parse_int_list(args.decode_ladder)
+        context_probe = parse_int_list(args.context_probe)
+        cli_env_overrides = parse_env_overrides(args.env)
+    except ValueError as exc:
+        print(f"[verify.py] Error: {exc}", file=sys.stderr)
+        return 2
+
+    dflash2_model = Path(args.dflash2_model).expanduser().resolve() if args.dflash2_model else None
+    kvqsa_model = Path(args.kvqsa_model).expanduser().resolve() if args.kvqsa_model else None
+    vision_image = Path(args.vision_image).expanduser().resolve() if args.vision_image else None
+
     steps: list[VerificationStep] = []
     for fam in families:
         mdir = explicit_model if (explicit_model is not None and len(families) == 1) else resolve_model_dir(fam, None, manifest, env)
@@ -1125,11 +1783,28 @@ def cmd_run(args: argparse.Namespace) -> int:
                 target_model_dir=tdir,
                 context=args.context,
                 batch=args.batch,
+                decode_batch_size=args.decode_batch_size,
                 max_tokens=args.max_tokens,
                 bench_pp=args.bench_pp,
                 bench_tg=args.bench_tg,
                 bench_iters=args.bench_iters,
                 bench_warmup=args.bench_warmup,
+                prefill_ladder=prefill_ladder or None,
+                prefill_chunk=args.prefill_chunk,
+                decode_ladder=decode_ladder or None,
+                decode_profile=args.decode_profile,
+                context_probe=context_probe or None,
+                cancel_recover=args.cancel_recover,
+                skip_parity=args.skip_parity,
+                pp_devices=args.pp_devices,
+                pp_split=args.pp_split,
+                pp_prefill_micro_chunk=args.pp_prefill_micro_chunk,
+                dflash2_model=dflash2_model,
+                dflash2_quant=args.dflash2_quant,
+                kvqsa_model=kvqsa_model,
+                kvqsa_topk=args.kvqsa_topk,
+                vision=args.vision,
+                vision_image=vision_image,
                 skip_heavy_tolerance=args.quick,
             ))
         except ValueError as exc:
@@ -1140,7 +1815,16 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"[verify.py] No steps planned for families={families} tier={args.tier}.")
         return 0
 
-    gpu_env = build_gpu_env(env, gpu_mask=args.gpu)
+    try:
+        gpu_env = build_gpu_env(
+            env,
+            gpu_mask=args.gpu,
+            extra_env=cli_env_overrides or None,
+            production_timing=args.production_timing,
+        )
+    except ValueError as exc:
+        print(f"[verify.py] Error: {exc}", file=sys.stderr)
+        return 2
     results: list[StepResult] = []
     out_path = Path(args.output).expanduser().resolve() if args.output else None
 
@@ -1210,12 +1894,31 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--profile", choices=["dev", "dev-aot", "release"], default="release")
     pr.add_argument("--build", action="store_true", help="Run incremental build before verification")
     pr.add_argument("--context", type=int, help="Override context length for CLI/server verification")
-    pr.add_argument("--batch", type=int, help="Concurrent batch size (1..4) for server tier")
+    pr.add_argument("--batch", type=int, help="Concurrent request batch size (1..16) for server tier")
+    pr.add_argument("--decode-batch-size", type=int, help="Override AilaServer --decode-batch-size (e.g. 4 for PairPP at --batch 8)")
+    pr.add_argument("--skip-parity", action="store_true", help="Skip exact text parity check in server batch tier (throughput mode)")
     pr.add_argument("--max-tokens", type=int, default=32, help="Max generated tokens for smoke/server checks")
     pr.add_argument("--bench-pp", type=int, help="Override prefill prompt length for bench tier")
     pr.add_argument("--bench-tg", type=int, help="Override decode token count for bench tier")
     pr.add_argument("--bench-iters", type=int, default=1, help="Benchmark iterations")
     pr.add_argument("--bench-warmup", type=int, default=1, help="Benchmark warmup iterations")
+    pr.add_argument("--prefill-ladder", action="append", help="Comma-separated prompt token targets for CLI prefill ladder (e.g. 1024,2048,4096)")
+    pr.add_argument("--prefill-chunk", type=int, help="Override prefill chunk size (AILA_Q35_PREFILL_CHUNK / --prefill-chunk-size)")
+    pr.add_argument("--decode-ladder", action="append", help="Comma-separated generation lengths for CLI decode ladder (e.g. 128,256,512)")
+    pr.add_argument("--decode-profile", action="store_true", help="Enable per-step decode latency distribution parsing (AILA_Q4E_WORK_SUMMARY=1)")
+    pr.add_argument("--context-probe", action="append", help="Comma-separated prompt token targets for server long-context + prefix-reuse probe")
+    pr.add_argument("--cancel-recover", action="store_true", help="In server tier, cancel an active SSE stream and verify clean recovery")
+    pr.add_argument("--pp-devices", help="Pipeline-parallel GPU device ordinals (e.g. 0,1)")
+    pr.add_argument("--pp-split", help="Pipeline-parallel layer split across devices (e.g. 26,26 or 30,22)")
+    pr.add_argument("--pp-prefill-micro-chunk", type=int, help="Override --pp-prefill-micro-chunk for PP runs")
+    pr.add_argument("--dflash2-model", help="Optional DFlash-2 draft model directory for speculative decoding")
+    pr.add_argument("--dflash2-quant", help="Optional DFlash-2 quantization mode (e.g. int4sym-all)")
+    pr.add_argument("--kvqsa-model", help="Optional KVQSA-13Global sparse attention adapter directory")
+    pr.add_argument("--kvqsa-topk", type=int, help="Optional KVQSA top-K value (e.g. 256 or 512)")
+    pr.add_argument("--vision", action="store_true", help="Enable opt-in vision smoke test (uses synthetic image unless --vision-image is set)")
+    pr.add_argument("--vision-image", help="Image path for CLI vision smoke test (implies --vision)")
+    pr.add_argument("--env", action="append", help="Extra KEY=VALUE environment override (repeatable)")
+    pr.add_argument("--production-timing", action="store_true", help="Clear diagnostic/trace env vars before running GPU workloads")
     pr.add_argument("--quick", action="store_true", help="Skip long tolerance/preset passes in qwen4_exp real tier")
     pr.add_argument("--gpu", help="Optional ZE_AFFINITY_MASK GPU selection (e.g. 0 or 0,1)")
     pr.add_argument("--models-file", help=f"Path to local models JSON manifest (default: {DEFAULT_MANIFEST_NAME})")

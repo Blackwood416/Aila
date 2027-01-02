@@ -66,7 +66,7 @@ Because 48 layers × 512 experts × 2.5344 MB = **62.28 GB** of expert weights c
   - **Lossless Speculative Sampling (`t=0.6, p=0.95, k=20`)**: **`72.54 tok/s`** (`76.4%` accept rate, `avg_win = 24.32 ms`, `wall = 3,570.54 ms`).
 
 #### `Qwen3.8-Flash-Next-BNB-NF4` (48L, `hidden=2560`, 512 experts, `max-seq 12288`)
-- **Prefill (`tools/bench/prefill-bench.ps1 -Chunk 8192`)**:
+- **Prefill (`scripts/verify.py --prefill-ladder --prefill-chunk 8192`)**:
 
 | Prompt Tokens | Wall Time | ms/token | Throughput |
 |---:|---:|---:|---:|
@@ -151,7 +151,7 @@ python scripts/verify.py run --family qwen4_exp --tier real --model <path-to-mod
 python scripts/verify.py run --family qwen4_exp --tier server --model <path-to-model> --batch 2
 
 # Full 3-point Prefill Scoreboard (2K / 5K / 8K, Windows)
-pwsh -NoProfile -File tools/bench/prefill-bench.ps1 -Tokens @(2026, 4952, 7878) -Chunk 8192
+python scripts/verify.py run --family qwen4_exp --tier bench --model <path-to-model> --prefill-ladder 2026,4952,7878 --prefill-chunk 8192
 ```
 
 ---

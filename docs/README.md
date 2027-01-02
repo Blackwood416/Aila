@@ -52,7 +52,7 @@ docs/
 | Document | Summary |
 | :--- | :--- |
 | [Environment_Variables.md](internals/Environment_Variables.md) | Authoritative registry of `AILA_*` runtime and tuning environment variables |
-| [perf/README.md](../perf/README.md) | Active benchmark harnesses (`prefill-bench`, `decode-bench`, `shared-session-bench`) and shared toolchain/perf helpers |
+| [perf/README.md](../perf/README.md) | Active benchmark harnesses (`verify.py` prefill/decode ladders, `multigpu_stress_bench`, `shared-session-bench`) and shared toolchain/perf helpers |
 | [perf-tuning.md](internals/perf-tuning.md) | Benchmarking quick start, profiling trade-offs, and key tuning knobs |
 | [sessions-and-scheduling.md](internals/sessions-and-scheduling.md) | Shared sessions, Hybrid state, fair scheduler, continuous batching, and thinking budget |
 | [resources-and-tracing.md](internals/resources-and-tracing.md) | Explicit USM/host allocation quotas, runtime memory snapshots, and JSONL tracing |

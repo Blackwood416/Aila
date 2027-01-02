@@ -298,5 +298,105 @@ class VerifyEnvAndPlanningTests(unittest.TestCase):
             self.assertNotIn("build-refactor", txt)
 
 
+
+    def test_production_timing_strips_diagnostics_and_parsers_work(self) -> None:
+        env = verify.build_gpu_env(
+            {
+                "AILA_DEBUG_TOKEN_IDS": "1",
+                "AILA_PROFILE_STEPS": "1",
+                "AILA_Q4E_WORK_SUMMARY": "1",
+                "AILA_Q4E_HOTSET_PROFILE": "keep.profile",
+                "UR_LOG_LEVEL": "debug",
+            },
+            production_timing=True,
+        )
+        self.assertNotIn("AILA_DEBUG_TOKEN_IDS", env)
+        self.assertNotIn("AILA_PROFILE_STEPS", env)
+        self.assertNotIn("AILA_Q4E_WORK_SUMMARY", env)
+        self.assertNotIn("UR_LOG_LEVEL", env)
+        self.assertEqual(env["AILA_Q4E_HOTSET_PROFILE"], "keep.profile")
+        self.assertEqual(verify.parse_int_list(["1024,2048", "4096"]), [1024, 2048, 4096])
+        self.assertEqual(verify.parse_env_overrides(["A=1", "B=x=y"]), {"A": "1", "B": "x=y"})
+
+    def test_infer_int4sym_and_muse_glimmer_pp_vision_planning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp) / "Muse-INT4Sym"
+            _write_json(mdir / "config.json", {
+                "model_type": "muse_glimmer",
+                "quantization_config": {"quant_method": "aila_int4sym"},
+            })
+            self.assertEqual(verify.infer_model_quant(mdir), "int4sym")
+            bdir = Path(tmp) / "build-aot"
+            sdir = Path(tmp) / "build-server"
+            real_steps = verify.plan_steps(
+                "muse_glimmer", "real", bdir, sdir, mdir,
+                pp_devices="0,1", pp_split="26,26",
+                dflash2_model=Path(tmp) / "draft", dflash2_quant="int4sym-all",
+                kvqsa_model=Path(tmp) / "kvqsa", kvqsa_topk=256,
+                vision=True, is_win=True,
+            )
+            kinds = [s.kind for s in real_steps]
+            self.assertEqual(kinds, ["cli_smoke", "cli_vision_smoke"])
+            self.assertIn("--pp-devices", real_steps[0].cmd)
+            self.assertIn("--dflash2-quant", real_steps[0].cmd)
+            self.assertEqual(real_steps[0].env_overrides.get("AILA_MUSE_KVQSA_TOPK"), "256")
+            self.assertEqual(real_steps[1].env_overrides.get("AILA_MUSE_VISION"), "1")
+
+            srv_steps = verify.plan_steps(
+                "muse_glimmer", "server", bdir, sdir, mdir,
+                batch=8, decode_batch_size=4,
+                context_probe=[2048, 6000], cancel_recover=True,
+                pp_devices="0,1", pp_split="30,22", is_win=True,
+            )
+            self.assertEqual(len(srv_steps), 1)
+            meta = srv_steps[0].meta
+            self.assertEqual(meta["batch"], 8)
+            self.assertEqual(meta["decode_batch_size"], 4)
+            self.assertEqual(meta["context_probe"], [2048, 6000])
+            self.assertTrue(meta["cancel_recover"])
+            self.assertGreaterEqual(meta["context"], 6000 + 32 + 512)
+
+    def test_prefill_and_decode_ladder_parsers_and_planning(self) -> None:
+        bdir = Path("/tmp/build-aot")
+        sdir = Path("/tmp/build-server")
+        mdir = Path("/tmp/fake-q4e")
+        steps = verify.plan_steps(
+            "qwen4_exp", "bench", bdir, sdir, mdir,
+            prefill_ladder=[1024, 2048], prefill_chunk=8192,
+            decode_ladder=[128, 256], decode_profile=True, is_win=False,
+        )
+        self.assertEqual([s.kind for s in steps], ["prefill_ladder", "decode_ladder"])
+        self.assertEqual(steps[0].env_overrides.get("AILA_Q35_PREFILL_CHUNK"), "8192")
+        self.assertEqual(steps[1].env_overrides.get("AILA_Q4E_WORK_SUMMARY"), "1")
+
+        prefill_log = (
+            "[GenerateMessages] Full prefill: 1024 tokens\n"
+            "[GenerateMessages] Prompt=1024 Generated=1 in 500.0 ms\n"
+        )
+        gm = verify.parse_generate_messages_metrics(prefill_log)
+        self.assertEqual(gm["prefill_tokens"], 1024.0)
+        self.assertEqual(gm["wall_ms"], 500.0)
+        marg = verify.compute_prefill_marginal([
+            {"tokens": 1000, "wall_ms": 600.0},
+            {"tokens": 2000, "wall_ms": 1100.0},
+        ])
+        self.assertAlmostEqual(marg["marginal_ms_per_tok"], 0.5)
+        self.assertAlmostEqual(marg["marginal_tok_s"], 2000.0)
+        self.assertAlmostEqual(marg["fixed_ms"], 100.0)
+
+        decode_log = """Engine ready!
+[Q4E AdaptiveWork] pos=0 count=64 submitted_ms=120.0 router_wait_ms=1.0 cpu_compute_ms=2.0 cpu_join_ms=0.5 hits=10 misses=2
+[Q4E AdaptiveWork] pos=64 count=1 submitted_ms=20.0 router_wait_ms=1.0 cpu_compute_ms=3.0 cpu_join_ms=0.5 hits=8 misses=2
+[Q4E AdaptiveWork] pos=65 count=1 submitted_ms=30.0 router_wait_ms=2.0 cpu_compute_ms=4.0 cpu_join_ms=0.5 hits=9 misses=1
+[GenerateMessages] Prompt=64 Generated=2 in 175.0 ms
+"""
+        prof = verify.parse_decode_profile_log(decode_log)
+        self.assertEqual(prof["decode_steps"], 2)
+        self.assertAlmostEqual(prof["prefill_ms"], 120.0)
+        self.assertAlmostEqual(prof["mean_ms_per_tok"], 25.0)
+        self.assertAlmostEqual(prof["tok_s"], 40.0)
+        self.assertAlmostEqual(prof["hit_rate_pct"], 85.0)
+
+
 if __name__ == "__main__":
     unittest.main()
