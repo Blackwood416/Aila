@@ -412,6 +412,9 @@ public:
     void CompactTreeKvLocalStage(Session& session, int startPos, int commitLen, const int8_t* path);
     void SetTreeVerifyCtrlAllStages(const ops::MuseTreeVerifyCtrl* ctrl) noexcept;
     int TruncateLocalStage(Session& session, int newLength);
+    // Optional cooperative intra-prefill yield checked between PP micro-chunks.
+    void SetPrefillYieldFlag(const std::atomic<bool>* flag) noexcept { prefill_yield_flag_ = flag; }
+    size_t LastPrefillProcessed() const noexcept { return last_prefill_processed_; }
     void Reset(Session& session);
     // Returns the restored length. Invalid lengths leave the Session intact.
     int Truncate(Session& session, int newLength);
@@ -681,4 +684,6 @@ private:
     Tensor wire_i8_;      // [cap, hidden] i8
     Tensor wire_scale_;   // [cap] f32
     int wire_cap_ = 0;
+    const std::atomic<bool>* prefill_yield_flag_ = nullptr;
+    size_t last_prefill_processed_ = 0;
 };
