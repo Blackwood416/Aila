@@ -1109,6 +1109,326 @@ void DFlash2DraftModel::WaitPendingContextSync() {
     }
 }
 
+namespace {
+constexpr float kDf2Nf4Map[16] = {
+    -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+    -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+     0.07958029955625534f,  0.16093020141124725f,  0.24611230194568634f,  0.33791524171829224f,
+     0.44070982933044434f,  0.5626170039176941f,   0.7229568362236023f,   1.0f,
+};
+constexpr float kDf2Nf4Mid[15] = {
+    0.5f * (kDf2Nf4Map[0]  + kDf2Nf4Map[1]),  0.5f * (kDf2Nf4Map[1]  + kDf2Nf4Map[2]),
+    0.5f * (kDf2Nf4Map[2]  + kDf2Nf4Map[3]),  0.5f * (kDf2Nf4Map[3]  + kDf2Nf4Map[4]),
+    0.5f * (kDf2Nf4Map[4]  + kDf2Nf4Map[5]),  0.5f * (kDf2Nf4Map[5]  + kDf2Nf4Map[6]),
+    0.5f * (kDf2Nf4Map[6]  + kDf2Nf4Map[7]),  0.5f * (kDf2Nf4Map[7]  + kDf2Nf4Map[8]),
+    0.5f * (kDf2Nf4Map[8]  + kDf2Nf4Map[9]),  0.5f * (kDf2Nf4Map[9]  + kDf2Nf4Map[10]),
+    0.5f * (kDf2Nf4Map[10] + kDf2Nf4Map[11]), 0.5f * (kDf2Nf4Map[11] + kDf2Nf4Map[12]),
+    0.5f * (kDf2Nf4Map[12] + kDf2Nf4Map[13]), 0.5f * (kDf2Nf4Map[13] + kDf2Nf4Map[14]),
+    0.5f * (kDf2Nf4Map[14] + kDf2Nf4Map[15]),
+};
+inline float df2_bf16_to_f32(uint16_t h) noexcept {
+    uint32_t u = static_cast<uint32_t>(h) << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+inline uint8_t df2_quant_nf4_code(float v) noexcept {
+    uint8_t lo = 0, hi = 15;
+    while (lo < hi) {
+        uint8_t mid = static_cast<uint8_t>((lo + hi) >> 1);
+        if (v > kDf2Nf4Mid[mid]) lo = static_cast<uint8_t>(mid + 1);
+        else hi = mid;
+    }
+    return lo;
+}
+void df2_quantize_rows_nf4(const uint16_t* src, int N, int K,
+                           std::vector<uint8_t>& packed,
+                           std::vector<float>& absmax,
+                           int thread_cap = 32) {
+    constexpr int kGs = 64;
+    const int half_k = K / 2;
+    const int ng = K / kGs;
+    packed.resize(static_cast<size_t>(N) * static_cast<size_t>(half_k));
+    absmax.resize(static_cast<size_t>(N) * static_cast<size_t>(ng));
+    const int hw = std::max(1, std::min(thread_cap, static_cast<int>(std::thread::hardware_concurrency())));
+    const int n_threads = (static_cast<int64_t>(N) * K >= 1048576) ? std::min(hw, N) : 1;
+    auto worker = [&](int row0, int row1) {
+        for (int n = row0; n < row1; ++n) {
+            const uint16_t* row = src + static_cast<size_t>(n) * static_cast<size_t>(K);
+            uint8_t* p_row = packed.data() + static_cast<size_t>(n) * static_cast<size_t>(half_k);
+            float* s_row = absmax.data() + static_cast<size_t>(n) * static_cast<size_t>(ng);
+            for (int g = 0; g < ng; ++g) {
+                const int k0 = g * kGs;
+                float amax = 0.0f;
+                for (int i = 0; i < kGs; ++i) {
+                    const float v = std::abs(df2_bf16_to_f32(row[k0 + i]));
+                    if (v > amax) amax = v;
+                }
+                s_row[g] = amax;
+                const float inv = (amax > 0.0f) ? (1.0f / amax) : 0.0f;
+                uint8_t* pg = p_row + g * (kGs / 2);
+                for (int b = 0; b < kGs / 2; ++b) {
+                    const uint8_t c0 = (amax > 0.0f) ? df2_quant_nf4_code(df2_bf16_to_f32(row[k0 + 2 * b]) * inv) : 7u;
+                    const uint8_t c1 = (amax > 0.0f) ? df2_quant_nf4_code(df2_bf16_to_f32(row[k0 + 2 * b + 1]) * inv) : 7u;
+                    pg[b] = static_cast<uint8_t>((c0 << 4) | (c1 & 0xFu));
+                }
+            }
+        }
+    };
+    if (n_threads <= 1) worker(0, N);
+    else {
+        std::vector<std::thread> ts;
+        ts.reserve(static_cast<size_t>(n_threads));
+        const int chunk = (N + n_threads - 1) / n_threads;
+        for (int t = 0; t < n_threads; ++t) {
+            int r0 = t * chunk, r1 = std::min(N, r0 + chunk);
+            if (r0 < r1) ts.emplace_back(worker, r0, r1);
+        }
+        for (auto& th : ts) th.join();
+    }
+}
+void df2_quantize_rows_int4sym(const uint16_t* src, int N, int K,
+                               std::vector<uint8_t>& packed,
+                               std::vector<float>& scales,
+                               bool bf16_scales,
+                               int thread_cap = 32) {
+    constexpr int kGs = 64;
+    const int half_k = K / 2;
+    const int ng = K / kGs;
+    packed.resize(static_cast<size_t>(N) * static_cast<size_t>(half_k));
+    scales.resize(static_cast<size_t>(N) * static_cast<size_t>(ng));
+    const int hw = std::max(1, std::min(thread_cap, static_cast<int>(std::thread::hardware_concurrency())));
+    const int n_threads = (static_cast<int64_t>(N) * K >= 1048576) ? std::min(hw, N) : 1;
+    auto worker = [&](int row0, int row1) {
+        for (int n = row0; n < row1; ++n) {
+            const uint16_t* row = src + static_cast<size_t>(n) * static_cast<size_t>(K);
+            uint8_t* p_row = packed.data() + static_cast<size_t>(n) * static_cast<size_t>(half_k);
+            float* s_row = scales.data() + static_cast<size_t>(n) * static_cast<size_t>(ng);
+            for (int g = 0; g < ng; ++g) {
+                const int k0 = g * kGs;
+                float amax = 0.0f;
+                for (int i = 0; i < kGs; ++i) {
+                    const float v = std::abs(df2_bf16_to_f32(row[k0 + i]));
+                    if (v > amax) amax = v;
+                }
+                static constexpr float kAlphas[5] = {1.00f, 0.92f, 0.84f, 0.76f, 0.68f};
+                float best_scale = bf16_scales ? static_cast<float>(bf16(amax / 7.0f)) : (amax / 7.0f);
+                if (amax > 0.0f) {
+                    float vals[kGs];
+                    for (int i = 0; i < kGs; ++i) vals[i] = df2_bf16_to_f32(row[k0 + i]);
+                    float best_err = 1e30f;
+                    for (float alpha : kAlphas) {
+                        const float sc = bf16_scales
+                            ? static_cast<float>(bf16(amax * (alpha / 7.0f)))
+                            : (amax * (alpha / 7.0f));
+                        if (sc <= 0.0f) continue;
+                        const float inv_c = 1.0f / sc;
+                        float err = 0.0f;
+                        for (int i = 0; i < kGs; ++i) {
+                            int q = static_cast<int>(std::rint(vals[i] * inv_c));
+                            if (q < -8) q = -8;
+                            if (q > 7) q = 7;
+                            const float d = static_cast<float>(q) * sc - vals[i];
+                            err += d * d;
+                        }
+                        if (err < best_err) { best_err = err; best_scale = sc; }
+                    }
+                }
+                const float scale = best_scale;
+                s_row[g] = scale;
+                const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+                uint8_t* pg = p_row + g * (kGs / 2);
+                for (int b = 0; b < kGs / 2; ++b) {
+                    auto qnib = [&](float x) -> uint8_t {
+                        if (scale <= 0.0f) return 8u;
+                        int q = static_cast<int>(std::rint(x * inv));
+                        if (q < -8) q = -8;
+                        if (q > 7) q = 7;
+                        return static_cast<uint8_t>(q + 8);
+                    };
+                    const uint8_t c0 = qnib(df2_bf16_to_f32(row[k0 + 2 * b]));
+                    const uint8_t c1 = qnib(df2_bf16_to_f32(row[k0 + 2 * b + 1]));
+                    pg[b] = static_cast<uint8_t>((c0 << 4) | (c1 & 0xFu));
+                }
+            }
+        }
+    };
+    if (n_threads <= 1) worker(0, N);
+    else {
+        std::vector<std::thread> ts;
+        ts.reserve(static_cast<size_t>(n_threads));
+        const int chunk = (N + n_threads - 1) / n_threads;
+        for (int t = 0; t < n_threads; ++t) {
+            int r0 = t * chunk, r1 = std::min(N, r0 + chunk);
+            if (r0 < r1) ts.emplace_back(worker, r0, r1);
+        }
+        for (auto& th : ts) th.join();
+    }
+}
+} // namespace
+
+namespace {
+uint64_t df2_fnv1a_bytes(uint64_t h, const void* data, size_t n) noexcept {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+fs::path df2_prequant_cache_path(const std::string& model_dir, const DFlash2LoadOptions& opts) {
+    const char* local = std::getenv("LOCALAPPDATA");
+    if (!local || !*local) return {};
+    uint64_t h = 14695981039346656037ull;
+    h = df2_fnv1a_bytes(h, model_dir.data(), model_dir.size());
+    const int qm = static_cast<int>(opts.quant_mode);
+    const int bs = opts.nf4_bf16_scales ? 1 : 0;
+    h = df2_fnv1a_bytes(h, &qm, sizeof(qm));
+    h = df2_fnv1a_bytes(h, &bs, sizeof(bs));
+    std::error_code ec;
+    for (const char* fname : {"config.json", "model.safetensors"}) {
+        fs::path fp = fs::path(model_dir) / fname;
+        const auto fsz = fs::file_size(fp, ec);
+        if (!ec) h = df2_fnv1a_bytes(h, &fsz, sizeof(fsz));
+        ec.clear();
+        const auto fmt = fs::last_write_time(fp, ec).time_since_epoch().count();
+        if (!ec) h = df2_fnv1a_bytes(h, &fmt, sizeof(fmt));
+        ec.clear();
+    }
+    std::ostringstream oss;
+    oss << std::hex << h << ".bin";
+    return fs::path(local) / "Aila" / "df2_cache" / oss.str();
+}
+bool df2_load_prequant_disk(const fs::path& path, DFlash2CpuPreQuantCache& out) {
+    if (path.empty()) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    char magic[8]{};
+    uint32_t count = 0;
+    if (!in.read(magic, 8) || std::memcmp(magic, "AIDF2PQ1", 8) != 0) return false;
+    if (!in.read(reinterpret_cast<char*>(&count), sizeof(count)) || count == 0 || count > 2048) return false;
+    std::unordered_map<std::string, DFlash2CpuPreQuantEntry> tmp;
+    tmp.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t nlen = 0;
+        uint64_t pbytes = 0, sbytes = 0;
+        if (!in.read(reinterpret_cast<char*>(&nlen), sizeof(nlen)) || nlen == 0 || nlen > 256) return false;
+        std::string name(nlen, '\0');
+        if (!in.read(name.data(), nlen)) return false;
+        if (!in.read(reinterpret_cast<char*>(&pbytes), sizeof(pbytes)) ||
+            !in.read(reinterpret_cast<char*>(&sbytes), sizeof(sbytes))) return false;
+        if (pbytes > (2ull << 30) || sbytes > (256ull << 20) || (sbytes % sizeof(float)) != 0) return false;
+        DFlash2CpuPreQuantEntry e;
+        e.packed.resize(static_cast<size_t>(pbytes));
+        e.absmax.resize(static_cast<size_t>(sbytes / sizeof(float)));
+        if (pbytes > 0 && !in.read(reinterpret_cast<char*>(e.packed.data()), static_cast<std::streamsize>(pbytes))) return false;
+        if (sbytes > 0 && !in.read(reinterpret_cast<char*>(e.absmax.data()), static_cast<std::streamsize>(sbytes))) return false;
+        tmp.emplace(std::move(name), std::move(e));
+    }
+    out.entries = std::move(tmp);
+    out.valid = !out.entries.empty();
+    return out.valid;
+}
+void df2_save_prequant_disk(const fs::path& path, const DFlash2CpuPreQuantCache& cache) {
+    if (path.empty() || !cache.valid || cache.entries.empty()) return;
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    if (ec) return;
+    fs::path tmp = path;
+    tmp += ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) return;
+    const char magic[8] = {'A','I','D','F','2','P','Q','1'};
+    const uint32_t count = static_cast<uint32_t>(cache.entries.size());
+    out.write(magic, 8);
+    out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    for (const auto& [name, e] : cache.entries) {
+        const uint32_t nlen = static_cast<uint32_t>(name.size());
+        const uint64_t pbytes = static_cast<uint64_t>(e.packed.size());
+        const uint64_t sbytes = static_cast<uint64_t>(e.absmax.size() * sizeof(float));
+        out.write(reinterpret_cast<const char*>(&nlen), sizeof(nlen));
+        out.write(name.data(), static_cast<std::streamsize>(nlen));
+        out.write(reinterpret_cast<const char*>(&pbytes), sizeof(pbytes));
+        out.write(reinterpret_cast<const char*>(&sbytes), sizeof(sbytes));
+        if (pbytes > 0) out.write(reinterpret_cast<const char*>(e.packed.data()), static_cast<std::streamsize>(pbytes));
+        if (sbytes > 0) out.write(reinterpret_cast<const char*>(e.absmax.data()), static_cast<std::streamsize>(sbytes));
+    }
+    out.close();
+    if (!out) { fs::remove(tmp, ec); return; }
+    fs::rename(tmp, path, ec);
+    if (ec) fs::remove(tmp, ec);
+}
+} // namespace
+
+std::shared_ptr<DFlash2CpuPreQuantCache> DFlash2DraftModel::PrewarmQuantCpu(
+    const std::string& model_dir,
+    const DFlash2LoadOptions& options,
+    int max_threads) {
+    auto cache = std::make_shared<DFlash2CpuPreQuantCache>();
+    cache->model_dir = model_dir;
+    cache->quant_mode = options.quant_mode;
+    cache->bf16_scales = options.nf4_bf16_scales;
+    if (options.quant_mode == DFlash2QuantMode::BF16) return cache;
+    static const bool s_disk_cache = aila::env::read_flag("AILA_DFLASH2_DISK_CACHE", true);
+    const fs::path cache_path = s_disk_cache ? df2_prequant_cache_path(model_dir, options) : fs::path{};
+    if (s_disk_cache && !cache_path.empty() && df2_load_prequant_disk(cache_path, *cache)) {
+        AILA_LOG_INFO("[DFlash2] Loaded %zu pre-quantized tensors from disk cache %s",
+                      cache->entries.size(), cache_path.string().c_str());
+        return cache;
+    }
+    try {
+        DFlash2Config cfg{};
+        std::string err;
+        if (!LoadDFlash2Config(model_dir, cfg, &err) || cfg.is_fractional_q4) return cache;
+        ModelWeights lazy = LoadModelWeightsLazy(model_dir, nullptr, /*include_visual=*/false);
+        std::unordered_map<std::string, std::string> norm_to_raw;
+        for (const auto& raw : lazy.host_names()) {
+            norm_to_raw.emplace(normalize_dflash2_tensor_name(raw), raw);
+        }
+        const bool use_int4sym = (options.quant_mode == DFlash2QuantMode::INT4SymBackboneFc ||
+                                  options.quant_mode == DFlash2QuantMode::INT4SymAllLinear);
+        const bool q_fc = (options.quant_mode == DFlash2QuantMode::NF4BackboneFc ||
+                           options.quant_mode == DFlash2QuantMode::NF4AllLinear ||
+                           use_int4sym);
+        const int H = cfg.hidden_size;
+        const int I = cfg.intermediate_size;
+        const int q_dim = cfg.num_attention_heads * cfg.head_dim;
+        const int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        const int fc_in = cfg.num_taps() * H;
+        const int tcap = std::max(1, max_threads);
+
+        auto quant_one = [&](const std::string& base, int N, int K) {
+            if ((K % 64) != 0) return;
+            auto it = norm_to_raw.find(base + ".weight");
+            if (it == norm_to_raw.end()) return;
+            const HostTensorView hv = lazy.host_view(it->second);
+            if (!hv.valid() || hv.dtype != DT_BF16 || hv.shape.size() != 2 ||
+                hv.shape[0] != N || hv.shape[1] != K) return;
+            DFlash2CpuPreQuantEntry e;
+            const auto* ptr = reinterpret_cast<const uint16_t*>(hv.ptr);
+            if (use_int4sym) df2_quantize_rows_int4sym(ptr, N, K, e.packed, e.absmax, options.nf4_bf16_scales, tcap);
+            else df2_quantize_rows_nf4(ptr, N, K, e.packed, e.absmax, tcap);
+            cache->entries.emplace(base, std::move(e));
+        };
+        if (q_fc) quant_one("fc", H, fc_in);
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            quant_one(p + "self_attn.q_proj", q_dim, H);
+            quant_one(p + "self_attn.k_proj", kv_dim, H);
+            quant_one(p + "self_attn.v_proj", kv_dim, H);
+            quant_one(p + "self_attn.o_proj", H, q_dim);
+            quant_one(p + "mlp.gate_proj", I, H);
+            quant_one(p + "mlp.up_proj", I, H);
+            quant_one(p + "mlp.down_proj", H, I);
+        }
+        cache->valid = !cache->entries.empty();
+        if (s_disk_cache && cache->valid && !cache_path.empty()) {
+            df2_save_prequant_disk(cache_path, *cache);
+        }
+    } catch (...) {
+        cache->entries.clear();
+        cache->valid = false;
+    }
+    return cache;
+}
+
 bool DFlash2DraftModel::Load(Context& ctx,
                              const std::string& model_dir,
                              const DFlash2LoadOptions& options,
@@ -1276,7 +1596,7 @@ bool DFlash2DraftModel::Load(Context& ctx,
         const int ng = K / kGs;
         packed.resize(static_cast<size_t>(N) * static_cast<size_t>(half_k));
         absmax.resize(static_cast<size_t>(N) * static_cast<size_t>(ng));
-        const int hw = std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency())));
+        const int hw = std::max(1, std::min(32, static_cast<int>(std::thread::hardware_concurrency())));
         const int n_threads = (static_cast<int64_t>(N) * K >= 1048576) ? std::min(hw, N) : 1;
         auto worker = [&](int row0, int row1) {
             for (int n = row0; n < row1; ++n) {
@@ -1324,7 +1644,7 @@ bool DFlash2DraftModel::Load(Context& ctx,
         const int ng = K / kGs;
         packed.resize(static_cast<size_t>(N) * static_cast<size_t>(half_k));
         scales.resize(static_cast<size_t>(N) * static_cast<size_t>(ng));
-        const int hw = std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency())));
+        const int hw = std::max(1, std::min(32, static_cast<int>(std::thread::hardware_concurrency())));
         const int n_threads = (static_cast<int64_t>(N) * K >= 1048576) ? std::min(hw, N) : 1;
         auto worker = [&](int row0, int row1) {
             for (int n = row0; n < row1; ++n) {
@@ -1665,15 +1985,33 @@ bool DFlash2DraftModel::Load(Context& ctx,
         return out;
     };
 
+    const bool use_prequant = options.cpu_prequant && options.cpu_prequant->valid &&
+                              !cfg.is_fractional_q4 &&
+                              options.cpu_prequant->model_dir == model_dir &&
+                              options.cpu_prequant->quant_mode == options.quant_mode &&
+                              options.cpu_prequant->bf16_scales == options.nf4_bf16_scales;
+    auto take_prequant = [&](const std::string& base,
+                             std::vector<uint8_t>& packed,
+                             std::vector<float>& scales) -> bool {
+        if (!use_prequant) return false;
+        auto it = options.cpu_prequant->entries.find(base);
+        if (it == options.cpu_prequant->entries.end()) return false;
+        packed = std::move(it->second.packed);
+        scales = std::move(it->second.absmax);
+        return true;
+    };
+
     auto upload_nf4 = [&](const std::string& base, int N, int K) -> Nf4LinearWeight {
-        std::vector<uint16_t> bf16_owned;
-        const uint16_t* src_ptr = load_linear_bf16_host(base, N, K, bf16_owned);
         std::vector<uint8_t> packed;
         std::vector<float> absmax_f32;
-        if (use_int4sym) {
-            quantize_rows_int4sym(src_ptr, N, K, packed, absmax_f32);
-        } else {
-            quantize_rows_nf4(src_ptr, N, K, packed, absmax_f32);
+        if (!take_prequant(base, packed, absmax_f32)) {
+            std::vector<uint16_t> bf16_owned;
+            const uint16_t* src_ptr = load_linear_bf16_host(base, N, K, bf16_owned);
+            if (use_int4sym) {
+                quantize_rows_int4sym(src_ptr, N, K, packed, absmax_f32);
+            } else {
+                quantize_rows_nf4(src_ptr, N, K, packed, absmax_f32);
+            }
         }
         Nf4LinearWeight out;
         out.out_features = N;
@@ -1698,17 +2036,19 @@ bool DFlash2DraftModel::Load(Context& ctx,
 
     auto upload_gate_up_nf4 = [&](const std::string& gate_base, const std::string& up_base,
                                   int inter, int hidden) -> Nf4LinearWeight {
-        std::vector<uint16_t> g_owned, u_owned;
-        const uint16_t* g_ptr = load_linear_bf16_host(gate_base, inter, hidden, g_owned);
-        const uint16_t* u_ptr = load_linear_bf16_host(up_base, inter, hidden, u_owned);
         std::vector<uint8_t> g_p, u_p;
         std::vector<float> g_s, u_s;
-        if (use_int4sym) {
-            quantize_rows_int4sym(g_ptr, inter, hidden, g_p, g_s);
-            quantize_rows_int4sym(u_ptr, inter, hidden, u_p, u_s);
-        } else {
-            quantize_rows_nf4(g_ptr, inter, hidden, g_p, g_s);
-            quantize_rows_nf4(u_ptr, inter, hidden, u_p, u_s);
+        if (!take_prequant(gate_base, g_p, g_s)) {
+            std::vector<uint16_t> g_owned;
+            const uint16_t* g_ptr = load_linear_bf16_host(gate_base, inter, hidden, g_owned);
+            if (use_int4sym) quantize_rows_int4sym(g_ptr, inter, hidden, g_p, g_s);
+            else quantize_rows_nf4(g_ptr, inter, hidden, g_p, g_s);
+        }
+        if (!take_prequant(up_base, u_p, u_s)) {
+            std::vector<uint16_t> u_owned;
+            const uint16_t* u_ptr = load_linear_bf16_host(up_base, inter, hidden, u_owned);
+            if (use_int4sym) quantize_rows_int4sym(u_ptr, inter, hidden, u_p, u_s);
+            else quantize_rows_nf4(u_ptr, inter, hidden, u_p, u_s);
         }
         const size_t half_p = g_p.size();
         const size_t half_s = g_s.size();

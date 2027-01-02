@@ -1520,7 +1520,22 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     buf_.scores_placeholder = Tensor::allocate(ctx, {1}, aila::DType::f32);
 
     runtime_seq_capacity_ = 0;
-    ensure_runtime_buffers(ctx, 1);
+    const int env_micro_chunk = aila::env::read_int_raw("AILA_PP_PREFILL_MICRO_CHUNK", -1);
+    const int default_presize = (env_micro_chunk > 0) ? env_micro_chunk : 768;
+    const int presize_env = aila::env::read_int_raw("AILA_MUSE_PRESIZE_ROWS", default_presize);
+    const int presize_rows = (presize_env > 0)
+        ? std::min(max_seq_len_, std::min(prefill_row_chunk_cap(), std::max(16, presize_env)))
+        : 1;
+    ensure_runtime_buffers(ctx, presize_rows, presize_rows);
+    if (presize_rows > 16) {
+        const int presize_kv = std::min(
+            max_seq_len_,
+            ((cfg.sliding_window > 0 ? cfg.sliding_window : 2048) + presize_rows));
+        ensure_prefill_workspace(ctx, presize_rows, presize_kv);
+        if (stage_cfg_.is_last_stage()) {
+            ensure_verify_logits(ctx, 16);
+        }
+    }
 
     const bool compact_absmax = aila::env::read_flag("AILA_MUSE_BF16_ABSMAX", true);
     int compacted_projs = 0;
@@ -3332,14 +3347,20 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
         }
     }
     pp_transport_->ResetAbort();
+    last_prefill_processed_ = static_cast<size_t>(count);
+    static const bool s_intra_yield = aila::env::read_flag("AILA_PREFILL_INTRA_YIELD", true);
+    const std::atomic<bool>* yield_flag = s_intra_yield ? prefill_yield_flag_ : nullptr;
+    std::atomic<int> stop_at_chunk{-1};
 
     for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
         auto* peer_sess = session.peer_sessions_[p].get();
         pp_peers_[p].worker->Submit([this, p, peer_sess, num_chunks, count, micro_chunk,
-                                     base_start, H, use_wire_i8, chunk_lens]() {
+                                     base_start, H, use_wire_i8, chunk_lens, &stop_at_chunk]() {
             auto& st = pp_peers_[p];
             try {
                 for (int c = 0; c < num_chunks; ++c) {
+                    const int stop_c = stop_at_chunk.load(std::memory_order_acquire);
+                    if (stop_c >= 0 && c > stop_c) break;
                     const int offset = pp_prefill_chunk_offset(chunk_lens, micro_chunk, c);
                     const int chunk_len = pp_prefill_chunk_len(chunk_lens, micro_chunk, count, c);
                     const uint32_t slot = static_cast<uint32_t>(c & 1);
@@ -3437,6 +3458,11 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
                 throw;
             }
             dflash2_capture_.aux_row_offset = saved_head_aux_off;
+            const bool yield_now = yield_flag && (c + 1 < num_chunks) &&
+                                   yield_flag->load(std::memory_order_acquire);
+            if (yield_now) {
+                stop_at_chunk.store(c, std::memory_order_release);
+            }
             aila::multigpu::TransferMeta meta{};
             meta.rows = chunk_len;
             meta.start_pos = base_start + offset;
@@ -3459,6 +3485,7 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
                 pp_transport_->Send(0, slot, ctx, buf_.hidden.data(), hidden_bytes,
                                     nullptr, 0, meta);
             }
+            if (yield_now) break;
         }
     } catch (...) {
         first_error = std::current_exception();
@@ -3482,18 +3509,31 @@ Tensor& MuseGlimmerBnb4Backend::ForwardPrefillPipelinedHead(
         std::rethrow_exception(first_error);
     }
 
+    const int stop_c = stop_at_chunk.load(std::memory_order_acquire);
+    int processed = count;
+    if (stop_c >= 0 && stop_c < num_chunks) {
+        processed = pp_prefill_chunk_offset(chunk_lens, micro_chunk, stop_c) +
+                    pp_prefill_chunk_len(chunk_lens, micro_chunk, count, stop_c);
+    }
+    last_prefill_processed_ = static_cast<size_t>(processed);
     auto& tail = pp_peers_.back();
-    const std::size_t logit_bytes =
-        static_cast<std::size_t>(cfg_.vocab_size) * sizeof(bf16);
-    ctx.clear_precomputed_argmax();
-    tail.backend->mark_sycl_dirty();
-    mark_sycl_dirty();
-    pp_transport_->CopyDeviceToDevice(*tail.ctx, tail.backend->StageLogitsData(),
-                                      ctx, buf_.logits.data(), logit_bytes);
+    if (processed == count) {
+        const std::size_t logit_bytes =
+            static_cast<std::size_t>(cfg_.vocab_size) * sizeof(bf16);
+        ctx.clear_precomputed_argmax();
+        tail.backend->mark_sycl_dirty();
+        mark_sycl_dirty();
+        pp_transport_->CopyDeviceToDevice(*tail.ctx, tail.backend->StageLogitsData(),
+                                          ctx, buf_.logits.data(), logit_bytes);
+    }
     // Commit point: every stage moves its KV length together.
-    session.advance(count);
+    session.advance(processed);
     for (std::size_t p = 0; p < pp_peers_.size(); ++p) {
-        session.peer_sessions_[p]->advance(count);
+        session.peer_sessions_[p]->advance(processed);
+    }
+    if (processed < count) {
+        AILA_LOG_INFO("[MuseGlimmer PP] Intra-prefill yield at %d/%d tokens (chunk %d/%d)",
+                      processed, count, stop_c + 1, num_chunks);
     }
     logitsView_ = Tensor::view(ctx, buf_.logits.data(),
                                {1, static_cast<int64_t>(cfg_.vocab_size)});

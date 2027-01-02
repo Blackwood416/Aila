@@ -1294,7 +1294,8 @@ bool MuseGlimmerBnb4Backend::TryForwardL0VerifyStage(Context& ctx, Session& sess
         slot = static_cast<int>(victim);
         AILA_LOG_INFO("[MuseGlimmer L0Verify] compiled stage layers=[%d,%d) rows=%d input_hidden=%d emit_logits=%d capture=%d head=%s",
                       l_begin, l_end, rows, input_is_hidden ? 1 : 0, emit_logits ? 1 : 0,
-                      dflash_capture ? 1 : 0, lm_head_nf4_enabled_ ? "nf4" : "q8");
+                      dflash_capture ? 1 : 0,
+                      lm_head_int4sym_enabled_ ? "int4sym" : (lm_head_nf4_enabled_ ? "nf4" : "q8"));
     }
 
     auto& active = plan.entries[static_cast<size_t>(slot)];
@@ -1840,7 +1841,7 @@ bool MuseGlimmerBnb4Backend::TryForwardL0BatchStage(
         AILA_LOG_INFO("[MuseGlimmer L0Batch] compiled stage layers=[%d,%d) B=%d input_hidden=%d emit_logits=%d full_int8=%d head=%s",
                       l_begin, l_end, B, inputIsHidden ? 1 : 0, emitLogits ? 1 : 0,
                       full_int8 ? 1 : 0,
-                      lm_head_nf4_enabled_ ? "nf4" : "q8");
+                      lm_head_int4sym_enabled_ ? "int4sym" : (lm_head_nf4_enabled_ ? "nf4" : "q8"));
     }
 
     auto& active = plan.entries[static_cast<size_t>(slot)];

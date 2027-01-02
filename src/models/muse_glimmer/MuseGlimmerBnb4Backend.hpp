@@ -436,6 +436,9 @@ public:
     void CompactTreeKvLocalStage(Session& session, int startPos, int commitLen, const int8_t* path);
     void SetTreeVerifyCtrlAllStages(const ops::MuseTreeVerifyCtrl* ctrl) noexcept;
     int TruncateLocalStage(Session& session, int newLength);
+    // Optional cooperative intra-prefill yield checked between PP micro-chunks.
+    void SetPrefillYieldFlag(const std::atomic<bool>* flag) noexcept { prefill_yield_flag_ = flag; }
+    size_t LastPrefillProcessed() const noexcept { return last_prefill_processed_; }
     void Reset(Session& session);
     // Returns the restored length. Invalid lengths leave the Session intact.
     int Truncate(Session& session, int newLength);
@@ -835,4 +838,6 @@ private:
     std::unique_ptr<aila::vision::IVisionEncoder> vision_encoder_;
     bool vision_enabled_ = false;
     int vision_image_token_id_ = -1;
+    const std::atomic<bool>* prefill_yield_flag_ = nullptr;
+    size_t last_prefill_processed_ = 0;
 };
