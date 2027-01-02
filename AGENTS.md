@@ -59,7 +59,7 @@ pwsh -NoProfile -File tools/server/build.ps1
 pwsh -NoProfile -File tools/server/build.ps1 -SkipDependencies
 ```
 Artifacts produced in `build-refactor-server/`:
-- `AilaServer.exe`: High-concurrency Drogon-based HTTP/SSE OpenAI-compatible server (pure MSVC C++17, zero SYCL/Aurex/Level Zero linkage), linked against the `AilaServerCore` static library (`tools/server/CMakeLists.txt`, encapsulating server config, telemetry, worker pool, request runner, HTTP route registry, media worker/job tracking, and env catalog) plus `AilaServerChat` and `AilaServerTui`.
+- `AilaServer.exe`: High-concurrency Drogon-based HTTP/SSE OpenAI-compatible server (pure MSVC C++17, zero SYCL/Aurex/Level Zero linkage), linked against the `AilaServerCore` static library (`tools/server/CMakeLists.txt`, encapsulating server config, telemetry, worker pool, request runner, HTTP route registry, media worker/job tracking, and env catalog) plus `AilaServerChatCodec` (layering `AilaServerChatJinja` and `AilaServerTraceProfile`) and `AilaServerTui`.
 
 ---
 

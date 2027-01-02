@@ -352,4 +352,95 @@ foreach(factory_owned_src IN ITEMS
     endif()
 endforeach()
 
+# 11. Verify standalone server target layering and link boundaries in tools/server/CMakeLists.txt.
+string(REGEX REPLACE "#[^\n]*" "" SERVER_NO_COMMENTS "${SERVER_CONTENT}")
+
+aila_assert_not_matches("${SERVER_NO_COMMENTS}" "AilaServerChat([^A-Za-z0-9_]|$)"
+    "tools/server/CMakeLists.txt must not reference the legacy fused AilaServerChat target")
+
+aila_extract_target_block(server_trace_profile_def "${SERVER_NO_COMMENTS}"
+    "add_library\\([ \t\r\n]*AilaServerTraceProfile[ \t\r\n]+[^)]*\\)" AilaServerTraceProfile)
+aila_assert_matches("${server_trace_profile_def}" "src/base/Profiling\\.cpp"
+    "AilaServerTraceProfile must own src/base/Profiling.cpp")
+string(REGEX MATCHALL "target_link_libraries\\([ \t\r\n]*AilaServerTraceProfile[ \t\r\n]+[^)]*\\)"
+    server_trace_profile_links_list "${SERVER_NO_COMMENTS}")
+string(JOIN "\n" server_trace_profile_links ${server_trace_profile_links_list})
+aila_assert_not_matches("${server_trace_profile_links}" "AilaServerClient"
+    "AilaServerTraceProfile must not link AilaServerClient")
+aila_assert_not_matches("${server_trace_profile_links}" "AilaServerChatCodec"
+    "AilaServerTraceProfile must not link AilaServerChatCodec")
+aila_assert_not_matches("${server_trace_profile_links}" "JsonCpp"
+    "AilaServerTraceProfile must not link JsonCpp")
+
+aila_extract_target_block(server_chat_jinja_def "${SERVER_NO_COMMENTS}"
+    "aila_define_chat_target\\([^)]*TARGET_NAME[ \t\r\n]+AilaServerChatJinja[^)]*\\)" AilaServerChatJinja)
+aila_assert_not_matches("${server_chat_jinja_def}" "EXTRA_SOURCES"
+    "AilaServerChatJinja must not pass EXTRA_SOURCES")
+aila_assert_matches("${server_chat_jinja_def}" "LINK_LIBRARIES[ \t\r\n]+AilaServerSimdjson"
+    "AilaServerChatJinja must link AilaServerSimdjson")
+aila_assert_not_matches("${server_chat_jinja_def}" "AilaServerClient"
+    "AilaServerChatJinja must not link AilaServerClient")
+aila_assert_not_matches("${server_chat_jinja_def}" "JsonCpp"
+    "AilaServerChatJinja must not link JsonCpp")
+string(REGEX MATCHALL "target_link_libraries\\([ \t\r\n]*AilaServerChatJinja[ \t\r\n]+[^)]*\\)"
+    server_chat_jinja_extra_links_list "${SERVER_NO_COMMENTS}")
+string(JOIN "\n" server_chat_jinja_extra_links ${server_chat_jinja_extra_links_list})
+aila_assert_not_matches("${server_chat_jinja_extra_links}" "AilaServerClient"
+    "AilaServerChatJinja must not link AilaServerClient via target_link_libraries")
+aila_assert_not_matches("${server_chat_jinja_extra_links}" "JsonCpp"
+    "AilaServerChatJinja must not link JsonCpp via target_link_libraries")
+
+aila_extract_target_block(server_chat_codec_def "${SERVER_NO_COMMENTS}"
+    "add_library\\([ \t\r\n]*AilaServerChatCodec[ \t\r\n]+[^)]*\\)" AilaServerChatCodec)
+foreach(codec_src IN ITEMS
+    src/server/ServerJson.cpp
+    src/server/ChatCodec.cpp
+    src/server/ChatRequestParser.cpp
+    src/server/ChatOutputStream.cpp
+    src/utils/Tokenizer.cpp)
+    string(REPLACE "." "\\." codec_src_regex "${codec_src}")
+    aila_assert_matches("${server_chat_codec_def}" "${codec_src_regex}"
+        "AilaServerChatCodec must own ${codec_src}")
+endforeach()
+aila_extract_target_block(server_chat_codec_links "${SERVER_NO_COMMENTS}"
+    "target_link_libraries\\([ \t\r\n]*AilaServerChatCodec[ \t\r\n]+[^)]*\\)" AilaServerChatCodec)
+foreach(codec_dep IN ITEMS
+    AilaServerChatJinja
+    AilaServerTraceProfile
+    AilaServerClient
+    JsonCpp::JsonCpp
+    AilaServerBuildOptions)
+    aila_assert_matches("${server_chat_codec_links}" "${codec_dep}"
+        "AilaServerChatCodec must link ${codec_dep}")
+endforeach()
+
+aila_extract_target_block(server_portable_tests_def "${SERVER_NO_COMMENTS}"
+    "aila_define_portable_host_tests\\([^)]*\\)" aila_define_portable_host_tests)
+aila_assert_matches("${server_portable_tests_def}" "CHAT_TARGET[ \t\r\n]+AilaServerChatJinja([^A-Za-z0-9_]|$)"
+    "tools/server/CMakeLists.txt aila_define_portable_host_tests() must pass CHAT_TARGET AilaServerChatJinja")
+
+aila_extract_target_block(server_fake_worker_def "${SERVER_NO_COMMENTS}"
+    "aila_define_fake_inference_worker_target\\([^)]*TARGET_NAME[ \t\r\n]+AilaFakeInferenceWorker[^)]*\\)" AilaFakeInferenceWorker)
+aila_assert_matches("${server_fake_worker_def}" "EXTRA_LINK_LIBRARIES[ \t\r\n]+AilaServerTraceProfile([^A-Za-z0-9_]|$)"
+    "AilaFakeInferenceWorker must link AilaServerTraceProfile via EXTRA_LINK_LIBRARIES")
+aila_assert_not_matches("${server_fake_worker_def}" "AilaServerChat([^A-Za-z0-9_]|$)"
+    "AilaFakeInferenceWorker must not link AilaServerChat")
+aila_assert_not_matches("${server_fake_worker_def}" "AilaServerChatCodec"
+    "AilaFakeInferenceWorker must not link AilaServerChatCodec")
+aila_assert_not_matches("${server_fake_worker_def}" "AilaServerClient"
+    "AilaFakeInferenceWorker must not link AilaServerClient")
+aila_assert_not_matches("${server_fake_worker_def}" "JsonCpp"
+    "AilaFakeInferenceWorker must not link JsonCpp")
+string(REGEX MATCHALL "target_link_libraries\\([ \t\r\n]*AilaFakeInferenceWorker[ \t\r\n]+[^)]*\\)"
+    server_fake_worker_extra_links_list "${SERVER_NO_COMMENTS}")
+string(JOIN "\n" server_fake_worker_extra_links ${server_fake_worker_extra_links_list})
+aila_assert_not_matches("${server_fake_worker_extra_links}" "AilaServerChat([^A-Za-z0-9_]|$)"
+    "AilaFakeInferenceWorker must not link AilaServerChat via target_link_libraries")
+aila_assert_not_matches("${server_fake_worker_extra_links}" "AilaServerChatCodec"
+    "AilaFakeInferenceWorker must not link AilaServerChatCodec via target_link_libraries")
+aila_assert_not_matches("${server_fake_worker_extra_links}" "AilaServerClient"
+    "AilaFakeInferenceWorker must not link AilaServerClient via target_link_libraries")
+aila_assert_not_matches("${server_fake_worker_extra_links}" "JsonCpp"
+    "AilaFakeInferenceWorker must not link JsonCpp via target_link_libraries")
+
 message(STATUS "LayeredSublibsTopologyTests PASS")

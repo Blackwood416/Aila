@@ -189,20 +189,33 @@ aila_define_inference_client_target(
     OPTIONS_VISIBILITY PUBLIC
 )
 
+add_library(AilaServerTraceProfile STATIC
+    "${AILA_REPO_ROOT}/src/base/Profiling.cpp")
+target_include_directories(AilaServerTraceProfile PUBLIC
+    "${AILA_REPO_ROOT}/include"
+    "${AILA_REPO_ROOT}/src")
+target_link_libraries(AilaServerTraceProfile PUBLIC AilaServerBuildOptions Threads::Threads)
+
 aila_define_chat_target(
     REPO_ROOT "${AILA_REPO_ROOT}"
-    TARGET_NAME AilaServerChat
-    EXTRA_SOURCES
-        src/server/ServerJson.cpp
-        src/server/ChatCodec.cpp
-        src/server/ChatRequestParser.cpp
-        src/server/ChatOutputStream.cpp
-        src/utils/Tokenizer.cpp
-        src/base/Profiling.cpp
-    LINK_LIBRARIES AilaServerClient JsonCpp::JsonCpp
+    TARGET_NAME AilaServerChatJinja
+    LINK_LIBRARIES AilaServerSimdjson
     OPTIONS_TARGET AilaServerBuildOptions
     OPTIONS_VISIBILITY PUBLIC
 )
+
+add_library(AilaServerChatCodec STATIC
+    "${AILA_REPO_ROOT}/src/server/ServerJson.cpp"
+    "${AILA_REPO_ROOT}/src/server/ChatCodec.cpp"
+    "${AILA_REPO_ROOT}/src/server/ChatRequestParser.cpp"
+    "${AILA_REPO_ROOT}/src/server/ChatOutputStream.cpp"
+    "${AILA_REPO_ROOT}/src/utils/Tokenizer.cpp")
+target_link_libraries(AilaServerChatCodec PUBLIC
+    AilaServerChatJinja
+    AilaServerTraceProfile
+    AilaServerClient
+    JsonCpp::JsonCpp
+    AilaServerBuildOptions)
 
 set(AILA_WEBUI_INPUT_DIR "${AILA_REPO_ROOT}/src/server/webui")
 set(AILA_WEBUI_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -251,7 +264,7 @@ add_library(AilaServerCore STATIC
     "${AILA_REPO_ROOT}/src/server/HttpMediaParsers.cpp"
     "${AILA_REPO_ROOT}/src/server/EnvCatalog.cpp"
     "${AILA_REPO_ROOT}/src/utils/ModelSpec.cpp")
-target_link_libraries(AilaServerCore PUBLIC AilaServerChat Drogon::Drogon)
+target_link_libraries(AilaServerCore PUBLIC AilaServerChatCodec Drogon::Drogon)
 
 add_executable(AilaServer
     "${AILA_REPO_ROOT}/src/server/ServerMain.cpp"
@@ -266,7 +279,7 @@ enable_testing()
 aila_define_portable_host_tests(
     REPO_ROOT "${AILA_REPO_ROOT}"
     OPTIONS_TARGET AilaServerBuildOptions
-    CHAT_TARGET AilaServerChat
+    CHAT_TARGET AilaServerChatJinja
     PROTOCOL_TARGET AilaServerProtocol
 )
 if(WIN32)
@@ -278,7 +291,7 @@ set_tests_properties(AilaServerChannelTests PROPERTIES LABELS "cpu;server;transp
 endif()
 
 add_executable(AilaServerChatTests "${AILA_REPO_ROOT}/tests/server/ChatCodecTests.cpp")
-target_link_libraries(AilaServerChatTests PRIVATE AilaServerChat)
+target_link_libraries(AilaServerChatTests PRIVATE AilaServerChatCodec)
 add_test(NAME AilaServerChatTests COMMAND AilaServerChatTests)
 set_tests_properties(AilaServerChatTests PROPERTIES LABELS "cpu;server;chat" TIMEOUT 60)
 
@@ -347,7 +360,7 @@ if(NOT WIN32)
         REPO_ROOT "${AILA_REPO_ROOT}"
         TARGET_NAME AilaFakeInferenceWorker
         WORKER_CORE_TARGET AilaServerWorkerCore
-        EXTRA_LINK_LIBRARIES AilaServerChat
+        EXTRA_LINK_LIBRARIES AilaServerTraceProfile
         BUILD_ID "${AILA_WORKER_BUILD_ID}"
         OPTIONS_TARGET AilaServerBuildOptions
     )
