@@ -3,6 +3,7 @@
 #include "models/DecodeWindowTypes.hpp"
 
 #include "DFlash2Config.hpp"
+#include "SuffixDrafter.hpp"
 #include "core/Context.hpp"
 #include "core/Tensor.hpp"
 #include "ops/Ops.hpp"
@@ -163,6 +164,7 @@ public:
         // C1l: Host-side token history for zero-VRAM Prompt Lookup inside DFlash-2.
         // lookup_tokens[i] mirrors KV position i (0 <= i < prefix_len).
         std::vector<int32_t> lookup_tokens;
+        aila::spec::SuffixDrafter suffix_drafter;
         int lookup_cooldown = 0;
         // C10-2: Single-slot speculative Stage 0 prefetch on confident Prompt Lookup streaks.
         int lookup_full_streak = 0;
@@ -183,6 +185,7 @@ public:
         void Reset() noexcept {
             prefix_len = 0;
             lookup_tokens.clear();
+            suffix_drafter.reset();
             lookup_cooldown = 0;
             lookup_full_streak = 0;
             ClearSpecS0();
@@ -192,6 +195,7 @@ public:
             if (static_cast<size_t>(new_len) < lookup_tokens.size()) {
                 lookup_tokens.resize(static_cast<size_t>(new_len));
             }
+            suffix_drafter.truncate(new_len);
             lookup_cooldown = 0;
             lookup_full_streak = 0;
             ClearSpecS0();
@@ -201,6 +205,7 @@ public:
             const size_t need = static_cast<size_t>(start_pos) + static_cast<size_t>(count);
             if (start_pos == 0) {
                 lookup_tokens.assign(toks, toks + count);
+                suffix_drafter.record(0, toks, count, /*is_prompt=*/true);
                 return;
             }
             if (static_cast<size_t>(start_pos) <= lookup_tokens.size()) {
@@ -208,6 +213,7 @@ public:
                 for (int i = 0; i < count; ++i) {
                     lookup_tokens[static_cast<size_t>(start_pos + i)] = toks[i];
                 }
+                suffix_drafter.record(start_pos, toks, count, /*is_prompt=*/false);
             }
         }
     };

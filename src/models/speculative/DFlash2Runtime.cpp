@@ -4258,8 +4258,11 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
 
     // C10-2: Consume a prefetched speculative Stage 0 block (if valid & matching anchor)
     // when in a confident 15/15 Prompt Lookup streak on PP=2 greedy decode.
+    // Disabled by default: advancing Stage 0 ahead of Stage 1 violates
+    // Session::ForwardWindow's committed-length invariant (after == before + consumedInputs)
+    // on PP=2 server runs.
     static const int s_lookup_spec_s0 =
-        aila::env::read_int_raw("AILA_MUSE_LOOKUP_SPEC_S0", 1);
+        aila::env::read_int_raw("AILA_MUSE_LOOKUP_SPEC_S0", 0);
     bool consumed_spec_s0 = false;
     uint32_t cur_spec_slot = 0u;
     int lookup_best_pos = -1;
@@ -4307,6 +4310,8 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
     // skip the ~16 ms drafter and verify the copied continuation directly.
     static const int s_muse_prompt_lookup =
         aila::env::read_int_raw("AILA_MUSE_PROMPT_LOOKUP", 1);
+    static const bool s_muse_suffix_drafter =
+        aila::env::read_flag("AILA_MUSE_SUFFIX_DRAFTER", true);
     static const int s_muse_lookup_min_ngram =
         std::clamp(aila::env::read_int_raw("AILA_MUSE_LOOKUP_MIN_NGRAM", 4), 2, 16);
     static const int s_muse_lookup_max_ngram =
@@ -4318,6 +4323,30 @@ DFlash2StepResult DFlash2Runtime::StepMuse(
         start_pos > 0 && static_cast<size_t>(start_pos) <= state.lookup_tokens.size()) {
         if (state.lookup_cooldown > 0) {
             state.lookup_cooldown -= 1;
+        } else if (s_muse_suffix_drafter && state.suffix_drafter.size() == static_cast<size_t>(start_pos)) {
+            const int min_avail = 4;
+            int match_len = 0;
+            int match_end = -1;
+            bool hit_rename = false;
+            std::vector<int32_t> tmp(static_cast<size_t>(B - 1), anchor_token);
+            const int avail = state.suffix_drafter.propose_after(
+                &anchor_token, 1, B - 1, tmp.data(), &match_len, &match_end, &hit_rename);
+            if (match_len >= s_muse_lookup_min_ngram && avail >= min_avail) {
+                proposals.resize(static_cast<size_t>(B - 1), anchor_token);
+                for (int j = 0; j < avail; ++j) {
+                    proposals[static_cast<size_t>(j)] = tmp[static_cast<size_t>(j)];
+                }
+                for (int j = avail; j < B - 1; ++j) {
+                    proposals[static_cast<size_t>(j)] = tmp[static_cast<size_t>(j % avail)];
+                }
+                used_prompt_lookup = true;
+                used_l0_draft = true;
+                lookup_best_pos = hit_rename ? -1 : match_end;
+                t1 = Clock::now();
+                t2 = t1;
+                t3 = t1;
+                t4 = t1;
+            }
         } else {
             const auto& hist = state.lookup_tokens;
             const int end_pos = start_pos;
@@ -4846,6 +4875,8 @@ void DFlash2Runtime::DraftMuseSpecPingPong(
 
     static const int s_muse_prompt_lookup =
         aila::env::read_int_raw("AILA_MUSE_PROMPT_LOOKUP", 1);
+    static const bool s_muse_suffix_drafter =
+        aila::env::read_flag("AILA_MUSE_SUFFIX_DRAFTER", true);
     static const int s_muse_lookup_min_ngram =
         std::clamp(aila::env::read_int_raw("AILA_MUSE_LOOKUP_MIN_NGRAM", 4), 2, 16);
     static const int s_muse_lookup_max_ngram =
@@ -4857,6 +4888,23 @@ void DFlash2Runtime::DraftMuseSpecPingPong(
         start_pos > 0 && static_cast<size_t>(start_pos) <= state.lookup_tokens.size()) {
         if (state.lookup_cooldown > 0) {
             state.lookup_cooldown -= 1;
+        } else if (s_muse_suffix_drafter && state.suffix_drafter.size() == static_cast<size_t>(start_pos)) {
+            const int min_avail = 4;
+            int match_len = 0;
+            std::vector<int32_t> tmp(static_cast<size_t>(B - 1), anchor_token);
+            const int avail = state.suffix_drafter.propose_after(
+                &anchor_token, 1, B - 1, tmp.data(), &match_len);
+            if (match_len >= s_muse_lookup_min_ngram && avail >= min_avail) {
+                proposals.resize(static_cast<size_t>(B - 1), anchor_token);
+                for (int j = 0; j < avail; ++j) {
+                    proposals[static_cast<size_t>(j)] = tmp[static_cast<size_t>(j)];
+                }
+                for (int j = avail; j < B - 1; ++j) {
+                    proposals[static_cast<size_t>(j)] = tmp[static_cast<size_t>(j % avail)];
+                }
+                used_prompt_lookup = true;
+                used_l0_draft = true;
+            }
         } else {
             const auto& hist = state.lookup_tokens;
             const int end_pos = start_pos;
@@ -5797,6 +5845,7 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchStageTailAndDra
         const bool can_batch_draft = draft_.SupportsBatchDraft() && muse_embed_via_host_ &&
                                      muse_mask_embeds_cached_ && head_target.embed_host_.valid();
         static const int s_pl_en = aila::env::read_int_raw("AILA_MUSE_PROMPT_LOOKUP", 1);
+        static const bool s_pl_suffix = aila::env::read_flag("AILA_MUSE_SUFFIX_DRAFTER", true);
         static const int s_pl_min = std::clamp(aila::env::read_int_raw("AILA_MUSE_LOOKUP_MIN_NGRAM", 4), 2, 16);
         static const int s_pl_max = std::clamp(aila::env::read_int_raw("AILA_MUSE_LOOKUP_MAX_NGRAM", 8), s_pl_min, 32);
         static const int s_pl_win = std::max(64, aila::env::read_int_raw("AILA_MUSE_LOOKUP_WINDOW", 4096));
@@ -5809,13 +5858,27 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchStageTailAndDra
             const auto* ns = next_samplings[s];
             const bool do_sample = (ns != nullptr && ns->do_sample && ns->rng != nullptr);
             bool hit_lookup = false;
+            bool hit_suffix = false;
             int pl_best_pos = -1;
             int pl_best_len = 0;
+            std::vector<int32_t> suffix_tmp;
+            int suffix_avail = 0;
             if (can_batch_draft && draft_indices.size() >= 2 && s_pl_en > 0 && !do_sample && B >= 5) {
                 const int sp = sctx.muse_session->PipelineTailLength();
                 const auto& hist = sctx.state->lookup_tokens;
                 if (sctx.state->lookup_cooldown > 0) {
                     sctx.state->lookup_cooldown -= 1;
+                } else if (s_pl_suffix && hist.size() >= static_cast<size_t>(s_pl_min) &&
+                           sp > 0 && static_cast<size_t>(sp) <= hist.size() &&
+                           sctx.state->suffix_drafter.size() == static_cast<size_t>(sp)) {
+                    const int min_avail = 4;
+                    suffix_tmp.assign(static_cast<size_t>(B - 1), res.next_anchor);
+                    suffix_avail = sctx.state->suffix_drafter.propose_after(
+                        &res.next_anchor, 1, B - 1, suffix_tmp.data(), &pl_best_len);
+                    if (pl_best_len >= s_pl_min && suffix_avail >= min_avail) {
+                        hit_lookup = true;
+                        hit_suffix = true;
+                    }
                 } else if (hist.size() >= static_cast<size_t>(s_pl_min) &&
                            sp > 0 && static_cast<size_t>(sp) <= hist.size()) {
                     const int min_avail = 4;
@@ -5840,16 +5903,25 @@ std::vector<DFlash2StepResult> DFlash2Runtime::RunMuseVerifyBatchStageTailAndDra
                 }
             }
             if (hit_lookup) {
-                const int sp = sctx.muse_session->PipelineTailLength();
-                const auto& hist = sctx.state->lookup_tokens;
-                const int avail = std::min(B - 1, sp - 1 - pl_best_pos);
                 sctx.anchor_token = res.next_anchor;
                 sctx.verify_ids.assign(static_cast<size_t>(B), res.next_anchor);
-                for (int j = 0; j < avail; ++j) {
-                    sctx.verify_ids[static_cast<size_t>(j + 1)] = hist[static_cast<size_t>(pl_best_pos + 1 + j)];
-                }
-                for (int j = avail; j < B - 1; ++j) {
-                    sctx.verify_ids[static_cast<size_t>(j + 1)] = hist[static_cast<size_t>(pl_best_pos + 1 + (j % avail))];
+                if (hit_suffix) {
+                    for (int j = 0; j < suffix_avail; ++j) {
+                        sctx.verify_ids[static_cast<size_t>(j + 1)] = suffix_tmp[static_cast<size_t>(j)];
+                    }
+                    for (int j = suffix_avail; j < B - 1; ++j) {
+                        sctx.verify_ids[static_cast<size_t>(j + 1)] = suffix_tmp[static_cast<size_t>(j % suffix_avail)];
+                    }
+                } else {
+                    const int sp = sctx.muse_session->PipelineTailLength();
+                    const auto& hist = sctx.state->lookup_tokens;
+                    const int avail = std::min(B - 1, sp - 1 - pl_best_pos);
+                    for (int j = 0; j < avail; ++j) {
+                        sctx.verify_ids[static_cast<size_t>(j + 1)] = hist[static_cast<size_t>(pl_best_pos + 1 + j)];
+                    }
+                    for (int j = avail; j < B - 1; ++j) {
+                        sctx.verify_ids[static_cast<size_t>(j + 1)] = hist[static_cast<size_t>(pl_best_pos + 1 + (j % avail))];
+                    }
                 }
                 sctx.draft_margins.clear();
                 sctx.draft_dist = {};

@@ -3194,7 +3194,13 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
     }
     WaitPendingL0ContextSync();
 
-    const int B = cfg_.block_size;
+    const int B_full = cfg_.block_size;
+    const int proposals_full = B_full - 1;
+    const int eff_prop_req = (out_prop > 0 && out_prop < proposals_full) ? out_prop : proposals_full;
+    static const bool s_batch_tight_b = aila::env::read_flag("AILA_DF2_BATCH_TIGHT_B", true);
+    const int B = (s_batch_tight_b && eff_prop_req < proposals_full)
+        ? std::min(B_full, std::max(2, ((eff_prop_req + 2) / 2) * 2))
+        : B_full;
     const int M = c * B;
     const int H = cfg_.hidden_size;
     const int I = cfg_.intermediate_size;
@@ -3547,7 +3553,7 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
         ::ops::rms_norm(ctx, batch_h_buf_, final_norm_w_, cfg_.rms_norm_eps, batch_hidden_out_, M, H);
     }
     // Pack the first c * eff_prop prediction rows contiguously in 1 vectorized launch.
-    const int eff_prop = (out_prop > 0 && out_prop < proposals) ? out_prop : proposals;
+    const int eff_prop = eff_prop_req;
     static const bool s_pack_kernel = aila::env::read_flag("AILA_DF2_PACK_KERNEL", true);
     if (s_pack_kernel && ((H & 7) == 0) &&
         ((reinterpret_cast<std::uintptr_t>(batch_hidden_out_.data_as<bf16>()) |
