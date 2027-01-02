@@ -3289,29 +3289,38 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
         off = aila::state::CheckedAddSize(off, bytes);
     }
 
-    // Reset extra snapshot slots on head & peers before restoring RecurrentCheckpoints.
-    auto resetExtraSnapshots = [](Session& s) {
-        for (size_t idx = 1; idx < s.snapshots_.size(); ++idx) {
-            s.snapshots_[idx].length = -1;
+    // Reset all snapshot slots on head & peers before restoring RecurrentCheckpoints.
+    auto resetAllSnapshots = [](Session& s) {
+        for (auto& snap : s.snapshots_) {
+            snap.length = -1;
         }
     };
-    resetExtraSnapshots(session);
+    resetAllSnapshots(session);
     for (size_t p = 0; p < pp_peers_.size() && p < session.peer_sessions_.size(); ++p) {
-        resetExtraSnapshots(*session.peer_sessions_[p]);
+        resetAllSnapshots(*session.peer_sessions_[p]);
     }
+
+    // Reserve slot 0 for currentLength (`valid_toks`) only when all exported checkpoints
+    // still fit in the remaining slots. When `ckCount >= snapshots_.size()`, keep the newest
+    // `snapshots_.size()` checkpoints across slots [0..N-1] so every checkpoint advertised in
+    // the envelope header remains truncatable after restore (matching live pre-export occupancy).
+    bool storeCurrentInSlot0 = !session.snapshots_.empty();
 
     // Restore RecurrentCheckpoints section if present.
     if (const auto* ckSec = reader.FindSection(aila::state::StateSectionKind::RecurrentCheckpoints)) {
         off = 0;
         uint32_t ckCount = 0;
         readPod(*ckSec, ckCount);
-        const size_t maxExtra = session.snapshots_.size() > 1 ? session.snapshots_.size() - 1 : 0;
         if (ckCount > aila::state::kMaxEnvelopeCheckpoints) {
             throw std::invalid_argument("Qwen4Exp snapshot invalid checkpoint count");
         }
-        // Retain the newest `maxExtra` checkpoints (exported in ascending length order).
-        const uint32_t keepStart = (ckCount > static_cast<uint32_t>(maxExtra))
-            ? (ckCount - static_cast<uint32_t>(maxExtra))
+        const size_t totalSlots = session.snapshots_.size();
+        storeCurrentInSlot0 = (totalSlots > 0) && (static_cast<size_t>(ckCount) < totalSlots);
+        const size_t slotBase = storeCurrentInSlot0 ? 1u : 0u;
+        const size_t maxImported = storeCurrentInSlot0 ? (totalSlots - 1u) : totalSlots;
+        // Retain the newest `maxImported` checkpoints (exported in ascending length order).
+        const uint32_t keepStart = (ckCount > static_cast<uint32_t>(maxImported))
+            ? (ckCount - static_cast<uint32_t>(maxImported))
             : 0u;
         constexpr uint64_t kMaxPleConvFloats =
             static_cast<uint64_t>(Qwen4ExpPleState::CONV_STATE_LEN) *
@@ -3326,8 +3335,8 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
                 static_cast<uint64_t>(chdr.ple_conv_floats) > kMaxPleConvFloats) {
                 throw std::invalid_argument("Qwen4Exp snapshot checkpoint header mismatch");
             }
-            const bool store = (c >= keepStart) && (storedIdx < maxExtra);
-            const size_t slotIdx = 1 + storedIdx;
+            const bool store = (c >= keepStart) && (storedIdx < maxImported);
+            const size_t slotIdx = slotBase + storedIdx;
             for (size_t i = 0; i < layers_.size(); ++i) {
                 auto owner = findOwner(static_cast<int>(i));
                 Q4eSnapCheckpointLayerHeader clh{};
@@ -3412,7 +3421,7 @@ int Qwen4ExpBnb4Backend::ImportModelSections(
             sBackend.slot_manager_->UpdateBinding(sSess.slot_handle_, sBackend.MakeSessionSlotBinding(sSess));
         }
         sBackend.SyncSessionSlot(sSess);
-        if (!sSess.snapshots_.empty()) {
+        if (storeCurrentInSlot0 && !sSess.snapshots_.empty()) {
             auto& snap = sSess.snapshots_[0];
             snap.length = valid_toks;
             if (stagePle) snap.ple_snapshot = *stagePle;

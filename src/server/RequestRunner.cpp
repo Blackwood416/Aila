@@ -4354,8 +4354,16 @@ Json::Value RequestRunner::HandleRuntimePrefetch(std::string_view body, int& htt
         return out;
     }
 
+    std::vector<std::filesystem::path> dirs;
+    if (!options_.modelDirectory.empty()) dirs.push_back(options_.modelDirectory);
+    if (const auto dfDir = ReadProcessEnvUtf8("AILA_DFLASH2_MODEL"); dfDir && !dfDir->empty()) {
+        const auto p = std::filesystem::u8path(*dfDir);
+        if (p != options_.modelDirectory) {
+            dirs.push_back(p);
+        }
+    }
     bool alreadyRunning = false;
-    const auto st = weightPrefetcher_.Start(options_.modelDirectory, opts, &alreadyRunning);
+    const auto st = weightPrefetcher_.Start(std::move(dirs), opts, &alreadyRunning);
     httpStatusOut = (st.state == WeightPrefetchState::Running) ? 202 : 200;
     out["already_running"] = alreadyRunning;
     out["prefetch"] = SerializeWeightPrefetchStatus(st);

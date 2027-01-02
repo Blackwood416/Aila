@@ -68,6 +68,14 @@ uint64_t ModelWeightPrefetcher::QueryAvailableHostRamBytes() noexcept {
 WeightPrefetchStatus ModelWeightPrefetcher::Start(const std::filesystem::path& modelDir,
                                                   const WeightPrefetchOptions& opts,
                                                   bool* alreadyRunningOut) {
+    std::vector<std::filesystem::path> dirs;
+    if (!modelDir.empty()) dirs.push_back(modelDir);
+    return Start(std::move(dirs), opts, alreadyRunningOut);
+}
+
+WeightPrefetchStatus ModelWeightPrefetcher::Start(std::vector<std::filesystem::path> modelDirs,
+                                                  const WeightPrefetchOptions& opts,
+                                                  bool* alreadyRunningOut) {
     if (alreadyRunningOut) *alreadyRunningOut = false;
     std::thread staleThread;
     {
@@ -93,7 +101,7 @@ WeightPrefetchStatus ModelWeightPrefetcher::Start(const std::filesystem::path& m
     status_ = WeightPrefetchStatus{};
     status_.state = WeightPrefetchState::Running;
     status_.availRamBytes = QueryAvailableHostRamBytes();
-    worker_ = std::thread(&ModelWeightPrefetcher::RunWorker, this, modelDir, opts);
+    worker_ = std::thread(&ModelWeightPrefetcher::RunWorker, this, std::move(modelDirs), opts);
     return status_;
 }
 
@@ -120,7 +128,7 @@ WeightPrefetchStatus ModelWeightPrefetcher::Snapshot() const {
     return status_;
 }
 
-void ModelWeightPrefetcher::RunWorker(std::filesystem::path modelDir, WeightPrefetchOptions opts) {
+void ModelWeightPrefetcher::RunWorker(std::vector<std::filesystem::path> modelDirs, WeightPrefetchOptions opts) {
     const auto t0 = std::chrono::steady_clock::now();
 #ifdef _WIN32
     // Lower thread priority so background page-cache warming never preempts active GPU tools (e.g. ComfyUI).
@@ -136,37 +144,43 @@ void ModelWeightPrefetcher::RunWorker(std::filesystem::path modelDir, WeightPref
     };
 
     try {
-        std::error_code ec;
-        if (modelDir.empty() || !std::filesystem::exists(modelDir, ec)) {
-            finishWith(WeightPrefetchState::Failed, "Model directory does not exist");
-            return;
-        }
-
         struct ShardFile {
             std::filesystem::path path;
             uint64_t size = 0;
         };
         std::vector<ShardFile> files;
-        if (std::filesystem::is_regular_file(modelDir, ec)) {
-            if (HasSafetensorsExtension(modelDir)) {
-                const uint64_t sz = std::filesystem::file_size(modelDir, ec);
-                if (!ec && sz > 0) files.push_back({modelDir, sz});
-            }
-        } else if (std::filesystem::is_directory(modelDir, ec)) {
-            for (const auto& entry : std::filesystem::directory_iterator(modelDir, ec)) {
-                if (ec) break;
-                if (opts.skipSymlinks && entry.is_symlink(ec)) continue;
-                if (!entry.is_regular_file(ec)) continue;
-                if (!HasSafetensorsExtension(entry.path())) continue;
-                const uint64_t sz = entry.file_size(ec);
-                if (!ec && sz > 0) {
-                    files.push_back({entry.path(), sz});
+        bool anyExistingDir = false;
+        for (const auto& modelDir : modelDirs) {
+            std::error_code ec;
+            if (modelDir.empty() || !std::filesystem::exists(modelDir, ec)) continue;
+            anyExistingDir = true;
+            std::vector<ShardFile> dirFiles;
+            if (std::filesystem::is_regular_file(modelDir, ec)) {
+                if (HasSafetensorsExtension(modelDir)) {
+                    const uint64_t sz = std::filesystem::file_size(modelDir, ec);
+                    if (!ec && sz > 0) dirFiles.push_back({modelDir, sz});
+                }
+            } else if (std::filesystem::is_directory(modelDir, ec)) {
+                for (const auto& entry : std::filesystem::directory_iterator(modelDir, ec)) {
+                    if (ec) break;
+                    if (opts.skipSymlinks && entry.is_symlink(ec)) continue;
+                    if (!entry.is_regular_file(ec)) continue;
+                    if (!HasSafetensorsExtension(entry.path())) continue;
+                    const uint64_t sz = entry.file_size(ec);
+                    if (!ec && sz > 0) {
+                        dirFiles.push_back({entry.path(), sz});
+                    }
                 }
             }
+            std::sort(dirFiles.begin(), dirFiles.end(), [](const ShardFile& a, const ShardFile& b) {
+                return a.path.filename().u8string() < b.path.filename().u8string();
+            });
+            files.insert(files.end(), dirFiles.begin(), dirFiles.end());
         }
-        std::sort(files.begin(), files.end(), [](const ShardFile& a, const ShardFile& b) {
-            return a.path.filename().u8string() < b.path.filename().u8string();
-        });
+        if (!anyExistingDir) {
+            finishWith(WeightPrefetchState::Failed, "Model directory does not exist");
+            return;
+        }
 
         uint64_t totalBytes = 0;
         for (const auto& f : files) totalBytes += f.size;

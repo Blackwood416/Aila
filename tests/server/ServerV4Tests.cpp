@@ -4730,6 +4730,26 @@ void TestModelWeightPrefetcher() {
         Expect(prefetcher.Snapshot().state == WeightPrefetchState::StoppedLowRam,
                "Prefetcher must stop politely with StoppedLowRam when host free RAM is below guard");
     }
+    // Multi-directory prewarm (target model + DFlash2 draft model)
+    {
+        const auto dfDir = tmpDir / "dflash2";
+        std::filesystem::create_directories(dfDir, ec);
+        std::ofstream fdf(dfDir / "draft.safetensors", std::ios::binary);
+        std::string blob(128 * 1024, 'D');
+        fdf.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+        fdf.close();
+        WeightPrefetchOptions multiOpts;
+        multiOpts.minFreeRamBytes = 0;
+        prefetcher.Start(std::vector<std::filesystem::path>{tmpDir, dfDir}, multiOpts);
+        for (int i = 0; i < 200; ++i) {
+            if (prefetcher.Snapshot().state != WeightPrefetchState::Running) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const auto multiSnap = prefetcher.Snapshot();
+        Expect(multiSnap.state == WeightPrefetchState::Completed, "Multi-dir prefetcher must complete");
+        Expect(multiSnap.filesTotal == 3 && multiSnap.filesDone == 3, "Multi-dir prefetcher must cover target + DFlash2 shards");
+        Expect(multiSnap.bytesPrefetched == (512 + 128) * 1024, "Multi-dir prefetcher byte total must match");
+    }
     prefetcher.CancelAndJoin();
     std::filesystem::remove_all(tmpDir, ec);
 }

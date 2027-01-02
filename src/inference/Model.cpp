@@ -2418,19 +2418,52 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
 
             if (specRes.hasMtp || specRes.hasDFlash2) {
                 aila::state::Sha256 dfp;
-                dfp.Update("aila-draft-fp-v1\n");
+                dfp.Update("aila-draft-fp-v2\n");
                 dfp.UpdateU64(specRes.hasMtp ? 1u : 0u);
                 dfp.UpdateU64(specRes.hasDFlash2 ? 1u : 0u);
+                if (specRes.hasMtp) {
+                    const auto* sc = loaded->backend->AsSpeculativeCapability();
+                    dfp.UpdateU64(static_cast<uint64_t>(sc ? sc->MaxMtpWidth() : 0));
+                    dfp.UpdateU64(kvPolicy.use_int8_kv ? 1u : 0u);
+                }
                 dfp.Update(specOpts.dflash2Dir);
                 dfp.Update("|");
                 dfp.Update(aila::env::read_string("AILA_DFLASH2_QUANT", ""));
-                if (!specOpts.dflash2Dir.empty()) {
-                    const auto dPath = std::filesystem::u8path(specOpts.dflash2Dir) / "config.json";
+                if (specRes.hasDFlash2 && !specOpts.dflash2Dir.empty()) {
+                    const auto dDir = std::filesystem::u8path(specOpts.dflash2Dir);
+                    const auto dCfg = dDir / "config.json";
                     std::error_code dec;
-                    if (std::filesystem::is_regular_file(dPath, dec)) {
-                        std::ifstream din(dPath, std::ios::binary);
+                    if (std::filesystem::is_regular_file(dCfg, dec)) {
+                        std::ifstream din(dCfg, std::ios::binary);
                         std::string cfg((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
                         dfp.Update(cfg);
+                    }
+                    std::vector<std::filesystem::path> dShards;
+                    for (const auto& entry : std::filesystem::directory_iterator(dDir, dec)) {
+                        if (dec) break;
+                        if (!entry.is_regular_file(dec)) continue;
+                        if (entry.path().extension().u8string() == ".safetensors") {
+                            dShards.push_back(entry.path());
+                        }
+                    }
+                    std::sort(dShards.begin(), dShards.end());
+                    for (const auto& shard : dShards) {
+                        std::error_code sec;
+                        const auto fsz = std::filesystem::file_size(shard, sec);
+                        if (sec) continue;
+                        dfp.Update(shard.filename().u8string());
+                        dfp.Update("|");
+                        dfp.UpdateU64(static_cast<uint64_t>(fsz));
+                        std::ifstream sin(shard, std::ios::binary);
+                        uint64_t hdrLen = 0;
+                        if (sin.is_open() && sin.read(reinterpret_cast<char*>(&hdrLen), 8)) {
+                            dfp.UpdateU64(hdrLen);
+                            const size_t cap = static_cast<size_t>((std::min<uint64_t>)(hdrLen, 4u << 20));
+                            std::string hdrBuf(cap, '\0');
+                            if (cap > 0 && sin.read(hdrBuf.data(), static_cast<std::streamsize>(cap))) {
+                                dfp.Update(hdrBuf);
+                            }
+                        }
                     }
                 }
                 loaded->draftFingerprintBytes = dfp.FinalBytes();

@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace aila::server {
 
@@ -65,6 +66,10 @@ public:
                                const WeightPrefetchOptions& opts,
                                bool* alreadyRunningOut = nullptr);
 
+    WeightPrefetchStatus Start(std::vector<std::filesystem::path> modelDirs,
+                               const WeightPrefetchOptions& opts,
+                               bool* alreadyRunningOut = nullptr);
+
     // Signals cancellation without blocking.
     void Cancel() noexcept;
 
@@ -77,7 +82,7 @@ public:
     static uint64_t QueryAvailableHostRamBytes() noexcept;
 
 private:
-    void RunWorker(std::filesystem::path modelDir, WeightPrefetchOptions opts);
+    void RunWorker(std::vector<std::filesystem::path> modelDirs, WeightPrefetchOptions opts);
 
     mutable std::mutex mutex_;
     std::thread worker_;
