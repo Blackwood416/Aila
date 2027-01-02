@@ -23,7 +23,7 @@ Multiple concurrent text requests can share a single loaded model instance with 
 
 ## 3. Continuous Decode Batching (`--decode-batch-size 1..4`)
 
-- Enabled via `--decode-batch-size N` (`1..4`) in `AilaServer` or `aila_inference_client_start_with_batching()` in the C ABI (advertised as `continuous_batching_v1`) for `IBatchDecodeCapability` backends: `Qwen3Backend` (`qwen3_nf4`, `qwen3_bf16`), `Qwen35HybridBackend` (`qwen35_nf4`, `qwen35_bf16`), `Qwen4ExpBnb4Backend` (`qwen4exp_nf4`), and `MuseGlimmerBackend` (`muse_glimmer_mlx4`).
+- Enabled via `--decode-batch-size N` (`1..4`) in `AilaServer` or `aila_inference_client_start_with_batching()` in the C ABI (advertised as `continuous_batching_v1`) for `IBatchDecodeCapability` backends: `Qwen3Backend` (`qwen3_nf4`, `qwen3_bf16`), `Qwen35HybridBackend` (`qwen35_nf4`, `qwen35_bf16`), `Qwen4ExpBnb4Backend` (`qwen4exp_nf4`), `MuseGlimmerBackend` (`muse_glimmer_mlx4`), and `MuseGlimmerBnb4Backend` (`muse_glimmer_nf4`).
 - **P3-B Shared Batching Substrate (`src/memory/KvSlotTable.hpp`, `src/memory/BatchSlotManager.hpp`):**
   - `KvSlotTable` (`src/memory/KvSlotTable.hpp`, `KvSlotLayout`) defines model-agnostic KV layer geometry and per-layer access windows (`FullAttention`, `SlidingWindow`, `RecurrentLinear`, `SparseFull`).
   - `BatchSlotManager` (`src/memory/BatchSlotManager.hpp`) owns ABA-safe logical session slot handles (`BatchSlotHandle`), packs active decode rows via `PrepareBatch`, advances slot positions transactionally via `CommitBatch`, caches compiled batch L0 plans with session/slot invalidation via `BatchPlanCache`, and provides consume-once greedy token transfer via `BatchArgmaxBuffer`.

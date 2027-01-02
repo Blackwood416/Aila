@@ -95,6 +95,11 @@ BATCH_DECODE_DOC_MAP: dict[str, dict[str, object]] = {
         "readme_token": "muse_glimmer_mlx4",
         "agents_tokens": ("muse_glimmer_mlx4",),
     },
+    "MuseGlimmerBnb4Backend": {
+        "supported_models_family": "muse_glimmer",
+        "readme_token": "muse_glimmer_nf4",
+        "agents_tokens": ("muse_glimmer_nf4",),
+    },
 }
 
 

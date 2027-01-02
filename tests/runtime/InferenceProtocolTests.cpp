@@ -482,6 +482,7 @@ void TestModelCapabilities() {
     current.emplace_back("qwen3_bf16_bf16_kv");
     current.emplace_back("session_state_transfer_v1");
     current.emplace_back("muse_glimmer_mlx4_bf16_kv");
+    current.emplace_back("muse_glimmer_nf4_bf16_kv");
     current.emplace_back("mistral_large5_mxfp4_bf16_kv");
     current.emplace_back("dory2_bf16_bf16_kv");
     current.emplace_back("dory2_mlx_bf16_kv");
@@ -494,6 +495,7 @@ void TestModelCapabilities() {
            wire::model_capability("qwen4exp_nf4", "bf16") == "qwen4exp_nf4_bf16_kv" &&
            wire::model_capability("qwen4exp_nf4", "int8") == "qwen4exp_nf4_int8_kv" &&
            wire::model_capability("muse_glimmer_mlx4", "bf16") == "muse_glimmer_mlx4_bf16_kv" &&
+           wire::model_capability("muse_glimmer_nf4", "bf16") == "muse_glimmer_nf4_bf16_kv" &&
            wire::model_capability("mistral_large5_mxfp4", "bf16") == "mistral_large5_mxfp4_bf16_kv" &&
            wire::model_capability("dory2_bf16", "bf16") == "dory2_bf16_bf16_kv" &&
            wire::model_capability("dory2_mlx", "bf16") == "dory2_mlx_bf16_kv",

@@ -12,7 +12,7 @@ Aila loads weights directly from standard Hugging Face and ModelScope `safetenso
 
 | Format | Precision / Layout | Loading Mode | Primary Backends | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **bitsandbytes NF4** | 4-bit NormalFloat (`blocksize=64`) | Zero-conversion native load | `qwen3_nf4`, `qwen35_nf4`, `qwen4exp_nf4`, `diffusion_gemma_nf4`, `qwen3_asr`, `qwen3_forced_aligner` | Export custom checkpoints with [`tools/export/export_bnb_nf4.py`](../../tools/export/export_bnb_nf4.py) |
+| **bitsandbytes NF4** | 4-bit NormalFloat (`blocksize=64`) | Zero-conversion native load | `qwen3_nf4`, `qwen35_nf4`, `qwen4exp_nf4`, `muse_glimmer_nf4` (BNB NF4 / `aila_int4sym`), `diffusion_gemma_nf4`, `qwen3_asr`, `qwen3_forced_aligner` | Export custom checkpoints with [`tools/export/export_bnb_nf4.py`](../../tools/export/export_bnb_nf4.py) |
 | **Apple MLX (`affine`)** | 2 / 3 / 4 / 5 / 6 / 8-bit (`gs=64` typical) | Zero-conversion native load | `qwen3_nf4` (auto), `qwen35_nf4` (auto), `qwen4exp_nf4` (auto), `muse_glimmer_mlx4`, `dory2_mlx` | See [MLX Quantization Guide](../models/MLX_Quantization.md) |
 | **Apple MLX (`mxfp4`)** | 4-bit Microscaling FP4 (`gs=32`) | Zero-conversion native load | `mistral_large5_mxfp4` | Block-scaled FP4 weights with UE8M0 scales; see [MLX Quantization Guide](../models/MLX_Quantization.md) |
 | **BF16 / FP16 / FP32** | Unquantized floating-point | Native load | `qwen3_bf16`, `qwen35_bf16`, `dory2_bf16`, `qwen3_asr`, `qwen3_forced_aligner`, `qwen3_tts`, `voxcpm2`, `yolo26` | `yolo26` (FP16) and `voxcpm2` AudioVAE V2 (FP32) require weight preparation scripts |

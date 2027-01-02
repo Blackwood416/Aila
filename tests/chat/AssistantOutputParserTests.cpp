@@ -209,9 +209,9 @@ void run_assistant_output_parser_tests() {
             "</function>",
             call,
             string_params));
-        AILA_CHAT_EXPECT_EQ(
-            call.function.arguments_json,
-            std::string(R"({"text_num":"42","text_bool":"true","text_null":"null","text_json":"{\"k\":1}","line":42})"));
+        const std::string expected_args_json =
+            R"({"text_num":"42","text_bool":"true","text_null":"null","text_json":"{\"k\":1}","line":42})";
+        AILA_CHAT_EXPECT_EQ(call.function.arguments_json, expected_args_json);
     }
 
     // NemoChonk / MistralLarge5 [THINK]...[/THINK]
