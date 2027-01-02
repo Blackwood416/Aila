@@ -119,7 +119,7 @@ Limits extended_generation_v2_limits() noexcept;
 inline constexpr std::string_view kExtendedContextCapability = "extended_context_v1";
 inline constexpr uint32_t kExtendedMaxPromptTokens = 1048576;
 inline constexpr uint32_t kExtendedMaxAttachmentBytes = 4 * 1024 * 1024;
-inline constexpr uint32_t kExtendedMaxPrefillChunkSize = 8192;
+inline constexpr uint32_t kExtendedMaxPrefillChunkSize = 16384;
 inline constexpr uint64_t kExtendedMaxOutstandingTokens =
     4ULL * (kExtendedMaxPromptTokens + kExtendedMaxGeneratedTokensV2);
 inline constexpr uint64_t kExtendedMaxIngressBytes = 32ULL * 1024 * 1024;

@@ -375,7 +375,7 @@ int main(int argc, char** argv) {
             MuseGlimmerBnb4Backend pp_backend;
             aila::DFlash2Runtime pp_rt;
             std::string pp_err;
-            pp_backend.SetPipelineStageConfig(aila::pp::PipelineStageConfig{1, 2, 4, 8, 1});
+            pp_backend.SetPipelineStageSpec(aila::pipeline::PipelineStageSpec{1, 2, 0, 4, 8, 1});
             const bool pp_ok = pp_rt.InitMuse(ctx, pp_backend, draftDir, opts, &pp_err);
             check(!pp_ok && pp_err.find("pipeline head stage") != std::string::npos,
                   "InitMuse rejects a non-head pipeline follower stage: " + pp_err);

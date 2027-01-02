@@ -812,6 +812,32 @@ void parse_diffusion_gemma_generation_config(const std::string& model_dir,
     }
 }
 
+void parse_muse_glimmer_generation_config(const std::string& model_dir,
+                                          ModelSpec& spec) {
+    auto& cfg = spec.muse_glimmer;
+    const std::string text = read_text_file(model_dir + "/generation_config.json");
+    if (text.empty()) return;
+
+    try {
+        simdjson::dom::parser parser;
+        simdjson::dom::element root = parser.parse(text);
+
+        std::vector<int> generation_eos;
+        if (!read_int64_array(root, "eos_token_id", generation_eos)) {
+            return;
+        }
+        for (int id : generation_eos) {
+            if (id < 0) continue;
+            if (std::find(cfg.eos_token_ids.begin(), cfg.eos_token_ids.end(), id) ==
+                cfg.eos_token_ids.end()) {
+                cfg.eos_token_ids.push_back(id);
+            }
+        }
+    } catch (const std::exception&) {
+        // Non-fatal: config.json eos_token_id remains the stop set.
+    }
+}
+
 void parse_muse_glimmer(simdjson::dom::element root, ModelSpec& spec) {
     spec.family = ModelFamily::MuseGlimmer;
     auto& cfg = spec.muse_glimmer;
@@ -1214,6 +1240,7 @@ bool load_from_dir(const std::string& model_dir,
             parse_diffusion_gemma_generation_config(model_dir, spec);
         } else if (spec.model_type == "muse_glimmer" || spec.model_type == "muse_glimmer_text") {
             parse_muse_glimmer(root, spec);
+            parse_muse_glimmer_generation_config(model_dir, spec);
         } else if (spec.model_type == "mistral_large5" || spec.model_type == "mistral_large5_text") {
             parse_mistral_large5(root, spec);
         } else if (spec.model_type == "dory2") {
@@ -1416,7 +1443,7 @@ bool ValidateSharedModelSpec(const ModelSpec& spec,
                           : "This shared-model loader requires unquantized Qwen3 BF16")
                 : (hybrid ? "This shared-model loader requires Qwen3.5 Hybrid NF4 or MLX affine"
                           : qwen4exp ? "This shared-model loader requires Qwen4Exp NF4 or MLX 4-bit"
-                          : museGlimmer ? "This shared-model loader requires MuseGlimmer MLX 4-bit (group_size=64)"
+                          : museGlimmer ? "This shared-model loader requires MuseGlimmer MLX 4-bit (group_size=64), BNB NF4, or aila_int4sym"
                           : dory2 ? "This shared-model loader requires Dory2 MLX affine (group_size=64)"
                           : mistralLarge5 ? "This shared-model loader requires MistralLarge5 MXFP4"
                           : diffusionGemma ? "This shared-model loader requires DiffusionGemma NF4"
@@ -1439,7 +1466,7 @@ bool ValidateSharedModelSpec(const ModelSpec& spec,
                 : expectedFamily == ModelFamily::Qwen4Exp
                     ? "This shared-model loader requires Qwen4Exp NF4 or MLX 4-bit"
                     : expectedFamily == ModelFamily::MuseGlimmer
-                        ? "This shared-model loader requires MuseGlimmer MLX 4-bit (group_size=64)"
+                        ? "This shared-model loader requires MuseGlimmer MLX 4-bit (group_size=64), BNB NF4, or aila_int4sym"
                         : expectedFamily == ModelFamily::Dory2
                             ? "This shared-model loader requires Dory2 MLX affine (group_size=64)"
                             : expectedFamily == ModelFamily::MistralLarge5

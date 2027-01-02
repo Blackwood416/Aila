@@ -2,9 +2,11 @@
 
 #include "DFlash2DraftModel.hpp"
 #include "models/muse_glimmer/MuseGlimmerBackend.hpp"
+#include "models/muse_glimmer/MuseGlimmerBnb4Backend.hpp"
 #include "models/qwen35/Qwen35HybridBackend.hpp"
 #include "models/qwen4_exp/Qwen4ExpBnb4Backend.hpp"
 #include "ops/GreedyOps.hpp"
+#include "ops/speculative/DFlash2Ops.hpp"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -65,6 +67,7 @@ struct DFlash2StepResult {
 
 struct DFlash2SpecSessionCtx {
     Qwen4ExpBnb4Backend::Session* session = nullptr;
+    MuseGlimmerBnb4Backend::Session* muse_session = nullptr;
     DFlash2DraftModel::State* state = nullptr;
     int32_t anchor_token = -1;
     std::vector<int32_t> verify_ids;   // [B]: [anchor, prop_0, ..., prop_{B-2}]
@@ -72,19 +75,25 @@ struct DFlash2SpecSessionCtx {
     DFlash2DraftDist draft_dist{};
     int block_off = 0;                 // offset within current B-token draft block
     bool used_l0_draft = false;
+    bool used_prompt_lookup = false;
     bool has_draft = false;
+    bool has_tree = false;
     bool stage0_was_l0 = false;
+    ::ops::DFlash2DraftTree draft_tree{};
 };
 
 struct DFlash2PendingStage0Rollback {
     bool valid = false;
     Qwen4ExpBnb4Backend::Session* session = nullptr;
+    MuseGlimmerBnb4Backend::Session* muse_session = nullptr;
     std::array<int32_t, 4> verify_tokens{};
     int chunk_start_pos = 0;
     int chunk = 0;
     int commit_len = 0;
     int restore_idxk_slots = 0;
     bool stage0_was_l0 = true;
+    bool need_tree_compact = false;
+    std::array<int8_t, 16> accept_path{};
 };
 
 class DFlash2Runtime {
@@ -112,6 +121,15 @@ public:
                          const std::string& draft_model_dir,
                          const DFlash2LoadOptions& options = {},
                          std::string* error_message = nullptr);
+
+    // Muse Glimmer 1.5 BNB4/INT4Sym dense target (KV-only ring rollback, PP=2).
+    bool InitMuse(Context& ctx,
+                  MuseGlimmerBnb4Backend& target,
+                  const std::string& draft_model_dir,
+                  const DFlash2LoadOptions& options = {},
+                  std::string* error_message = nullptr);
+
+    void SetForceRejectAllForTest(bool enable) noexcept { force_reject_all_ = enable; }
 
     bool IsReady() const noexcept { return draft_.IsLoaded(); }
     const DFlash2Config& Config() const noexcept { return draft_.Config(); }
@@ -201,6 +219,33 @@ public:
                                       const std::function<bool(int32_t)>& is_eos,
                                       const DFlash2DraftSamplingParams* sampling = nullptr);
 
+    // --- MuseGlimmer BNB4/INT4Sym Target execution ---
+    int32_t PrefillMuse(Context& ctx,
+                        MuseGlimmerBnb4Backend& target,
+                        MuseGlimmerBnb4Backend::Session& session,
+                        DFlash2DraftModel::State& state,
+                        const std::vector<int32_t>& prompt_tokens,
+                        const DFlash2DraftSamplingParams* sampling = nullptr);
+
+    DFlash2StepResult StepMuse(Context& ctx,
+                               MuseGlimmerBnb4Backend& target,
+                               MuseGlimmerBnb4Backend::Session& session,
+                               DFlash2DraftModel::State& state,
+                               int32_t anchor_token,
+                               int max_emit_tokens,
+                               const std::function<bool(int32_t)>& is_eos,
+                               const DFlash2DraftSamplingParams* sampling = nullptr);
+
+    DFlash2StepResult StepGreedyMuse(Context& ctx,
+                                     MuseGlimmerBnb4Backend& target,
+                                     MuseGlimmerBnb4Backend::Session& session,
+                                     DFlash2DraftModel::State& state,
+                                     int32_t anchor_token,
+                                     int max_emit_tokens,
+                                     const std::function<bool(int32_t)>& is_eos) {
+        return StepMuse(ctx, target, session, state, anchor_token, max_emit_tokens, is_eos, nullptr);
+    }
+
     // --- Server/External chunked forward aux-hidden capture helpers ---
     void BeginAuxCapture(Context& ctx, Qwen4ExpBnb4Backend& target, int count);
     void EndAuxCapture(Qwen4ExpBnb4Backend& target) noexcept;
@@ -208,6 +253,8 @@ public:
     void EndAuxCapture(Qwen35HybridBackend& target) noexcept;
     void BeginAuxCapture(Context& ctx, MuseGlimmerBackend& target, int count);
     void EndAuxCapture(MuseGlimmerBackend& target) noexcept;
+    void BeginAuxCapture(Context& ctx, MuseGlimmerBnb4Backend& target, int count);
+    void EndAuxCapture(MuseGlimmerBnb4Backend& target) noexcept;
     void CommitAuxCapture(Context& ctx, DFlash2DraftModel::State& state, int start_pos, int count);
     void SyncPendingL0();
     void SaveSnapshot(Context& ctx, DFlash2DraftModel::State& state);
@@ -247,6 +294,46 @@ public:
         const DFlash2DraftSamplingParams* next_sampling);
     void FlushQwen4ExpSpecStage0Rollback(uint32_t slot, DFlash2PendingStage0Rollback& rb);
 
+    // --- Overlapped PP=2 Speculative Ping-Pong hooks (Muse Glimmer BNB4/INT4Sym) ---
+    void DraftMuseSpecPingPong(MuseGlimmerBnb4Backend& head_target,
+                               MuseGlimmerBnb4Backend::Session& session,
+                               DFlash2DraftModel::State& state,
+                               int32_t anchor_token,
+                               const DFlash2DraftSamplingParams* sampling,
+                               DFlash2SpecSessionCtx& out_ctx);
+    void RunMuseSpecStage0(Context& head_ctx,
+                           MuseGlimmerBnb4Backend& head_target,
+                           DFlash2SpecSessionCtx& sctx,
+                           int chunk,
+                           uint32_t slot,
+                           const DFlash2PendingStage0Rollback* prev_rb);
+    DFlash2StepResult RunMuseSpecStageTailAndDraft(
+        MuseGlimmerBnb4Backend& head_target,
+        DFlash2SpecSessionCtx& sctx,
+        int chunk,
+        uint32_t slot,
+        int max_emit_tokens,
+        const std::function<bool(int32_t)>& is_eos,
+        const DFlash2DraftSamplingParams* sampling,
+        DFlash2PendingStage0Rollback& out_stage0_rb,
+        bool draft_next_if_continuing,
+        const DFlash2DraftSamplingParams* next_sampling);
+    void FlushMuseSpecStage0Rollback(MuseGlimmerBnb4Backend& head_target,
+                                     DFlash2PendingStage0Rollback& rb);
+
+    // Batched PP=2 verify across c=2..4 DFlash-2 sessions (M = sum(chunks) <= 64).
+    std::vector<DFlash2StepResult> RunMuseVerifyBatchRound(
+        Context& head_ctx,
+        MuseGlimmerBnb4Backend& head_target,
+        std::vector<DFlash2SpecSessionCtx*>& ctxs,
+        const std::vector<int>& chunks,
+        const std::vector<int>& max_emit_tokens,
+        const std::vector<std::function<bool(int32_t)>>& is_eos_fns,
+        const std::vector<const DFlash2DraftSamplingParams*>& samplings,
+        const std::vector<bool>& draft_next_flags,
+        const std::vector<const DFlash2DraftSamplingParams*>& next_samplings,
+        uint32_t slot = 0);
+
 private:
     void EnsureCommonBuffers(Context& ctx);
     void EnsureQwen35Buffers(Context& ctx, Qwen35HybridBackend& target);
@@ -263,6 +350,11 @@ private:
     struct Q4L0CopyCapture;
     struct Q4L0RollbackCache;
     struct Q4StageState;
+    struct MuseStageState;
+    void EnsureMuseBuffers(Context& head_ctx, MuseGlimmerBnb4Backend& head_target);
+    void BeginMuseCapture(MuseGlimmerBnb4Backend& head_target, bf16* tail_dst_dev, int cap_rows);
+    void EndMuseCapture(MuseGlimmerBnb4Backend& head_target) noexcept;
+    void MergeMusePeerAuxTapsToTail(MuseGlimmerBnb4Backend& head_target, bf16* tail_dst_dev, int rows);
     Qwen4ExpBnb4Backend::Session& Q4StageSession(Qwen4ExpBnb4Backend::Session& head_sess, size_t stage_idx);
     void MergePeerAuxTapsToTail(Qwen4ExpBnb4Backend& head_target, bf16* tail_dst_dev,
                                 int rows, bool use_l0_decode_path);
@@ -337,6 +429,20 @@ private:
     Tensor mg_mask_embeds_dev_;
     bf16* mg_anchor_embed_host_ = nullptr;
     bool mg_mask_embeds_cached_ = false;
+
+    // MuseGlimmer BNB4/INT4Sym PP state (drafter co-located on tail stage)
+    MuseGlimmerBnb4Backend* muse_head_target_ = nullptr;
+    MuseGlimmerBnb4Backend* muse_tail_target_ = nullptr;
+    std::vector<std::unique_ptr<MuseStageState>> muse_stages_;
+    Tensor muse_head_ids_dev_;
+    Tensor muse_head_embeds_dev_;
+    bool muse_mask_embeds_cached_ = false;
+    bool muse_embed_via_host_ = false;
+    Tensor muse_vb_pred_hidden_;
+    Tensor muse_vb_logits_;
+    Tensor batch_greedy_partials_;
+    Tensor batch_greedy_res_dev_;
+    bool force_reject_all_ = false;
 };
 
 } // namespace aila

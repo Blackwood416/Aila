@@ -61,7 +61,7 @@ Aila natively loads **Apple MLX (`affine` 2–8 bit &amp; `mxfp4`)**, **bitsandb
 | Family | Highlighted Models | Quantization | Backend Guide |
 | :--- | :--- | :--- | :--- |
 | **Mistral Large 5 (MoE Hybrid)** | `NemoChonk-Nano-95B-A7B-Preview` (95B / 7B active, Tekken v15) | MLX `mxfp4` (4-bit) | [MistralLarge5_A770.md](docs/models/MistralLarge5_A770.md) |
-| **Muse-Glimmer 1.5 (Dense 30B)** | `Muse-Glimmer-1.5-30B` + INT4/BF16 DFlash 2 Assistant | MLX `affine` (4-bit) | [MuseGlimmer_A770.md](docs/models/MuseGlimmer_A770.md) |
+| **Muse-Glimmer 1.5 (Dense 30B)** | `Muse-Glimmer-1.5-30B` + INT4/BF16 DFlash 2 Assistant | MLX `affine` (4-bit), `aila_int4sym` / BNB NF4 | [MuseGlimmer_A770.md](docs/models/MuseGlimmer_A770.md) · [MuseGlimmer_INT4Sym.md](docs/models/MuseGlimmer_INT4Sym.md) |
 | **Qwen4 / Qwen3.8 (MoE Hybrid)** | `Qwen4-35B-A3B` (+ DFlash 2 / MTP), `Qwen3.8-Flash-Next` | BNB NF4, MLX `affine` (4-bit) | [Qwen4Exp_A770.md](docs/models/Qwen4Exp_A770.md) |
 | **Qwen3 / Qwen3.5 (Dense &amp; Hybrid)** | `Qwen3-0.6B/4B`, `Qwen3.5-0.8B/4B` (Vision + DFlash 2) | BNB NF4, MLX `affine` (2/3/4/5/6/8-bit), BF16 | [MLX_Quantization.md](docs/models/MLX_Quantization.md) |
 | **Dory 2.0 (Looped Hybrid 4B)** | `Dory 2.0 4B` (`dory2_bf16`, `dory2_mlx`, single-GPU only) | MLX `affine` (2/3/4/5/6/8-bit), BF16 | [Supported_Models.md](docs/getting-started/Supported_Models.md) · [MLX_Quantization.md](docs/models/MLX_Quantization.md) |

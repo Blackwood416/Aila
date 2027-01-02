@@ -162,6 +162,13 @@ void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tok
         throw ApiError(500, "vision_segment_mismatch", "Encoded vision segment count does not match request image count");
     }
     std::string expanded = prepared.renderedPromptTemplate;
+    const bool museTokens =
+        tokenizer.special_token_id("<|image_start|>") >= 0 &&
+        tokenizer.special_token_id("<|patch|>") >= 0 &&
+        tokenizer.special_token_id("<|image_end|>") >= 0;
+    const char* tokStart = museTokens ? "<|image_start|>" : "<|vision_start|>";
+    const char* tokPad   = museTokens ? "<|patch|>"       : "<|image_pad|>";
+    const char* tokEnd   = museTokens ? "<|image_end|>"   : "<|vision_end|>";
     for (size_t i = 0; i < tokenCounts.size(); ++i) {
         if (tokenCounts[i] == 0) {
             throw ApiError(500, "vision_segment_empty", "Encoded vision segment produced zero tokens");
@@ -173,11 +180,11 @@ void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tok
         }
         std::string replacement;
         replacement.reserve(32 + static_cast<size_t>(tokenCounts[i]) * 13);
-        replacement += "<|vision_start|>";
+        replacement += tokStart;
         for (uint32_t t = 0; t < tokenCounts[i]; ++t) {
-            replacement += "<|image_pad|>";
+            replacement += tokPad;
         }
-        replacement += "<|vision_end|>";
+        replacement += tokEnd;
         expanded.replace(pos, sentinel.size(), replacement);
     }
     const auto ids = tokenizer.encode(expanded);
@@ -217,7 +224,7 @@ void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tok
         prepared.promptIds.push_back(static_cast<int32_t>(token));
     }
     prepared.visionTokenSpans.clear();
-    const int imagePadId = tokenizer.special_token_id("<|image_pad|>");
+    const int imagePadId = tokenizer.special_token_id(tokPad);
     if (imagePadId >= 0) {
         std::vector<std::pair<size_t, size_t>> spans;
         spans.reserve(tokenCounts.size());

@@ -327,7 +327,7 @@ bool InferenceEngine::init(const std::string& model_dir, int max_seq_len,
 
         // 4. Create backend & load model weights
         AILA_LOG_INFO("[4/4] Loading model weights...");
-        impl_->backend_ = aila::models::CreateModelBackend(impl_->model_spec_.family);
+        impl_->backend_ = aila::models::CreateModelBackendForSpec(impl_->model_spec_);
         if (!impl_->backend_) {
             AILA_LOG_ERROR("Unsupported model family for InferenceEngine");
             return false;

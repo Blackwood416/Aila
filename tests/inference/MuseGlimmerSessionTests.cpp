@@ -3,7 +3,7 @@
 #include "inference/Session.hpp"
 #include "base/EnvUtils.hpp"
 #include "core/Context.hpp"
-#include "profile/Profiling.hpp"
+#include "base/Profiling.hpp"
 #include "utils/ModelSpec.hpp"
 #include "utils/SafeTensors.hpp"
 // Test-only hook into the Muse Glimmer backend: DebugHiddenCapture is a static
@@ -1825,25 +1825,29 @@ void run_tests(const std::string& modelDirectory, const std::string& goldenPath)
             "sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
             "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"};
         constexpr int kSmallCapacity = 64;
-        const auto reservation =
-            aila::memory::muse_glimmer_session_memory(ringCfg, kSmallCapacity);
         const size_t ringRows = static_cast<size_t>(
             std::min(kSmallCapacity, 2 * kFixtureSlidingWindow));
         const size_t rowBytes = 4ull * kFixtureKvHeads * kFixtureHeadDim;  // K + V, BF16
         const size_t expectedBytes =
             (6ull * ringRows + 2ull * static_cast<size_t>(kSmallCapacity)) * rowBytes;
-        expect(reservation.deviceBytes == expectedBytes,
-               "muse_glimmer_session_memory ring reservation mismatch");
+        size_t bnb4Reserved = 0;
+        for (int l = 0; l < ringCfg.num_hidden_layers; ++l) {
+            const size_t rows = static_cast<size_t>(
+                aila::memory::muse_glimmer_layer_kv_rows(ringCfg, kSmallCapacity, l));
+            bnb4Reserved += rows * rowBytes;
+        }
+        expect(bnb4Reserved == expectedBytes,
+               "muse_glimmer_layer_kv_rows ring reservation mismatch");
         ModelOptions smallOptions = options;
         smallOptions.maxSequenceLength = kSmallCapacity;
         auto smallModel = LoadedModel::LoadMuseGlimmerNf4(runtime, modelDirectory, smallOptions);
         auto smallSession = smallModel->CreateSession();
-        expect(smallSession->CacheBytes() == reservation.deviceBytes,
-               "Session::CacheBytes differs from muse_glimmer_session_memory (ring accounting)");
-        expect(smallModel->SessionReservationBytes() == reservation.deviceBytes,
-               "LoadedModel reservation differs from muse_glimmer_session_memory (ring accounting)");
+        expect(smallSession->CacheBytes() == bnb4Reserved,
+               "Session::CacheBytes differs from muse_glimmer_layer_kv_rows (ring accounting)");
+        expect(smallModel->SessionReservationBytes() == bnb4Reserved,
+               "LoadedModel reservation differs from muse_glimmer_layer_kv_rows (ring accounting)");
         std::cout << "[INFO] Ring accounting: capacity=" << kSmallCapacity
-                  << " ring_rows=" << ringRows << " reservation=" << reservation.deviceBytes
+                  << " ring_rows=" << ringRows << " reservation=" << bnb4Reserved
                   << " session cache=" << smallSession->CacheBytes() << std::endl;
         smallSession.reset();
         smallModel.reset();

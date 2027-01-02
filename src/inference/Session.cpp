@@ -589,4 +589,39 @@ std::optional<DecodeWindowResult> SessionState::ExecutePipelineSpecPingPongBeat(
         poolHandle, s0Ptr, stage0Slot, tailPtr, tailSlot, pdConverted);
 }
 
+std::vector<std::optional<DecodeWindowResult>> SessionState::ExecutePipelineSpecBatchVerify(
+    SessionState* anchor, void* poolHandle,
+    const std::vector<SessionSpecPingPongInput>& rows,
+    uint32_t slot) {
+    if (!anchor || !poolHandle || rows.empty()) {
+        throw Error(ErrorCode::InvalidArgument, "PP spec batch verify requires valid anchor, pool and rows");
+    }
+    std::vector<SessionState*> ordered;
+    ordered.reserve(rows.size());
+    for (const auto& r : rows) {
+        if (r.session) ordered.push_back(r.session);
+    }
+    std::sort(ordered.begin(), ordered.end(), std::less<SessionState*>{});
+    ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(ordered.size());
+    for (auto* s : ordered) locks.emplace_back(s->operationMutex);
+
+    std::vector<BackendSpecPingPongInput> converted;
+    converted.reserve(rows.size());
+    for (const auto& in : rows) {
+        BackendSpecPingPongInput out{};
+        out.backend = in.session->backend.get();
+        out.pendingToken = in.pendingToken;
+        out.maxEmitTokens = in.maxEmitTokens;
+        out.acceptToken = in.acceptToken;
+        out.sampling = in.sampling;
+        out.draftNextIfContinuing = in.draftNextIfContinuing;
+        out.nextMaxEmitTokens = in.nextMaxEmitTokens;
+        out.nextSampling = in.nextSampling;
+        converted.push_back(std::move(out));
+    }
+    return anchor->backend->ExecutePipelineSpecBatchVerify(poolHandle, converted, slot);
+}
+
 } // namespace aila::inference

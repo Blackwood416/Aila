@@ -2311,6 +2311,7 @@ void RequestRunner::RunWorkerBootstrap(std::atomic<bool>& stopRequested,
                     else if (options.backend == "qwen35_bf16") wModel = wClient->LoadQwen35Bf16(options.modelDirectory.u8string(), wModelOpts, 10min);
                     else if (options.backend == "qwen4exp_nf4") wModel = wClient->LoadQwen4Exp(options.modelDirectory.u8string(), wModelOpts, 10min);
                     else if (options.backend == "muse_glimmer_mlx4") wModel = wClient->LoadMuseGlimmer(options.modelDirectory.u8string(), wModelOpts, 10min);
+                    else if (options.backend == "muse_glimmer_nf4") wModel = wClient->LoadMuseGlimmerNf4(options.modelDirectory.u8string(), wModelOpts, 10min);
                     else if (options.backend == "mistral_large5_mxfp4") wModel = wClient->LoadMistralLarge5(options.modelDirectory.u8string(), wModelOpts, 10min);
                     else if (options.backend == "dory2_bf16") wModel = wClient->LoadDory2Bf16(options.modelDirectory.u8string(), wModelOpts, 10min);
                     else if (options.backend == "dory2_mlx") wModel = wClient->LoadDory2Mlx(options.modelDirectory.u8string(), wModelOpts, 10min);

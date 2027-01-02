@@ -97,6 +97,10 @@ public:
         std::shared_ptr<DeviceRuntime> runtime,
         const std::string& modelDirectory,
         ModelOptions options = {});
+    static std::shared_ptr<LoadedModel> LoadMuseGlimmerNf4(
+        std::shared_ptr<DeviceRuntime> runtime,
+        const std::string& modelDirectory,
+        ModelOptions options = {});
     static std::shared_ptr<LoadedModel> LoadMistralLarge5Mxfp4(
         std::shared_ptr<DeviceRuntime> runtime,
         const std::string& modelDirectory,

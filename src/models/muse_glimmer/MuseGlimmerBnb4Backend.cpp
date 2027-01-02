@@ -5,6 +5,7 @@
 #include "ops/speculative/DFlash2Ops.hpp"
 #include "ops/muse_glimmer/MuseGlimmerBnb4L0Ops.hpp"
 #include "ops/muse_glimmer/MuseGlobalKvInt8.hpp"
+#include "vision/MuseGlimmerVisionEncoder.hpp"
 #include "base/Profiling.hpp"
 #include "base/EnvUtils.hpp"
 
@@ -431,6 +432,7 @@ void MuseGlimmerBnb4Backend::free_pp_decode_slots() noexcept {
 }
 
 MuseGlimmerBnb4Backend::~MuseGlimmerBnb4Backend() {
+    ReleaseAttachedCapabilities();
     // Same teardown order as load(): drain the head context, release the host
     // embedding buffers, abort the boundary transport so follower workers
     // never block on a boundary whose peer is being released, then destroy the
@@ -704,15 +706,12 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     if (!stage_cfg_.is_pipeline() && weights.host_size() > 0) {
         std::string plan_error;
         const auto pp_cfg = aila::pipeline::PipelineConfig::FromEnv();
-        if (pp_cfg.Enabled()) {
+        if (pp_cfg.IsMultiStageRequested()) {
             const auto gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
             std::vector<aila::multigpu::GpuDeviceProfile> profiles;
             profiles.reserve(gpus.size());
             for (const auto& g : gpus) {
-                aila::multigpu::GpuDeviceProfile p{};
-                p.index = g.index;
-                p.name = g.name;
-                profiles.push_back(std::move(p));
+                profiles.push_back(g.to_profile());
             }
             const auto plan_res = aila::pipeline::BuildPipelinePlan(
                 pp_cfg, cfg.num_hidden_layers, /*layer_alignment=*/4,
@@ -1703,7 +1702,8 @@ void MuseGlimmerBnb4Backend::SetExecutionPolicy(const aila::ExecutionPolicy& pol
     const bool changed = policy_affects_muse_decode(policy_, policy);
     policy_ = policy;
     has_explicit_policy_ = true;
-    for (int i = stage_layer_begin(); i < stage_layer_end(); ++i) {
+    const int layer_end = std::min(stage_layer_end(), static_cast<int>(layers_.size()));
+    for (int i = stage_layer_begin(); i < layer_end; ++i) {
         auto& layer = layers_[static_cast<size_t>(i)];
         layer.qkv_proj.ApplyPolicy(policy_);
         layer.attn_gate_proj.ApplyPolicy(policy_);
@@ -4649,6 +4649,54 @@ void MuseGlimmerBnb4Backend::SetTreeVerifyCtrlAllStages(const ops::MuseTreeVerif
     }
 }
 
+namespace {
+ops::MuseTreeVerifyCtrl to_l0_tree_ctrl(const MuseGlimmerBnb4Backend::TreeVerifySpec& spec) noexcept {
+    ops::MuseTreeVerifyCtrl c{};
+    c.active = spec.active;
+    std::memcpy(c.depth, spec.depth, sizeof(c.depth));
+    std::memcpy(c.anc_mask, spec.anc_mask, sizeof(c.anc_mask));
+    return c;
+}
+} // namespace
+
+void MuseGlimmerBnb4Backend::ForwardVerifyStage0(
+    Context& ctx, Session& session,
+    const int* tokenIdsDevice, const int* hostTokenIds,
+    int count, uint32_t slot,
+    const void* auxSrcDev, size_t auxBytes,
+    const TreeVerifySpec* treeSpec) {
+    if (treeSpec && treeSpec->active) {
+        const auto ctrl = to_l0_tree_ctrl(*treeSpec);
+        ForwardVerifyStage0(ctx, session, tokenIdsDevice, hostTokenIds, count, slot,
+                            auxSrcDev, auxBytes, &ctrl);
+    } else {
+        ForwardVerifyStage0(ctx, session, tokenIdsDevice, hostTokenIds, count, slot,
+                            auxSrcDev, auxBytes, static_cast<const ops::MuseTreeVerifyCtrl*>(nullptr));
+    }
+}
+
+Tensor& MuseGlimmerBnb4Backend::ForwardVerifyStageTail(
+    Session& session, int count, uint32_t slot,
+    void* auxDstDev, size_t auxDstCap,
+    const TreeVerifySpec* treeSpec) {
+    if (treeSpec && treeSpec->active) {
+        const auto ctrl = to_l0_tree_ctrl(*treeSpec);
+        return ForwardVerifyStageTail(session, count, slot, auxDstDev, auxDstCap, &ctrl);
+    }
+    return ForwardVerifyStageTail(session, count, slot, auxDstDev, auxDstCap,
+                                  static_cast<const ops::MuseTreeVerifyCtrl*>(nullptr));
+}
+
+void MuseGlimmerBnb4Backend::SetTreeVerifyCtrlAllStages(const TreeVerifySpec* spec) noexcept {
+    if (spec && spec->active) {
+        static thread_local ops::MuseTreeVerifyCtrl s_ctrl{};
+        s_ctrl = to_l0_tree_ctrl(*spec);
+        SetTreeVerifyCtrlAllStages(&s_ctrl);
+    } else {
+        SetTreeVerifyCtrlAllStages(static_cast<const ops::MuseTreeVerifyCtrl*>(nullptr));
+    }
+}
+
 int MuseGlimmerBnb4Backend::TruncateLocalStage(Session& session, int newLength) {
     validate_truncate(session, newLength);
     truncate_local(session, newLength);
@@ -4800,11 +4848,9 @@ MuseGlimmerBnb4Backend::BuildPrefixCacheViews(Session& session) const {
     auto push_stage = [&](const MuseGlimmerBnb4Backend* b, Session& s) {
         aila::muse::MusePrefixCache::StageKvView sv;
         sv.ctx = s.context_;
-        sv.kvqsa = b->kvqsa_.get();
         if (b->kvqsa_ && !s.kvqsa_state_ && s.context_) {
             s.kvqsa_state_ = b->kvqsa_->CreateSessionState(s.context_->queue(), s.capacity_);
         }
-        sv.kvqsa_state = s.kvqsa_state_.get();
         sv.layers.reserve(s.kvLayers_.size());
         for (auto& kv : s.kvLayers_) {
             aila::muse::MusePrefixCache::KvSlice sl;
@@ -4906,4 +4952,305 @@ int MuseGlimmerBnb4Backend::Truncate(Session& session, int newLength) {
         }
     }
     return session.CurrentLength();
+}
+
+bool MuseGlimmerBnb4Backend::ValidateAndEstimateSessionMemory(
+    const ModelSpec& spec, int& maxSeqLen, size_t maxRecurrentSnapshots,
+    bool useInt8Kv, int& outVocabSize,
+    aila::memory::SessionMemoryReservation& outReservation,
+    std::string* errorMessage) const {
+    (void)maxRecurrentSnapshots;
+    const auto& config = spec.muse_glimmer;
+    if (config.vocab_size <= 0 || config.max_position_embeddings <= 0 || config.num_hidden_layers <= 0) {
+        if (errorMessage) *errorMessage = "Invalid MuseGlimmer model dimensions";
+        return false;
+    }
+    if (useInt8Kv) {
+        if (errorMessage) *errorMessage = "MuseGlimmer shared sessions require BF16 KV";
+        return false;
+    }
+    if (maxSeqLen > kMaxContextTokens) {
+        if (errorMessage) {
+            *errorMessage = "MuseGlimmer context limit " + std::to_string(maxSeqLen) +
+                            " exceeds supported ceiling " + std::to_string(kMaxContextTokens);
+        }
+        return false;
+    }
+    maxSeqLen = std::min(maxSeqLen, config.max_position_embeddings);
+    const size_t kvHeads = aila::memory::positive_memory_dimension(config.num_key_value_heads);
+    const size_t headDim = aila::memory::positive_memory_dimension(config.head_dim);
+    const bool enable_global_i8 =
+        ops::muse_global_kv_int8_enabled() &&
+        config.head_dim == 128 &&
+        config.num_key_value_heads > 0 &&
+        config.num_attention_heads == 16 * config.num_key_value_heads;
+    const bool host_global_kv =
+        enable_global_i8 && aila::env::read_flag("AILA_MUSE_GLOBAL_KV_HOST", false);
+    size_t total = 0;
+    for (int l = 0; l < config.num_hidden_layers; ++l) {
+        const bool sliding =
+            config.sliding_window > 0 && config.is_sliding_layer(l);
+        const bool int8_kv = !sliding && enable_global_i8;
+        if (int8_kv && host_global_kv) continue;
+        const size_t rows = static_cast<size_t>(
+            aila::memory::muse_glimmer_layer_kv_rows(config, maxSeqLen, l));
+        const size_t row_bytes = int8_kv
+            ? aila::memory::checked_memory_sum(
+                  aila::memory::checked_memory_product(size_t{2} * sizeof(int8_t),
+                                                       aila::memory::checked_memory_product(kvHeads, headDim)),
+                  aila::memory::checked_memory_product(size_t{2} * sizeof(float), kvHeads))
+            : aila::memory::checked_memory_product(size_t{2} * sizeof(uint16_t),
+                                                   aila::memory::checked_memory_product(kvHeads, headDim));
+        const size_t layer_bytes = aila::memory::checked_memory_product(row_bytes, rows);
+        total = aila::memory::checked_memory_sum(total, layer_bytes);
+    }
+    outReservation = {total, 0};
+    outVocabSize = config.vocab_size;
+    return true;
+}
+
+void MuseGlimmerBnb4Backend::UpdatePostLoadSessionMemory(
+    const ModelSpec& spec, int maxSeqLen, size_t maxRecurrentSnapshots,
+    bool useInt8Kv,
+    aila::memory::SessionMemoryReservation& ioReservation) const {
+    (void)maxRecurrentSnapshots;
+    (void)useInt8Kv;
+    const auto& config = spec.muse_glimmer;
+    const auto ranges = pipeline_stage_layer_ranges();
+    if (ranges.empty()) return;
+    const size_t kvHeads = aila::memory::positive_memory_dimension(config.num_key_value_heads);
+    const size_t headDim = aila::memory::positive_memory_dimension(config.head_dim);
+    const bool enable_global_i8 =
+        ops::muse_global_kv_int8_enabled() &&
+        config.head_dim == 128 &&
+        config.num_key_value_heads > 0 &&
+        config.num_attention_heads == 16 * config.num_key_value_heads;
+    const bool host_global_kv =
+        enable_global_i8 && aila::env::read_flag("AILA_MUSE_GLOBAL_KV_HOST", false);
+    size_t total = 0;
+    for (const auto& [begin, end] : ranges) {
+        for (int l = begin; l < end; ++l) {
+            const bool sliding =
+                config.sliding_window > 0 && config.is_sliding_layer(l);
+            const bool int8_kv = !sliding && enable_global_i8;
+            if (int8_kv && host_global_kv) continue;
+            const size_t rows = static_cast<size_t>(
+                aila::memory::muse_glimmer_layer_kv_rows(config, maxSeqLen, l));
+            const size_t row_bytes = int8_kv
+                ? aila::memory::checked_memory_sum(
+                      aila::memory::checked_memory_product(size_t{2} * sizeof(int8_t),
+                                                           aila::memory::checked_memory_product(kvHeads, headDim)),
+                      aila::memory::checked_memory_product(size_t{2} * sizeof(float), kvHeads))
+                : aila::memory::checked_memory_product(size_t{2} * sizeof(uint16_t),
+                                                       aila::memory::checked_memory_product(kvHeads, headDim));
+            const size_t layer_bytes = aila::memory::checked_memory_product(row_bytes, rows);
+            total = aila::memory::checked_memory_sum(total, layer_bytes);
+        }
+    }
+    ioReservation.deviceBytes = total;
+}
+
+Tensor& MuseGlimmerBnb4Backend::ForwardDecodeBatchSessions(
+    Context& ctx, const std::vector<IBackendSession*>& sessions,
+    const int* tokenIdsDevice, const int* hostTokenIds,
+    bool skipLogitsD2DIfL0Argmax) {
+    (void)hostTokenIds;
+    (void)skipLogitsD2DIfL0Argmax;
+    std::vector<Session*> typed;
+    typed.reserve(sessions.size());
+    for (auto* s : sessions) {
+        typed.push_back(static_cast<Session*>(s));
+    }
+    return ForwardDecodeBatch(ctx, typed, tokenIdsDevice);
+}
+
+void MuseGlimmerBnb4Backend::ExecutePipelinePingPongStep(
+    Context& headCtx,
+    const std::vector<SpecDecodeRowInput>& stage0Rows, uint32_t stage0Slot,
+    const std::vector<SpecDecodeRowInput>& tailRows, uint32_t tailSlot,
+    int vocabSize, int* headTokenIdsDevice,
+    std::vector<SpecDecodeRowOutput>& tailResults) {
+    constexpr size_t kMaxBatch = 4;
+    tailResults.clear();
+    if (stage0Rows.empty() && tailRows.empty()) return;
+    if (!SupportsPipelinePingPong()) {
+        throw std::runtime_error("MuseGlimmer PP ping-pong is not enabled");
+    }
+    std::vector<Session*> stage0Caches, tailCaches;
+    std::vector<int> stage0Tokens;
+    stage0Caches.reserve(stage0Rows.size());
+    stage0Tokens.reserve(stage0Rows.size());
+    for (const auto& row : stage0Rows) {
+        stage0Caches.push_back(static_cast<Session*>(row.session));
+        stage0Tokens.push_back(row.tokenId);
+    }
+    tailCaches.reserve(tailRows.size());
+    for (const auto& row : tailRows) {
+        tailCaches.push_back(static_cast<Session*>(row.session));
+    }
+
+    auto& tailCtx = PipelineTailContext();
+    tailResults.resize(tailRows.size());
+    const bool runTail = !tailRows.empty();
+    const bool runStage0 = !stage0Rows.empty();
+
+    auto run_tail_fn = [&]() {
+        int tailArgmaxRows = 0;
+        std::array<aurex::ArgmaxMarginResult, 4> tailArgmax{};
+        Tensor& tailLogits = ForwardDecodeStageTail(
+            tailCaches, tailSlot, &tailArgmaxRows, &tailArgmax);
+        const size_t batchCount = tailRows.size();
+        bool allGreedyNoCapture = true;
+        for (size_t i = 0; i < batchCount; ++i) {
+            const auto* s = tailRows[i].sampling;
+            const bool hasBanned = s && s->bannedTokenIds && !s->bannedTokenIds->empty();
+            if (!s || s->config.do_sample || hasBanned || tailRows[i].captureLogits) {
+                allGreedyNoCapture = false;
+                break;
+            }
+        }
+        if (allGreedyNoCapture && tailArgmaxRows == static_cast<int>(batchCount)) {
+            for (size_t i = 0; i < batchCount; ++i) {
+                if (tailArgmax[i].nonfinite || tailArgmax[i].index < 0 ||
+                    tailArgmax[i].index >= vocabSize) {
+                    throw std::runtime_error("MuseGlimmer PP ping-pong tail L0 argmax nonfinite/invalid");
+                }
+                tailResults[i].tokenId = tailArgmax[i].index;
+            }
+            return;
+        }
+        Tensor sampledId = Tensor::allocate(tailCtx, {static_cast<int64_t>(kMaxBatch)}, aila::DType::s32);
+        std::array<bool, kMaxBatch> deviceSampled{};
+        bool anyDeviceSampled = false;
+        for (size_t i = 0; i < batchCount; ++i) {
+            const auto* sampling = tailRows[i].sampling;
+            if (!sampling) continue;
+            if (!sampling->config.do_sample ||
+                (!sampling->forceHost && ops::can_use_device_sampling(vocabSize, sampling->config))) {
+                Tensor rowLogits = Tensor::view(
+                    tailCtx,
+                    tailLogits.data_as<bf16>() + i * static_cast<size_t>(vocabSize),
+                    {1, static_cast<int64_t>(vocabSize)}, tailLogits.dtype());
+                if (sampling->bannedTokenIds && !sampling->bannedTokenIds->empty()) {
+                    ops::mask_banned_logits_bf16(tailCtx, rowLogits, 1, vocabSize, *sampling->bannedTokenIds);
+                }
+                if (!sampling->config.do_sample) {
+                    ops::argmax(tailCtx, rowLogits, vocabSize, sampledId.data_as<int>() + i);
+                } else {
+                    std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+                    ops::sample_with_config_device(
+                        tailCtx, rowLogits, vocabSize, sampling->config,
+                        uniform(sampling->rng), sampledId.data_as<int>() + i);
+                }
+                deviceSampled[i] = true;
+                anyDeviceSampled = true;
+            }
+        }
+        bool queueDrained = false;
+        if (anyDeviceSampled) {
+            std::array<int, kMaxBatch> sampledIds{};
+            tailCtx.memcpy_d2h(sampledIds.data(), sampledId.data(), batchCount * sizeof(int));
+            queueDrained = true;
+            for (size_t i = 0; i < batchCount; ++i) {
+                if (deviceSampled[i]) {
+                    if (sampledIds[i] < 0 || sampledIds[i] >= vocabSize) {
+                        throw std::runtime_error("MuseGlimmer PP ping-pong tail device sample produced invalid token");
+                    }
+                    tailResults[i].tokenId = sampledIds[i];
+                }
+            }
+        }
+        for (size_t i = 0; i < batchCount; ++i) {
+            const bool needHostSample = tailRows[i].sampling && !deviceSampled[i];
+            if (!needHostSample && !tailRows[i].captureLogits) continue;
+            Tensor rowLogits = Tensor::view(
+                tailCtx,
+                tailLogits.data_as<bf16>() + i * static_cast<size_t>(vocabSize),
+                {1, static_cast<int64_t>(vocabSize)}, tailLogits.dtype());
+            if (needHostSample) {
+                tailResults[i].tokenId = tailRows[i].sampling->tokenFrequencies
+                    ? ops::sample_with_config(
+                        tailCtx, rowLogits, vocabSize,
+                        tailRows[i].sampling->config, *tailRows[i].sampling->tokenFrequencies,
+                        tailRows[i].sampling->rng, tailRows[i].sampling->bannedTokenIds)
+                    : ops::sample_with_config(
+                        tailCtx, rowLogits, vocabSize,
+                        tailRows[i].sampling->config, tailRows[i].sampling->generatedIds,
+                        tailRows[i].sampling->rng, tailRows[i].sampling->bannedTokenIds);
+                if (tailResults[i].tokenId < 0 || tailResults[i].tokenId >= vocabSize) {
+                    throw std::runtime_error("MuseGlimmer PP ping-pong tail host sample produced invalid token");
+                }
+                queueDrained = true;
+            }
+            if (tailRows[i].captureLogits) {
+                std::vector<bf16> hostLogits(static_cast<size_t>(vocabSize));
+                tailCtx.memcpy_d2h(hostLogits.data(), rowLogits.data(), hostLogits.size() * sizeof(bf16));
+                tailResults[i].logits.resize(hostLogits.size());
+                std::transform(hostLogits.begin(), hostLogits.end(), tailResults[i].logits.begin(),
+                               [](bf16 v) { return static_cast<float>(v); });
+                queueDrained = true;
+            }
+        }
+        if (!queueDrained) {
+            tailCtx.synchronize();
+        }
+    };
+
+    if (runStage0 && runTail) {
+        SubmitPipelineTailTask(run_tail_fn);
+        std::exception_ptr s0Err;
+        try {
+            ForwardDecodeStage0(headCtx, stage0Caches, headTokenIdsDevice,
+                                stage0Tokens.data(), stage0Slot);
+        } catch (...) {
+            s0Err = std::current_exception();
+        }
+        std::exception_ptr tailErr = WaitPipelineTailTask();
+        if (s0Err) std::rethrow_exception(s0Err);
+        if (tailErr) std::rethrow_exception(tailErr);
+    } else if (runStage0) {
+        ForwardDecodeStage0(headCtx, stage0Caches, headTokenIdsDevice,
+                            stage0Tokens.data(), stage0Slot);
+    } else if (runTail) {
+        run_tail_fn();
+    }
+}
+
+bool MuseGlimmerBnb4Backend::LoadVisionEncoder(
+    Context& ctx, ModelWeights& weights, const ModelSpec& spec,
+    const std::string& modelDir, const char* logPrefix,
+    bool requireImageTokenId) {
+    ReleaseVisionEncoder();
+    const bool enableVision = spec.vision.enabled &&
+        aila::env::read_flag("AILA_MUSE_VISION", false);
+    if (!enableVision) {
+        weights.erase_with_prefix("model.vision_tower.");
+        weights.erase_with_prefix("model.vision_adapter.");
+        weights.erase_with_prefix("model.vision_projection.");
+        return false;
+    }
+    const char* prefix = (logPrefix && logPrefix[0] != '\0') ? logPrefix : "[MuseGlimmer]";
+    auto encoder = std::make_unique<aila::vision::MuseGlimmerVisionEncoder>();
+    std::string visionErr;
+    try {
+        if (encoder->load(ctx, weights, spec, modelDir, &visionErr) &&
+            encoder->ready() &&
+            (!requireImageTokenId || spec.vision.image_token_id >= 0)) {
+            vision_encoder_ = std::move(encoder);
+            vision_enabled_ = true;
+            vision_image_token_id_ = spec.vision.image_token_id;
+            AILA_LOG_INFO("%s Muse Glimmer vision encoder ready (out_hidden=%d image_token_id=%d)",
+                          prefix, vision_encoder_->out_hidden_size(), vision_image_token_id_);
+            return true;
+        }
+        AILA_LOG_WARN("%s Muse Glimmer vision encoder unavailable: %s (continuing text-only)",
+                      prefix, visionErr.c_str());
+    } catch (const std::exception& e) {
+        AILA_LOG_WARN("%s Muse Glimmer vision encoder threw: %s (continuing text-only)",
+                      prefix, e.what());
+    }
+    weights.erase_with_prefix("model.vision_tower.");
+    weights.erase_with_prefix("model.vision_adapter.");
+    weights.erase_with_prefix("model.vision_projection.");
+    return false;
 }

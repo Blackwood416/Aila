@@ -726,7 +726,7 @@ public:
             if (specCap && specState) {
                 // Muse Glimmer uses 1D sequential positions (no MRoPE) and DFlash-2
                 // captures the post-override target hidden states during vision prefill.
-                const bool isMuse1D = (model->family == ModelFamily::MuseGlimmer);
+                const bool isMuse1D = (model->spec.family == ModelFamily::MuseGlimmer);
                 if (!isMuse1D || curLen == 0) {
                     specCap->OnVisionApplied(*cache, *specState, curLen);
                 }
@@ -864,6 +864,11 @@ public:
         return s_spec_pp && specCap != nullptr && specCap->SupportsPipelineSpecPingPong();
     }
 
+    bool SupportsPipelineSpecBatchVerify() const noexcept override {
+        static const bool s_vb = aila::env::read_flag("AILA_MUSE_VERIFY_BATCH", false);
+        return s_vb && specCap != nullptr && specCap->SupportsPipelineSpecBatchVerify();
+    }
+
     bool IsSpecWindowValid() const noexcept override {
         return specCap != nullptr &&
                specCap->IsSpecWindowValid(*cache, specState.get(), model->options.maxSequenceLength);
@@ -960,6 +965,56 @@ public:
             throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
         } catch (...) {
             device.RecordFaultNoThrow("Unknown PP spec ping-pong execution failure");
+            device.DrainNoThrow();
+            throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+        }
+    }
+
+    std::vector<std::optional<DecodeWindowResult>> ExecutePipelineSpecBatchVerify(
+        void* poolHandle,
+        const std::vector<BackendSpecPingPongInput>& rows,
+        uint32_t slot) override {
+        if (!specCap || !specCap->SupportsPipelineSpecBatchVerify()) {
+            throw Error(ErrorCode::UnsupportedModel, "Model does not support PP spec batch verify");
+        }
+        std::vector<SpecPingPongRowInput> converted;
+        converted.reserve(rows.size());
+        for (const auto& in : rows) {
+            auto* m = static_cast<PolymorphicSessionBackend*>(in.backend);
+            if (!m || m->model.get() != model.get()) {
+                throw Error(ErrorCode::InvalidArgument, "PP spec batch verify session belongs to another model");
+            }
+            SpecPingPongRowInput out{};
+            out.session = m->cache.get();
+            out.specState = m->specState.get();
+            out.pendingToken = in.pendingToken;
+            out.maxEmitTokens = in.maxEmitTokens;
+            out.acceptToken = in.acceptToken;
+            out.sampling = in.sampling;
+            out.draftNextIfContinuing = in.draftNextIfContinuing;
+            out.nextMaxEmitTokens = in.nextMaxEmitTokens;
+            out.nextSampling = in.nextSampling;
+            converted.push_back(std::move(out));
+        }
+
+        aila::ScopedLogDeferral deferLogs;
+        auto& device = *model->device;
+        DeviceState::StepLock lock(device);
+        device.CheckUsable();
+        try {
+            return specCap->ExecutePipelineSpecBatchVerify(
+                device.context, poolHandle, converted, slot,
+                model->options.maxSequenceLength, VocabSize());
+        } catch (const Error&) {
+            throw;
+        } catch (const std::invalid_argument& error) {
+            throw Error(ErrorCode::InvalidArgument, error.what());
+        } catch (const std::exception& error) {
+            device.RecordFaultNoThrow(error.what());
+            device.DrainNoThrow();
+            throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
+        } catch (...) {
+            device.RecordFaultNoThrow("Unknown PP spec batch verify execution failure");
             device.DrainNoThrow();
             throw Error(ErrorCode::RuntimeFault, device.FaultMessage());
         }
@@ -1304,7 +1359,7 @@ private:
                 // Muse Glimmer uses 1D sequential positions (no MRoPE), so DFlash-2
                 // captures target hidden states (with injected ViT embeddings) during
                 // vision prefill and continues speculative decode afterwards.
-                const bool isMuse1D = (model->family == ModelFamily::MuseGlimmer);
+                const bool isMuse1D = (model->spec.family == ModelFamily::MuseGlimmer);
                 const bool visionActive = !isMuse1D &&
                     (cache->HasVisionOrMrope() || !appliedVisionSpans.empty());
                 auxCaptured = specCap->BeginForwardHook(
@@ -1543,6 +1598,8 @@ private:
         try {
             mutate();
             device.context.synchronize();
+        } catch (const std::invalid_argument& error) {
+            throw Error(ErrorCode::InvalidArgument, error.what());
         } catch (const std::exception& error) {
             device.RecordFaultNoThrow(error.what());
             device.DrainNoThrow();
@@ -1701,6 +1758,11 @@ std::shared_ptr<LoadedModel> LoadedModel::LoadMuseGlimmerMlx4(
     return Load(std::move(runtime), modelDirectory, options, ModelFamily::MuseGlimmer);
 }
 
+std::shared_ptr<LoadedModel> LoadedModel::LoadMuseGlimmerNf4(
+    std::shared_ptr<DeviceRuntime> runtime, const std::string& modelDirectory, ModelOptions options) {
+    return Load(std::move(runtime), modelDirectory, options, ModelFamily::MuseGlimmer);
+}
+
 std::shared_ptr<LoadedModel> LoadedModel::LoadMistralLarge5Mxfp4(
     std::shared_ptr<DeviceRuntime> runtime, const std::string& modelDirectory, ModelOptions options) {
     return Load(std::move(runtime), modelDirectory, options, ModelFamily::MistralLarge5);
@@ -1755,7 +1817,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         throw Error(ErrorCode::UnsupportedModel, error);
     }
 
-    loaded->backend = aila::models::CreateModelBackend(family);
+    loaded->backend = aila::models::CreateModelBackendForSpec(spec);
     auto* sessionCap = loaded->backend ? loaded->backend->AsSessionCapability() : nullptr;
     if (!loaded->backend || !sessionCap) {
         throw Error(ErrorCode::UnsupportedModel, "Unsupported shared-model backend family");
