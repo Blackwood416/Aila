@@ -44,5 +44,5 @@
 - **Fix**: Check `sycl-ls` and verify your user is in the `render` and `video` groups. Use `ONEAPI_DEVICE_SELECTOR=level_zero:gpu` and optionally `AUREX_DEVICE_INDEX=0`.
 
 ### Prefix cache / `--reuse-sessions 1` unexpectedly recomputes prefill (`trunc_restored=0`)
-- **Cause**: Hybrid models (`qwen4exp_nf4`, `qwen35_*`) only save GDN recurrent checkpoints at committed turn boundaries. Modifying even one character inside the `system` prompt or an earlier message invalidates checkpoints past that offset.
+- **Cause**: Hybrid models (`qwen4exp_nf4`, `qwen35_*`, `dory2_*`) only save recurrent checkpoints at committed boundaries (Dory 2.0 stores host-side GDP snapshots at prompt/anchor boundaries). Modifying even one character inside the `system` prompt or an earlier message invalidates checkpoints past that offset.
 - **Fix**: Keep the `system` prompt and prior conversation prefix byte-identical across turns; append dynamic timestamps or tool outputs at the tail.

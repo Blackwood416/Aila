@@ -69,7 +69,7 @@ docs/
 | Native MLX Checkpoints (`affine` 2–8 bit & `mxfp4`) | Supported | Source-supported | Zero-conversion loading for Qwen3 / Qwen3.5 / Qwen4Exp / Muse-Glimmer / NemoChonk / Dory 2.0 4B |
 | Qwen3 / Qwen3.5 Hybrid / Qwen4Exp + MTP + DFlash 2 | Supported | Supported | Host Arena uses Win32 Large Pages or Linux `hugetlb`/THP |
 | Muse-Glimmer-1.5 (`muse_glimmer_mlx4`) & NemoChonk-Nano-95B (`mistral_large5_mxfp4`) | Supported | Source-supported | Text-only currently; heterogeneous GPU/CPU offload |
-| Dory 2.0 4B (`dory2_bf16`, `dory2_mlx`) | Supported | Source-supported | Looped hybrid (GDP + NoPE GQA + ReLU² MLP); single-GPU only; native L0 decode graph for `dory2_mlx` |
+| Dory 2.0 4B (`dory2_bf16`, `dory2_mlx`) | Supported | Source-supported | Looped hybrid (GDP + NoPE GQA + ReLU² MLP); single-GPU only; native L0 decode graph for `dory2_mlx`; host-side prefix-cache snapshots |
 | Multi-GPU `PP` / `DP` / `PD` (`AilaServer`) | Supported (dual A770) | Source-supported | Windows deduplicates `--ple-host-ram` via SHM; Linux allocates per worker |
 | Continuous Decode Batching (`qwen3*`, `qwen35*`, `qwen4exp_nf4`, `muse_glimmer_mlx4`, `muse_glimmer_nf4`) | Supported | Supported | Cross-session continuous decode batching (`--decode-batch-size 1..4`) |
 | Host DLL Isolation (`AILA_RUNTIME_DLL_DIR`) | Supported | N/A (`RPATH`/loader) | Avoids DLL conflicts with Python / ComfyUI |

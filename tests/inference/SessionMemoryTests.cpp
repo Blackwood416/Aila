@@ -316,6 +316,10 @@ void TestDory2SessionMemory() {
     const auto perLoop = aila::memory::dory2_session_memory(cfg, 16);
     Expect(perLoop.deviceBytes == 12064 && perLoop.hostBytes == 0,
            "Dory2 per_loop session memory must size all virtual M and * layers");
+    const auto perLoopSnapshots = aila::memory::dory2_session_memory(cfg, 16, 4);
+    Expect(perLoopSnapshots.deviceBytes == perLoop.deviceBytes &&
+               perLoopSnapshots.hostBytes == 5 * 1184 * 4,
+           "Dory2 host snapshot reservation must cover all virtual GDP recurrent states");
 
     cfg.recurrent_kv_cache_mode = "last_loop";
     const auto lastLoop = aila::memory::dory2_session_memory(cfg, 16);

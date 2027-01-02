@@ -13,6 +13,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -202,8 +203,10 @@ Dory2Backend::Session::Session(Context& ctx,
                                const Dory2TextConfig& cfg,
                                int loops,
                                int max_seq_len,
-                               std::shared_ptr<const SessionOwner> owner)
-    : context_(&ctx), owner_(std::move(owner)), max_seq_len_(max_seq_len) {
+                               std::shared_ptr<const SessionOwner> owner,
+                               std::size_t max_snapshots)
+    : context_(&ctx), owner_(std::move(owner)), max_seq_len_(max_seq_len),
+      max_snapshots_(max_snapshots) {
     session_id_ = g_next_dory2_session_id.fetch_add(1, std::memory_order_relaxed);
     const int n_in = cfg.n_input_layers;
     const int n_rec = cfg.n_recurrent_layers;
@@ -1093,9 +1096,10 @@ bool Dory2Backend::load(Context& ctx, ModelWeights& weights, const ModelSpec& sp
     }
 }
 
-std::unique_ptr<Dory2Backend::Session> Dory2Backend::CreateSession(Context& ctx) {
+std::unique_ptr<Dory2Backend::Session> Dory2Backend::CreateSession(
+    Context& ctx, std::size_t max_snapshots) {
     return std::unique_ptr<Session>(
-        new Session(ctx, cfg_, loops_, max_seq_len_, session_owner_));
+        new Session(ctx, cfg_, loops_, max_seq_len_, session_owner_, max_snapshots));
 }
 
 void Dory2Backend::EmbedTokens(Context& ctx, const int* ids_device, const int* ids_host,
@@ -1329,6 +1333,11 @@ Tensor& Dory2Backend::Forward(Context& ctx, Session& session, const int* token_i
             lm_head_.proj.Forward(ctx, linear_scratch_, last_h_norm_, logits_, 1);
         }
     }
+    const bool end_of_prompt = options.prefill_remaining == 0;
+    if (options.snapshot_policy == SnapshotPolicy::ReusablePrefix &&
+        (options.capture_snapshot || end_of_prompt)) {
+        CaptureSnapshot(ctx, session, session.current_len_);
+    }
     return logits_;
 }
 
@@ -1346,6 +1355,7 @@ Tensor& Dory2Backend::forward(Context& ctx, const int* token_ids_device, int seq
 
 void Dory2Backend::Reset(Session& session) {
     if (ctx_) ctx_->synchronize();
+    session.snapshots_.clear();
     for (auto& ls : session.vlayers_) {
         if (ls.is_gdp) {
             ctx_->queue().memset(ls.conv_state.data(), 0, ls.conv_state.size_bytes());
@@ -1356,10 +1366,115 @@ void Dory2Backend::Reset(Session& session) {
     session.current_len_ = 0;
 }
 
+void Dory2Backend::CaptureSnapshot(Context& ctx, Session& session, int next_length) {
+    const std::size_t max_snapshots = session.max_snapshots_;
+    if (max_snapshots == 0) return;
+    // Called only at explicit prompt boundaries (engine anchors, final prompt
+    // slice, or inference-API split checkpoints). Dory2's recurrent GDP state
+    // is small enough to keep on host; attention KV stays in place and needs
+    // no copy.
+
+    ctx.synchronize();
+    auto& snapshots = session.snapshots_;
+    Session::StateSnapshot recycled;
+    bool has_recycled = false;
+    if (snapshots.find(next_length) == snapshots.end() && snapshots.size() >= max_snapshots) {
+        auto oldest = std::min_element(
+            snapshots.begin(), snapshots.end(),
+            [](const auto& left, const auto& right) { return left.first < right.first; });
+        if (oldest != snapshots.end()) {
+            recycled = std::move(oldest->second);
+            has_recycled = true;
+            snapshots.erase(oldest);
+        }
+    }
+    try {
+        auto& snapshot = snapshots[next_length];
+        if (has_recycled) snapshot = std::move(recycled);
+        snapshot.layers.resize(session.vlayers_.size());
+        for (std::size_t i = 0; i < session.vlayers_.size(); ++i) {
+            const auto& ls = session.vlayers_[i];
+            auto& saved = snapshot.layers[i];
+            if (!ls.is_gdp || !ls.conv_state.valid() || !ls.ssm_state.valid()) {
+                saved.conv_state.clear();
+                saved.ssm_state.clear();
+                continue;
+            }
+            const std::size_t conv_elems = ls.conv_state.size_bytes() / sizeof(bf16);
+            const std::size_t ssm_elems = ls.ssm_state.size_bytes() / sizeof(float);
+            saved.conv_state.resize(conv_elems);
+            saved.ssm_state.resize(ssm_elems);
+            if (conv_elems != 0) {
+                (void)ctx.memcpy_d2h_async(saved.conv_state.data(), ls.conv_state.data(),
+                                           ls.conv_state.size_bytes());
+            }
+            if (ssm_elems != 0) {
+                (void)ctx.memcpy_d2h_async(saved.ssm_state.data(), ls.ssm_state.data(),
+                                           ls.ssm_state.size_bytes());
+            }
+        }
+        ctx.synchronize();
+    } catch (...) {
+        // Never publish a partially copied snapshot as a valid rollback point.
+        try { ctx.synchronize(); } catch (...) {}
+        snapshots.erase(next_length);
+        throw;
+    }
+}
+
 int Dory2Backend::Truncate(Session& session, int new_length) {
     if (new_length >= session.current_len_) return session.current_len_;
-    Reset(session);
-    return 0;
+    if (new_length <= 0) {
+        Reset(session);
+        return 0;
+    }
+    int best_checkpoint = -1;
+    for (const auto& entry : session.snapshots_) {
+        if (entry.first <= new_length && entry.first > best_checkpoint) {
+            best_checkpoint = entry.first;
+        }
+    }
+    if (best_checkpoint < 0 || !ctx_ ||
+        session.snapshots_.at(best_checkpoint).layers.size() != session.vlayers_.size()) {
+        Reset(session);
+        return 0;
+    }
+    const auto& snapshot = session.snapshots_.at(best_checkpoint);
+    for (std::size_t i = 0; i < session.vlayers_.size(); ++i) {
+        const auto& ls = session.vlayers_[i];
+        if (!ls.is_gdp) continue;
+        const auto& saved = snapshot.layers[i];
+        if (saved.conv_state.size() * sizeof(bf16) != ls.conv_state.size_bytes() ||
+            saved.ssm_state.size() * sizeof(float) != ls.ssm_state.size_bytes()) {
+            Reset(session);
+            return 0;
+        }
+    }
+
+    ctx_->synchronize();
+    for (std::size_t i = 0; i < session.vlayers_.size(); ++i) {
+        auto& ls = session.vlayers_[i];
+        if (!ls.is_gdp) continue;
+        const auto& saved = snapshot.layers[i];
+        if (!saved.conv_state.empty()) {
+            ctx_->queue().memcpy(ls.conv_state.data(), saved.conv_state.data(),
+                                 saved.conv_state.size() * sizeof(bf16));
+        }
+        if (!saved.ssm_state.empty()) {
+            ctx_->queue().memcpy(ls.ssm_state.data(), saved.ssm_state.data(),
+                                 saved.ssm_state.size() * sizeof(float));
+        }
+    }
+    ctx_->synchronize();
+    session.current_len_ = best_checkpoint;
+    for (auto it = session.snapshots_.begin(); it != session.snapshots_.end();) {
+        if (it->first > best_checkpoint) {
+            it = session.snapshots_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return best_checkpoint;
 }
 
 void Dory2Backend::reset() {
@@ -1368,19 +1483,18 @@ void Dory2Backend::reset() {
 
 bool Dory2Backend::truncate_kv_cache(int new_len) {
     if (!default_session_) return new_len == 0;
-    if (new_len == default_session_->current_len_) return true;
-    if (new_len == 0) {
+    if (new_len >= default_session_->current_len_) return true;
+    if (new_len <= 0) {
         Reset(*default_session_);
         return true;
     }
-    return false;
+    return Truncate(*default_session_, new_len) > 0;
 }
 
 bool Dory2Backend::ValidateAndEstimateSessionMemory(
     const ModelSpec& spec, int& maxSeqLen, size_t maxRecurrentSnapshots, bool useInt8Kv,
     int& outVocabSize, aila::memory::SessionMemoryReservation& outReservation,
     std::string* errorMessage) const {
-    (void)maxRecurrentSnapshots;
     (void)useInt8Kv;
     const auto& config = spec.dory2;
     std::string err;
@@ -1394,7 +1508,7 @@ bool Dory2Backend::ValidateAndEstimateSessionMemory(
     Dory2TextConfig eff = config;
     eff.n_recurrent_loops = resolve_dory2_loops(config);
     eff.recurrent_kv_cache_mode = resolve_dory2_kv_mode(config);
-    outReservation = aila::memory::dory2_session_memory(eff, maxSeqLen);
+    outReservation = aila::memory::dory2_session_memory(eff, maxSeqLen, maxRecurrentSnapshots);
     outVocabSize = config.vocab_size;
     return true;
 }
