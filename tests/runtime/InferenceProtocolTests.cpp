@@ -2296,6 +2296,47 @@ void TestStateSnapshotV2AndEnvelope() {
     Expect(wire::make_command(trimCmd, f, verr) && wire::parse_command(f, parsedCmd, verr) &&
            parsedCmd.method == wire::Method::WorkerTrimMemory,
            "WorkerTrimMemory command roundtrip failed");
+
+    // 4. Hardening regressions: path validation, invalid_argument on corrupt envelopes, newest checkpoints retained.
+    Expect(!IsValidTransferFilePath("relative/path.state"), "Relative transfer path must be rejected");
+    Expect(!IsValidTransferFilePath("C:/tmp/../evil.state"), "Traversal transfer path must be rejected");
+    Expect(IsValidTransferFilePath("C:/tmp/ok.state") && IsAllowedStateFileExtension("C:/tmp/ok.state"),
+           "Valid absolute .state path must be accepted");
+    Expect(!IsAllowedStateFileExtension("C:/tmp/config.json"), "Non-state file extension must be rejected");
+
+    {
+        bool caughtInvalidArg = false;
+        try {
+            MemoryStateSource badSrc(memBuf.data(), total);
+            StateEnvelopeReader badReader(badSrc, true);
+        } catch (const std::invalid_argument&) {
+            caughtInvalidArg = true;
+        }
+        Expect(caughtInvalidArg, "Corrupted envelope must throw std::invalid_argument (never RuntimeFault)");
+    }
+    {
+        std::vector<uint32_t> manyCk;
+        for (uint32_t i = 1; i <= kMaxEnvelopeCheckpoints + 10; ++i) manyCk.push_back(i * 4);
+        std::vector<uint8_t> ckBuf(65536);
+        MemoryStateSink ckSink(ckBuf.data(), ckBuf.size());
+        StateEnvelopeBuilder::InitParams ckParams;
+        ckParams.modelFamilyId = 2;
+        ckParams.truncationMode = StateTruncationMode::Checkpoints;
+        ckParams.contextLength = (kMaxEnvelopeCheckpoints + 20) * 4;
+        ckParams.numLayers = 1;
+        ckParams.checkpointLengths = manyCk;
+        ckParams.baseFingerprint.fill(0x11);
+        StateEnvelopeBuilder ckBuilder(ckSink, ckParams);
+        ckBuilder.BeginSection(StateSectionKind::MainLayerState, 0);
+        ckBuilder.WriteSectionBytes("x", 1);
+        ckBuilder.EndSection();
+        const size_t ckTot = ckBuilder.Finalize();
+        MemoryStateSource ckSrc(ckBuf.data(), ckTot);
+        StateEnvelopeReader ckReader(ckSrc, true);
+        Expect(ckReader.Summary().checkpointLengths.size() == kMaxEnvelopeCheckpoints &&
+               ckReader.Summary().checkpointLengths.back() == manyCk.back(),
+               "Checkpoint capping must keep the newest tail checkpoints");
+    }
 }
 
 int main() {

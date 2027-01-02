@@ -549,8 +549,8 @@ public:
         const bool hdrHasFp = std::any_of(std::begin(hdr.baseFingerprint), std::end(hdr.baseFingerprint),
                                           [](uint8_t b) { return b != 0; });
         const bool modelHasFp = !model->stateFingerprintHex.empty();
-        if (hdrHasFp && modelHasFp &&
-            std::memcmp(hdr.baseFingerprint, model->stateFingerprintBytes.data(), 32) != 0) {
+        if (modelHasFp &&
+            (!hdrHasFp || std::memcmp(hdr.baseFingerprint, model->stateFingerprintBytes.data(), 32) != 0)) {
             throw std::invalid_argument("Session state fingerprint mismatch");
         }
         const int importedLen = stateSnapCap->ImportModelSections(device.context, *cache, reader);
@@ -2310,17 +2310,28 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
         loaded->sessionHostReservationBytes = updatedRes.hostBytes;
 
         // Compute deterministic cryptographic state fingerprint (SHA-256) covering
-        // model identity, config, tokenizer, weight shard headers, KV quant, and LoRA.
+        // model identity, quantization tier, config, full tokenizer files, full safetensors
+        // JSON headers, KV quantization policies, and actual LoRA adapter contents.
         {
             aila::state::Sha256 fp;
-            fp.Update("aila-state-fp-v1\n");
+            fp.Update("aila-state-fp-v2\n");
             fp.UpdateU64(static_cast<uint64_t>(family));
             fp.UpdateU64(denseWeights ? 1u : 0u);
             fp.UpdateU64(static_cast<uint64_t>(loaded->vocabSize));
+            fp.UpdateU64(static_cast<uint64_t>(options.maxSequenceLength));
             fp.UpdateU64(kvPolicy.use_int8_kv ? 1u : 0u);
+            aila::modelspec::QuantizationTier qtier = aila::modelspec::QuantizationTier::None;
+            std::string qdetail;
+            (void)aila::modelspec::ClassifyValidatedModelSpec(spec, {}, &qtier, &qdetail);
+            fp.UpdateU64(static_cast<uint64_t>(qtier));
+            fp.Update(qdetail);
+            fp.Update("|");
             fp.Update(aila::env::read_string("AILA_KV_QUANT_FORMAT", ""));
             fp.Update("|");
-            fp.Update(aila::env::read_string("AILA_LORA_DIR", ""));
+            fp.Update(aila::env::read_string("AILA_MUSE_GLOBAL_KV_INT8", ""));
+            fp.Update("|");
+            const std::string loraDirStr = aila::env::read_string("AILA_LORA_DIR", "");
+            fp.Update(loraDirStr);
             fp.Update("\n");
 
             const auto hashFileSmall = [&](const std::filesystem::path& filePath, size_t maxBytes) {
@@ -2332,7 +2343,7 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                 fp.UpdateU64(static_cast<uint64_t>(fsz));
                 std::ifstream in(filePath, std::ios::binary);
                 if (!in.is_open()) return;
-                std::array<char, 4096> buf{};
+                std::array<char, 8192> buf{};
                 size_t rem = maxBytes == 0 ? static_cast<size_t>(fsz) : (std::min<size_t>)(static_cast<size_t>(fsz), maxBytes);
                 while (rem > 0) {
                     const size_t n = (std::min)(rem, buf.size());
@@ -2343,10 +2354,30 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
                     rem -= got;
                 }
             };
+            const auto hashSafetensorsHeader = [&](const std::filesystem::path& filePath) {
+                std::error_code ec;
+                if (!std::filesystem::is_regular_file(filePath, ec)) return;
+                const auto fsz = std::filesystem::file_size(filePath, ec);
+                if (ec || fsz < 8) return;
+                std::ifstream in(filePath, std::ios::binary);
+                if (!in.is_open()) return;
+                uint64_t hdrLen = 0;
+                in.read(reinterpret_cast<char*>(&hdrLen), sizeof(hdrLen));
+                if (in.gcount() != sizeof(hdrLen)) return;
+                constexpr uint64_t kMaxSafetensorsHeaderHash = 4ull << 20;
+                const size_t toRead = static_cast<size_t>((std::min<uint64_t>)(
+                    fsz, 8ull + (std::min<uint64_t>)(hdrLen, kMaxSafetensorsHeaderHash)));
+                hashFileSmall(filePath, toRead);
+            };
             const auto dirPath = std::filesystem::u8path(modelDirectory);
             hashFileSmall(dirPath / "config.json", 0);
-            hashFileSmall(dirPath / "tokenizer.json", 2u << 20);
+            hashFileSmall(dirPath / "tokenizer.json", 32u << 20);
             hashFileSmall(dirPath / "tokenizer_config.json", 0);
+            hashFileSmall(dirPath / "vocab.json", 16u << 20);
+            hashFileSmall(dirPath / "merges.txt", 16u << 20);
+            hashFileSmall(dirPath / "tokenizer.model", 16u << 20);
+            hashFileSmall(dirPath / "special_tokens_map.json", 0);
+            hashFileSmall(dirPath / "chat_template.jinja", 0);
             std::vector<std::filesystem::path> shards;
             std::error_code dirEc;
             for (const auto& entry : std::filesystem::directory_iterator(dirPath, dirEc)) {
@@ -2359,7 +2390,24 @@ std::shared_ptr<LoadedModel> LoadedModel::Load(
             }
             std::sort(shards.begin(), shards.end());
             for (const auto& shard : shards) {
-                hashFileSmall(shard, 4096);
+                hashSafetensorsHeader(shard);
+            }
+            if (!loraDirStr.empty()) {
+                const auto loraPath = std::filesystem::u8path(loraDirStr);
+                hashFileSmall(loraPath / "adapter_config.json", 0);
+                std::vector<std::filesystem::path> loraShards;
+                std::error_code loraEc;
+                for (const auto& entry : std::filesystem::directory_iterator(loraPath, loraEc)) {
+                    if (loraEc) break;
+                    if (!entry.is_regular_file(loraEc)) continue;
+                    if (entry.path().extension().u8string() == ".safetensors") {
+                        loraShards.push_back(entry.path());
+                    }
+                }
+                std::sort(loraShards.begin(), loraShards.end());
+                for (const auto& shard : loraShards) {
+                    hashSafetensorsHeader(shard);
+                }
             }
             loaded->stateFingerprintBytes = fp.FinalBytes();
             loaded->stateFingerprintHex = aila::state::Sha256::ToHex(loaded->stateFingerprintBytes);

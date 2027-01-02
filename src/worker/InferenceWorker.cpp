@@ -591,6 +591,11 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
 
     void TrimRuntimeMemory(const std::shared_ptr<Input>& input) {
         RequireReady();
+        if (liveSessions > 0 || !requests.empty() || lifecyclePending > 0 || transferPending.load() > 0) {
+            throw CommandFailure(
+                wire::ErrorCode::Busy,
+                "Cannot trim runtime memory while sessions, transfers, or requests are active");
+        }
         auto self = shared_from_this();
         Lifecycle([self, input] {
             wire::RuntimeMemoryInfo memory;
@@ -945,6 +950,16 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
                     activePooledTransfers.count(command.transferKey) != 0) {
                     throw CommandFailure(wire::ErrorCode::InvalidArgument, "Duplicate state transfer key");
                 }
+            } else {
+                if (!aila::state::IsValidTransferFilePath(command.transferFilePath) ||
+                    !aila::state::IsAllowedStateFileExtension(command.transferFilePath)) {
+                    throw CommandFailure(wire::ErrorCode::InvalidArgument, "Invalid transfer_file_path for export");
+                }
+                std::error_code symEc;
+                const auto p = std::filesystem::u8path(command.transferFilePath);
+                if (std::filesystem::is_symlink(p, symEc)) {
+                    throw CommandFailure(wire::ErrorCode::InvalidArgument, "Refusing to export state to symlink");
+                }
             }
         }
         auto self = shared_from_this();
@@ -1177,6 +1192,11 @@ struct InferenceWorker::State : std::enable_shared_from_this<State> {
 
     void ImportState(const std::shared_ptr<Input>& input, wire::Command command) {
         RequireReady();
+        if (!command.transferFilePath.empty() &&
+            (!aila::state::IsValidTransferFilePath(command.transferFilePath) ||
+             !aila::state::IsAllowedStateFileExtension(command.transferFilePath))) {
+            throw CommandFailure(wire::ErrorCode::InvalidArgument, "Invalid transfer_file_path for import");
+        }
         auto record = Session(command.sessionId);
         if (record->contextPending || record->session->Busy())
             throw CommandFailure(wire::ErrorCode::Busy, "Session already has an active context operation or request");

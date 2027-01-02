@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -487,7 +488,31 @@ struct StateEnvelopeSummary {
 
 inline bool IsValidTransferFilePath(std::string_view path) noexcept {
     if (path.empty() || path.size() > 4096) return false;
-    return path.find('\0') == std::string_view::npos;
+    if (path.find('\0') != std::string_view::npos) return false;
+    try {
+        const auto p = std::filesystem::u8path(std::string(path));
+        const bool looksWinAbs = path.size() >= 3 &&
+            ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+            path[1] == ':' && (path[2] == '/' || path[2] == '\\');
+        if (!p.is_absolute() && !looksWinAbs) return false;
+        for (const auto& part : p) {
+            if (part == "..") return false;
+        }
+        const auto fn = p.filename().u8string();
+        if (fn.empty() || fn == "." || fn == "..") return false;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+inline bool IsAllowedStateFileExtension(std::string_view path) noexcept {
+    try {
+        const auto ext = std::filesystem::u8path(std::string(path)).extension().u8string();
+        return ext == ".state" || ext == ".tmp";
+    } catch (...) {
+        return false;
+    }
 }
 
 inline uint32_t ComputeEnvelopeMetadataCrc(
@@ -647,7 +672,7 @@ public:
     void ReadAt(size_t offset, void* dst, size_t bytes) const override {
         if (bytes == 0) return;
         if (!src_ || offset > size_ || bytes > size_ - offset) {
-            throw std::runtime_error("MemoryStateSource::ReadAt out of bounds");
+            throw std::invalid_argument("MemoryStateSource::ReadAt out of bounds");
         }
         std::memcpy(dst, src_ + offset, bytes);
     }
@@ -665,12 +690,12 @@ public:
         std::error_code ec;
         const auto sz = std::filesystem::file_size(path, ec);
         if (ec) {
-            throw std::runtime_error("FileStateSource cannot stat file: " + path.u8string());
+            throw std::invalid_argument("FileStateSource cannot stat file: " + path.u8string());
         }
         size_ = static_cast<size_t>(sz);
         in_.open(path, std::ios::binary);
         if (!in_.is_open()) {
-            throw std::runtime_error("FileStateSource cannot open file: " + path.u8string());
+            throw std::invalid_argument("FileStateSource cannot open file: " + path.u8string());
         }
     }
 
@@ -679,17 +704,19 @@ public:
     void ReadAt(size_t offset, void* dst, size_t bytes) const override {
         if (bytes == 0) return;
         if (offset > size_ || bytes > size_ - offset) {
-            throw std::runtime_error("FileStateSource::ReadAt out of bounds");
+            throw std::invalid_argument("FileStateSource::ReadAt out of bounds");
         }
+        std::lock_guard<std::mutex> lock(ioMutex_);
         in_.clear();
         in_.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
         in_.read(static_cast<char*>(dst), static_cast<std::streamsize>(bytes));
         if (static_cast<size_t>(in_.gcount()) != bytes || !in_.good()) {
-            throw std::runtime_error("FileStateSource short read");
+            throw std::invalid_argument("FileStateSource short read");
         }
     }
 
 private:
+    mutable std::mutex ioMutex_;
     mutable std::ifstream in_;
     size_t size_ = 0;
 };
@@ -723,11 +750,12 @@ public:
         : sink_(sink),
           maxSections_((std::max<uint32_t>)(1u, (std::min<uint32_t>)(params.reservedSectionSlots, kMaxEnvelopeSections))),
           checkpoints_(params.checkpointLengths) {
-        if (checkpoints_.size() > kMaxEnvelopeCheckpoints) {
-            checkpoints_.resize(kMaxEnvelopeCheckpoints);
-        }
         std::sort(checkpoints_.begin(), checkpoints_.end());
         checkpoints_.erase(std::unique(checkpoints_.begin(), checkpoints_.end()), checkpoints_.end());
+        if (checkpoints_.size() > kMaxEnvelopeCheckpoints) {
+            checkpoints_.erase(checkpoints_.begin(),
+                               checkpoints_.begin() + static_cast<std::ptrdiff_t>(checkpoints_.size() - kMaxEnvelopeCheckpoints));
+        }
 
         std::memset(&header_, 0, sizeof(header_));
         std::memcpy(header_.magic, kEnvelopeMagic, sizeof(kEnvelopeMagic));
@@ -861,26 +889,29 @@ public:
         : source_(source) {
         const size_t totalSize = source_.Size();
         if (totalSize < sizeof(StateEnvelopeHeader)) {
-            throw std::runtime_error("StateEnvelopeReader: buffer smaller than header");
+            throw std::invalid_argument("StateEnvelopeReader: buffer smaller than header");
         }
         source_.ReadAt(0, &summary_.header, sizeof(StateEnvelopeHeader));
         if (std::memcmp(summary_.header.magic, kEnvelopeMagic, sizeof(kEnvelopeMagic)) != 0) {
-            throw std::runtime_error("StateEnvelopeReader: magic mismatch");
+            throw std::invalid_argument("StateEnvelopeReader: magic mismatch");
         }
         if (summary_.header.formatVersion != kEnvelopeFormatVersion) {
-            throw std::runtime_error("StateEnvelopeReader: unsupported format version");
+            throw std::invalid_argument("StateEnvelopeReader: unsupported format version");
+        }
+        if (summary_.header.truncationMode > static_cast<uint8_t>(StateTruncationMode::Checkpoints)) {
+            throw std::invalid_argument("StateEnvelopeReader: invalid truncation mode");
         }
         if (summary_.header.totalEnvelopeBytes != totalSize ||
             summary_.header.sectionCount > kMaxEnvelopeSections ||
             summary_.header.checkpointCount > kMaxEnvelopeCheckpoints ||
             summary_.header.sectionTableOffset != sizeof(StateEnvelopeHeader)) {
-            throw std::runtime_error("StateEnvelopeReader: invalid envelope geometry");
+            throw std::invalid_argument("StateEnvelopeReader: invalid envelope geometry");
         }
         const size_t secBytes = static_cast<size_t>(summary_.header.sectionCount) * sizeof(StateSectionDesc);
         const size_t ckBytes = static_cast<size_t>(summary_.header.checkpointCount) * sizeof(uint32_t);
         const size_t metaEnd = CheckedAddSize(sizeof(StateEnvelopeHeader), CheckedAddSize(secBytes, ckBytes));
         if (metaEnd > summary_.header.payloadOffset || summary_.header.payloadOffset > totalSize) {
-            throw std::runtime_error("StateEnvelopeReader: metadata overlaps payload");
+            throw std::invalid_argument("StateEnvelopeReader: metadata overlaps payload");
         }
         summary_.sections.resize(summary_.header.sectionCount);
         if (secBytes > 0) {
@@ -891,16 +922,22 @@ public:
             source_.ReadAt(sizeof(StateEnvelopeHeader) + secBytes,
                            summary_.checkpointLengths.data(), ckBytes);
         }
+        for (size_t i = 0; i < summary_.checkpointLengths.size(); ++i) {
+            if (summary_.checkpointLengths[i] > summary_.header.contextLength ||
+                (i > 0 && summary_.checkpointLengths[i] <= summary_.checkpointLengths[i - 1])) {
+                throw std::invalid_argument("StateEnvelopeReader: invalid checkpoint ordering");
+            }
+        }
         const uint32_t expectedCrc = ComputeEnvelopeMetadataCrc(
             summary_.header, summary_.sections, summary_.checkpointLengths);
         if (expectedCrc != summary_.header.headerCrc32c) {
-            throw std::runtime_error("StateEnvelopeReader: header CRC32C mismatch");
+            throw std::invalid_argument("StateEnvelopeReader: header CRC32C mismatch");
         }
         for (const auto& sec : summary_.sections) {
             if (sec.offset < summary_.header.payloadOffset ||
                 sec.offset > totalSize ||
                 sec.storedBytes > totalSize - sec.offset) {
-                throw std::runtime_error("StateEnvelopeReader: section out of bounds");
+                throw std::invalid_argument("StateEnvelopeReader: section out of bounds");
             }
         }
         if (verifyPayloadChecksum) {
@@ -920,13 +957,17 @@ public:
     }
 
     // Reads a section into a contiguous vector and verifies its section checksum.
-    std::vector<uint8_t> ReadSectionCopy(const StateSectionDesc& sec) const {
+    std::vector<uint8_t> ReadSectionCopy(const StateSectionDesc& sec,
+                                         size_t maxBytes = (1024ull << 20)) const {
+        if (sec.storedBytes > maxBytes) {
+            throw std::invalid_argument("StateEnvelopeReader: section exceeds ReadSectionCopy limit");
+        }
         std::vector<uint8_t> buf(static_cast<size_t>(sec.storedBytes));
         if (!buf.empty()) {
             source_.ReadAt(static_cast<size_t>(sec.offset), buf.data(), buf.size());
         }
         if (FastChecksum64::Hash(buf.data(), buf.size()) != sec.sectionChecksum) {
-            throw std::runtime_error("StateEnvelopeReader: section checksum mismatch");
+            throw std::invalid_argument("StateEnvelopeReader: section checksum mismatch");
         }
         return buf;
     }
@@ -939,7 +980,7 @@ public:
 
     void ReadSectionSlice(const StateSectionDesc& sec, size_t relOffset, void* dst, size_t bytes) const {
         if (relOffset > sec.storedBytes || bytes > sec.storedBytes - relOffset) {
-            throw std::runtime_error("StateEnvelopeReader::ReadSectionSlice out of bounds");
+            throw std::invalid_argument("StateEnvelopeReader::ReadSectionSlice out of bounds");
         }
         source_.ReadAt(static_cast<size_t>(sec.offset) + relOffset, dst, bytes);
     }
@@ -952,7 +993,7 @@ private:
         if (const uint8_t* base = source_.ContiguousData()) {
             const uint64_t got = FastChecksum64::Hash(base + start, payloadLen);
             if (got != summary_.header.payloadChecksum) {
-                throw std::runtime_error("StateEnvelopeReader: payload checksum mismatch");
+                throw std::invalid_argument("StateEnvelopeReader: payload checksum mismatch");
             }
             return;
         }
@@ -966,7 +1007,7 @@ private:
             pos += n;
         }
         if (hasher.Digest() != summary_.header.payloadChecksum) {
-            throw std::runtime_error("StateEnvelopeReader: payload checksum mismatch");
+            throw std::invalid_argument("StateEnvelopeReader: payload checksum mismatch");
         }
     }
 
