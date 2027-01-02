@@ -418,13 +418,7 @@ public:
         DeviceState::LifecycleLock lock(*model->device);
         model->device->CheckUsable();
         ExecutionScope stage(model->device->trace.get(), ExecutionStage::SessionReset, TraceFields());
-        ClearPendingVision();
-        appliedVisionSpans.clear();
-        SyncPendingAuxL0();
-        MutateCache([&] { sessionCap->ResetSession(*cache); });
-        if (specCap && specState) {
-            specCap->OnSessionReset(model->device->context, *specState);
-        }
+        ResetSessionStateUnlocked();
         stage.Complete();
         model->device->CheckUsable();
     }
@@ -733,16 +727,24 @@ public:
                 specCap->OnVisionApplied(*cache, *specState, curLen);
             }
         } catch (const aila::memory::AllocationLimitExceeded& error) {
-            if (curLen > 0 && !appliedVisionSpans.empty()) {
-                sessionCap->ResetSession(*cache);
-                appliedVisionSpans.clear();
-            } else {
-                visionCap->ClearSessionEmbeddingOverrides(*cache);
-                visionCap->ClearSessionMropePositions(*cache);
-            }
-            device.DrainNoThrow();
-            device.CheckUsable();
-            throw Error(ErrorCode::ResourceLimit, error.what());
+            RecoverVisionAllocationLimit(
+                error,
+                curLen > 0 && !appliedVisionSpans.empty(),
+                [&]() noexcept { device.DrainNoThrow(); },
+                [&] { device.CheckUsable(); },
+                [&] {
+                    ExecutionScope reset(device.trace.get(), ExecutionStage::SessionReset, TraceFields());
+                    ResetSessionStateUnlocked();
+                    reset.Complete();
+                },
+                [&] {
+                    ClearPendingVision();
+                    appliedVisionSpans.clear();
+                    MutateCache([&] {
+                        visionCap->ClearSessionEmbeddingOverrides(*cache);
+                        visionCap->ClearSessionMropePositions(*cache);
+                    });
+                });
         } catch (const std::exception& error) {
             device.RecordFaultNoThrow(error.what());
             device.DrainNoThrow();
@@ -1216,16 +1218,18 @@ public:
             device.CheckUsable();
             return results;
         } catch (const aila::memory::AllocationLimitExceeded& error) {
-            device.DrainNoThrow();
-            device.CheckUsable();
-            for (size_t i = 0; i < rowCount; ++i) {
-                auto* member = members[i];
-                ExecutionScope reset(device.trace.get(), ExecutionStage::SessionReset, member->TraceFields());
-                member->MutateCache([&] { member->sessionCap->ResetSession(*member->cache); });
-                reset.Complete();
-            }
-            device.CheckUsable();
-            throw Error(ErrorCode::ResourceLimit, error.what());
+            RecoverAllocationLimit(
+                error,
+                [&]() noexcept { device.DrainNoThrow(); },
+                [&] { device.CheckUsable(); },
+                [&] {
+                    for (size_t i = 0; i < rowCount; ++i) {
+                        auto* member = members[i];
+                        ExecutionScope reset(device.trace.get(), ExecutionStage::SessionReset, member->TraceFields());
+                        member->ResetSessionStateUnlocked();
+                        reset.Complete();
+                    }
+                });
         } catch (const std::exception& error) {
             device.RecordFaultNoThrow(error.what());
             device.DrainNoThrow();
@@ -1371,15 +1375,15 @@ private:
             device.CheckUsable();
             return result;
         } catch (const aila::memory::AllocationLimitExceeded& error) {
-            device.DrainNoThrow();
-            device.CheckUsable();
-            {
-                ExecutionScope reset(device.trace.get(), ExecutionStage::SessionReset, TraceFields());
-                appliedVisionSpans.clear();
-                MutateCache([&] { sessionCap->ResetSession(*cache); });
-                reset.Complete();
-            }
-            throw Error(ErrorCode::ResourceLimit, error.what());
+            RecoverAllocationLimit(
+                error,
+                [&]() noexcept { device.DrainNoThrow(); },
+                [&] { device.CheckUsable(); },
+                [&] {
+                    ExecutionScope reset(device.trace.get(), ExecutionStage::SessionReset, TraceFields());
+                    ResetSessionStateUnlocked();
+                    reset.Complete();
+                });
         } catch (const std::exception& e) {
             device.RecordFaultNoThrow(e.what());
             device.DrainNoThrow();
@@ -1544,6 +1548,23 @@ private:
         pendingVisionSegments.clear();
         pendingVisionEmbeddings.clear();
         pendingVisionHiddenSize = 0;
+    }
+
+    void ResetSessionStateUnlocked() {
+        auto& device = *model->device;
+        RunSessionResetSequence(
+            device.fault,
+            [&] { ClearPendingVision(); },
+            [&] { appliedVisionSpans.clear(); },
+            [&] { SyncPendingAuxL0(); },
+            [&] { MutateCache([&] { sessionCap->ResetSession(*cache); }); },
+            [&] {
+                if (specCap && specState) {
+                    specCap->OnSessionReset(device.context, *specState);
+                }
+            },
+            [&](const char* message) noexcept { device.RecordFaultNoThrow(message); },
+            [&]() noexcept { device.DrainNoThrow(); });
     }
 
     std::shared_ptr<LoadedModelState> model;
