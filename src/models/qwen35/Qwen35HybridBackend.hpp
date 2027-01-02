@@ -29,7 +29,8 @@ class Qwen35HybridBackend : public IModelBackend,
                             public ISessionCapability,
                             public IBatchDecodeCapability,
                             public IVisionCapability,
-                            public IAuxiliaryModelCapability {
+                            public IAuxiliaryModelCapability,
+                            public IStateSnapshotCapability {
     struct SessionOwner {};
 
     struct LayerCache {
@@ -205,6 +206,21 @@ public:
     IVisionCapability* AsVisionCapability() noexcept override { return this; }
     const IVisionCapability* AsVisionCapability() const noexcept override { return this; }
     IAuxiliaryModelCapability* AsAuxiliaryModelCapability() noexcept override { return this; }
+    IStateSnapshotCapability* AsStateSnapshotCapability() noexcept override { return this; }
+
+    bool SupportsStateSnapshot() const noexcept override { return decoderPlan_ != nullptr; }
+    aila::state::StateTruncationMode StateSnapshotTruncationMode() const noexcept override {
+        return (!decoderPlan_ || !decoderPlan_->hasRecurrentLayers)
+            ? aila::state::StateTruncationMode::Arbitrary
+            : aila::state::StateTruncationMode::Checkpoints;
+    }
+    StateSnapshotDescriptor DescribeStateSnapshot(const IBackendSession& session) const override;
+    void ExportModelSections(Context& ctx,
+                             IBackendSession& session,
+                             aila::state::StateEnvelopeBuilder& builder) override;
+    int ImportModelSections(Context& ctx,
+                            IBackendSession& session,
+                            const aila::state::StateEnvelopeReader& reader) override;
     const IAuxiliaryModelCapability* AsAuxiliaryModelCapability() const noexcept override { return this; }
 
     // ISessionCapability

@@ -693,6 +693,69 @@ int main() {
     TestLiveLoopbackHttpPoller();
     TestHttpWireProtocolEdgeCases();
     TestMultiGpuTelemetryAndRendering();
+    {
+        // Runtime VRAM yield + Tiered State Cache tab rendering & parsing
+        Json::Value root(Json::objectValue);
+        root["timestamp_ms"] = Json::Int64(1765280005000LL);
+        root["uptime_s"] = Json::Int64(420);
+        root["model"]["id"] = "Qwen4-35B-A3B-BNB-NF4";
+        root["model"]["backend"] = "qwen4exp_nf4";
+        root["model"]["kv_type"] = "int8";
+        root["model"]["context_tokens"] = 32768;
+        root["model"]["max_sessions"] = 4;
+        root["model"]["host"] = "127.0.0.1";
+        root["model"]["port"] = 8080;
+        root["state"]["model_state"] = "idle";
+        root["runtime"]["state"] = "suspended";
+        root["runtime"]["level"] = "full_vram_yield";
+        root["runtime"]["auto_resume"] = false;
+        root["runtime"]["lease_id"] = "lease-comfy-01";
+        root["runtime"]["reason"] = "comfyui";
+        root["runtime"]["lease_remaining_ms"] = Json::UInt64(90000u);
+        root["runtime"]["preserved_sessions"] = Json::UInt64(2u);
+        root["runtime"]["vram_before_bytes"] = Json::UInt64(14ULL * 1024ULL * 1024ULL * 1024ULL);
+        root["runtime"]["vram_after_bytes"] = Json::UInt64(128ULL * 1024ULL * 1024ULL);
+        root["runtime"]["vram_reclaimed_bytes"] = Json::UInt64(14200ULL * 1024ULL * 1024ULL);
+        root["state_cache"]["enabled"] = true;
+        root["state_cache"]["ram_enabled"] = true;
+        root["state_cache"]["disk_enabled"] = true;
+        root["state_cache"]["ram_max_bytes"] = Json::UInt64(4ULL * 1024ULL * 1024ULL * 1024ULL);
+        root["state_cache"]["ram_used_bytes"] = Json::UInt64(512ULL * 1024ULL * 1024ULL);
+        root["state_cache"]["ram_entries"] = Json::UInt64(1u);
+        root["state_cache"]["disk_max_bytes"] = Json::UInt64(16ULL * 1024ULL * 1024ULL * 1024ULL);
+        root["state_cache"]["disk_used_bytes"] = Json::UInt64(1024ULL * 1024ULL * 1024ULL);
+        root["state_cache"]["disk_entries"] = Json::UInt64(2u);
+        root["state_cache"]["restore_hits"] = Json::UInt64(7u);
+        Json::Value ent(Json::objectValue);
+        ent["id"] = Json::UInt64(42u);
+        ent["tier"] = "ram+disk";
+        ent["token_count"] = Json::UInt64(8192u);
+        ent["byte_size"] = Json::UInt64(256ULL * 1024ULL * 1024ULL);
+        ent["hit_count"] = Json::UInt64(3u);
+        ent["pinned"] = true;
+        ent["yield_preserved"] = true;
+        root["state_cache"]["entries"].append(ent);
+
+        TuiSnapshot snap;
+        assert(ParseTelemetryJson(root, snap));
+        assert(snap.runtime.available && snap.runtime.state == "suspended");
+        assert(snap.runtime.leaseId == "lease-comfy-01");
+        assert(snap.stateCache.available && snap.stateCache.entries.size() == 1 && snap.stateCache.entries[0].pinned);
+
+        TuiViewState st;
+        assert(HandleTuiKey('5', st, nullptr));
+        assert(st.activeTab == TuiTab::Cache);
+        const std::string f120 = StripAnsi(RenderTuiFrame(snap, st, 120, 36));
+        assert(f120.find("TIERED KV / SESSION STATE CACHE") != std::string::npos);
+        assert(f120.find("VRAM YIELD LIFECYCLE") != std::string::npos);
+        assert(f120.find("#42") != std::string::npos);
+        assert(f120.find("SUSPENDED") != std::string::npos);
+        CheckFrameExactGeometry(snap, st, 120, 36);
+        CheckFrameExactGeometry(snap, st, 144, 40);
+        CheckFrameExactGeometry(snap, st, 90, 28);
+        st.compactBanner = true;
+        CheckFrameExactGeometry(snap, st, 80, 24);
+    }
     std::cout << "AilaTuiDashboardTests: ALL PASS\n";
     return 0;
 }

@@ -144,6 +144,8 @@ continue to run inference in-process.
 | `AILA_INIT_WARMUP_ROWS` | int | `16` | Row count of the Qwen4Exp load-time warmup chunk (clamped to the max sequence length). Only read when `AILA_INIT_WARMUP=1` on the Qwen4Exp path; aligned with the legacy engine's 16-token warmup while `WarmupPrefillKernels` warms prefill GEMM/XMX shapes. Skipped when `AILA_Q4E_HOTSET_EXPORT` is set |
 | `AILA_INIT_WARMUP_BATCH` | int | `1` | Decode batch size warmed up at model load (`1..4`; automatically set by `AilaServer` when `--decode-batch-size > 1`) |
 | `AILA_MAX_NEW_TOKENS` | string/int | `""` | Standalone `Aila` CLI fallback for `--max-new-tokens` (`auto`/`0` or positive integer) |
+| `AILA_STATE_FILE_TRANSFER` | bool | `1` | Enable direct worker-to-disk streaming file transfer (`TransportKind::File`) for large session state cache snapshots (avoids Server RAM spikes; set `0` to force SHM-only transfer) |
+| `AILA_VRAM_YIELD_PREFLIGHT_MARGIN_MB` | int | `512` | Extra safety margin (MiB) required above recorded worker VRAM footprint during `POST /api/runtime/resume` DXGI/Sysman VRAM preflight checks |
 | `AILA_DG_WARMUP_PASSES` | int | `1` | DiffusionGemma warmup: number of dummy full-canvas decoder passes run at init (vLLM-style JIT/primitive amortization) |
 | `AILA_DG_WARMUP_CANVAS` | int | `0` | DiffusionGemma warmup canvas override: `0` = real canvas length, `>0` = smaller dummy canvas (JIT cost is shape-independent; only compute scales) |
 | `AILA_DG_STEP_TIMING` | int | `0` | Print unprofiled per-step buckets: input H2D, decoder/logits total, decoder submission, logits D2H wait, argmax, entropy, gumbel, accept/renoise, host total, softmax submission, soft-embedding GEMM submission, soft-embed D2H wait, and total; no extra profiling synchronization is added |
@@ -671,6 +673,8 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_MG_PREFILL_CHUNK` | int | `512` | Deprecated alias (prefer `AILA_PREFILL_CHUNK`). Maximum prompt tokens processed per prefill chunk under `DFlash2Runtime::PrefillMuseGlimmer`. |
 | `AILA_MG_PROFILE` | bool | `0` | Print per-forward timing breakdown (`embed`, `d2h`, `cpu_mlp`, `copy_wait`, `slot_wait`, `lmhead`, `total` ms) in `MuseGlimmerBackend::Forward`, plus `[MG DynVlen]` bucket info when DFlash 2 is active. |
 | `AILA_MUSE_W4A8_PREFILL` | bool | `1` | Enable Aurex native W4A8 (`s8 x s4`) ESIMD XMX prefill and batched verify/draft GEMM for MuseGlimmer INT4Sym. |
+| `AILA_MUSE_W4A8_SWIGLU_MIN_M` | int | `33` | Minimum row count `M` to route fused Gate+Up+SwiGLU through Aurex W4A8 (default `33` with `128×128` tile; `81` = legacy W4A16 `VerifyBatch`). |
+| `AILA_MUSE_W4A8_DOWN_MIN_M` | int | `17` | Minimum row count `M` to route wide-K `down_proj` (`in_features>=16384`) through Aurex W4A8 (default `17` with `64×128 Split-K=4`; `65` = legacy W4A16). |
 | `AILA_DFLASH2_FUSED_QKV` | bool | `1` | Fuse DFlash2 INT4Sym Q/K/V weights into one matrix for `ForwardBlockBatch`. |
 | `AILA_MUSE_DFLASH2_BATCH` | bool | `1` | Enable batched DFlash2 draft forward path (`ForwardBlockBatch`) for INT4Sym drafters. |
 | `AILA_DF2_FUSE_CONV_RES` | bool | `1` | Fuse residual add into DFlash2 grouped convolution kernel in `ForwardBlockBatch`. |
@@ -768,6 +772,7 @@ The variables below are low-level kernel, scheduler, CPU-offload, and diagnostic
 | `AILA_DFLASH2_L0_NF4_R8` | bool | `1` | Use 8-row NF4 GEMV path inside DFlash 2 Level Zero draft command lists. |
 | `AILA_DFLASH2_PROFILE_L0` | bool | `0` | Log per-stage DFlash 2 Level Zero draft timing diagnostics. |
 | `AILA_KV_QUANT_VEC` | bool | `1` | Use vectorized quantized KV attention decode loads (`AttentionOps.cpp`). |
+| `AILA_STATE_CACHE_DIAG` | bool | `0` | Emit verbose diagnostic logs for unified L2 Host-RAM / L3 Disk session state cache lookups, evictions, and restores. |
 | `AILA_PROFILE_Q4E_COLD_DEVICE` | bool | `0` | Enable device-side profiling for Qwen4Exp cold-expert execution (`EngineLoad.cpp`). |
 | `AILA_Q4E_4TOKEN_REUSE` | bool | `1` | Enable 4-token weight reuse in Qwen4Exp MoE prefill dispatch. |
 | `AILA_Q4E_4TOKEN_WGSHARE` | int | `0` | Work-group sharing mode for 4-token MoE prefill kernels (`MoePrefillOps.cpp`). |

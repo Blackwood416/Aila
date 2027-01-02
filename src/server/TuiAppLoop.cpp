@@ -337,9 +337,22 @@ int RunTuiApp(const TuiAppOptions& options) {
     bool stopPoller = false;
     bool pausedFlag = false;
     bool forcePollNow = liveMode;
-    bool hasPendingAction = false;
-    bool pendingRestart = false;
+    enum class PendingActionKind {
+        None = 0,
+        PatchConfig,
+        Restart,
+        RuntimeYield,
+        RuntimeResume,
+        CacheFlush,
+        CachePin,
+        CacheEvict,
+    };
+    PendingActionKind pendingAction = PendingActionKind::None;
     Json::Value pendingPatch;
+    int pendingYieldLevel = 2;
+    std::string pendingLeaseId;
+    uint64_t pendingEntryId = 0;
+    bool pendingPinState = false;
     uint64_t publishedVersion = 1;
     TuiSnapshot sharedSnap = snap;
     std::string sharedActionNotice;
@@ -366,23 +379,28 @@ int RunTuiApp(const TuiAppOptions& options) {
             TuiSnapshot scratch = snap;
             bool isFirstPoll = true;
             while (true) {
+                PendingActionKind actionCopy = PendingActionKind::None;
                 Json::Value patchCopy;
-                bool doPatch = false;
-                bool doRestart = false;
+                int yieldLevelCopy = 2;
+                std::string leaseIdCopy;
+                uint64_t entryIdCopy = 0;
+                bool pinStateCopy = false;
                 bool pausedCopy = false;
                 bool forceCfgCopy = false;
                 {
                     std::unique_lock<std::mutex> lk(mu);
                     cv.wait_for(lk, std::chrono::milliseconds(std::clamp(options.refreshMs, 50, 5000)), [&] {
-                        return stopPoller || forcePollNow || hasPendingAction;
+                        return stopPoller || forcePollNow || pendingAction != PendingActionKind::None;
                     });
                     if (stopPoller) break;
-                    if (hasPendingAction) {
-                        doRestart = pendingRestart;
-                        doPatch = !pendingRestart;
+                    if (pendingAction != PendingActionKind::None) {
+                        actionCopy = pendingAction;
                         patchCopy = pendingPatch;
-                        hasPendingAction = false;
-                        pendingRestart = false;
+                        yieldLevelCopy = pendingYieldLevel;
+                        leaseIdCopy = pendingLeaseId;
+                        entryIdCopy = pendingEntryId;
+                        pinStateCopy = pendingPinState;
+                        pendingAction = PendingActionKind::None;
                     }
                     pausedCopy = pausedFlag;
                     forceCfgCopy = forcePollNow;
@@ -391,16 +409,32 @@ int RunTuiApp(const TuiAppOptions& options) {
 
                 std::string notice;
                 bool noticeUpdated = false;
+                const bool didAction = (actionCopy != PendingActionKind::None);
                 try {
-                    if (doRestart) {
+                    if (actionCopy == PendingActionKind::Restart) {
                         poller->PostRestart(notice, 2000);
                         noticeUpdated = true;
-                    } else if (doPatch) {
+                    } else if (actionCopy == PendingActionKind::PatchConfig) {
                         poller->PostConfigPatch(patchCopy, scratch, notice, 2000);
                         noticeUpdated = true;
+                    } else if (actionCopy == PendingActionKind::RuntimeYield) {
+                        poller->PostRuntimeYield(yieldLevelCopy, "tui_manual", true, notice, 30000);
+                        noticeUpdated = true;
+                    } else if (actionCopy == PendingActionKind::RuntimeResume) {
+                        poller->PostRuntimeResume(leaseIdCopy, notice, 60000);
+                        noticeUpdated = true;
+                    } else if (actionCopy == PendingActionKind::CacheFlush) {
+                        poller->PostCacheFlush(notice, 15000);
+                        noticeUpdated = true;
+                    } else if (actionCopy == PendingActionKind::CachePin) {
+                        poller->PostCachePin(entryIdCopy, pinStateCopy, notice, 5000);
+                        noticeUpdated = true;
+                    } else if (actionCopy == PendingActionKind::CacheEvict) {
+                        poller->PostCacheEvict(entryIdCopy, false, notice, 5000);
+                        noticeUpdated = true;
                     }
-                    if (!pausedCopy || forceCfgCopy || doPatch || isFirstPoll) {
-                        poller->Poll(scratch, isFirstPoll || forceCfgCopy || doPatch, 1500);
+                    if (!pausedCopy || forceCfgCopy || didAction || isFirstPoll) {
+                        poller->Poll(scratch, isFirstPoll || forceCfgCopy || actionCopy == PendingActionKind::PatchConfig, 1500);
                         isFirstPoll = false;
                     }
                 } catch (const std::exception& ex) {
@@ -416,7 +450,7 @@ int RunTuiApp(const TuiAppOptions& options) {
                 }
                 {
                     std::lock_guard<std::mutex> lk(mu);
-                    if (!pausedCopy || doPatch || isFirstPoll == false) {
+                    if (!pausedCopy || didAction || isFirstPoll == false) {
                         sharedSnap = scratch;
                         ++publishedVersion;
                     }
@@ -487,8 +521,7 @@ int RunTuiApp(const TuiAppOptions& options) {
                     state.statusNotice = "Sending restart request...";
                     {
                         std::lock_guard<std::mutex> lk(mu);
-                        hasPendingAction = true;
-                        pendingRestart = true;
+                        pendingAction = PendingActionKind::Restart;
                     }
                     cv.notify_all();
                 }
@@ -508,8 +541,7 @@ int RunTuiApp(const TuiAppOptions& options) {
                         state.statusNotice = "Applying " + snap.config.items[static_cast<size_t>(sel)].key + "...";
                         {
                             std::lock_guard<std::mutex> lk(mu);
-                            hasPendingAction = true;
-                            pendingRestart = false;
+                            pendingAction = PendingActionKind::PatchConfig;
                             pendingPatch = std::move(patch);
                         }
                         cv.notify_all();
@@ -520,16 +552,86 @@ int RunTuiApp(const TuiAppOptions& options) {
                 dirty = true;
                 continue;
             }
+            if (liveMode && state.activeTab == TuiTab::Cache) {
+                if (key == 'y' || key == 'Y' || key == 'v' || key == 'V') {
+                    const int lvl = (key == 'v' || key == 'V') ? 1 : 2;
+                    if (state.confirmYieldLevelPending != lvl) {
+                        state.confirmYieldLevelPending = lvl;
+                        state.statusNotice = (lvl == 2)
+                            ? "Press [y] again to confirm L2 Full VRAM Yield"
+                            : "Press [v] again to confirm L1 KV-Only Yield";
+                    } else {
+                        state.confirmYieldLevelPending = 0;
+                        state.statusNotice = (lvl == 2) ? "Yielding full VRAM (L2)..." : "Yielding KV cache (L1)...";
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            pendingAction = PendingActionKind::RuntimeYield;
+                            pendingYieldLevel = lvl;
+                        }
+                        cv.notify_all();
+                    }
+                    dirty = true;
+                    continue;
+                }
+                if (key == 'u' || key == 'U') {
+                    state.confirmYieldLevelPending = 0;
+                    state.statusNotice = "Resuming runtime...";
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        pendingAction = PendingActionKind::RuntimeResume;
+                        pendingLeaseId = snap.runtime.leaseId;
+                    }
+                    cv.notify_all();
+                    dirty = true;
+                    continue;
+                }
+                if (key == 'w' || key == 'W') {
+                    state.confirmYieldLevelPending = 0;
+                    state.statusNotice = "Flushing RAM state cache to disk...";
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        pendingAction = PendingActionKind::CacheFlush;
+                    }
+                    cv.notify_all();
+                    dirty = true;
+                    continue;
+                }
+                if (key == 'l' || key == 'L' || key == 'x' || key == 'X') {
+                    state.confirmYieldLevelPending = 0;
+                    const int nEnt = static_cast<int>(snap.stateCache.entries.size());
+                    if (nEnt > 0) {
+                        const int sel = std::clamp(state.cacheSelectedIndex, 0, nEnt - 1);
+                        const auto& entry = snap.stateCache.entries[static_cast<size_t>(sel)];
+                        const bool isPin = (key == 'l' || key == 'L');
+                        state.statusNotice = isPin
+                            ? (std::string(entry.pinned ? "Unpinning #" : "Pinning #") + std::to_string(entry.id) + "...")
+                            : ("Evicting #" + std::to_string(entry.id) + "...");
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            pendingAction = isPin ? PendingActionKind::CachePin : PendingActionKind::CacheEvict;
+                            pendingEntryId = entry.id;
+                            pendingPinState = !entry.pinned;
+                        }
+                        cv.notify_all();
+                    } else {
+                        state.statusNotice = "No cache entry selected";
+                    }
+                    dirty = true;
+                    continue;
+                }
+            }
             if (!HandleTuiKey(key, state, liveMode ? nullptr : &snap)) break;
             if (liveMode) {
                 const int nCfg = static_cast<int>(snap.config.items.size());
                 state.configSelectedIndex = nCfg > 0 ? std::clamp(state.configSelectedIndex, 0, nCfg - 1) : 0;
+                const int nEnt = static_cast<int>(snap.stateCache.entries.size());
+                state.cacheSelectedIndex = nEnt > 0 ? std::clamp(state.cacheSelectedIndex, 0, nEnt - 1) : 0;
                 const int nReq = static_cast<int>(snap.recentRequests.size());
                 state.requestSelectedIndex = nReq > 0 ? std::clamp(state.requestSelectedIndex, 0, nReq - 1) : 0;
                 if (!state.logFollowTail) {
                     state.logScrollOffset = std::min(state.logScrollOffset, static_cast<int>(snap.logs.size()));
                 }
-                const bool wakeNow = (key == '4' || key == ' ' || key == 'p' || key == 'P');
+                const bool wakeNow = (key == '4' || key == '5' || key == ' ' || key == 'p' || key == 'P');
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     pausedFlag = state.paused;
