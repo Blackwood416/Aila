@@ -3489,7 +3489,9 @@ bool DFlash2DraftModel::ForwardBlockBatch(Context& ctx,
             ::ops::swiglu(ctx, batch_gate_buf_, batch_up_buf_, batch_gate_buf_, M * I);
         }
         dmark(6);
-        if (M <= 64 && lw.down_proj_nf4.in_features >= 16384) {
+        static const int s_df2_down_min_m = std::max(
+            1, aila::env::read_int_raw("AILA_MUSE_W4A8_DOWN_MIN_M", 17));
+        if (M < s_df2_down_min_m && lw.down_proj_nf4.in_features >= 16384) {
             const auto& dn = lw.down_proj_nf4;
             const aurex::DType sc_dt = (dn.absmax.dtype() == aila::DType::bf16)
                 ? aurex::DType::BF16 : aurex::DType::F32;

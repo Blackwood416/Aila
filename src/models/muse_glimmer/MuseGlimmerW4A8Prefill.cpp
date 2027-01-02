@@ -139,6 +139,11 @@ bool w4a8_int4sym_prefill_enabled() noexcept {
     return s_en;
 }
 
+int w4a8_int4sym_swiglu_min_rows(int fallback_min_rows) noexcept {
+    static const int s_min = aila::env::read_int_raw("AILA_MUSE_W4A8_SWIGLU_MIN_M", 33);
+    return (s_min > 0) ? s_min : fallback_min_rows;
+}
+
 namespace {
 
 bool is_eligible_common(const Tensor& in_bf16,
@@ -214,7 +219,8 @@ bool try_w4a8_int4sym_gate_up_swiglu(
     bool reuse_quantized_src,
     int min_rows) {
     if (!is_eligible_common(in_bf16, w_gate_up_packed, scales_gate_up, out_bf16,
-                            rows, ff_dim, in_features, group_size, min_rows)) {
+                            rows, ff_dim, in_features, group_size,
+                            w4a8_int4sym_swiglu_min_rows(min_rows))) {
         return false;
     }
     auto* st = scratch.impl();
