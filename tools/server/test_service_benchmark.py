@@ -951,16 +951,19 @@ class NativeWindowsOwnershipTests(unittest.TestCase):
             process = None
             with (directory / "stdout.log").open("wb") as stdout, (directory / "stderr.log").open("wb") as stderr:
                 try:
+                    ready_file = directory / "worker.ready"
+                    child_code = f"open({str(ready_file)!r}, 'w').close(); import time; time.sleep(30)"
                     script = ("import subprocess,sys,time; "
-                              "p=subprocess.Popen([sys.executable,'-I','-S','-c','import time; time.sleep(30)'],"
+                              f"p=subprocess.Popen([sys.executable,'-I','-S','-c',{child_code!r}],"
                               "creationflags=0x08000000); print(p.pid,flush=True); time.sleep(30)")
                     executable = Path(sys.executable).resolve()
                     process = bench.WindowsJobProcess([str(executable), "-I", "-S", "-c", script],
                                                        directory, stdout, stderr, dict(os.environ))
-                    deadline = time.monotonic() + 5
-                    while process.find_worker(executable) is None and time.monotonic() < deadline:
+                    deadline = time.monotonic() + 10
+                    while (process.find_worker(executable) is None or not ready_file.exists()) and time.monotonic() < deadline:
                         time.sleep(0.02)
                     self.assertIsNotNone(process.worker_pid)
+                    self.assertTrue(ready_file.exists(), "Child worker did not finish Python initialization before sampling")
                     self.assertNotEqual(process.pid, process.worker_pid)
                     # Windows may also attach its hidden console helper to the
                     # owned Job. Membership, not a global two-process guess,
