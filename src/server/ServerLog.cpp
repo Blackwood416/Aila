@@ -4,7 +4,6 @@
 #include <Windows.h>
 #else
 #include <cerrno>
-#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
@@ -323,44 +322,51 @@ aila::LogLevel ClampWorkerLogLevel(int rawLevel) noexcept {
 ServerLog::ServerLog(size_t maxEntries, bool stderrEnabled)
     : maxEntries_(std::max<size_t>(1, maxEntries)),
       stderrEnabled_(stderrEnabled),
-      allowedLogDir_(DefaultServerLogDirectory()) {}
+      allowedLogDir_(DefaultServerLogDirectory()),
+      lastFlushTime_(std::chrono::steady_clock::now()) {}
 
 ServerLog::~ServerLog() {
     CloseFile();
 }
 
 void ServerLog::SetLevel(aila::LogLevel level) noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    minLevel_ = level;
+    minLevel_.store(level, std::memory_order_relaxed);
 }
 
 aila::LogLevel ServerLog::Level() const noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return minLevel_;
+    return minLevel_.load(std::memory_order_relaxed);
 }
 
 void ServerLog::SetStderrEnabled(bool enabled) noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> ioLock(ioMutex_);
+    if (!enabled && stderrEnabled_ && bufferedBytes_ > 0) {
+        std::cerr.flush();
+    }
     stderrEnabled_ = enabled;
 }
 
 void ServerLog::SetAllowedLogDirectory(std::filesystem::path dir) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> ioLock(ioMutex_);
     allowedLogDir_ = NormalizeDirectoryPath(dir.empty() ? DefaultServerLogDirectory() : dir);
 }
 
 std::filesystem::path ServerLog::AllowedLogDirectory() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> ioLock(ioMutex_);
     return allowedLogDir_;
 }
 
 bool ServerLog::OpenFile(const std::filesystem::path& path, std::string* errorOut) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> ioLock(ioMutex_);
     if (file_.is_open()) {
         file_.flush();
         file_.close();
     }
+    if (stderrEnabled_ && bufferedBytes_ > 0) {
+        std::cerr.flush();
+    }
     filePath_.clear();
+    bufferedBytes_ = 0;
+    lastFlushTime_ = std::chrono::steady_clock::now();
     if (path.empty()) {
         return true;
     }
@@ -437,24 +443,35 @@ bool ServerLog::OpenFile(const std::filesystem::path& path, std::string* errorOu
         return false;
     }
     filePath_ = finalPath;
+    bufferedBytes_ = 0;
+    lastFlushTime_ = std::chrono::steady_clock::now();
     return true;
 }
 
 void ServerLog::CloseFile() noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> ioLock(ioMutex_);
     if (file_.is_open()) {
         file_.flush();
         file_.close();
     }
+    if (stderrEnabled_ && bufferedBytes_ > 0) {
+        std::cerr.flush();
+    }
     filePath_.clear();
+    bufferedBytes_ = 0;
+    lastFlushTime_ = std::chrono::steady_clock::now();
 }
 
 std::filesystem::path ServerLog::FilePath() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> ioLock(ioMutex_);
     return filePath_;
 }
 
 void ServerLog::Log(aila::LogLevel level, std::string_view source, std::string_view message) {
+    if (static_cast<int>(level) < static_cast<int>(minLevel_.load(std::memory_order_relaxed))) {
+        return;
+    }
+
     const std::string cleanMsg = SanitizeLogText(message);
     if (cleanMsg.empty()) {
         return;
@@ -480,10 +497,6 @@ void ServerLog::Log(aila::LogLevel level, std::string_view source, std::string_v
     Observer observerCopy;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (static_cast<int>(level) < static_cast<int>(minLevel_)) {
-            return;
-        }
-
         ServerLogEntry entry;
         entry.seq = nextSeq_++;
         entry.timestamp = ts;
@@ -501,16 +514,38 @@ void ServerLog::Log(aila::LogLevel level, std::string_view source, std::string_v
             entries_.pop_front();
         }
         entries_.push_back(std::move(entry));
+    }
 
-        if (stderrEnabled_) {
-            std::cerr.write(formatted.data(), static_cast<std::streamsize>(formatted.size()));
-            std::cerr.flush();
-        }
-        if (file_.is_open()) {
-            file_.write(formatted.data(), static_cast<std::streamsize>(formatted.size()));
-            file_.flush();
+    {
+        std::lock_guard<std::mutex> ioLock(ioMutex_);
+        const bool writeStderr = stderrEnabled_;
+        const bool writeFile = file_.is_open();
+        if (writeStderr || writeFile) {
+            if (writeStderr) {
+                std::cerr.write(formatted.data(), static_cast<std::streamsize>(formatted.size()));
+            }
+            if (writeFile) {
+                file_.write(formatted.data(), static_cast<std::streamsize>(formatted.size()));
+            }
+            bufferedBytes_ += formatted.size();
+            const auto now = std::chrono::steady_clock::now();
+            const bool shouldFlush =
+                static_cast<int>(level) >= static_cast<int>(aila::LogLevel::Info) ||
+                bufferedBytes_ >= kFlushByteThreshold ||
+                (now - lastFlushTime_) >= kFlushInterval;
+            if (shouldFlush) {
+                if (writeStderr) {
+                    std::cerr.flush();
+                }
+                if (writeFile) {
+                    file_.flush();
+                }
+                bufferedBytes_ = 0;
+                lastFlushTime_ = now;
+            }
         }
     }
+
     if (observerCopy) {
         try {
             observerCopy(observedCopy);

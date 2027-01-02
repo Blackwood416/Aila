@@ -157,6 +157,156 @@ void TestServerLog() {
     Expect(!TryParseLogLevel("bogus").has_value(), "TryParseLogLevel invalid");
     Expect(ClampWorkerLogLevel(-5) == aila::LogLevel::Verbose, "ClampWorkerLogLevel low");
     Expect(ClampWorkerLogLevel(99) == aila::LogLevel::Error, "ClampWorkerLogLevel high");
+
+    auto readFileText = [](const std::filesystem::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        std::ostringstream buf;
+        buf << f.rdbuf();
+        return buf.str();
+    };
+
+    // Filtered levels must skip ring-buffer writes and observer callbacks.
+    {
+        ServerLog filterLog(16, false);
+        filterLog.SetLevel(aila::LogLevel::Info);
+        Expect(filterLog.Level() == aila::LogLevel::Info, "Expected atomic Level() == Info");
+        std::atomic<int> observedCount{0};
+        filterLog.SetObserver([&](const ServerLogEntry&) { observedCount.fetch_add(1, std::memory_order_relaxed); });
+
+        filterLog.Verbose("http", "filtered verbose");
+        filterLog.Debug("http", "filtered debug");
+        uint64_t seqAfterFiltered = 999;
+        const auto emptyEntries = filterLog.Query(0, 16, std::nullopt, &seqAfterFiltered);
+        Expect(seqAfterFiltered == 0 && emptyEntries.empty(),
+               "Filtered levels must not advance seq or populate ring buffer");
+        Expect(observedCount.load(std::memory_order_relaxed) == 0,
+               "Filtered levels must not invoke observer");
+
+        filterLog.Info("http", "accepted info");
+        uint64_t seqAfterInfo = 0;
+        const auto infoEntries = filterLog.Query(0, 16, std::nullopt, &seqAfterInfo);
+        Expect(seqAfterInfo == 1 && infoEntries.size() == 1 && infoEntries[0].message == "accepted info",
+               "Accepted Info entry must be recorded in ring buffer");
+        Expect(observedCount.load(std::memory_order_relaxed) == 1,
+               "Accepted Info entry must invoke observer");
+    }
+
+    // Warning and Error entries must flush to disk immediately; CloseFile and destructor must flush buffered Info entries.
+    {
+        ServerLog flushLog(16, false);
+        flushLog.SetLevel(aila::LogLevel::Info);
+        flushLog.SetAllowedLogDirectory(tmpLogDir);
+        const auto flushPath = tmpLogDir / "flush_policy.log";
+        Expect(flushLog.OpenFile(std::filesystem::path("flush_policy.log"), &err),
+               "OpenFile flush_policy.log failed: " + err);
+
+        flushLog.Warn("server", "immediate warn flush");
+        const std::string afterWarn = readFileText(flushPath);
+        Expect(afterWarn.find("] [WARNING] [server] immediate warn flush\n") != std::string::npos,
+               "Warning entry must flush to disk immediately: " + afterWarn);
+
+        flushLog.Error("server", "immediate error flush");
+        const std::string afterError = readFileText(flushPath);
+        Expect(afterError.find("] [ERROR] [server] immediate error flush\n") != std::string::npos,
+               "Error entry must flush to disk immediately: " + afterError);
+
+        flushLog.Info("server", "buffered info flushed on close");
+        flushLog.CloseFile();
+        const std::string afterClose = readFileText(flushPath);
+        Expect(afterClose.find("] [INFO] [server] buffered info flushed on close\n") != std::string::npos,
+               "CloseFile must flush buffered Info entries: " + afterClose);
+    }
+    {
+        const auto dtorPath = tmpLogDir / "dtor_flush.log";
+        {
+            ServerLog dtorLog(16, false);
+            dtorLog.SetLevel(aila::LogLevel::Info);
+            dtorLog.SetAllowedLogDirectory(tmpLogDir);
+            Expect(dtorLog.OpenFile(std::filesystem::path("dtor_flush.log"), &err),
+                   "OpenFile dtor_flush.log failed: " + err);
+            dtorLog.Info("server", "buffered info flushed on destructor");
+        }
+        const std::string afterDtor = readFileText(dtorPath);
+        Expect(afterDtor.find("] [INFO] [server] buffered info flushed on destructor\n") != std::string::npos,
+               "ServerLog destructor must flush buffered Info entries: " + afterDtor);
+    }
+
+    // Concurrent Log, Query, and SetLevel threads must remain race-free and deadlock-free.
+    {
+        ServerLog concLog(256, false);
+        concLog.SetLevel(aila::LogLevel::Info);
+        concLog.SetAllowedLogDirectory(tmpLogDir);
+        const auto concPath = tmpLogDir / "concurrent.log";
+        Expect(concLog.OpenFile(std::filesystem::path("concurrent.log"), &err),
+               "OpenFile concurrent.log failed: " + err);
+
+        std::atomic<bool> done{false};
+        constexpr int kWriterThreads = 4;
+        constexpr int kMessagesPerThread = 200;
+        std::vector<std::thread> writers;
+        writers.reserve(kWriterThreads);
+        for (int t = 0; t < kWriterThreads; ++t) {
+            writers.emplace_back([&, t]() {
+                for (int i = 0; i < kMessagesPerThread; ++i) {
+                    concLog.Verbose("poll", "filtered verbose " + std::to_string(t) + ":" + std::to_string(i));
+                    concLog.Info("worker", "msg " + std::to_string(t) + ":" + std::to_string(i));
+                    if ((i % 50) == 0) {
+                        concLog.Warn("worker", "warn " + std::to_string(t) + ":" + std::to_string(i));
+                    }
+                }
+            });
+        }
+
+        std::atomic<bool> orderOk{true};
+        std::thread reader([&]() {
+            uint64_t lastSeen = 0;
+            while (!done.load(std::memory_order_relaxed)) {
+                uint64_t latestSeq = 0;
+                const auto batch = concLog.Query(lastSeen, 64, std::nullopt, &latestSeq);
+                uint64_t prevSeq = lastSeen;
+                for (const auto& entry : batch) {
+                    if (entry.seq <= prevSeq) {
+                        orderOk.store(false, std::memory_order_relaxed);
+                    }
+                    prevSeq = entry.seq;
+                }
+                if (!batch.empty()) {
+                    lastSeen = batch.back().seq;
+                }
+                (void)concLog.QueryJson(0, 16);
+                (void)concLog.LatestEntry();
+            }
+        });
+
+        std::thread levelToggler([&]() {
+            while (!done.load(std::memory_order_relaxed)) {
+                concLog.SetLevel(aila::LogLevel::Debug);
+                concLog.SetLevel(aila::LogLevel::Info);
+            }
+        });
+
+        for (auto& w : writers) {
+            w.join();
+        }
+        done.store(true, std::memory_order_relaxed);
+        reader.join();
+        levelToggler.join();
+        concLog.CloseFile();
+
+        Expect(orderOk.load(std::memory_order_relaxed),
+               "Concurrent Query must observe strictly increasing sequence numbers");
+        uint64_t finalSeq = 0;
+        const auto finalEntries = concLog.Query(0, 256, std::nullopt, &finalSeq);
+        const uint64_t expectedMinSeq = static_cast<uint64_t>(kWriterThreads) * (kMessagesPerThread + (kMessagesPerThread / 50));
+        Expect(finalSeq >= expectedMinSeq, "Concurrent writers dropped Info/Warn entries");
+        Expect(finalEntries.size() == 256, "Concurrent ring buffer must remain bounded to capacity");
+
+        const std::string concText = readFileText(concPath);
+        Expect(concText.find("] [INFO] [worker] msg 0:0\n") != std::string::npos,
+               "Concurrent log file missing expected Info entry");
+        Expect(concText.find("] [WARNING] [worker] warn 0:0\n") != std::string::npos,
+               "Concurrent log file missing expected Warning entry");
+    }
 }
 
 void TestServerConfigAndEnv() {
