@@ -2295,7 +2295,7 @@ void MuseGlimmerBnb4Backend::execute_layer(Context& ctx, MuseGlimmerLayer& layer
         const int sw_min = aila::muse::w4a8_int4sym_swiglu_min_rows(81);
         const bool gu_w4a8_ok =
             aila::muse::w4a8_int4sym_prefill_enabled() &&
-            rows >= sw_min && gu.group_size == 64 && gu.in_features == H && (H % 64) == 0 &&
+            rows > 4 && rows >= sw_min && gu.group_size == 64 && gu.in_features == H && (H % 64) == 0 &&
             (gu.scales.dtype() == aila::DType::bf16 || gu.scales.dtype() == aila::DType::f32);
         if (gu_w4a8_ok) {
             if (!w4a8_scratch_) w4a8_scratch_ = std::make_unique<aila::muse::W4A8Scratch>();
