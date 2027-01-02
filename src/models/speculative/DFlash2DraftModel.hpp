@@ -88,6 +88,19 @@ inline DFlash2QuantMode ParseDFlash2QuantMode(const std::string& raw) {
         " (expected bf16|nf4|q1|q2|q3|q4|q5|int4sym|int4sym-all|mlx2|mlx3|mlx4|mlx4-all|mlx5|mlx6|mlx8)");
 }
 
+struct DFlash2CpuPreQuantEntry {
+    std::vector<uint8_t> packed;
+    std::vector<float> absmax;
+};
+
+struct DFlash2CpuPreQuantCache {
+    std::string model_dir;
+    DFlash2QuantMode quant_mode = DFlash2QuantMode::BF16;
+    bool bf16_scales = true;
+    bool valid = false;
+    std::unordered_map<std::string, DFlash2CpuPreQuantEntry> entries;
+};
+
 struct DFlash2LoadOptions {
     // Keep predecessor/successor codebooks ([vocab, rank] x 2, ~242.5 MB for 248k vocab)
     // in host mmap memory rather than VRAM. Single-request greedy selector reads ~60 KB/step
@@ -97,6 +110,8 @@ struct DFlash2LoadOptions {
     DFlash2QuantMode quant_mode = DFlash2QuantMode::BF16;
     // Use compact BF16 absmax scales instead of F32 scales for NF4 weights.
     bool nf4_bf16_scales = true;
+    // Optional pre-quantized CPU tensors built concurrently with target backend->load().
+    std::shared_ptr<DFlash2CpuPreQuantCache> cpu_prequant;
 };
 
 struct DFlash2DraftSamplingParams {
@@ -201,6 +216,11 @@ public:
     DFlash2DraftModel& operator=(const DFlash2DraftModel&) = delete;
 
     // Load config + strictly validate all tensors in model_dir (rejecting missing/unexpected weights).
+    static std::shared_ptr<DFlash2CpuPreQuantCache> PrewarmQuantCpu(
+        const std::string& model_dir,
+        const DFlash2LoadOptions& options,
+        int max_threads = 16);
+
     bool Load(Context& ctx,
               const std::string& model_dir,
               const DFlash2LoadOptions& options = {},
