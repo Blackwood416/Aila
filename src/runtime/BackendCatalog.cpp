@@ -122,7 +122,7 @@ const std::vector<BackendDescriptor>& GetBackendCatalog() {
             8192,
             "AILA_MG_PREFILL_CHUNK",
             0.6,
-            /*supportsInt8Kv=*/true,
+            /*supportsInt8Kv=*/false, // Global INT8 KV is opt-in via AILA_MUSE_GLOBAL_KV_INT8, not IPC kvType=int8.
             /*supportsTwoChatCache=*/false,
             /*isMoe=*/false,
             /*supportsContinuousBatching=*/true,
