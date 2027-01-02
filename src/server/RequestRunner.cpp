@@ -1455,6 +1455,7 @@ void RequestRun::Execute() noexcept {
                     const bool l1FullReuse = session && acquired.cachedTokens > 0 &&
                         acquired.commonPrefix >= acquired.cachedTokens;
                     bool smartRestored = false;
+                    std::optional<SmartCacheMatch> smartRestoreMatch;
                     if (smartCacheAllowed && !l1FullReuse) {
                         const size_t minRestoreLcp = session ? acquired.commonPrefix + 1 : 0;
                         auto match = service->Pool().FindAndTakeCachedState(
@@ -1486,13 +1487,15 @@ void RequestRun::Execute() noexcept {
                                 acquired.cachedTokens = match->tokens.size();
                                 acquired.cachedTokenIds = match->tokens;
                                 acquired.cachedImageSpans = match->imageSpans;
-                                acquired.commonPrefix = match->tokens.size();
+                                acquired.commonPrefix = match->matchedPrefix;
                                 smartRestored = true;
                                 DefaultServerLog().Info("http",
                                     "[SmartCache] restore id=" + identity_.id +
                                     " tokens=" + std::to_string(match->tokens.size()) +
+                                    " prefix=" + std::to_string(match->matchedPrefix) +
                                     " bytes=" + std::to_string(match->payloadBytes) +
                                     " tier=" + (match->fromDisk ? "disk" : "ram"));
+                                smartRestoreMatch = std::move(match);
                             } else {
                                 if (!restoreFailureNoted) service->Pool().NoteSmartCacheRestoreFailure();
                                 try { session->Reset(budget); } catch (...) {}
@@ -1509,6 +1512,14 @@ void RequestRun::Execute() noexcept {
                     } else if (!hasVisionRequest || visionMetaAllCached) {
                         if (!smartRestored) SetSessionLocked(acquired.locked);
                         alignSessionPrefix(acquired.cachedTokens, acquired.commonPrefix, false, budget);
+                        if (smartRestored && smartRestoreMatch && cachedPromptTokens == 0) {
+                            // Partial restore had no usable recurrent snapshot to
+                            // land on; keep the blob for future full-prefix hits.
+                            service->Pool().ReinsertCachedState(*smartRestoreMatch);
+                            DefaultServerLog().Info("http",
+                                "[SmartCache] partial restore fell back to fresh prefill id=" +
+                                    identity_.id);
+                        }
                     } else if (acquired.commonPrefix == 0) {
                         SetSessionLocked(acquired.locked);
                         session->Reset(budget);
@@ -2807,6 +2818,10 @@ bool RequestRunner::SetSessionLock(uint64_t sessionId, bool locked, std::string&
     return false;
 }
 
+void RequestRunner::ClearSmartCache() {
+    workerPool_.ClearSmartCache();
+}
+
 void RequestRunner::ObserveCache(const RequestRun* run, uint64_t count) {
     std::optional<size_t> workerIdx;
     {
@@ -3662,6 +3677,10 @@ Json::Value RequestRunner::Report() const {
     value["smart_cache"]["ram_evictions"] = Json::UInt64(smartCacheStats.ramEvictions);
     value["smart_cache"]["disk_evictions"] = Json::UInt64(smartCacheStats.diskEvictions);
     value["smart_cache"]["disk_reads"] = Json::UInt64(smartCacheStats.diskReads);
+    value["smart_cache"]["ttl_expirations"] = Json::UInt64(smartCacheStats.ttlExpirations);
+    value["smart_cache"]["checksum_failures"] = Json::UInt64(smartCacheStats.checksumFailures);
+    value["smart_cache"]["disk_write_failures"] = Json::UInt64(smartCacheStats.diskWriteFailures);
+    value["smart_cache"]["pending_spills"] = workerPool_.HasPendingSmartSpillWork() ? Json::UInt(1) : Json::UInt(0);
 
     if (hasLlmClients) {
         Json::Value dpArr(Json::arrayValue);

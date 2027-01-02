@@ -122,6 +122,7 @@ WorkerPool::WorkerPool(bool reuseSessions, bool pdMode)
     : reuseSessions_(reuseSessions), pdMode_(pdMode) {}
 
 WorkerPool::~WorkerPool() {
+    StopSmartSpillThread(false);
     StopPdReleaseThread();
 }
 
@@ -253,7 +254,129 @@ std::optional<SmartCacheMatch> WorkerPool::FindAndTakeCachedState(
         fingerprint = workers_[workerIndex].modelFingerprint;
     }
     if (!supports || prompt.empty()) return std::nullopt;
-    return smartCache_.FindFullPrefixMatch(fingerprint, prompt, promptSpans, minTokens);
+    return smartCache_.FindBestPrefixMatch(fingerprint, prompt, promptSpans, minTokens);
+}
+
+void WorkerPool::ReinsertCachedState(const SmartCacheMatch& match) {
+    if (!match.bytes || match.tokens.empty()) return;
+    // Keep a copy of the payload bytes for the cache entry.
+    auto bytes = std::make_shared<std::vector<uint8_t>>(*match.bytes);
+    (void)smartCache_.Store(match.fingerprint, match.tokens, match.imageSpans, std::move(bytes));
+}
+
+void WorkerPool::ClearSmartCache() {
+    // Stop and discard queued spill work first so no pending export repopulates
+    // the cache after the clear; the spill thread restarts on the next enqueue.
+    StopSmartSpillThread(false);
+    smartCache_.Clear();
+}
+
+bool WorkerPool::HasPendingSmartSpillWork() const {
+    std::lock_guard<std::mutex> lock(smartSpillMutex_);
+    return !smartSpillQueue_.empty() || smartSpillInFlight_ > 0;
+}
+
+bool WorkerPool::ShouldAttemptSpill(size_t workerIndex, size_t tokenLen, bool hasImages) const {
+    if (tokenLen == 0) return false;
+    bool supports = false;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        if (workerIndex >= workers_.size() || !workers_[workerIndex].client) return false;
+        supports = workers_[workerIndex].supportsStateTransfer;
+    }
+    if (!supports) return false;
+    return smartCache_.ShouldSpill(tokenLen, hasImages, supports);
+}
+
+bool WorkerPool::EnqueueSmartSpill(size_t workerIndex,
+                                   std::shared_ptr<runtime::InferenceSession> session,
+                                   std::vector<int32_t> tokens,
+                                   std::vector<VisionTokenSpan> imageSpans,
+                                   std::chrono::milliseconds timeout) noexcept {
+    if (!session) return false;
+    try {
+        std::lock_guard<std::mutex> lock(smartSpillMutex_);
+        if (smartSpillStop_) return false;
+        if (!smartSpillThread_.joinable()) {
+            smartSpillStop_ = false;
+            smartSpillDrainOnStop_ = false;
+            smartSpillThread_ = std::thread([this] { SmartSpillLoop(); });
+        }
+        smartSpillQueue_.push_back(SmartSpillJob{
+            workerIndex, std::move(session), std::move(tokens), std::move(imageSpans), timeout});
+    } catch (...) {
+        return false;
+    }
+    smartSpillCv_.notify_one();
+    return true;
+}
+
+void WorkerPool::StopSmartSpillThread(bool drain) noexcept {
+    std::deque<SmartSpillJob> dropped;
+    {
+        std::lock_guard<std::mutex> lock(smartSpillMutex_);
+        smartSpillStop_ = true;
+        smartSpillDrainOnStop_ = drain;
+        if (!drain) {
+            dropped.swap(smartSpillQueue_);
+        }
+    }
+    smartSpillCv_.notify_all();
+    if (smartSpillThread_.joinable()) {
+        try { smartSpillThread_.join(); } catch (...) {}
+    }
+    // Release any dropped sessions outside the lock.
+    for (auto& job : dropped) {
+        if (job.session) {
+            try { job.session->Release(); } catch (...) {}
+        }
+    }
+    if (!dropped.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(poolMutex_);
+            ++capacityReleaseSeq_;
+            ++slotChangeSeq_;
+        }
+        slotAvailableCv_.notify_all();
+    }
+}
+
+void WorkerPool::SmartSpillLoop() noexcept {
+    for (;;) {
+        SmartSpillJob job;
+        {
+            std::unique_lock<std::mutex> lock(smartSpillMutex_);
+            smartSpillCv_.wait(lock, [&] { return smartSpillStop_ || !smartSpillQueue_.empty(); });
+            if (smartSpillQueue_.empty()) {
+                if (smartSpillStop_) return;
+                continue;
+            }
+            job = std::move(smartSpillQueue_.front());
+            smartSpillQueue_.pop_front();
+            ++smartSpillInFlight_;
+        }
+        try {
+            (void)SpillSessionState(job.workerIndex, job.session, job.tokens,
+                                    job.imageSpans, job.timeout);
+        } catch (...) {}
+        if (job.session) {
+            try { job.session->Release(); } catch (...) {}
+        }
+        {
+            std::lock_guard<std::mutex> lock(poolMutex_);
+            ++capacityReleaseSeq_;
+            ++slotChangeSeq_;
+        }
+        slotAvailableCv_.notify_all();
+        bool stopNow = false;
+        {
+            std::lock_guard<std::mutex> lock(smartSpillMutex_);
+            if (smartSpillInFlight_ > 0) --smartSpillInFlight_;
+            stopNow = smartSpillStop_ && !smartSpillDrainOnStop_ && smartSpillQueue_.empty();
+        }
+        smartSpillCv_.notify_all();
+        if (stopNow) return;
+    }
 }
 
 bool WorkerPool::RestoreSessionState(const std::shared_ptr<runtime::InferenceSession>& session,
@@ -906,13 +1029,15 @@ void WorkerPool::KeepSession(size_t workerIndex, CachedSession value,
     bool releasedEvicted = false;
     for (auto& cs : evicted) {
         if (!cs.session) continue;
-        if (allowSpill) {
-            try {
-                (void)SpillSessionState(workerIndex, cs.session, cs.tokens, cs.imageSpans, spillTimeout);
-            } catch (...) {}
+        bool queued = false;
+        if (allowSpill && ShouldAttemptSpill(workerIndex, cs.tokens.size(), !cs.imageSpans.empty())) {
+            queued = EnqueueSmartSpill(workerIndex, cs.session, std::move(cs.tokens),
+                                       std::move(cs.imageSpans), spillTimeout);
         }
-        cs.session->Release();
-        releasedEvicted = true;
+        if (!queued) {
+            cs.session->Release();
+            releasedEvicted = true;
+        }
     }
     if (releasedEvicted) {
         {
@@ -1204,6 +1329,7 @@ PoolTelemetryData WorkerPool::CaptureTelemetryData(
 }
 
 bool WorkerPool::ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout) {
+    StopSmartSpillThread(false);
     StopPdReleaseThread();
     std::vector<std::shared_ptr<runtime::InferenceSession>> sessionsToRelease;
     std::vector<std::shared_ptr<runtime::InferenceModel>> modelsToRelease;

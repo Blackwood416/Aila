@@ -1,19 +1,23 @@
 #include "server/SessionCache.hpp"
 
+#include "base/Profiling.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <system_error>
 
 namespace aila::server {
 namespace {
 
 constexpr char kDiskMagic[8] = {'A', 'I', 'L', 'A', 'S', 'C', '0', '1'};
-constexpr uint32_t kDiskVersion = 1;
-constexpr size_t kFixedHeaderBytes = 56;
+constexpr uint32_t kDiskVersion = 2;
+constexpr size_t kFixedHeaderBytes = 72;
 
 void AppendBytes(std::vector<uint8_t>& out, const void* data, size_t size) {
     if (size == 0) return;
@@ -49,10 +53,47 @@ void DeleteFiles(const std::vector<std::filesystem::path>& paths) noexcept {
     }
 }
 
+uint64_t Fnv64(const void* data, size_t size, uint64_t seed = 0xcbf29ce484222325ULL) noexcept {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    uint64_t h = seed;
+    for (size_t i = 0; i < size; ++i) {
+        h ^= bytes[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
 } // namespace
 
 std::string SessionCache::EntryFileName(uint64_t id) {
     return "entry_" + std::to_string(id) + ".sc";
+}
+
+std::string SessionCache::FingerprintDirectoryName(const std::string& fingerprint) {
+    const uint64_t hash = Fnv64(fingerprint.data(), fingerprint.size());
+    std::ostringstream out;
+    out << std::hex << std::setw(16) << std::setfill('0') << hash;
+    return out.str();
+}
+
+uint64_t SessionCache::ContentKey(const std::vector<int32_t>& tokens) noexcept {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    const uint64_t count = static_cast<uint64_t>(tokens.size());
+    h = Fnv64(&count, sizeof(count), h);
+    for (const int32_t token : tokens) {
+        const uint32_t value = static_cast<uint32_t>(token);
+        h ^= value;
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+uint64_t SessionCache::PayloadChecksum(const uint8_t* data, size_t size) noexcept {
+    return Fnv64(data, size, 0xcbf29ce484222325ULL);
+}
+
+double SessionCache::HitMultiplier(uint64_t hits) noexcept {
+    return 1.0 + 0.5 * std::log2(1.0 + static_cast<double>(hits));
 }
 
 SessionCache::SessionCache(SmartCacheConfig config) {
@@ -81,10 +122,13 @@ void SessionCache::Configure(SmartCacheConfig config) {
             if (entry.onDisk && !entry.diskPath.empty()) filesToDelete.push_back(entry.diskPath);
         }
         entries_.clear();
+        frequency_.clear();
+        frequencyOrder_.clear();
         ramBytesUsed_ = 0;
         diskBytesUsed_ = 0;
         diskPendingBytes_ = 0;
         useSeq_ = 0;
+        lastExpiryCleanupMs_ = 0;
         if (config_.enabled && config_.diskBytes > 0 && !config_.diskDir.empty()) {
             std::error_code ec;
             std::filesystem::create_directories(config_.diskDir, ec);
@@ -117,19 +161,101 @@ bool SessionCache::ShouldSpill(size_t tokenLen, bool hasImages, bool hasStateTra
     return tokenLen >= config_.minTokens;
 }
 
-double SessionCache::EntryValue(const Entry& entry, size_t protectTokens) noexcept {
-    double value = static_cast<double>(entry.tokens.size()) *
-                   (1.0 + 0.25 * std::log2(1.0 + static_cast<double>(entry.hitCount)));
-    if (entry.tokens.size() >= protectTokens) value *= 4.0;
-    return value;
+size_t SessionCache::QueueLimitBytes() const noexcept {
+    if (config_.diskQueueMaxBytes == 0) return config_.diskBytes;
+    return std::min(config_.diskBytes, config_.diskQueueMaxBytes);
 }
 
-double SessionCache::EntryValueLocked(const Entry& entry) const noexcept {
-    return EntryValue(entry, config_.protectTokens);
+double SessionCache::EntryDensityLocked(const Entry& entry) const noexcept {
+    double value = static_cast<double>(entry.tokens.size()) * HitMultiplier(entry.hitCount);
+    if (entry.tokens.size() >= config_.protectTokens) value *= 4.0;
+    const uint64_t age = useSeq_ >= entry.lastUsedSeq ? useSeq_ - entry.lastUsedSeq : 0;
+    const double recency = 0.75 + 0.25 * std::exp(-static_cast<double>(age) / 512.0);
+    const double bytes = static_cast<double>(std::max<size_t>(1, entry.payloadBytes));
+    return value * recency / bytes;
+}
+
+double SessionCache::IncomingDensity(size_t tokenCount, size_t payloadBytes, uint64_t hits) const noexcept {
+    double value = static_cast<double>(tokenCount) * HitMultiplier(hits);
+    if (tokenCount >= config_.protectTokens) value *= 4.0;
+    return value / static_cast<double>(std::max<size_t>(1, payloadBytes));
+}
+
+uint32_t SessionCache::FrequencyForLocked(uint64_t key) const noexcept {
+    const auto it = frequency_.find(key);
+    return it == frequency_.end() ? 0u : it->second;
+}
+
+void SessionCache::RememberUseLocked(uint64_t key) {
+    constexpr size_t kMaxFrequencyKeys = 1024;
+    auto it = frequency_.find(key);
+    if (it != frequency_.end()) {
+        if (it->second < (std::numeric_limits<uint32_t>::max)()) ++it->second;
+        return;
+    }
+    frequency_.emplace(key, 1u);
+    frequencyOrder_.push_back(key);
+    while (frequencyOrder_.size() > kMaxFrequencyKeys) {
+        const uint64_t old = frequencyOrder_.front();
+        frequencyOrder_.pop_front();
+        frequency_.erase(old);
+    }
+}
+
+bool SessionCache::WouldAdmit(size_t tokenCount, size_t payloadBytes) const {
+    if (tokenCount == 0 || payloadBytes == 0) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!config_.enabled || tokenCount < config_.minTokens) return false;
+    const double incoming = IncomingDensity(tokenCount, payloadBytes, 0);
+
+    // RAM tier simulation: demote disk-backed entries first, then evict only
+    // entries whose value density is not higher than the incoming blob.
+    if (config_.ramBytes > 0 && payloadBytes <= config_.ramBytes) {
+        if (ramBytesUsed_ + payloadBytes <= config_.ramBytes) return true;
+        size_t freeable = 0;
+        std::vector<double> evictableDensities;
+        for (const auto& [id, entry] : entries_) {
+            (void)id;
+            if (!entry.ramBytes) continue;
+            if (entry.onDisk) {
+                freeable += entry.payloadBytes;
+            } else {
+                evictableDensities.push_back(EntryDensityLocked(entry));
+            }
+        }
+        size_t used = ramBytesUsed_ > freeable ? ramBytesUsed_ - freeable : 0;
+        if (used + payloadBytes <= config_.ramBytes) return true;
+        const size_t need = used + payloadBytes - config_.ramBytes;
+        size_t removable = 0;
+        for (const auto& [id, entry] : entries_) {
+            (void)id;
+            if (!entry.ramBytes || entry.onDisk) continue;
+            if (EntryDensityLocked(entry) <= incoming) removable += entry.payloadBytes;
+        }
+        (void)evictableDensities;
+        if (removable >= need) return true;
+    }
+
+    // Disk tier simulation.
+    if (config_.diskBytes > 0 && !config_.diskDir.empty() &&
+        tokenCount >= config_.diskMinTokens && payloadBytes <= config_.diskBytes) {
+        if (diskPendingBytes_ + payloadBytes > QueueLimitBytes()) return false;
+        const size_t used = diskBytesUsed_ + diskPendingBytes_;
+        if (used + payloadBytes <= config_.diskBytes) return true;
+        const size_t need = used + payloadBytes - config_.diskBytes;
+        size_t removable = 0;
+        for (const auto& [id, entry] : entries_) {
+            (void)id;
+            if (!entry.onDisk) continue;
+            if (EntryDensityLocked(entry) <= incoming) removable += entry.payloadBytes;
+        }
+        if (removable >= need) return true;
+    }
+    return false;
 }
 
 bool SessionCache::AdmitRamLocked(size_t bytes,
-                                  double incomingValue,
+                                  double incomingDensity,
                                   std::vector<std::filesystem::path>& filesToDelete) {
     if (config_.ramBytes == 0 || bytes > config_.ramBytes) return false;
     while (ramBytesUsed_ + bytes > config_.ramBytes) {
@@ -138,9 +264,9 @@ bool SessionCache::AdmitRamLocked(size_t bytes,
         uint64_t victimSeq = 0;
         for (const auto& [id, entry] : entries_) {
             if (!entry.ramBytes) continue;
-            const double value = EntryValueLocked(entry);
-            // Demoting a entry that still has a disk copy costs no data loss.
-            const double cost = entry.onDisk ? value * 0.25 : value;
+            const double density = EntryDensityLocked(entry);
+            // Demoting a disk-backed entry loses no data and is preferred.
+            const double cost = entry.onDisk ? density * 0.25 : density;
             if (victimId == 0 || cost < victimCost ||
                 (cost == victimCost && entry.lastUsedSeq < victimSeq)) {
                 victimId = id;
@@ -158,33 +284,29 @@ bool SessionCache::AdmitRamLocked(size_t bytes,
             ++stats_.ramEvictions;
             continue;
         }
-        if (EntryValueLocked(victim) > incomingValue) {
-            // Admission control: never let a cheaper short side request evict
-            // a more valuable cached conversation.
+        if (EntryDensityLocked(victim) > incomingDensity) {
+            // Value-density admission: never let a cheaper request evict a
+            // more valuable cached conversation.
             return false;
         }
-        const uint64_t seq = victim.lastUsedSeq;
-        ramBytesUsed_ -= victim.payloadBytes;
-        if (!victim.diskPath.empty()) filesToDelete.push_back(victim.diskPath);
-        entries_.erase(it);
-        (void)seq;
+        EraseEntryLocked(it, filesToDelete);
         ++stats_.ramEvictions;
     }
     return true;
 }
 
 bool SessionCache::ReserveDiskLocked(size_t bytes,
-                                     double incomingValue,
+                                     double incomingDensity,
                                      std::vector<std::filesystem::path>& filesToDelete) {
     if (config_.diskBytes == 0 || bytes > config_.diskBytes) return false;
+    if (diskPendingBytes_ + bytes > QueueLimitBytes()) return false;
     const size_t used = diskBytesUsed_ + diskPendingBytes_;
     if (used + bytes <= config_.diskBytes) return true;
     std::vector<std::pair<double, uint64_t>> candidates;
     candidates.reserve(entries_.size());
     for (const auto& [id, entry] : entries_) {
         if (!entry.onDisk) continue;
-        const double value = EntryValueLocked(entry);
-        candidates.emplace_back(value, id);
+        candidates.emplace_back(EntryDensityLocked(entry), id);
     }
     std::sort(candidates.begin(), candidates.end(), [&](const auto& a, const auto& b) {
         if (a.first != b.first) return a.first < b.first;
@@ -195,8 +317,8 @@ bool SessionCache::ReserveDiskLocked(size_t bytes,
     });
     size_t freeable = 0;
     std::vector<uint64_t> victims;
-    for (const auto& [value, id] : candidates) {
-        if (value > incomingValue) break;
+    for (const auto& [density, id] : candidates) {
+        if (density > incomingDensity) break;
         auto it = entries_.find(id);
         if (it == entries_.end() || !it->second.onDisk) continue;
         freeable += it->second.payloadBytes;
@@ -208,12 +330,10 @@ bool SessionCache::ReserveDiskLocked(size_t bytes,
         auto it = entries_.find(id);
         if (it == entries_.end()) continue;
         Entry& victim = it->second;
-        if (!victim.diskPath.empty()) filesToDelete.push_back(victim.diskPath);
-        diskBytesUsed_ -= victim.payloadBytes;
-        victim.onDisk = false;
-        victim.diskPath.clear();
+        const bool hasRam = victim.ramBytes != nullptr;
+        RemoveDiskCopyLocked(victim, filesToDelete);
         ++stats_.diskEvictions;
-        if (!victim.ramBytes) entries_.erase(it);
+        if (!hasRam) entries_.erase(it);
     }
     return true;
 }
@@ -234,11 +354,24 @@ void SessionCache::EraseEntryLocked(std::unordered_map<uint64_t, Entry>::iterato
     if (entry.onDisk) {
         if (!entry.diskPath.empty()) filesToDelete.push_back(entry.diskPath);
         diskBytesUsed_ -= entry.payloadBytes;
-    } else if (!entry.diskPath.empty()) {
-        // Pending background write owns this path; it will discard it if the
-        // entry is gone by the time the write finishes.
     }
     entries_.erase(it);
+}
+
+void SessionCache::CleanupExpiredLocked(uint64_t nowMs,
+                                        std::vector<std::filesystem::path>& filesToDelete) {
+    if (config_.ttlMs == 0) return;
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        const uint64_t created = it->second.createdAtMs;
+        if (nowMs > created && nowMs - created > config_.ttlMs) {
+            auto next = std::next(it);
+            EraseEntryLocked(it, filesToDelete);
+            ++stats_.ttlExpirations;
+            it = next;
+        } else {
+            ++it;
+        }
+    }
 }
 
 uint64_t SessionCache::Store(const std::string& fingerprint,
@@ -254,6 +387,12 @@ uint64_t SessionCache::Store(const std::string& fingerprint,
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!config_.enabled) return 0;
+        const uint64_t nowMs = NowMs();
+        CleanupExpiredLocked(nowMs, filesToDelete);
+        lastExpiryCleanupMs_ = nowMs;
+        const uint64_t contentKey = ContentKey(tokens);
+        const uint32_t hits = FrequencyForLocked(contentKey);
+
         bool redundant = false;
         std::vector<uint64_t> replaceIds;
         for (const auto& [id, entry] : entries_) {
@@ -273,26 +412,24 @@ uint64_t SessionCache::Store(const std::string& fingerprint,
             }
         }
         if (redundant) {
+            DeleteFiles(filesToDelete);
             ++stats_.spillsRejected;
             return 0;
         }
 
-        const double incomingValue =
-            static_cast<double>(tokens.size()) *
-            (tokens.size() >= config_.protectTokens ? 4.0 : 1.0);
-        // Exact duplicates or shorter prefixes superseded by this longer blob
-        // must not count against the incoming blob's own admission.
+        const double incomingDensity = IncomingDensity(tokens.size(), payloadBytes, hits);
+        // Superseded exact/prefix duplicates must not count against admission.
         for (const uint64_t id : replaceIds) {
             auto old = entries_.find(id);
             if (old != entries_.end()) EraseEntryLocked(old, filesToDelete);
         }
         const bool ramAdmitted =
-            config_.ramBytes >= payloadBytes && AdmitRamLocked(payloadBytes, incomingValue, filesToDelete);
+            config_.ramBytes >= payloadBytes && AdmitRamLocked(payloadBytes, incomingDensity, filesToDelete);
         const bool diskEligible =
             config_.diskBytes > 0 && !config_.diskDir.empty() &&
             tokens.size() >= config_.diskMinTokens && payloadBytes <= config_.diskBytes;
         const bool diskAdmitted =
-            diskEligible && ReserveDiskLocked(payloadBytes, incomingValue, filesToDelete);
+            diskEligible && ReserveDiskLocked(payloadBytes, incomingDensity, filesToDelete);
         if (!ramAdmitted && !diskAdmitted) {
             DeleteFiles(filesToDelete);
             ++stats_.spillsRejected;
@@ -307,7 +444,9 @@ uint64_t SessionCache::Store(const std::string& fingerprint,
         entry.payloadBytes = payloadBytes;
         entry.ramBytes = ramAdmitted ? bytes : nullptr;
         entry.lastUsedSeq = ++useSeq_;
-        entry.createdAtMs = NowMs();
+        entry.hitCount = hits;
+        entry.createdAtMs = nowMs;
+        entry.contentKey = contentKey;
         if (ramAdmitted) ramBytesUsed_ += payloadBytes;
         resultId = entry.id;
 
@@ -319,8 +458,10 @@ uint64_t SessionCache::Store(const std::string& fingerprint,
             diskJob.imageSpans = imageSpans;
             diskJob.bytes = bytes;
             diskJob.payloadBytes = payloadBytes;
-            diskJob.finalPath = config_.diskDir / fileName;
-            diskJob.tmpPath = config_.diskDir / (fileName + ".tmp");
+            diskJob.createdAtMs = nowMs;
+            diskJob.finalPath = config_.diskDir / FingerprintDirectoryName(fingerprint) / fileName;
+            diskJob.tmpPath = diskJob.finalPath;
+            diskJob.tmpPath += ".tmp";
             diskPendingBytes_ += payloadBytes;
             scheduleDisk = true;
         }
@@ -344,7 +485,9 @@ bool SessionCache::ReadDiskHeader(const std::filesystem::path& path,
                                   std::vector<VisionTokenSpan>& spans,
                                   uint64_t& entryId,
                                   size_t& payloadBytes,
-                                  size_t& payloadOffset) {
+                                  size_t& payloadOffset,
+                                  uint64_t& checksum,
+                                  uint64_t& createdAtMs) {
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) return false;
     char magic[8]{};
@@ -352,7 +495,7 @@ bool SessionCache::ReadDiskHeader(const std::filesystem::path& path,
         return false;
     }
     uint32_t version = 0, reserved = 0, fingerprintLen = 0, pad = 0;
-    uint64_t id = 0, payload = 0, tokenCount = 0, spanCount = 0;
+    uint64_t id = 0, payload = 0, tokenCount = 0, spanCount = 0, fileChecksum = 0, created = 0;
     if (!ReadPod(in, &version, sizeof(version)) || version != kDiskVersion ||
         !ReadPod(in, &reserved, sizeof(reserved)) ||
         !ReadPod(in, &id, sizeof(id)) ||
@@ -360,12 +503,14 @@ bool SessionCache::ReadDiskHeader(const std::filesystem::path& path,
         !ReadPod(in, &tokenCount, sizeof(tokenCount)) ||
         !ReadPod(in, &spanCount, sizeof(spanCount)) ||
         !ReadPod(in, &fingerprintLen, sizeof(fingerprintLen)) ||
-        !ReadPod(in, &pad, sizeof(pad))) {
+        !ReadPod(in, &pad, sizeof(pad)) ||
+        !ReadPod(in, &fileChecksum, sizeof(fileChecksum)) ||
+        !ReadPod(in, &created, sizeof(created))) {
         return false;
     }
     (void)reserved;
     (void)pad;
-    if (id == 0 || payload == 0 || payload > (1ull << 42) ||
+    if (id == 0 || payload == 0 || payload > (1ull << 42) || fileChecksum == 0 ||
         tokenCount == 0 || tokenCount > (8ull << 20) ||
         spanCount > 1024 || fingerprintLen == 0 || fingerprintLen > 4096) {
         return false;
@@ -400,6 +545,8 @@ bool SessionCache::ReadDiskHeader(const std::filesystem::path& path,
     if (ec || fileSize != static_cast<uint64_t>(payloadOffset) + payload) return false;
     entryId = id;
     payloadBytes = static_cast<size_t>(payload);
+    checksum = fileChecksum;
+    createdAtMs = created;
     return true;
 }
 
@@ -407,7 +554,9 @@ std::vector<uint8_t> SessionCache::EncodeDiskHeader(uint64_t id,
                                                     const std::string& fingerprint,
                                                     const std::vector<int32_t>& tokens,
                                                     const std::vector<VisionTokenSpan>& imageSpans,
-                                                    size_t payloadBytes) {
+                                                    size_t payloadBytes,
+                                                    uint64_t checksum,
+                                                    uint64_t createdAtMs) {
     std::vector<uint8_t> header;
     header.reserve(kFixedHeaderBytes + fingerprint.size() + tokens.size() * sizeof(int32_t) +
                    imageSpans.size() * 84 + 64);
@@ -420,6 +569,8 @@ std::vector<uint8_t> SessionCache::EncodeDiskHeader(uint64_t id,
     AppendU64(header, static_cast<uint64_t>(imageSpans.size()));
     AppendU32(header, static_cast<uint32_t>(fingerprint.size()));
     AppendU32(header, 0);
+    AppendU64(header, checksum);
+    AppendU64(header, createdAtMs);
     AppendBytes(header, fingerprint.data(), fingerprint.size());
     if (!tokens.empty()) AppendBytes(header, tokens.data(), tokens.size() * sizeof(int32_t));
     for (const auto& span : imageSpans) {
@@ -434,12 +585,24 @@ std::vector<uint8_t> SessionCache::EncodeDiskHeader(uint64_t id,
 bool SessionCache::WriteDiskFile(const DiskWriteJob& job) const {
     std::error_code ec;
     std::filesystem::create_directories(job.finalPath.parent_path(), ec);
-    if (ec) return false;
+    if (ec) {
+        AILA_LOG_WARN("[SmartCache] disk dir create failed path=%s",
+                      job.finalPath.parent_path().u8string().c_str());
+        return false;
+    }
+    const uint64_t checksum = job.bytes && !job.bytes->empty()
+        ? PayloadChecksum(job.bytes->data(), job.bytes->size()) : 0;
+    const uint64_t createdAt = job.createdAtMs ? job.createdAtMs : NowMs();
     const std::vector<uint8_t> header =
-        EncodeDiskHeader(job.id, job.fingerprint, job.tokens, job.imageSpans, job.payloadBytes);
+        EncodeDiskHeader(job.id, job.fingerprint, job.tokens, job.imageSpans,
+                         job.payloadBytes, checksum, createdAt);
     {
         std::ofstream out(job.tmpPath, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) return false;
+        if (!out.is_open()) {
+            AILA_LOG_WARN("[SmartCache] disk file open failed path=%s",
+                          job.tmpPath.u8string().c_str());
+            return false;
+        }
         if (!header.empty()) {
             out.write(reinterpret_cast<const char*>(header.data()),
                       static_cast<std::streamsize>(header.size()));
@@ -490,6 +653,7 @@ void SessionCache::DiskWriterLoop() {
             auto it = entries_.find(job.id);
             if (!ok) {
                 ++stats_.diskWriteFailures;
+                deleteAfter.push_back(job.tmpPath);
             } else if (it == entries_.end()) {
                 deleteAfter.push_back(job.finalPath);
             } else {
@@ -511,30 +675,34 @@ void SessionCache::DiskWriterLoop() {
 void SessionCache::ScanDiskLocked(std::vector<std::filesystem::path>& filesToDelete) {
     std::error_code ec;
     if (!std::filesystem::is_directory(config_.diskDir, ec)) return;
-    std::vector<std::filesystem::path> files;
-    for (const auto& item : std::filesystem::directory_iterator(config_.diskDir, ec)) {
-        if (ec) break;
-        if (!item.is_regular_file(ec)) continue;
-        const auto name = item.path().filename().u8string();
+    const uint64_t nowMs = NowMs();
+    auto processFile = [&](const std::filesystem::path& path) {
+        const auto name = path.filename().u8string();
         if (name.rfind("entry_", 0) != 0 || name.size() < 3 ||
             name.substr(name.size() - 3) != ".sc") {
-            continue;
+            return;
         }
-        files.push_back(item.path());
-    }
-    std::sort(files.begin(), files.end());
-    for (const auto& path : files) {
         std::string fingerprint;
         std::vector<int32_t> tokens;
         std::vector<VisionTokenSpan> spans;
         uint64_t id = 0;
         size_t payloadBytes = 0;
         size_t payloadOffset = 0;
-        if (!ReadDiskHeader(path, fingerprint, tokens, spans, id, payloadBytes, payloadOffset)) {
-            continue;
+        uint64_t checksum = 0;
+        uint64_t createdAtMs = 0;
+        if (!ReadDiskHeader(path, fingerprint, tokens, spans, id, payloadBytes,
+                            payloadOffset, checksum, createdAtMs)) {
+            return;
         }
         (void)payloadOffset;
-        if (entries_.find(id) != entries_.end()) continue;
+        (void)checksum;
+        if (config_.ttlMs > 0 && createdAtMs > 0 && nowMs > createdAtMs &&
+            nowMs - createdAtMs > config_.ttlMs) {
+            filesToDelete.push_back(path);
+            ++stats_.ttlExpirations;
+            return;
+        }
+        if (entries_.find(id) != entries_.end()) return;
         Entry entry;
         entry.id = id;
         entry.fingerprint = std::move(fingerprint);
@@ -544,41 +712,60 @@ void SessionCache::ScanDiskLocked(std::vector<std::filesystem::path>& filesToDel
         entry.diskPath = path;
         entry.payloadBytes = payloadBytes;
         entry.lastUsedSeq = ++useSeq_;
-        entry.createdAtMs = NowMs();
+        entry.createdAtMs = createdAtMs ? createdAtMs : nowMs;
+        entry.contentKey = ContentKey(entry.tokens);
+        entry.hitCount = FrequencyForLocked(entry.contentKey);
         entries_.emplace(id, std::move(entry));
         diskBytesUsed_ += payloadBytes;
         if (id >= nextId_) nextId_ = id + 1;
+    };
+    for (const auto& item : std::filesystem::directory_iterator(config_.diskDir, ec)) {
+        if (ec) break;
+        if (item.is_directory(ec)) {
+            for (const auto& child : std::filesystem::directory_iterator(item.path(), ec)) {
+                if (ec) break;
+                if (child.is_regular_file(ec)) processFile(child.path());
+            }
+        } else if (item.is_regular_file(ec)) {
+            processFile(item.path());
+        }
     }
-    // Enforce disk budget on startup by dropping the least valuable long entries.
+    // Enforce disk budget on startup by dropping the lowest-density entries.
     while (diskBytesUsed_ > config_.diskBytes && !entries_.empty()) {
         uint64_t victimId = 0;
-        double victimValue = std::numeric_limits<double>::infinity();
+        double victimDensity = std::numeric_limits<double>::infinity();
         for (const auto& [id, entry] : entries_) {
             if (!entry.onDisk) continue;
-            const double value = EntryValueLocked(entry);
-            if (victimId == 0 || value < victimValue) {
+            const double density = EntryDensityLocked(entry);
+            if (victimId == 0 || density < victimDensity) {
                 victimId = id;
-                victimValue = value;
+                victimDensity = density;
             }
         }
         if (victimId == 0) break;
         auto it = entries_.find(victimId);
         if (it == entries_.end()) break;
         EraseEntryLocked(it, filesToDelete);
+        ++stats_.diskEvictions;
     }
 }
 
-std::optional<SmartCacheMatch> SessionCache::LoadDiskEntry(uint64_t id, std::filesystem::path path) {
+std::optional<SmartCacheMatch> SessionCache::LoadDiskEntry(uint64_t id,
+                                                           const std::filesystem::path& path) {
     std::string fingerprint;
     std::vector<int32_t> tokens;
     std::vector<VisionTokenSpan> spans;
     uint64_t fileId = 0;
     size_t payloadBytes = 0;
     size_t payloadOffset = 0;
-    if (!ReadDiskHeader(path, fingerprint, tokens, spans, fileId, payloadBytes, payloadOffset) ||
+    uint64_t checksum = 0;
+    uint64_t createdAtMs = 0;
+    if (!ReadDiskHeader(path, fingerprint, tokens, spans, fileId, payloadBytes,
+                        payloadOffset, checksum, createdAtMs) ||
         fileId != id) {
         return std::nullopt;
     }
+    (void)createdAtMs;
     auto bytes = std::make_shared<std::vector<uint8_t>>(payloadBytes);
     {
         std::ifstream in(path, std::ios::binary);
@@ -586,6 +773,13 @@ std::optional<SmartCacheMatch> SessionCache::LoadDiskEntry(uint64_t id, std::fil
         in.seekg(static_cast<std::streamoff>(payloadOffset), std::ios::beg);
         if (!in.good()) return std::nullopt;
         if (!ReadPod(in, bytes->data(), payloadBytes)) return std::nullopt;
+    }
+    if (PayloadChecksum(bytes->data(), bytes->size()) != checksum) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++stats_.checksumFailures;
+        return std::nullopt;
     }
     {
         std::error_code ec;
@@ -606,59 +800,104 @@ std::optional<SmartCacheMatch> SessionCache::LoadDiskEntry(uint64_t id, std::fil
     return match;
 }
 
-std::optional<SmartCacheMatch> SessionCache::FindFullPrefixMatch(
+std::optional<SmartCacheMatch> SessionCache::FindMatch(
     const std::string& fingerprint,
     const std::vector<int32_t>& prompt,
     const std::vector<VisionTokenSpan>& promptSpans,
-    size_t minTokens) {
+    size_t minTokens,
+    bool allowPartial) {
     if (prompt.empty()) return std::nullopt;
     Entry chosen;
     bool haveChosen = false;
-    std::filesystem::path chosenDiskPath;
+    size_t chosenMatched = 0;
+    std::vector<std::filesystem::path> filesToDelete;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!config_.enabled) return std::nullopt;
+        uint64_t chosenId = 0;
+        size_t chosenScore = 0;
+        bool chosenFull = false;
+        bool chosenRam = false;
+        uint64_t chosenSeq = 0;
+        const uint64_t nowMs = NowMs();
+        CleanupExpiredLocked(nowMs, filesToDelete);
+        lastExpiryCleanupMs_ = nowMs;
         const size_t required = std::max(minTokens, config_.minTokens);
+        const size_t maxLcp = prompt.size() > 1 ? prompt.size() - 1 : 0;
+        if (maxLcp == 0) {
+            ++stats_.restoreMisses;
+            DeleteFiles(filesToDelete);
+            return std::nullopt;
+        }
         for (const auto& [id, entry] : entries_) {
-            (void)id;
-            if (!config_.enabled || entry.fingerprint != fingerprint) continue;
+            if (entry.fingerprint != fingerprint) continue;
             if (!entry.ramBytes && !entry.onDisk) continue;
-            const size_t len = entry.tokens.size();
-            if (len < required || len >= prompt.size()) continue;
             if (entry.imageSpans.size() != promptSpans.size()) continue;
-            if (!entry.imageSpans.empty()) continue;  // text-only cache tier
-            if (!std::equal(entry.tokens.begin(), entry.tokens.end(), prompt.begin())) continue;
-            bool better = !haveChosen;
+            if (!entry.imageSpans.empty()) continue;
+            const size_t len = entry.tokens.size();
+            if (len < required) continue;
+            const size_t limit = std::min(len, maxLcp);
+            if (limit < required || (!allowPartial && limit < len)) continue;
+            size_t lcp = 0;
+            while (lcp < limit && entry.tokens[lcp] == prompt[lcp]) ++lcp;
+            if (lcp < required) continue;
+            const bool full = (lcp == len);
+            if (!allowPartial && !full) continue;
+            if (!full) {
+                if (config_.partialRestoreTailTokens == 0) continue;
+                if (len - lcp > config_.partialRestoreTailTokens) continue;
+                // Avoid restoring a huge blob for a tiny matched prefix.
+                if (lcp * 2 < len && len > config_.partialRestoreTailTokens * 2) continue;
+            }
+            const size_t score = full ? lcp * 2 + 1 : lcp;
+            bool better = chosenId == 0;
             if (!better) {
-                if (len != chosen.tokens.size()) {
-                    better = len > chosen.tokens.size();
-                } else if ((entry.ramBytes != nullptr) != (chosen.ramBytes != nullptr)) {
+                if (score != chosenScore) {
+                    better = score > chosenScore;
+                } else if (full != chosenFull) {
+                    better = full;
+                } else if (lcp != chosenMatched) {
+                    better = lcp > chosenMatched;
+                } else if ((entry.ramBytes != nullptr) != chosenRam) {
                     better = entry.ramBytes != nullptr;
                 } else {
-                    better = entry.lastUsedSeq > chosen.lastUsedSeq;
+                    better = entry.lastUsedSeq > chosenSeq;
                 }
             }
             if (better) {
-                chosen = entry;
-                haveChosen = true;
+                chosenId = id;
+                chosenMatched = lcp;
+                chosenScore = score;
+                chosenFull = full;
+                chosenRam = entry.ramBytes != nullptr;
+                chosenSeq = entry.lastUsedSeq;
             }
         }
-        if (!haveChosen) {
+        if (chosenId == 0) {
             ++stats_.restoreMisses;
+            DeleteFiles(filesToDelete);
             return std::nullopt;
         }
-        auto it = entries_.find(chosen.id);
-        if (it == entries_.end()) return std::nullopt;
-        if (chosen.ramBytes) ramBytesUsed_ -= chosen.payloadBytes;
-        if (chosen.onDisk) diskBytesUsed_ -= chosen.payloadBytes;
-        chosenDiskPath = chosen.onDisk ? chosen.diskPath : std::filesystem::path{};
-        entries_.erase(it);
-        ++stats_.restoreHits;
-    }
-    if (chosen.ramBytes) {
-        if (!chosenDiskPath.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(chosenDiskPath, ec);
+        auto it = entries_.find(chosenId);
+        if (it == entries_.end()) {
+            ++stats_.restoreMisses;
+            DeleteFiles(filesToDelete);
+            return std::nullopt;
         }
+        chosen = std::move(it->second);
+        entries_.erase(it);
+        if (chosen.ramBytes) ramBytesUsed_ -= chosen.payloadBytes;
+        if (chosen.onDisk) {
+            diskBytesUsed_ -= chosen.payloadBytes;
+            if (chosen.ramBytes && !chosen.diskPath.empty()) filesToDelete.push_back(chosen.diskPath);
+        }
+        RememberUseLocked(chosen.contentKey);
+        ++stats_.restoreHits;
+        haveChosen = true;
+    }
+    DeleteFiles(filesToDelete);
+    if (!haveChosen) return std::nullopt;
+    if (chosen.ramBytes) {
         SmartCacheMatch match;
         match.id = chosen.id;
         match.fingerprint = std::move(chosen.fingerprint);
@@ -666,22 +905,35 @@ std::optional<SmartCacheMatch> SessionCache::FindFullPrefixMatch(
         match.imageSpans = std::move(chosen.imageSpans);
         match.bytes = std::move(chosen.ramBytes);
         match.payloadBytes = chosen.payloadBytes;
+        match.matchedPrefix = chosenMatched;
         match.fromDisk = false;
         return match;
     }
-    if (chosenDiskPath.empty()) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++stats_.restoreFailures;
-        return std::nullopt;
-    }
-    auto loaded = LoadDiskEntry(chosen.id, chosenDiskPath);
+    auto loaded = LoadDiskEntry(chosen.id, chosen.diskPath);
     if (!loaded) {
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.restoreFailures;
         return std::nullopt;
     }
-    loaded->fingerprint = chosen.fingerprint;
+    loaded->fingerprint = std::move(chosen.fingerprint);
+    loaded->matchedPrefix = chosenMatched;
     return loaded;
+}
+
+std::optional<SmartCacheMatch> SessionCache::FindFullPrefixMatch(
+    const std::string& fingerprint,
+    const std::vector<int32_t>& prompt,
+    const std::vector<VisionTokenSpan>& promptSpans,
+    size_t minTokens) {
+    return FindMatch(fingerprint, prompt, promptSpans, minTokens, false);
+}
+
+std::optional<SmartCacheMatch> SessionCache::FindBestPrefixMatch(
+    const std::string& fingerprint,
+    const std::vector<int32_t>& prompt,
+    const std::vector<VisionTokenSpan>& promptSpans,
+    size_t minTokens) {
+    return FindMatch(fingerprint, prompt, promptSpans, minTokens, true);
 }
 
 bool SessionCache::Erase(uint64_t id) {
@@ -732,6 +984,20 @@ void SessionCache::FlushDisk() {
     diskCv_.wait(lock, [&] { return diskQueue_.empty() && diskInFlight_ == 0; });
 }
 
+size_t SessionCache::CleanupExpired() {
+    std::vector<std::filesystem::path> filesToDelete;
+    size_t removed = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const uint64_t before = stats_.ttlExpirations;
+        CleanupExpiredLocked(NowMs(), filesToDelete);
+        lastExpiryCleanupMs_ = NowMs();
+        removed = static_cast<size_t>(stats_.ttlExpirations - before);
+    }
+    DeleteFiles(filesToDelete);
+    return removed;
+}
+
 void SessionCache::Clear() {
     std::vector<std::filesystem::path> filesToDelete;
     {
@@ -741,6 +1007,8 @@ void SessionCache::Clear() {
             if (entry.onDisk && !entry.diskPath.empty()) filesToDelete.push_back(entry.diskPath);
         }
         entries_.clear();
+        frequency_.clear();
+        frequencyOrder_.clear();
         ramBytesUsed_ = 0;
         diskBytesUsed_ = 0;
         // Pending disk writes keep their reserved bytes until their job finishes;

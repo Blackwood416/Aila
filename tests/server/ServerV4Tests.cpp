@@ -546,6 +546,8 @@ void TestCorsAndApiKeyAuth() {
     // Path-scoped Host header validation (blocks DNS rebinding across read-only admin,
     // health, /v1/* inference/media, and WebUI routes; keeps /healthz host-agnostic).
     Expect(!RequiresHostHeaderValidation("/healthz"), "/healthz remains exempt for minimal liveness probes");
+    Expect(IsStateChangingApiPath("/api/cache/smart/clear"),
+           "Smart Cache clear endpoint must require CSRF/auth like other state-changing admin paths");
     Expect(IsHostHeaderAllowedForPath("/healthz", "rebind.invalid:8080", "127.0.0.1", 8080),
            "/healthz allows foreign Host for liveness probes");
     for (const std::string_view protectedPath : {
@@ -554,6 +556,7 @@ void TestCorsAndApiKeyAuth() {
              std::string_view("/api/telemetry"),
              std::string_view("/api/restart"),
              std::string_view("/api/cache/lock"),
+             std::string_view("/api/cache/smart/clear"),
              std::string_view("/health"),
              std::string_view("/v1/models"),
              std::string_view("/v1/chat/completions"),
@@ -3343,8 +3346,10 @@ void TestSmartCachePolicyAndPersistence() {
             const auto stats = cache.Stats();
             Expect(stats.diskEntries == 1 && stats.diskBytes == expected.size(),
                    "background disk write must publish disk entry and bytes");
-            Expect(std::filesystem::exists(dir / SessionCache::EntryFileName(id)),
-                   "disk cache file must exist after flush");
+            const auto diskPath = dir / SessionCache::FingerprintDirectoryName("fp") /
+                                  SessionCache::EntryFileName(id);
+            Expect(std::filesystem::exists(diskPath),
+                   "disk cache file must exist under per-model directory after flush");
         }
         {
             SessionCache reloaded(cfg);
@@ -3356,9 +3361,91 @@ void TestSmartCachePolicyAndPersistence() {
             Expect(match && match->fromDisk && match->tokens.size() == 8 &&
                    match->bytes && *match->bytes == expected,
                    "disk restore must return persisted payload");
-            Expect(!std::filesystem::exists(dir / SessionCache::EntryFileName(match->id)),
+            Expect(!std::filesystem::exists(dir / SessionCache::FingerprintDirectoryName("fp") /
+                                            SessionCache::EntryFileName(match->id)),
                    "restored disk entry file must be removed");
         }
+        std::filesystem::remove_all(dir, ec);
+    }
+    // 4. Partial prefix lookup, value-density admission, TTL and checksum.
+    {
+        SmartCacheConfig cfg;
+        cfg.ramBytes = 1 << 20;
+        cfg.diskBytes = 0;
+        cfg.minTokens = 8;
+        cfg.protectTokens = 100;
+        cfg.partialRestoreTailTokens = 32;
+        SessionCache cache(cfg);
+        std::vector<int32_t> cached(64);
+        for (size_t i = 0; i < cached.size(); ++i) cached[i] = static_cast<int32_t>(i + 1);
+        const uint64_t id = cache.Store(
+            "fp", cached, {}, std::make_shared<std::vector<uint8_t>>(256, 0x44));
+        Expect(id != 0, "partial-prefix entry must be stored");
+        std::vector<int32_t> prompt = cached;
+        prompt[60] = 9999;
+        prompt.push_back(7777);
+        Expect(!cache.FindFullPrefixMatch("fp", prompt, {}, 8),
+               "partial prefix must not match full-prefix lookup");
+        auto partial = cache.FindBestPrefixMatch("fp", prompt, {}, 8);
+        Expect(partial && partial->tokens.size() == 64 && partial->matchedPrefix == 60,
+               "partial prefix lookup must report usable LCP");
+        Expect(cache.WouldAdmit(64, 256), "WouldAdmit must accept a small blob into empty RAM");
+        Expect(!cache.WouldAdmit(1, 256), "WouldAdmit must reject below minTokens");
+
+        // TTL expiry.
+        SmartCacheConfig ttlCfg;
+        ttlCfg.ramBytes = 1 << 20;
+        ttlCfg.diskBytes = 0;
+        ttlCfg.minTokens = 8;
+        ttlCfg.ttlMs = 5;
+        SessionCache ttlCache(ttlCfg);
+        Expect(ttlCache.Store("fp", cached, {}, std::make_shared<std::vector<uint8_t>>(64, 0x55)) != 0,
+               "TTL test entry must store");
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        std::vector<int32_t> ttlPrompt = cached;
+        ttlPrompt.push_back(7777);
+        ttlPrompt.push_back(8888);
+        Expect(!ttlCache.FindFullPrefixMatch("fp", ttlPrompt, {}, 8),
+               "expired entry must not restore");
+        Expect(ttlCache.Stats().ttlExpirations >= 1, "TTL expiry must be counted");
+    }
+    // 5. Disk payload checksum rejects corrupted blobs.
+    {
+        const auto dir = std::filesystem::temp_directory_path() /
+            ("aila_smart_cache_checksum_" + std::to_string(
+                static_cast<unsigned long long>(
+                    std::chrono::steady_clock::now().time_since_epoch().count())));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        SmartCacheConfig cfg;
+        cfg.ramBytes = 0;
+        cfg.diskBytes = 1 << 20;
+        cfg.minTokens = 4;
+        cfg.diskMinTokens = 4;
+        cfg.protectTokens = 4;
+        cfg.diskDir = dir;
+        SessionCache cache(cfg);
+        std::vector<int32_t> tokens(8, 7);
+        const uint64_t id = cache.Store(
+            "fp", tokens, {}, std::make_shared<std::vector<uint8_t>>(128, 0x66));
+        Expect(id != 0, "checksum test entry must store");
+        cache.FlushDisk();
+        const auto path = dir / SessionCache::FingerprintDirectoryName("fp") /
+                          SessionCache::EntryFileName(id);
+        {
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            Expect(file.is_open(), "checksum test disk file must open");
+            file.seekg(-1, std::ios::end);
+            char byte = 0;
+            file.read(&byte, 1);
+            byte = static_cast<char>(byte ^ 0x7F);
+            file.seekp(-1, std::ios::end);
+            file.write(&byte, 1);
+            file.flush();
+        }
+        Expect(!cache.FindBestPrefixMatch("fp", std::vector<int32_t>(10, 7), {}, 1),
+               "corrupted disk payload must fail checksum verification");
+        Expect(cache.Stats().checksumFailures >= 1, "checksum failure must be counted");
         std::filesystem::remove_all(dir, ec);
     }
 }
@@ -3412,6 +3499,20 @@ void TestWorkerPoolSmartCacheSpillRestore() {
     Expect(!pool.SpillSessionState(acquired.workerIndex, session, std::vector<int32_t>(8, 42),
                                    {VisionTokenSpan{0, 1, "hash"}}, std::chrono::seconds(2)),
            "Vision sessions must be skipped by Smart Cache spill");
+    // Async spill path: KeepSession evicting an idle slot enqueues background
+    // export/release without blocking the caller.
+    auto sA = acquired.model->CreateSession();
+    pool.KeepSession(acquired.workerIndex, CachedSession{sA, std::vector<int32_t>(8, 51), {}, false, 0, {}});
+    auto sB = acquired.model->CreateSession();
+    pool.KeepSession(acquired.workerIndex, CachedSession{sB, std::vector<int32_t>(8, 52), {}, false, 0, {}});
+    auto sC = acquired.model->CreateSession();
+    pool.KeepSession(acquired.workerIndex, CachedSession{sC, std::vector<int32_t>(8, 53), {}, false, 0, {}});
+    const auto spillDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (pool.HasPendingSmartSpillWork() && std::chrono::steady_clock::now() < spillDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    Expect(!pool.HasPendingSmartSpillWork() && pool.SmartCacheStatsSnapshot().spillsStored >= 2,
+           "KeepSession eviction must spill asynchronously via the background queue");
     pool.ReleaseWorkerSlot(acquired.workerIndex);
     pool.ShutdownAllWorkers(std::chrono::seconds(2));
     std::filesystem::remove_all(dir, ec);

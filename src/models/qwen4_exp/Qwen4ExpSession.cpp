@@ -998,8 +998,24 @@ struct PdLayerFullHeader {
     int32_t kv_is_int8;
 };
 
+struct PdSnapshotHeader {
+    int32_t length;
+    int32_t layer_count;
+    int32_t ple_conv_floats;
+    int32_t flags;
+};
+
+struct PdSnapshotLayerHeader {
+    int32_t layer_index;
+    int32_t kind;  // 0 = linear attention, 1 = full attention
+    int32_t linear_conv_head;
+    int32_t num_compressed_blocks;
+    uint64_t state_floats;  // linear state floats / indexer tail bf16 elements
+    uint64_t conv_floats;   // linear conv floats
+};
+
 constexpr char kPdMagic[8] = {'A', 'I', 'L', 'A', 'Q', '4', 'E', '1'};
-constexpr uint32_t kPdVersion = 1;
+constexpr uint32_t kPdVersion = 2;
 
 size_t CheckedAdd(size_t a, size_t b) {
     if (b > (std::numeric_limits<size_t>::max)() - a) {
@@ -1058,6 +1074,31 @@ private:
 
 } // namespace
 
+std::vector<const Qwen4ExpBnb4Backend::StateSnapshot*> Qwen4ExpBnb4Backend::CollectTransferSnapshots(
+    const Session& session) const {
+    std::vector<const StateSnapshot*> out;
+    const int valid_toks = std::clamp(session.currentLength_, 0, session.capacity_);
+    if (valid_toks <= 0 || session.snapshots_.size() < 2) return out;
+    const size_t maxExtra = session.snapshots_.size() - 1;
+    std::vector<std::pair<int, const StateSnapshot*>> candidates;
+    for (const auto& snap : session.snapshots_) {
+        if (snap.length <= 0 || snap.length >= valid_toks) continue;
+        if (snap.layers.size() != layers_.size()) continue;
+        candidates.emplace_back(snap.length, &snap);
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+    int lastLength = -1;
+    for (const auto& [length, snap] : candidates) {
+        if (length == lastLength) continue;
+        lastLength = length;
+        out.push_back(snap);
+        if (out.size() >= maxExtra) break;
+    }
+    return out;
+}
+
 size_t Qwen4ExpBnb4Backend::EstimateStateTransferBytes(const Session& session) const {
     ValidateSession(session);
     if (is_pipeline_stage()) {
@@ -1102,6 +1143,20 @@ size_t Qwen4ExpBnb4Backend::EstimateStateTransferBytes(const Session& session) c
                 total = CheckedAdd(total, 2u * 2u * static_cast<size_t>(valid_toks) * sizeof(float));
             }
         }
+    }
+    for (const StateSnapshot* snap : CollectTransferSnapshots(session)) {
+        total = CheckedAdd(total, sizeof(PdSnapshotHeader));
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            total = CheckedAdd(total, sizeof(PdSnapshotLayerHeader));
+            if (layers_[i].is_linear) {
+                total = CheckedAdd(total, snap->layers[i].linear_state_host.size() * sizeof(float));
+                total = CheckedAdd(total, snap->layers[i].linear_conv_state_host.size() * sizeof(float));
+            } else {
+                total = CheckedAdd(total, snap->layers[i].indexer_k_tail.size() * sizeof(sycl::ext::oneapi::bfloat16));
+            }
+        }
+        total = CheckedAdd(total, sizeof(PdPleHeader));
+        total = CheckedAdd(total, snap->ple_snapshot.conv_state.size() * sizeof(float));
     }
     return total;
 }
@@ -1192,10 +1247,12 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
         throw std::runtime_error("PD state export buffer smaller than required bytes");
     }
 
+    const auto transferSnapshots = CollectTransferSnapshots(session);
     PdTransferHeader hdr{};
     std::memcpy(hdr.magic, kPdMagic, sizeof(kPdMagic));
     hdr.version = kPdVersion;
     hdr.flags = 0;
+    hdr.reserved[2] = static_cast<uint64_t>(transferSnapshots.size());
     hdr.num_layers = static_cast<int32_t>(layers_.size());
     hdr.current_length = valid_toks;
     hdr.kv_is_int8 = session.kv_host_int8_ ? 1 : 0;
@@ -1315,6 +1372,58 @@ size_t Qwen4ExpBnb4Backend::ExportSessionState(
             } else {
                 kvDevJobs.push_back({i, kOut, vOut, ksOut, vsOut});
             }
+        }
+    }
+
+    // Snapshot section (v2): export recent recurrent checkpoints so a restored
+    // blob can be truncated to a nearby partial prefix.
+    for (const StateSnapshot* snap : transferSnapshots) {
+        PdSnapshotHeader sh{};
+        sh.length = snap->length;
+        sh.layer_count = static_cast<int32_t>(layers_.size());
+        sh.ple_conv_floats = static_cast<int32_t>(snap->ple_snapshot.conv_state.size());
+        sh.flags = 0;
+        writer.WritePod(sh);
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            PdSnapshotLayerHeader lh{};
+            lh.layer_index = static_cast<int32_t>(i);
+            if (layers_[i].is_linear) {
+                lh.kind = 0;
+                lh.linear_conv_head = snap->layers[i].linear_conv_head;
+                lh.num_compressed_blocks = 0;
+                lh.state_floats = static_cast<uint64_t>(snap->layers[i].linear_state_host.size());
+                lh.conv_floats = static_cast<uint64_t>(snap->layers[i].linear_conv_state_host.size());
+                writer.WritePod(lh);
+                if (lh.state_floats > 0) {
+                    writer.Write(snap->layers[i].linear_state_host.data(),
+                                 static_cast<size_t>(lh.state_floats) * sizeof(float));
+                }
+                if (lh.conv_floats > 0) {
+                    writer.Write(snap->layers[i].linear_conv_state_host.data(),
+                                 static_cast<size_t>(lh.conv_floats) * sizeof(float));
+                }
+            } else {
+                lh.kind = 1;
+                lh.linear_conv_head = 0;
+                lh.num_compressed_blocks = snap->layers[i].num_compressed_blocks;
+                lh.state_floats = static_cast<uint64_t>(snap->layers[i].indexer_k_tail.size());
+                lh.conv_floats = 0;
+                writer.WritePod(lh);
+                if (lh.state_floats > 0) {
+                    writer.Write(snap->layers[i].indexer_k_tail.data(),
+                                 static_cast<size_t>(lh.state_floats) * sizeof(sycl::ext::oneapi::bfloat16));
+                }
+            }
+        }
+        PdPleHeader ph{};
+        ph.prev_tokens[0] = snap->ple_snapshot.prev_tokens[0];
+        ph.prev_tokens[1] = snap->ple_snapshot.prev_tokens[1];
+        ph.conv_head = snap->ple_snapshot.conv_head;
+        ph.has_conv_state = snap->ple_snapshot.conv_state.empty() ? 0 : 1;
+        writer.WritePod(ph);
+        if (!snap->ple_snapshot.conv_state.empty()) {
+            writer.Write(snap->ple_snapshot.conv_state.data(),
+                         snap->ple_snapshot.conv_state.size() * sizeof(float));
         }
     }
 
@@ -1753,6 +1862,82 @@ void Qwen4ExpBnb4Backend::ImportSessionState(
             } else {
                 kvDevJobs.push_back({i, kIn, vIn, ksIn, vsIn});
             }
+        }
+    }
+
+    // Parse transferred recurrent snapshots (v2). Each snapshot lets a later
+    // Truncate(lcp) land on a nearby checkpoint for partial prefix reuse.
+    {
+        const uint64_t snapshotCount = hdr.version >= 2 ? hdr.reserved[2] : 0;
+        const size_t maxExtra = session.snapshots_.size() > 1 ? session.snapshots_.size() - 1 : 0;
+        if (snapshotCount > maxExtra || snapshotCount > 64) {
+            throw std::runtime_error("PD state import: snapshot count mismatch");
+        }
+        for (uint64_t s = 0; s < snapshotCount; ++s) {
+            PdSnapshotHeader sh{};
+            reader.ReadPod(sh);
+            if (sh.length <= 0 || sh.length >= valid_toks ||
+                sh.layer_count != static_cast<int32_t>(layers_.size()) ||
+                sh.ple_conv_floats < 0 || sh.ple_conv_floats > (1 << 20)) {
+                throw std::runtime_error("PD state import: snapshot header mismatch");
+            }
+            StateSnapshot& dst = session.snapshots_[1 + static_cast<size_t>(s)];
+            for (size_t i = 0; i < layers_.size(); ++i) {
+                PdSnapshotLayerHeader lh{};
+                reader.ReadPod(lh);
+                if (lh.layer_index != static_cast<int32_t>(i)) {
+                    throw std::runtime_error("PD state import: snapshot layer index mismatch");
+                }
+                auto& cache = session.layerCaches_[i];
+                if (layers_[i].is_linear) {
+                    if (lh.kind != 0 ||
+                        lh.state_floats != cache.host_linear_state.size() ||
+                        lh.conv_floats != cache.host_linear_conv_state.size()) {
+                        throw std::runtime_error("PD state import: snapshot linear geometry mismatch");
+                    }
+                    const uint8_t* st = reader.Consume(static_cast<size_t>(lh.state_floats) * sizeof(float));
+                    const uint8_t* cv = reader.Consume(static_cast<size_t>(lh.conv_floats) * sizeof(float));
+                    dst.layers[i].linear_state_host.resize(static_cast<size_t>(lh.state_floats));
+                    dst.layers[i].linear_conv_state_host.resize(static_cast<size_t>(lh.conv_floats));
+                    if (lh.state_floats > 0) {
+                        std::memcpy(dst.layers[i].linear_state_host.data(), st,
+                                    static_cast<size_t>(lh.state_floats) * sizeof(float));
+                    }
+                    if (lh.conv_floats > 0) {
+                        std::memcpy(dst.layers[i].linear_conv_state_host.data(), cv,
+                                    static_cast<size_t>(lh.conv_floats) * sizeof(float));
+                    }
+                    dst.layers[i].linear_conv_head = lh.linear_conv_head;
+                } else {
+                    if (lh.kind != 1 || lh.conv_floats != 0 ||
+                        (lh.state_floats % 128u) != 0 || lh.state_floats > 8u * 128u) {
+                        throw std::runtime_error("PD state import: snapshot full-layer geometry mismatch");
+                    }
+                    const uint8_t* tail = reader.Consume(
+                        static_cast<size_t>(lh.state_floats) * sizeof(sycl::ext::oneapi::bfloat16));
+                    dst.layers[i].num_compressed_blocks = lh.num_compressed_blocks;
+                    dst.layers[i].indexer_k_tail.resize(static_cast<size_t>(lh.state_floats));
+                    if (lh.state_floats > 0) {
+                        std::memcpy(dst.layers[i].indexer_k_tail.data(), tail,
+                                    static_cast<size_t>(lh.state_floats) * sizeof(sycl::ext::oneapi::bfloat16));
+                    }
+                }
+            }
+            PdPleHeader ph{};
+            reader.ReadPod(ph);
+            const size_t pleFloats = static_cast<size_t>(sh.ple_conv_floats);
+            const uint8_t* plePtr = reader.Consume(pleFloats * sizeof(float));
+            dst.ple_snapshot.prev_tokens = {ph.prev_tokens[0], ph.prev_tokens[1]};
+            dst.ple_snapshot.conv_head = ph.conv_head;
+            dst.ple_snapshot.conv_state.resize(pleFloats);
+            if (pleFloats > 0) {
+                if (ph.has_conv_state) {
+                    std::memcpy(dst.ple_snapshot.conv_state.data(), plePtr, pleFloats * sizeof(float));
+                } else {
+                    std::fill(dst.ple_snapshot.conv_state.begin(), dst.ple_snapshot.conv_state.end(), 0.0f);
+                }
+            }
+            dst.length = sh.length;
         }
     }
 

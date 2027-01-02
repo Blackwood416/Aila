@@ -730,6 +730,7 @@ public:
     static void PatchExportedStateHeaderStatic(void* dst, size_t totalBytes, uint32_t extraFlags, uint64_t draftBytes);
     Session& DefaultSessionForSpeculative(Context& ctx) { return DefaultSession(ctx); }
     size_t EstimateStateTransferBytes(const Session& session) const;
+    std::vector<const StateSnapshot*> CollectTransferSnapshots(const Session& session) const;
     size_t ExportSessionState(Context& ctx, Session& session, void* dst, size_t capacity);
     void ImportSessionState(Context& ctx, Session& session, const void* src, size_t size,
                             size_t* outBaseBytesConsumed = nullptr,

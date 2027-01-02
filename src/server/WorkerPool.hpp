@@ -259,6 +259,11 @@ public:
                              std::chrono::milliseconds timeout,
                              uint32_t* outContextLength = nullptr);
     void NoteSmartCacheRestoreFailure() { smartCache_.NoteRestoreFailure(); }
+    // Puts a restored blob back into the cache when the worker could not use it
+    // (for example a partial prefix with no matching recurrent snapshot).
+    void ReinsertCachedState(const SmartCacheMatch& match);
+    void ClearSmartCache();
+    bool HasPendingSmartSpillWork() const;
 
     bool SetCachedSessionLock(uint64_t publicSessionId, bool locked);
     bool HasUnlockedCachedSession(std::optional<size_t> workerIndex = std::nullopt) const;
@@ -296,8 +301,24 @@ public:
     bool ShutdownAllWorkers(std::chrono::milliseconds shutdownTimeout);
 
 private:
+    struct SmartSpillJob {
+        size_t workerIndex = 0;
+        std::shared_ptr<runtime::InferenceSession> session;
+        std::vector<int32_t> tokens;
+        std::vector<VisionTokenSpan> imageSpans;
+        std::chrono::milliseconds timeout{30000};
+    };
+
     uint64_t EncodePublicSessionIdLocked(size_t workerIndex, uint64_t localSessionId) const noexcept;
     void PdReleaseLoop() noexcept;
+    bool ShouldAttemptSpill(size_t workerIndex, size_t tokenLen, bool hasImages) const;
+    bool EnqueueSmartSpill(size_t workerIndex,
+                           std::shared_ptr<runtime::InferenceSession> session,
+                           std::vector<int32_t> tokens,
+                           std::vector<VisionTokenSpan> imageSpans,
+                           std::chrono::milliseconds timeout) noexcept;
+    void SmartSpillLoop() noexcept;
+    void StopSmartSpillThread(bool drain) noexcept;
 
     mutable std::mutex poolMutex_;
     mutable std::condition_variable slotAvailableCv_;
@@ -333,6 +354,14 @@ private:
     std::unordered_map<size_t, size_t> pdPendingReleaseByWorker_;
     std::thread pdReleaseThread_;
     bool pdReleaseStop_ = false;
+
+    mutable std::mutex smartSpillMutex_;
+    std::condition_variable smartSpillCv_;
+    std::deque<SmartSpillJob> smartSpillQueue_;
+    std::thread smartSpillThread_;
+    bool smartSpillStop_ = false;
+    bool smartSpillDrainOnStop_ = false;
+    size_t smartSpillInFlight_ = 0;
 };
 
 } // namespace aila::server

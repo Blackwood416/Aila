@@ -77,6 +77,7 @@ Precedence: `CLI > Config JSON (--config) > Env` (exception: `restart_required.e
 | `POST /v1/vision/detections` | Bearer / X-API-Key | YOLO26 detection (`multipart/form-data` `image`/`file` or JSON `image_base64`/`image_url`) |
 | `GET /api/telemetry` | Bearer / X-API-Key | Live 1 Hz JSON telemetry (`model`, `state`, `speed` pure-decode `tok/s` excluding TTFT, `hardware`, `engine`, `slots`, `workers[]`, `recent_requests`); `404` when `--no-webui` |
 | `POST /api/cache/lock` | Bearer / X-API-Key + CSRF | Pin/unpin prefix cache slot (`{session_id, locked}`); `404` when `--no-webui` |
+| `POST /api/cache/smart/clear` | Bearer / X-API-Key + CSRF | Clear Smart Cache RAM entries and disk files immediately (returns remaining entry/byte counts); `404` when `--no-webui` |
 | `GET` / `POST /api/config` | Bearer / X-API-Key (+ CSRF on `POST`) | Read/persist `aila-server.json`, separating `immediate` hot-update keys from `restart_required` keys (`api_key` redacted as `api_key_configured`; enforces `log_file` confinement and `restart_required.env` allowlisting); `404` when `--no-webui` |
 | `POST /api/restart` | Bearer / X-API-Key + CSRF | Optionally persist config JSON, return `202 Accepted`, shut down gracefully, and self-restart with `--config`; `404` when `--no-webui` |
 | `GET /api/logs` | Bearer / X-API-Key | Structured ring-buffer logs (`since`, `limit` `1..500`, `level`); `404` when `--no-webui` |
