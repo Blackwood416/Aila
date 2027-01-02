@@ -145,8 +145,10 @@ private:
                             hostBytes = aila::memory::qwen4exp_session_memory(
                                 spec.qwen4exp_text, cap, k, kvBytes).hostBytes;
                         } else if (spec.family == ModelFamily::Dory2) {
-                            const int cap = std::min(modelOptions.maxSequenceLength,
-                                                     spec.dory2.max_position_embeddings);
+                            const int cap = spec.dory2.max_position_embeddings > 0
+                                ? std::min(modelOptions.maxSequenceLength,
+                                           spec.dory2.max_position_embeddings)
+                                : modelOptions.maxSequenceLength;
                             Dory2TextConfig eff = spec.dory2;
                             const int envLoops = aila::env::read_int("AILA_DORY2_LOOPS", 0);
                             if (envLoops > 0) eff.n_recurrent_loops = envLoops;

@@ -1333,9 +1333,7 @@ Tensor& Dory2Backend::Forward(Context& ctx, Session& session, const int* token_i
             lm_head_.proj.Forward(ctx, linear_scratch_, last_h_norm_, logits_, 1);
         }
     }
-    const bool end_of_prompt = options.prefill_remaining == 0;
-    if (options.snapshot_policy == SnapshotPolicy::ReusablePrefix &&
-        (options.capture_snapshot || end_of_prompt)) {
+    if (ShouldCaptureBoundarySnapshot(options)) {
         CaptureSnapshot(ctx, session, session.current_len_);
     }
     return logits_;
@@ -1434,7 +1432,8 @@ int Dory2Backend::Truncate(Session& session, int new_length) {
             best_checkpoint = entry.first;
         }
     }
-    if (best_checkpoint < 0 || !ctx_ ||
+    Context* ctx = session.context_;
+    if (best_checkpoint < 0 || !ctx ||
         session.snapshots_.at(best_checkpoint).layers.size() != session.vlayers_.size()) {
         Reset(session);
         return 0;
@@ -1451,21 +1450,26 @@ int Dory2Backend::Truncate(Session& session, int new_length) {
         }
     }
 
-    ctx_->synchronize();
-    for (std::size_t i = 0; i < session.vlayers_.size(); ++i) {
-        auto& ls = session.vlayers_[i];
-        if (!ls.is_gdp) continue;
-        const auto& saved = snapshot.layers[i];
-        if (!saved.conv_state.empty()) {
-            ctx_->queue().memcpy(ls.conv_state.data(), saved.conv_state.data(),
-                                 saved.conv_state.size() * sizeof(bf16));
+    try {
+        ctx->synchronize();
+        for (std::size_t i = 0; i < session.vlayers_.size(); ++i) {
+            auto& ls = session.vlayers_[i];
+            if (!ls.is_gdp) continue;
+            const auto& saved = snapshot.layers[i];
+            if (!saved.conv_state.empty()) {
+                ctx->queue().memcpy(ls.conv_state.data(), saved.conv_state.data(),
+                                    saved.conv_state.size() * sizeof(bf16));
+            }
+            if (!saved.ssm_state.empty()) {
+                ctx->queue().memcpy(ls.ssm_state.data(), saved.ssm_state.data(),
+                                    saved.ssm_state.size() * sizeof(float));
+            }
         }
-        if (!saved.ssm_state.empty()) {
-            ctx_->queue().memcpy(ls.ssm_state.data(), saved.ssm_state.data(),
-                                 saved.ssm_state.size() * sizeof(float));
-        }
+        ctx->synchronize();
+    } catch (...) {
+        Reset(session);
+        return 0;
     }
-    ctx_->synchronize();
     session.current_len_ = best_checkpoint;
     for (auto it = session.snapshots_.begin(); it != session.snapshots_.end();) {
         if (it->first > best_checkpoint) {
@@ -1482,13 +1486,13 @@ void Dory2Backend::reset() {
 }
 
 bool Dory2Backend::truncate_kv_cache(int new_len) {
-    if (!default_session_) return new_len == 0;
-    if (new_len >= default_session_->current_len_) return true;
+    const int current = default_session_ ? default_session_->current_len_ : 0;
+    if (new_len >= current) return true;
     if (new_len <= 0) {
-        Reset(*default_session_);
-        return true;
+        if (default_session_) Reset(*default_session_);
+        return false;
     }
-    return Truncate(*default_session_, new_len) > 0;
+    return default_session_ && Truncate(*default_session_, new_len) > 0;
 }
 
 bool Dory2Backend::ValidateAndEstimateSessionMemory(

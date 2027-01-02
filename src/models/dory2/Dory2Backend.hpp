@@ -230,6 +230,10 @@ private:
     void ExecuteLayer(Context& ctx, Session& session, int il, Tensor& h, int T, int kv_pos);
     void EmbedTokens(Context& ctx, const int* ids_device, const int* ids_host, int T,
                      Tensor& out);
+    static bool ShouldCaptureBoundarySnapshot(const ForwardOptions& options) noexcept {
+        return options.snapshot_policy == SnapshotPolicy::ReusablePrefix &&
+               (options.capture_snapshot || options.prefill_remaining == 0);
+    }
     // Native Level Zero decode graph (single-token decode).
     bool IsL0DecodeEligible(Context& ctx, const Session& session,
                             const ForwardOptions& options) const;

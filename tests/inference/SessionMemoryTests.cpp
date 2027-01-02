@@ -327,6 +327,13 @@ void TestDory2SessionMemory() {
            "Dory2 last_loop must share recurrent * KV cache across loops while retaining input/output * and all M states");
     Expect(perLoop.deviceBytes - lastLoop.deviceBytes == 3 * 1024,
            "Dory2 last_loop savings must equal (loops - 1) copies of recurrent full-attention KV");
+    const auto lastLoopSnapshots = aila::memory::dory2_session_memory(cfg, 16, 4);
+    Expect(lastLoopSnapshots.deviceBytes == lastLoop.deviceBytes &&
+               lastLoopSnapshots.hostBytes == perLoopSnapshots.hostBytes,
+           "Dory2 last_loop host snapshot reservation must retain all virtual GDP recurrent states");
+    const auto noSnapshots = aila::memory::dory2_session_memory(cfg, 16, 0);
+    Expect(noSnapshots.deviceBytes == lastLoop.deviceBytes && noSnapshots.hostBytes == 0,
+           "Dory2 maxSnapshots=0 must not reserve snapshot host memory");
 
     // Doubling capacity grows full-attention '*' KV only, not linear-attention 'M' states.
     cfg.recurrent_kv_cache_mode = "per_loop";
