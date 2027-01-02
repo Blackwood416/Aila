@@ -1,4 +1,5 @@
 #include "Qwen4ExpBnb4Backend.hpp"
+#include "core/pipeline/ParallelStageLoad.hpp"
 #include "lora/LoraApplier.hpp"
 #include "base/ResourceConfig.hpp"
 #include "Qwen4ExpL0Decode.hpp"
@@ -341,6 +342,100 @@ bool Qwen4ExpBnb4Backend::load(
     }
     const int stage_l_begin = stage_layer_begin();
     const int stage_l_end = stage_layer_end();
+
+    const bool pp_head_enabled =
+        (stage_cfg_.stage_id == 0 && pp_plan_.has_value() && pp_plan_->Enabled());
+    const bool pp_parallel_load = pp_head_enabled && aila::pipeline::ParallelStageLoadEnabled();
+    const auto pp_load_t0 = std::chrono::steady_clock::now();
+    std::vector<Context::GpuDeviceInfo> pp_gpus;
+
+    // Prepares follower stage contexts/backends on the calling thread so driver
+    // context initialization never races across worker threads.
+    // Lifetime: `weights` mmaps borrowed via `borrow_host_index_from` must not be
+    // released until all follower loads have joined.
+    auto prepare_pp_peers = [&](std::string* err_out) -> bool {
+        pp_gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
+        if (pp_gpus.empty()) {
+            if (err_out) *err_out = "Qwen4Exp PP: no Level Zero GPU devices found";
+            return false;
+        }
+        std::vector<sycl::device> stage_devs;
+        stage_devs.reserve(pp_plan_->stages.size());
+        for (const auto& s : pp_plan_->stages) {
+            if (s.device_index < 0 || s.device_index >= static_cast<int>(pp_gpus.size())) {
+                if (err_out) {
+                    *err_out = "Qwen4Exp PP: requested device index " + std::to_string(s.device_index) +
+                               " out of range (detected " + std::to_string(pp_gpus.size()) + " GPU(s))";
+                }
+                return false;
+            }
+            stage_devs.push_back(pp_gpus[static_cast<size_t>(s.device_index)].device);
+        }
+
+        const auto peer_sycl_ctxs = aila::pipeline::StageChannel::BuildPeerStageContexts(
+            ctx, stage_devs, pp_plan_->config.allow_shared_context);
+
+        pp_peers_.clear();
+        pp_peers_.reserve(pp_plan_->stages.size() - 1);
+        for (size_t s = 1; s < pp_plan_->stages.size(); ++s) {
+            const auto& pcfg = pp_plan_->stages[s];
+            PeerStage peer;
+            peer.device_index = pcfg.device_index;
+            peer.ctx = std::make_unique<Context>(peer_sycl_ctxs[s - 1], stage_devs[s]);
+            peer.weights.borrow_host_index_from(weights, peer.ctx.get());
+            peer.backend = std::make_unique<Qwen4ExpBnb4Backend>();
+            peer.worker = std::make_unique<StageWorker>();
+            peer.backend->SetPipelineStageConfig(pcfg);
+            peer.backend->SetRequestedResidentSessions(requested_resident_sessions_);
+            if (has_explicit_policy_) {
+                peer.backend->SetExecutionPolicy(policy_);
+            }
+            if (kv_quant_int8_override_.has_value()) {
+                peer.backend->SetKvQuantInt8(*kv_quant_int8_override_);
+            }
+            pp_peers_.push_back(std::move(peer));
+        }
+        return true;
+    };
+
+    auto log_pp_stage = [](std::size_t stage_idx, std::size_t stage_count,
+                           double wall_ms, bool parallel) {
+        AILA_LOG_INFO("[PP Load] stage=%zu/%zu wall_ms=%.1f parallel=%d",
+                      stage_idx, stage_count, wall_ms, parallel ? 1 : 0);
+    };
+    auto log_pp_all = [](std::size_t stage_count, double wall_ms, bool parallel) {
+        AILA_LOG_INFO("[PP Load] all %zu PP stages ready wall_ms=%.1f parallel=%d",
+                      stage_count, wall_ms, parallel ? 1 : 0);
+    };
+
+    aila::pipeline::ParallelStageLoadScope pp_parallel_scope;
+    if (pp_parallel_load) {
+        if (!prepare_pp_peers(error_message)) {
+            pp_peers_.clear();
+            return false;
+        }
+        for (size_t s = 1; s < pp_plan_->stages.size(); ++s) {
+            const auto& pcfg = pp_plan_->stages[s];
+            const auto& peer = pp_peers_[s - 1];
+            AILA_LOG_INFO("[Qwen4Exp PP] Loading follower Stage %d/%d (parallel): layers=[%d,%d) dev=%d (%s) vram_divisor=%d",
+                          pcfg.stage_id, pcfg.stage_count, pcfg.layer_begin, pcfg.layer_end,
+                          peer.device_index, pp_gpus[static_cast<size_t>(peer.device_index)].name.c_str(),
+                          pcfg.vram_share_divisor);
+        }
+        // `pp_peers_` is fixed-size after `prepare_pp_peers()` so worker threads
+        // can safely reference each element. On any Stage 0 early return or
+        // exception, `pp_parallel_scope` joins all followers BEFORE clearing peers.
+        auto load_follower = [this, &spec, max_seq_len](std::size_t s, std::string* err_out) {
+            auto& peer = pp_peers_[s - 1];
+            return peer.backend->load(*peer.ctx, peer.weights, spec, max_seq_len, err_out);
+        };
+        if (!pp_parallel_scope.Start(pp_plan_->stages.size(), /*parallel_enabled=*/true,
+                                     load_follower,
+                                     [this] { pp_peers_.clear(); },
+                                     error_message)) {
+            return false;
+        }
+    }
 
     full_q_heads_ = cfg_.num_attention_heads;
     full_kv_heads_ = cfg_.num_key_value_heads;
@@ -1479,57 +1574,45 @@ bool Qwen4ExpBnb4Backend::load(
         int(s_dense_xmx), int(s_direct_io), int(aila::env::read_flag("AILA_Q4E_PHASE_SCRATCH", true)),
         adaptive_cache_.StagingSlotsPerBuffer(),
         aila::env::read_string("AILA_Q4E_INLINE_CHECKPOINT", "1").c_str(), prefill_attention_tile_, moe_compact_tile_);
-    // If this is the pipeline head, initialize follower stages (1..S-1) and StageChannel.
-    if (stage_cfg_.stage_id == 0 && pp_plan_.has_value() && pp_plan_->Enabled()) {
-        auto gpus = Context::enumerate_gpu_devices(/*discrete_only=*/false);
-        if (gpus.empty()) {
-            if (error_message) *error_message = "Qwen4Exp PP: no Level Zero GPU devices found";
-            return false;
-        }
-        std::vector<sycl::device> stage_devs;
-        stage_devs.reserve(pp_plan_->stages.size());
-        for (const auto& s : pp_plan_->stages) {
-            if (s.device_index < 0 || s.device_index >= static_cast<int>(gpus.size())) {
-                if (error_message) {
-                    *error_message = "Qwen4Exp PP: requested device index " + std::to_string(s.device_index) +
-                                     " out of range (detected " + std::to_string(gpus.size()) + " GPU(s))";
-                }
+    // If this is the pipeline head, finalize follower stages (1..S-1) and StageChannel.
+    if (pp_head_enabled) {
+        if (pp_parallel_scope.Active()) {
+            const double s0_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - pp_load_t0).count();
+            const auto pp_res = pp_parallel_scope.Finish(
+                /*stage0_ok=*/true, {}, s0_ms, error_message, log_pp_stage, log_pp_all);
+            if (!pp_res.ok) {
                 return false;
             }
-            stage_devs.push_back(gpus[static_cast<size_t>(s.device_index)].device);
-        }
-
-        const auto peer_sycl_ctxs = aila::pipeline::StageChannel::BuildPeerStageContexts(
-            ctx, stage_devs, pp_plan_->config.allow_shared_context);
-
-        pp_peers_.clear();
-        pp_peers_.reserve(pp_plan_->stages.size() - 1);
-        for (size_t s = 1; s < pp_plan_->stages.size(); ++s) {
-            const auto& pcfg = pp_plan_->stages[s];
-            PeerStage peer;
-            peer.device_index = pcfg.device_index;
-            peer.ctx = std::make_unique<Context>(peer_sycl_ctxs[s - 1], stage_devs[s]);
-            peer.weights.borrow_host_index_from(weights, peer.ctx.get());
-            peer.backend = std::make_unique<Qwen4ExpBnb4Backend>();
-            peer.worker = std::make_unique<StageWorker>();
-            peer.backend->SetPipelineStageConfig(pcfg);
-            peer.backend->SetRequestedResidentSessions(requested_resident_sessions_);
-            if (has_explicit_policy_) {
-                peer.backend->SetExecutionPolicy(policy_);
-            }
-            if (kv_quant_int8_override_.has_value()) {
-                peer.backend->SetKvQuantInt8(*kv_quant_int8_override_);
-            }
-
-            AILA_LOG_INFO("[Qwen4Exp PP] Loading follower Stage %d/%d: layers=[%d,%d) dev=%d (%s) vram_divisor=%d",
-                          pcfg.stage_id, pcfg.stage_count, pcfg.layer_begin, pcfg.layer_end,
-                          peer.device_index, gpus[static_cast<size_t>(peer.device_index)].name.c_str(),
-                          pcfg.vram_share_divisor);
-            if (!peer.backend->load(*peer.ctx, peer.weights, spec, max_seq_len, error_message)) {
+        } else {
+            if (!prepare_pp_peers(error_message)) {
                 pp_peers_.clear();
                 return false;
             }
-            if (ops::cpu::TilePoolPinningEnabled()) {
+            for (size_t s = 1; s < pp_plan_->stages.size(); ++s) {
+                const auto& pcfg = pp_plan_->stages[s];
+                auto& peer = pp_peers_[s - 1];
+                AILA_LOG_INFO("[Qwen4Exp PP] Loading follower Stage %d/%d: layers=[%d,%d) dev=%d (%s) vram_divisor=%d",
+                              pcfg.stage_id, pcfg.stage_count, pcfg.layer_begin, pcfg.layer_end,
+                              peer.device_index, pp_gpus[static_cast<size_t>(peer.device_index)].name.c_str(),
+                              pcfg.vram_share_divisor);
+                const auto st0 = std::chrono::steady_clock::now();
+                if (!peer.backend->load(*peer.ctx, peer.weights, spec, max_seq_len, error_message)) {
+                    pp_peers_.clear();
+                    return false;
+                }
+                log_pp_stage(s, pp_plan_->stages.size(),
+                             std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - st0).count(),
+                             false);
+            }
+            log_pp_all(pp_plan_->stages.size(),
+                       std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - pp_load_t0).count(),
+                       false);
+        }
+        if (ops::cpu::TilePoolPinningEnabled()) {
+            for (auto& peer : pp_peers_) {
                 const auto peer_cpu_partition =
                     peer.backend->expert_executor_.cpu_core_partition();
                 peer.worker->Submit([peer_cpu_partition] {
@@ -1539,10 +1622,10 @@ bool Qwen4ExpBnb4Backend::load(
                     (void)pin_error;
                     if (error_message) *error_message =
                         "Qwen4Exp PP: failed to pin follower stage worker thread";
+                    pp_peers_.clear();
                     return false;
                 }
             }
-            pp_peers_.push_back(std::move(peer));
         }
         if (!pp_peers_.empty() && resolved_kv_resident_tokens_ > 0) {
             int min_res = resolved_kv_resident_tokens_;

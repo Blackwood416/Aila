@@ -591,6 +591,7 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_PP_PINGPONG` | bool | `1` | Enable PP ping-pong scheduling across stages. |
 | `AILA_PP_SPEC_PINGPONG` | bool | `1` | Enable PP ping-pong scheduling during speculative decoding. |
 | `AILA_PP_SHARED_CTX` | bool | platform default | Allow shared Level Zero context across PP stages. |
+| `AILA_PP_PARALLEL_LOAD` | bool | `0` | Load PP follower stages concurrently with Stage 0 via `ParallelStageLoadScope` / `LoadStagesParallel` (`0` preserves sequential stage loading). Shared `ModelWeights` mmaps must not be released until all stages finish loading. |
 | `AILA_PP_PROFILE` | bool | `0` | Emit per-stage PP timing diagnostics. |
 | `AILA_PP_PREWARM_SESSIONS` | int | `min(4, sessions)` | Number of empty idle sessions pre-created at startup on PP workers when `--reuse-sessions 1` is enabled (`0` disables prewarm), eliminating first-burst `CreateSession` serialization against `LifecycleLock`/`StepLock` during concurrent prefill arrival. |
 | `AILA_DP_DEVICES` | string | unset | Comma-separated GPU list for `AilaServer` Data Parallelism (e.g. `0,1` or `level_zero:0,level_zero:1`); CLI equivalent `--dp-devices`. |
