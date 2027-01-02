@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -92,6 +93,12 @@ ze_kernel_handle_t get_or_load_g8(aurex::Context& actx, const std::string& name,
     ze_kernel_properties_t props{};
     props.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
     l0_check_g8(zeKernelGetProperties(zk, &props), "zeKernelGetProperties");
+    if (aila::env::read_flag("AILA_L0_PROPS", false) ||
+        props.spillMemSize != 0 || props.privateMemSize != 0) {
+        std::fprintf(stderr, "[L0 %s] args=%u spill=%u priv=%u%s\n",
+                     name.c_str(), props.numKernelArgs, props.spillMemSize, props.privateMemSize,
+                     (props.spillMemSize != 0 || props.privateMemSize != 0) ? " [WARN: SPILL/PRIV]" : "");
+    }
     if (expected_args > 0 && static_cast<int>(props.numKernelArgs) != expected_args) {
         std::ostringstream oss;
         oss << "MuseGlobalKvInt8: kernel " << name << " arg count mismatch (got="
@@ -467,10 +474,11 @@ struct GlobalInt8Stage1Kernel {
 #pragma unroll
                     for (int e = 0; e < 8; ++e) p0 = sycl::fma(q0[e], static_cast<float>(kq[e]), p0);
                     const float s0 = sycl::reduce_over_group(sg, p0, sycl::plus<float>{}) * ks;
-                    const float nm0 = sycl::fmax(m0, s0);
-                    const float c0 = (l0 == 0.0f) ? 0.0f : sycl::native::exp2(m0 - nm0);
-                    const float e0 = sycl::native::exp2(s0 - nm0);
-                    m0 = nm0;
+                    const float sc0 = sycl::native::exp2(-sycl::fabs(s0 - m0));
+                    const bool gt0 = (s0 > m0);
+                    const float c0 = (l0 == 0.0f) ? 0.0f : (gt0 ? sc0 : 1.0f);
+                    const float e0 = gt0 ? 1.0f : sc0;
+                    m0 = gt0 ? s0 : m0;
                     l0 = sycl::fma(l0, c0, e0);
                     const float ev0 = e0 * vs;
 #pragma unroll
@@ -481,10 +489,11 @@ struct GlobalInt8Stage1Kernel {
 #pragma unroll
                         for (int e = 0; e < 8; ++e) p1 = sycl::fma(q1[e], static_cast<float>(kq[e]), p1);
                         const float s1 = sycl::reduce_over_group(sg, p1, sycl::plus<float>{}) * ks;
-                        const float nm1 = sycl::fmax(m1, s1);
-                        const float c1 = (l1 == 0.0f) ? 0.0f : sycl::native::exp2(m1 - nm1);
-                        const float e1 = sycl::native::exp2(s1 - nm1);
-                        m1 = nm1;
+                        const float sc1 = sycl::native::exp2(-sycl::fabs(s1 - m1));
+                        const bool gt1 = (s1 > m1);
+                        const float c1 = (l1 == 0.0f) ? 0.0f : (gt1 ? sc1 : 1.0f);
+                        const float e1 = gt1 ? 1.0f : sc1;
+                        m1 = gt1 ? s1 : m1;
                         l1 = sycl::fma(l1, c1, e1);
                         const float ev1 = e1 * vs;
 #pragma unroll
@@ -504,10 +513,11 @@ struct GlobalInt8Stage1Kernel {
 #pragma unroll
                         for (int e = 0; e < 8; ++e) p0 = sycl::fma(q0[e], static_cast<float>(kq[e]), p0);
                         const float s0 = sycl::reduce_over_group(sg, p0, sycl::plus<float>{}) * ks;
-                        const float nm0 = sycl::fmax(m0, s0);
-                        const float c0 = (l0 == 0.0f) ? 0.0f : sycl::native::exp2(m0 - nm0);
-                        const float e0 = sycl::native::exp2(s0 - nm0);
-                        m0 = nm0;
+                        const float sc0 = sycl::native::exp2(-sycl::fabs(s0 - m0));
+                        const bool gt0 = (s0 > m0);
+                        const float c0 = (l0 == 0.0f) ? 0.0f : (gt0 ? sc0 : 1.0f);
+                        const float e0 = gt0 ? 1.0f : sc0;
+                        m0 = gt0 ? s0 : m0;
                         l0 = sycl::fma(l0, c0, e0);
                         const float ev0 = e0 * vs;
 #pragma unroll
@@ -518,10 +528,11 @@ struct GlobalInt8Stage1Kernel {
 #pragma unroll
                         for (int e = 0; e < 8; ++e) p1 = sycl::fma(q1[e], static_cast<float>(kq[e]), p1);
                         const float s1 = sycl::reduce_over_group(sg, p1, sycl::plus<float>{}) * ks;
-                        const float nm1 = sycl::fmax(m1, s1);
-                        const float c1 = (l1 == 0.0f) ? 0.0f : sycl::native::exp2(m1 - nm1);
-                        const float e1 = sycl::native::exp2(s1 - nm1);
-                        m1 = nm1;
+                        const float sc1 = sycl::native::exp2(-sycl::fabs(s1 - m1));
+                        const bool gt1 = (s1 > m1);
+                        const float c1 = (l1 == 0.0f) ? 0.0f : (gt1 ? sc1 : 1.0f);
+                        const float e1 = gt1 ? 1.0f : sc1;
+                        m1 = gt1 ? s1 : m1;
                         l1 = sycl::fma(l1, c1, e1);
                         const float ev1 = e1 * vs;
 #pragma unroll

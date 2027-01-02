@@ -1,5 +1,7 @@
 #include "inference/Scheduler.hpp"
 #include "inference/RuntimeFault.hpp"
+#include "base/EnvUtils.hpp"
+#include "base/GpuWatchdog.hpp"
 
 #include <algorithm>
 #include <array>
@@ -859,6 +861,9 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
             if (!v || !*v) return true;
             return (*v == '1' || *v == 't' || *v == 'T' || *v == 'y' || *v == 'Y');
         }();
+        static const double s_watchdog_s = static_cast<double>(
+            aila::env::read_int_raw("AILA_GPU_WATCHDOG_S", 0));
+        aila::base::GpuWatchdog watchdog("scheduler", s_watchdog_s);
         for (;;) {
             bool wasActive = false;
             {
@@ -975,11 +980,19 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                     usePpPingPong = !usePpSpecPingPong && current.front()->request->SupportsPipelinePingPong();
                 }
             }
-            const uint64_t completed = current.size() == 1
-                ? (RunOne(current.front()) ? uint64_t{1} : uint64_t{0})
-                : (usePpSpecPingPong ? RunPipelineSpecPingPong(current)
-                                     : (usePpPingPong ? RunPipelinePingPong(current)
-                                                      : static_cast<uint64_t>(RunBatch(current))));
+            const char* wdStage = current.size() == 1
+                ? "RunOne"
+                : (usePpSpecPingPong ? "RunPipelineSpecPingPong"
+                                     : (usePpPingPong ? "RunPipelinePingPong" : "RunBatch"));
+            uint64_t completed = 0;
+            {
+                aila::base::GpuWatchdog::ScopedActive wdGuard(watchdog, wdStage);
+                completed = current.size() == 1
+                    ? (RunOne(current.front()) ? uint64_t{1} : uint64_t{0})
+                    : (usePpSpecPingPong ? RunPipelineSpecPingPong(current)
+                                         : (usePpPingPong ? RunPipelinePingPong(current)
+                                                          : static_cast<uint64_t>(RunBatch(current))));
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (wasActive) {
