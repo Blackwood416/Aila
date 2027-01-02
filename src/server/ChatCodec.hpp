@@ -127,10 +127,6 @@ void FinalizeVisionChat(PreparedChat& prepared, const std::vector<uint32_t>& tok
 // Lowercase hex SHA-256 digest of raw bytes.
 std::string ComputeSha256Hex(std::string_view data);
 
-// Fast 128-bit lowercase hex digest of raw bytes (used for internal vision image
-// cache keys in VisionTokenSpan and vision token-count lookup).
-std::string ComputeVisionImageHashHex(std::string_view data);
-
 // Compute the longest common reusable prefix between a cached session and a new
 // prompt, validating that every image span overlapping the prefix has matching
 // position, length, and raw content hash, and never splitting inside an image span.

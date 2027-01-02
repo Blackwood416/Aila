@@ -720,7 +720,15 @@ void TestExtendedContextLimits() {
         cfgV2.limits.maxAttachmentBytes = wire::kExtendedMaxAttachmentBytes;
         cfgV2.limits.maxPrefillChunkSize = wire::kExtendedMaxPrefillChunkSize;
         cfgV2.limits.maxOutstandingTokens = wire::kExtendedMaxOutstandingTokens;
+        cfgV2.limits.maxIngressBytes = wire::kExtendedMaxIngressBytes;
         Frame frameV2 = Make(cfgV2);
+
+        // Reject 4 MiB maxAttachmentBytes paired with default 8 MiB maxIngressBytes
+        // because Worker::Enqueue reserves 2x attachment + 3x header + 2048 bytes.
+        auto undersizedIngress = wire::extended_context_limits();
+        undersizedIngress.maxIngressBytes = wire::hard_limits().maxIngressBytes;
+        Expect(!wire::validate_limits(undersizedIngress, error, wire::extended_context_limits()),
+               "4 MiB maxAttachmentBytes with 8 MiB maxIngressBytes must be rejected");
         wire::Command parsedV2;
         Success(wire::parse_command(frameV2, parsedV2, error), error);
         Expect(parsedV2.limits.maxGeneratedTokens == wire::kExtendedMaxGeneratedTokensV2,
@@ -1412,6 +1420,13 @@ void TestVisionChatExtension() {
         tinyLimits.maxAttachmentBytes = 8;
         Expect(!wire::make_command(oversizeCmd, inlineFrame, error, tinyLimits),
                "Oversized inline image payload accepted");
+
+        // Zero-copy validate_command must match make_command on valid & invalid inline payloads.
+        Success(wire::validate_command(inlineCmd, error), error);
+        Expect(!wire::validate_command(mismatchCmd, error),
+               "validate_command accepted mismatched inline imageBytes size");
+        Expect(!wire::validate_command(oversizeCmd, error, tinyLimits),
+               "validate_command accepted oversized inline image payload");
 
         // Reject malformed attachment length on parse_command (truncated attachment)
         Success(wire::make_command(inlineCmd, inlineFrame, error), error);

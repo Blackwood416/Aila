@@ -2301,9 +2301,9 @@ void VisionChatPrepareAndFinalize(const Fixture& fixture) {
 
             auto p = PrepareChat(Serialize(adj), fixture.hybrid, visionSettings);
             const std::vector<std::string> hashes = {
-                ComputeVisionImageHashHex("img-0"),
-                ComputeVisionImageHashHex("img-1"),
-                ComputeVisionImageHashHex("img-2"),
+                ComputeSha256Hex("img-0"),
+                ComputeSha256Hex("img-1"),
+                ComputeSha256Hex("img-2"),
             };
 
             // Probe with first 2 images cached, 3rd image uncached

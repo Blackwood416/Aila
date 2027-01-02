@@ -945,19 +945,26 @@ bool EncodedHeaderSizeV2(const FrameHeader& header, size_t payloadBytes, size_t 
     return true;
 }
 
-bool CheckBuiltFrameBounds(const Frame& frame, Channel channel, const FrameBounds& bounds,
-                           size_t& headerBytes, ValidationError& error) {
-    if (!Envelope(frame.header, channel, error)) return false;
-    if (frame.header.payload_json.size() > bounds.maxHeaderBytes || frame.attachment.size() > bounds.maxAttachmentBytes) {
+bool CheckBuiltFrameBoundsWithAttachmentSize(const FrameHeader& header, size_t attachmentSize,
+                                             Channel channel, const FrameBounds& bounds,
+                                             size_t& headerBytes, ValidationError& error) {
+    if (!Envelope(header, channel, error)) return false;
+    if (header.payload_json.size() > bounds.maxHeaderBytes || attachmentSize > bounds.maxAttachmentBytes) {
         return Fail(error, ErrorCode::ProtocolError, "Frame exceeds its channel bounds");
     }
-    if (!EncodedHeaderSizeV2(frame.header, frame.header.payload_json.size(), bounds.maxHeaderBytes, headerBytes, error)) {
+    if (!EncodedHeaderSizeV2(header, header.payload_json.size(), bounds.maxHeaderBytes, headerBytes, error)) {
         return false;
     }
-    if (static_cast<uint64_t>(headerBytes) + frame.attachment.size() + kFramePrefixBytes > bounds.maxFrameBytes) {
+    if (static_cast<uint64_t>(headerBytes) + attachmentSize + kFramePrefixBytes > bounds.maxFrameBytes) {
         return Fail(error, ErrorCode::ProtocolError, "Encoded frame exceeds its channel byte bound");
     }
     return true;
+}
+
+bool CheckBuiltFrameBounds(const Frame& frame, Channel channel, const FrameBounds& bounds,
+                           size_t& headerBytes, ValidationError& error) {
+    return CheckBuiltFrameBoundsWithAttachmentSize(
+        frame.header, frame.attachment.size(), channel, bounds, headerBytes, error);
 }
 
 bool SerializeHeader(const FrameHeader& header, std::string_view payload, std::string& output,
@@ -1284,7 +1291,16 @@ bool validate_limits(const Limits& requested, ValidationError& error, const Limi
             requested.maxPromptTokens > requested.maxAttachmentBytes / sizeof(int32_t)) {
             return Fail(error, ErrorCode::InvalidArgument, "Frame bounds cannot represent the negotiated request/error sizes");
         }
-        const uint64_t frameBytes = kFramePrefixBytes + static_cast<uint64_t>(requested.maxHeaderBytes) + requested.maxAttachmentBytes;
+        const uint64_t wireFrameBytes =
+            kFramePrefixBytes + static_cast<uint64_t>(requested.maxHeaderBytes) + requested.maxAttachmentBytes;
+        // Worker::Enqueue reserves raw + decoded + staging copies
+        // (2048 + 3 * header + 2 * attachment). Ensure maxIngressBytes can
+        // admit at least one maximal bounded command frame without failing
+        // Worker ingress accounting.
+        const uint64_t workerFrameIngress =
+            2048ULL + 3ULL * static_cast<uint64_t>(requested.maxHeaderBytes) +
+            2ULL * static_cast<uint64_t>(requested.maxAttachmentBytes);
+        const uint64_t frameBytes = (std::max)(wireFrameBytes, workerFrameIngress);
         const uint64_t streamBytes = static_cast<uint64_t>(requested.tokenWindow + uint64_t{1}) * requested.maxTokenFrameBytes +
                                      requested.maxTerminalFrameBytes + requested.maxFinalFrameBytes;
         if (requested.maxIngressBytes < frameBytes || requested.maxTransportBytes < streamBytes ||
@@ -1681,7 +1697,19 @@ bool ValidGeneration(const GenerationOptions& generation, ValidationError& error
     return true;
 }
 
-bool make_command(const Command& command, Frame& frame, ValidationError& error, const Limits& limits) {
+namespace {
+
+bool ValidateTokenIds(const std::vector<int32_t>& tokens, ValidationError& error, const Limits& limits) {
+    if (tokens.size() > limits.maxPromptTokens || tokens.size() > limits.maxAttachmentBytes / 4) {
+        return Fail(error, ErrorCode::ResourceLimit, "Token attachment exceeds its limit");
+    }
+    for (const auto token : tokens) {
+        if (token < 0) return Fail(error, ErrorCode::InvalidArgument, "Token IDs cannot be negative");
+    }
+    return true;
+}
+
+bool MakeCommandImpl(const Command& command, Frame* frame, ValidationError& error, const Limits& limits) {
     return Guard(error, [&] {
         constexpr auto code = ErrorCode::InvalidArgument;
         if (!validate_limits(limits, error, absolute_limits())) return false;
@@ -1694,6 +1722,7 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
             return Fail(error, code, "epoch must contain exactly 32 lowercase hexadecimal digits");
         }
         Frame candidate = BaseFrame("request", methodName, command.rpcId);
+        size_t attachmentSize = 0;
         Json json(limits.maxHeaderBytes);
         json.String("epoch", command.epoch);
         switch (command.method) {
@@ -1802,7 +1831,10 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
                 if (totalBytes != command.imageBytes.size()) {
                     return Fail(error, code, "Inline vision imageBytes size does not match sum of imageByteLengths");
                 }
-                candidate.attachment = command.imageBytes;
+                if (frame != nullptr) {
+                    candidate.attachment = command.imageBytes;
+                }
+                attachmentSize = static_cast<size_t>(totalBytes);
                 json.U64("sessionId", command.sessionId);
                 json.Integers("imageByteLengths", command.imageByteLengths);
             }
@@ -1811,7 +1843,13 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
         case Method::SessionVisionApply:
             if (!PositiveId(command.sessionId)) return Fail(error, code, "Object IDs must be positive and cannot use the reserved maximum");
             if (command.promptIds.empty()) return Fail(error, code, "Invalid token encoding or empty vision prompt");
-            if (!encode_token_ids(command.promptIds, candidate.attachment, error, limits)) return false;
+            if (frame != nullptr) {
+                if (!encode_token_ids(command.promptIds, candidate.attachment, error, limits)) return false;
+                attachmentSize = candidate.attachment.size();
+            } else {
+                if (!ValidateTokenIds(command.promptIds, error, limits)) return false;
+                attachmentSize = command.promptIds.size() * sizeof(int32_t);
+            }
             json.U64("sessionId", command.sessionId);
             json.U64("promptTokenCount", command.promptIds.size());
             json.String("promptEncoding", "i32le");
@@ -1873,7 +1911,13 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
             if (command.promptIds.empty() || command.prefillChunkSize == 0 || command.prefillChunkSize > limits.maxPrefillChunkSize) {
                 return Fail(error, code, "Invalid token encoding, empty prompt, or prefill chunk size");
             }
-            if (!encode_token_ids(command.promptIds, candidate.attachment, error, limits)) return false;
+            if (frame != nullptr) {
+                if (!encode_token_ids(command.promptIds, candidate.attachment, error, limits)) return false;
+                attachmentSize = candidate.attachment.size();
+            } else {
+                if (!ValidateTokenIds(command.promptIds, error, limits)) return false;
+                attachmentSize = command.promptIds.size() * sizeof(int32_t);
+            }
             if (command.promptIds.size() > limits.maxOutstandingTokens ||
                 command.generation.maxNewTokens > limits.maxOutstandingTokens - command.promptIds.size()) {
                 return Fail(error, ErrorCode::ResourceLimit, "Request exceeds the total token reservation limit");
@@ -1931,12 +1975,25 @@ bool make_command(const Command& command, Frame& frame, ValidationError& error, 
         }
         if (!json.Finish(candidate.header.payload_json, error)) return false;
         size_t headerBytes = 0;
-        if (!CheckBuiltFrameBounds(candidate, Channel::Command, frame_bounds(Channel::Command, limits), headerBytes, error)) {
+        if (!CheckBuiltFrameBoundsWithAttachmentSize(candidate.header, attachmentSize, Channel::Command,
+                                                     frame_bounds(Channel::Command, limits), headerBytes, error)) {
             return false;
         }
-        frame = std::move(candidate);
+        if (frame != nullptr) {
+            *frame = std::move(candidate);
+        }
         return true;
     });
+}
+
+} // namespace
+
+bool make_command(const Command& command, Frame& frame, ValidationError& error, const Limits& limits) {
+    return MakeCommandImpl(command, &frame, error, limits);
+}
+
+bool validate_command(const Command& command, ValidationError& error, const Limits& limits) {
+    return MakeCommandImpl(command, nullptr, error, limits);
 }
 
 bool parse_command(const Frame& frame, Command& command, ValidationError& error, const Limits& limits) {

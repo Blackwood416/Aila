@@ -252,6 +252,9 @@ public:
     uint32_t MaxVisionImages() const noexcept;
     bool SupportsVisionInlineBytes() const noexcept;
     uint32_t MaxAttachmentBytes() const noexcept;
+    // Per-session safe inline vision byte budget bounded by both maxAttachmentBytes
+    // and maxIngressBytes / max(2, 2 * maxSessions) - overhead margin.
+    uint32_t MaxInlineVisionBytes() const noexcept;
     bool SupportsStateTransfer() const noexcept;
     bool SupportsStateSnapshotV2() const noexcept;
     bool SupportsTrimMemory() const noexcept;
@@ -334,6 +337,7 @@ public:
     // Optional vision_inline_bytes_v1: encode packed in-memory image bytes over IPC attachment.
     bool SupportsVisionInlineBytes() const noexcept;
     uint32_t MaxAttachmentBytes() const noexcept;
+    uint32_t MaxInlineVisionBytes() const noexcept;
     wire::VisionEncodeInfo EncodeVisionBytes(std::vector<std::byte> packedBytes,
         std::vector<uint32_t> byteLengths,
         std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());

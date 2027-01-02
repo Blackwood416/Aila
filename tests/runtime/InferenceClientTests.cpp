@@ -1381,11 +1381,18 @@ void ExtendedContextNegotiation() {
         if (field == 2) options.limits.maxPrefillChunkSize = wire::kExtendedMaxPrefillChunkSize;
         if (field == 3) options.limits.maxOutstandingTokens = wire::kExtendedMaxOutstandingTokens;
         if (field == 4) options.limits.maxIngressBytes = wire::kExtendedMaxIngressBytes;
-        // The prompt and attachment fields are independent but must stay
-        // mutually consistent: the attachment must be able to carry the prompt.
+        // The prompt, attachment, and ingress fields are independent but must stay
+        // mutually consistent: attachment must carry the prompt, and ingress must
+        // cover Worker::Enqueue's worst-case single-frame reservation.
         options.limits.maxAttachmentBytes = std::max(
             options.limits.maxAttachmentBytes,
             options.limits.maxPromptTokens * static_cast<uint32_t>(sizeof(int32_t)));
+        const uint64_t minIngress =
+            2048ULL + 3ULL * static_cast<uint64_t>(options.limits.maxHeaderBytes) +
+            2ULL * static_cast<uint64_t>(options.limits.maxAttachmentBytes);
+        if (options.limits.maxIngressBytes < minIngress) {
+            options.limits.maxIngressBytes = wire::kExtendedMaxIngressBytes;
+        }
         options.limits.maxPrefillChunkSize = std::min(options.limits.maxPrefillChunkSize,
                                                       options.limits.maxPromptTokens);
     };
@@ -1435,6 +1442,7 @@ void ExtendedContextNegotiation() {
         InferenceClientOptions options;
         options.limits.maxPromptTokens = wire::kExtendedMaxPromptTokens;
         options.limits.maxAttachmentBytes = wire::kExtendedMaxAttachmentBytes;
+        options.limits.maxIngressBytes = wire::kExtendedMaxIngressBytes;
         options.limits.maxPrefillChunkSize = 512;
         ExpectError([&] { InferenceClient::Connect(transport, ExpectedIdentity(), options); },
                     ClientErrorCode::RemoteError, wire::ErrorCode::InvalidArgument);
@@ -2004,11 +2012,42 @@ void VisionInlineBytesNegotiationAndFallback() {
         Expect(session->SupportsVisionInlineBytes(), "Session should detect vision_inline_bytes_v1");
         Expect(session->MaxAttachmentBytes() == wire::kExtendedMaxAttachmentBytes,
                "Session should expose negotiated maxAttachmentBytes");
+        // With maxSessions == 4 and maxIngressBytes == 32 MiB, MaxInlineVisionBytes()
+        // must be strictly below 4 MiB so 4 concurrent inline requests fit safely.
+        const uint32_t maxInline = session->MaxInlineVisionBytes();
+        Expect(client->MaxInlineVisionBytes() == maxInline &&
+                   maxInline > 0 && maxInline < wire::kExtendedMaxAttachmentBytes,
+               "MaxInlineVisionBytes() must reserve per-session ingress margin for 4 concurrent sessions");
 
         std::vector<std::byte> packed(12, std::byte{0x5a});
         const auto encoded = session->EncodeVisionBytes(packed, {5, 7});
         Expect(encoded.segments.size() == 2 && encoded.imageTokenId == 248056,
                "Inline EncodeVisionBytes returned unexpected segments");
+        (void)transport->Take(wire::Method::SessionVisionEncode);
+
+        // Verify 4 concurrent sessions encoding at MaxInlineVisionBytes() simultaneously
+        // do not trip ClientErrorCode::ResourceLimit on the 32 MiB ingress budget.
+        std::vector<std::shared_ptr<InferenceSession>> sessions;
+        sessions.push_back(session);
+        for (int i = 1; i < 4; ++i) sessions.push_back(model->CreateSession());
+        transport->Hold(wire::Method::SessionVisionEncode);
+        std::vector<std::future<wire::VisionEncodeInfo>> pending;
+        for (int i = 0; i < 4; ++i) {
+            pending.push_back(std::async(std::launch::async, [&, i] {
+                std::vector<std::byte> payload(maxInline, std::byte{static_cast<unsigned char>(0x20 + i)});
+                return sessions[static_cast<size_t>(i)]->EncodeVisionBytes(std::move(payload), {maxInline});
+            }));
+        }
+        std::vector<wire::Command> held;
+        for (int i = 0; i < 4; ++i) {
+            held.push_back(transport->Take(wire::Method::SessionVisionEncode));
+        }
+        for (const auto& cmd : held) transport->ReplyHeld(cmd);
+        for (auto& fut : pending) {
+            const auto res = Get(fut);
+            Expect(res.segments.size() == 1 && res.imageTokenId == 248056,
+                   "Concurrent inline EncodeVisionBytes returned unexpected segments");
+        }
         client->Shutdown();
     }
 

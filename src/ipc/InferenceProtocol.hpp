@@ -467,6 +467,7 @@ struct Hello {
 };
 
 bool make_command(const Command& command, Frame& frame, ValidationError& error, const Limits& limits = {});
+bool validate_command(const Command& command, ValidationError& error, const Limits& limits = {});
 bool parse_command(const Frame& frame, Command& command, ValidationError& error, const Limits& limits = {});
 bool make_response(const Response& response, Frame& frame, ValidationError& error, const Limits& limits = {});
 bool parse_response(const Frame& frame, Response& response, ValidationError& error, const Limits& limits = {});

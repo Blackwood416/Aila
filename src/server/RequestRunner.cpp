@@ -1071,7 +1071,7 @@ void RequestRun::Execute() noexcept {
             if (hasVisionRequest) {
                 imageHashes.reserve(prepared.images.size());
                 for (const auto& img : prepared.images) {
-                    imageHashes.push_back(ComputeVisionImageHashHex(img.bytes));
+                    imageHashes.push_back(ComputeSha256Hex(img.bytes));
                 }
                 const auto cachedOpt = service->Pool().LookupVisionTokenCounts(imageHashes);
                 visionMetaAllCached = !cachedOpt.empty();
@@ -1644,13 +1644,13 @@ void RequestRun::Execute() noexcept {
                             prepared.promptIds.size());
                     }
                 } else {
-                    const uint32_t maxAttachBytes = session->MaxAttachmentBytes();
-                    bool useInlineBytes = session->SupportsVisionInlineBytes() && maxAttachBytes > 0;
+                    const uint32_t maxInlineBytes = session->MaxInlineVisionBytes();
+                    bool useInlineBytes = session->SupportsVisionInlineBytes() && maxInlineBytes > 0;
                     uint64_t totalImageBytes = 0;
                     if (useInlineBytes) {
                         for (const auto& img : prepared.images) {
-                            if (img.bytes.empty() || img.bytes.size() > maxAttachBytes ||
-                                totalImageBytes > maxAttachBytes - img.bytes.size()) {
+                            if (img.bytes.empty() || img.bytes.size() > maxInlineBytes ||
+                                totalImageBytes > maxInlineBytes - img.bytes.size()) {
                                 useInlineBytes = false;
                                 break;
                             }
@@ -1658,23 +1658,37 @@ void RequestRun::Execute() noexcept {
                         }
                     }
                     wire::VisionEncodeInfo encoded;
+                    bool encodedInline = false;
                     if (useInlineBytes) {
                         std::vector<std::byte> packedBytes;
                         packedBytes.reserve(static_cast<size_t>(totalImageBytes));
                         std::vector<uint32_t> byteLengths;
                         byteLengths.reserve(prepared.images.size());
-                        for (auto& img : prepared.images) {
+                        for (const auto& img : prepared.images) {
                             const size_t sz = img.bytes.size();
                             const size_t prevSize = packedBytes.size();
                             packedBytes.resize(prevSize + sz);
                             std::memcpy(packedBytes.data() + prevSize, img.bytes.data(), sz);
                             byteLengths.push_back(static_cast<uint32_t>(sz));
-                            img.bytes.clear();
-                            img.bytes.shrink_to_fit();
                         }
                         const auto encodeBudget = RemainingBudget();
-                        encoded = session->EncodeVisionBytes(std::move(packedBytes), std::move(byteLengths), encodeBudget);
-                    } else {
+                        try {
+                            encoded = session->EncodeVisionBytes(std::move(packedBytes), std::move(byteLengths), encodeBudget);
+                            encodedInline = true;
+                            for (auto& img : prepared.images) {
+                                img.bytes.clear();
+                                img.bytes.shrink_to_fit();
+                            }
+                        } catch (const host::InferenceClientError& e) {
+                            // If concurrent traffic temporarily exhausts the ingress byte budget,
+                            // fall back transparently to ScopedVisionTempFiles while img.bytes is intact.
+                            if (e.Code() != host::ClientErrorCode::ResourceLimit &&
+                                e.RemoteCode() != wire::ErrorCode::UnsupportedCapability) {
+                                throw;
+                            }
+                        }
+                    }
+                    if (!encodedInline) {
                         ScopedVisionTempFiles tempFiles;
                         static std::atomic<uint64_t> sVisionTmpSeq{0};
                         const auto tmpDir = std::filesystem::temp_directory_path();
@@ -2256,6 +2270,9 @@ bool RequestRunner::LaunchWorkersForScope(YieldScope scope,
             if (options.reuseSessions) clientOptions.requiredCapabilities.emplace_back("session_context_v1");
             if (options.backend == "qwen35_nf4" || options.backend == "qwen35_bf16") {
                 clientOptions.requiredCapabilities.emplace_back("vision_chat_v1");
+            }
+            if (options.backend == "qwen35_nf4" || options.backend == "qwen35_bf16" ||
+                options.backend == "muse_glimmer_mlx4" || options.backend == "muse_glimmer_nf4") {
                 clientOptions.limits.maxAttachmentBytes = std::max(
                     clientOptions.limits.maxAttachmentBytes, wire::kExtendedMaxAttachmentBytes);
                 clientOptions.limits.maxIngressBytes = std::max(

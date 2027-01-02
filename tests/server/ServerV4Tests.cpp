@@ -1821,24 +1821,20 @@ void TestMultimodalPrefixReuseHelpers() {
     const std::string hashB = ComputeSha256Hex("fake-png-image-B");
     Expect(hashA != hashB && hashA.size() == 64 && hashB.size() == 64, "Distinct image hashes expected");
 
-    // Fast 128-bit vision image cache hash: determinism, avalanche, and thread-safety.
+    // Cryptographic SHA-256: determinism, avalanche, and multi-thread safety.
     {
-        const std::string emptyHash = ComputeVisionImageHashHex("");
-        const std::string abcHash = ComputeVisionImageHashHex("abc");
-        Expect(emptyHash == "00000000000000000000000000000000",
-               "ComputeVisionImageHashHex empty vector mismatch");
-        Expect(abcHash.size() == 32 && abcHash == ComputeVisionImageHashHex("abc"),
-               "ComputeVisionImageHashHex must be deterministic 32-char lowercase hex");
-        for (const char ch : abcHash) {
-            Expect((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'),
-                   "ComputeVisionImageHashHex emitted non-hex character");
-        }
         std::string buf(16384, '\x5a');
-        const std::string baseHash = ComputeVisionImageHashHex(buf);
+        const std::string baseHash = ComputeSha256Hex(buf);
+        Expect(baseHash.size() == 64 && baseHash == ComputeSha256Hex(buf),
+               "ComputeSha256Hex must be deterministic 64-char lowercase hex");
+        for (const char ch : baseHash) {
+            Expect((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'),
+                   "ComputeSha256Hex emitted non-hex character");
+        }
         for (size_t pos : {size_t{0}, size_t{15}, size_t{16}, size_t{8191}, size_t{16383}}) {
             buf[pos] ^= '\x01';
-            const std::string flipped = ComputeVisionImageHashHex(buf);
-            Expect(flipped != baseHash, "Single-bit flip must change ComputeVisionImageHashHex");
+            const std::string flipped = ComputeSha256Hex(buf);
+            Expect(flipped != baseHash, "Single-bit flip must change ComputeSha256Hex");
             buf[pos] ^= '\x01';
         }
         // Concurrent calls across threads must agree with single-threaded results.
@@ -1847,7 +1843,7 @@ void TestMultimodalPrefixReuseHelpers() {
         for (int t = 0; t < 4; ++t) {
             workers.emplace_back([&] {
                 for (int iter = 0; iter < 16; ++iter) {
-                    if (ComputeVisionImageHashHex(buf) != baseHash ||
+                    if (ComputeSha256Hex(buf) != baseHash ||
                         ComputeSha256Hex("abc") != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
                         ok.store(false);
                     }
@@ -1855,7 +1851,7 @@ void TestMultimodalPrefixReuseHelpers() {
             });
         }
         for (auto& w : workers) w.join();
-        Expect(ok.load(), "Concurrent hash calls produced inconsistent results");
+        Expect(ok.load(), "Concurrent SHA-256 calls produced inconsistent results");
     }
 
     constexpr int32_t kVisStart = 151652;

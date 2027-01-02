@@ -372,11 +372,12 @@ struct InferenceConnection : std::enable_shared_from_this<InferenceConnection> {
     void ValidateCommandLocked(wire::Command& command) const {
         // Validate before reserving anything; the real sender later replaces
         // this nonzero placeholder with its monotonically allocated RPC ID.
+        // Use wire::validate_command to avoid copying large attachments (e.g.
+        // inline vision imageBytes) prior to actual frame serialization.
         command.epoch = hello.epoch;
         command.rpcId = 1;
-        ipc::Frame frame;
         wire::ValidationError error;
-        if (!wire::make_command(command, frame, error, limits)) {
+        if (!wire::validate_command(command, error, limits)) {
             throw InferenceClientError(ClientErrorCode::RemoteError, error.message, error.code);
         }
         if (command.method == wire::Method::ModelLoad) {
@@ -1427,10 +1428,31 @@ bool InferenceClient::SupportsVisionInlineBytes() const noexcept {
     return std::find(connection_->capabilities.begin(), connection_->capabilities.end(),
                      wire::kVisionInlineBytesCapability) != connection_->capabilities.end();
 }
+uint32_t SafeInlineVisionBytes(const wire::Limits& limits) noexcept {
+    // Both Host (CommandBytes) and Worker (Enqueue) account attachments at 2x
+    // toward maxIngressBytes. Reserve an equal per-session share plus a fixed
+    // margin for command headers, replies, and control commands so concurrent
+    // sessions cannot trip ClientErrorCode::ResourceLimit or Worker ingress caps.
+    const uint64_t slots = std::max<uint64_t>(2ULL, 2ULL * std::max<uint32_t>(1u, limits.maxSessions));
+    const uint64_t perSlot = limits.maxIngressBytes / slots;
+    const uint64_t margin = std::max<uint64_t>(
+        256ULL * 1024ULL,
+        2048ULL + 3ULL * static_cast<uint64_t>(limits.maxHeaderBytes) +
+            static_cast<uint64_t>(limits.maxFinalFrameBytes));
+    if (perSlot <= margin) return 0;
+    const uint64_t budget = perSlot - margin;
+    return static_cast<uint32_t>(std::min<uint64_t>(limits.maxAttachmentBytes, budget));
+}
+
 uint32_t InferenceClient::MaxAttachmentBytes() const noexcept {
     if (!connection_) return 0;
     std::lock_guard<std::mutex> lock(connection_->mutex);
     return connection_->limits.maxAttachmentBytes;
+}
+uint32_t InferenceClient::MaxInlineVisionBytes() const noexcept {
+    if (!connection_) return 0;
+    std::lock_guard<std::mutex> lock(connection_->mutex);
+    return SafeInlineVisionBytes(connection_->limits);
 }
 
 InferenceClientSnapshot InferenceClient::Snapshot() const {
@@ -1592,6 +1614,11 @@ uint32_t InferenceSession::MaxAttachmentBytes() const noexcept {
     if (!connection_) return 0;
     std::lock_guard<std::mutex> lock(connection_->mutex);
     return connection_->limits.maxAttachmentBytes;
+}
+uint32_t InferenceSession::MaxInlineVisionBytes() const noexcept {
+    if (!connection_) return 0;
+    std::lock_guard<std::mutex> lock(connection_->mutex);
+    return SafeInlineVisionBytes(connection_->limits);
 }
 wire::VisionEncodeInfo InferenceSession::EncodeVisionBytes(std::vector<std::byte> packedBytes,
                                                            std::vector<uint32_t> byteLengths,
