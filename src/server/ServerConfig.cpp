@@ -199,7 +199,9 @@ std::optional<std::string> InferServerBackendFromModelDir(const std::filesystem:
             backendId = aila::runtime::kBackendQwen4ExpNf4;
             break;
         case ModelFamily::MuseGlimmer:
-            backendId = aila::runtime::kBackendMuseGlimmerMlx4;
+            backendId = (tier == QuantizationTier::BnbNf4 || tier == QuantizationTier::AilaInt4Sym)
+                ? aila::runtime::kBackendMuseGlimmerNf4
+                : aila::runtime::kBackendMuseGlimmerMlx4;
             break;
         case ModelFamily::MistralLarge5:
             backendId = aila::runtime::kBackendMistralLarge5Mxfp4;

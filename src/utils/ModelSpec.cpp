@@ -911,6 +911,56 @@ void parse_muse_glimmer(simdjson::dom::element root, ModelSpec& spec) {
             cfg.layer_rope_theta.push_back(cfg.is_sliding_layer(i) ? cfg.rope_theta : 0.0f);
         }
     }
+
+    simdjson::dom::element vis_elem;
+    if (root.at_key("vision_config").get(vis_elem) == simdjson::SUCCESS &&
+        vis_elem.is_object()) {
+        auto& vc = spec.vision;
+        vc.enabled = true;
+        read_int64(vis_elem, "hidden_size", vc.hidden_size);
+        read_int64(vis_elem, "intermediate_size", vc.intermediate_size);
+        read_int64(vis_elem, "num_attention_heads", vc.num_heads);
+        read_int64(vis_elem, "num_hidden_layers", vc.depth);
+        read_int64(vis_elem, "patch_size", vc.patch_size);
+        read_int64(vis_elem, "patch_temporal", vc.temporal_patch_size);
+        read_int64(vis_elem, "merge_size", vc.spatial_merge_size);
+        read_int64(vis_elem, "max_position_embeddings", vc.max_position_embeddings);
+        read_int64(vis_elem, "pos_emb_height", vc.pos_emb_height);
+        read_int64(vis_elem, "pos_emb_width", vc.pos_emb_width);
+        read_int64(vis_elem, "video_compression_ratio", vc.video_compression_ratio);
+        read_float(vis_elem, "layer_norm_eps", vc.layer_norm_eps);
+        read_bool(vis_elem, "use_ij_pos_encoding", vc.use_ij_pos_encoding);
+
+        simdjson::dom::element vis_rope_elem;
+        if (vis_elem.at_key("rope_parameters").get(vis_rope_elem) == simdjson::SUCCESS &&
+            vis_rope_elem.is_object()) {
+            read_float(vis_rope_elem, "rope_theta", vc.rope_theta);
+        }
+
+        vc.layer_types.clear();
+        simdjson::dom::element vlt_elem;
+        if (vis_elem.at_key("layer_types").get(vlt_elem) == simdjson::SUCCESS &&
+            vlt_elem.is_array()) {
+            for (auto item : vlt_elem.get_array()) {
+                std::string_view sv;
+                if (item.get_string().get(sv) == simdjson::SUCCESS) {
+                    vc.layer_types.emplace_back(sv);
+                }
+            }
+        }
+        if (vc.layer_types.empty() && vc.depth > 0) {
+            vc.layer_types.reserve(static_cast<size_t>(vc.depth));
+            for (int i = 0; i < vc.depth; ++i) {
+                const bool full = (i + 1 == vc.depth) || ((i + 1) % 4 == 0);
+                vc.layer_types.push_back(full ? "full_attention" : "window_attention");
+            }
+        }
+
+        read_int64(root, "out_hidden_size", vc.out_hidden_size);
+        read_int64(root, "projector_hidden_size", vc.projector_hidden_size);
+        read_int64(root, "image_token_id", vc.image_token_id);
+        read_int64(root, "video_token_id", vc.video_token_id);
+    }
 }
 
 void parse_dory2(simdjson::dom::element root, ModelSpec& spec) {
@@ -1206,7 +1256,7 @@ bool ValidateModelSpecForLoad(const ModelSpec& spec,
                 set_error(error, "Qwen4Exp requires bitsandbytes 4-bit NF4 or MLX affine 4-bit (group_size=64) weights");
                 return false;
             case ModelFamily::MuseGlimmer:
-                set_error(error, "MuseGlimmer requires MLX affine 4-bit (group_size=64) weights");
+                set_error(error, "MuseGlimmer requires MLX affine 4-bit (group_size=64), bitsandbytes NF4, or aila_int4sym weights");
                 return false;
             case ModelFamily::MistralLarge5:
                 set_error(error, "MistralLarge5 requires MLX MXFP4 weights");
@@ -1284,6 +1334,14 @@ bool ValidateModelSpecForLoad(const ModelSpec& spec,
         return false;
     }
 
+    if (quant.quant_method == "aila_int4sym") {
+        if (spec.family == ModelFamily::MuseGlimmer) {
+            return true;
+        }
+        set_error(error, "aila_int4sym quantization is currently supported only for MuseGlimmer models");
+        return false;
+    }
+
     if (!spec.is_bitsandbytes_4bit()) {
         set_error(error, "Only bitsandbytes 4-bit and MLX affine 2/3/4/5/6/8-bit checkpoints are supported in the quantized path");
         return false;
@@ -1300,7 +1358,8 @@ bool ValidateModelSpecForLoad(const ModelSpec& spec,
     const bool allow_bf16_compute =
         (spec.family == ModelFamily::DiffusionGemma ||
          spec.family == ModelFamily::Qwen4Exp ||
-         spec.family == ModelFamily::Qwen35Hybrid) &&
+         spec.family == ModelFamily::Qwen35Hybrid ||
+         spec.family == ModelFamily::MuseGlimmer) &&
         quant.bnb_4bit_compute_dtype == "bfloat16";
     if (quant.bnb_4bit_compute_dtype != "float16" && !allow_bf16_compute) {
         set_error(error, "On XPU, quantized bitsandbytes checkpoints must use bnb_4bit_compute_dtype=float16");
@@ -1330,10 +1389,11 @@ bool ValidateModelSpecForLoad(const ModelSpec& spec,
         }
         return true;
     }
-    if (spec.family == ModelFamily::DiffusionGemma) {
+    if (spec.family == ModelFamily::DiffusionGemma ||
+        spec.family == ModelFamily::MuseGlimmer) {
         return true;
     }
-    set_error(error, "bitsandbytes quantized inference is currently supported only for Qwen3 dense, Qwen3.5 hybrid, Qwen4Exp, DiffusionGemma, Qwen3ASR, and Qwen3ForceAligner models");
+    set_error(error, "bitsandbytes quantized inference is currently supported only for Qwen3 dense, Qwen3.5 hybrid, Qwen4Exp, MuseGlimmer, DiffusionGemma, Qwen3ASR, and Qwen3ForceAligner models");
     return false;
 }
 
@@ -1415,6 +1475,8 @@ bool ClassifyValidatedModelSpec(const ModelSpec& spec,
             resolvedTier = QuantizationTier::MlxAffine;
         } else if (spec.is_mlx_mxfp4()) {
             resolvedTier = QuantizationTier::MlxMxfp4;
+        } else if (spec.quantization.quant_method == "aila_int4sym") {
+            resolvedTier = QuantizationTier::AilaInt4Sym;
         } else {
             if (tier) *tier = QuantizationTier::None;
             set_error(detail, "unsupported quantization format");
@@ -1457,7 +1519,15 @@ bool ClassifyValidatedModelSpec(const ModelSpec& spec,
                 }
                 break;
             case ModelFamily::MuseGlimmer:
-                *detail = "model_type=" + spec.model_type + ", mlx4_g64";
+                if (resolvedTier == QuantizationTier::AilaInt4Sym) {
+                    *detail = "model_type=" + spec.model_type + ", aila_int4sym" +
+                              (spec.has_vision() ? ", vision (opt-in via -Vision / AILA_MUSE_VISION=1)" : "");
+                } else if (resolvedTier == QuantizationTier::BnbNf4) {
+                    *detail = "model_type=" + spec.model_type + ", bnb_nf4" +
+                              (spec.has_vision() ? ", vision (opt-in via -Vision / AILA_MUSE_VISION=1)" : "");
+                } else {
+                    *detail = "model_type=" + spec.model_type + ", mlx4_g64";
+                }
                 break;
             case ModelFamily::MistralLarge5:
                 *detail = "model_type=" + spec.model_type + ", mxfp4";

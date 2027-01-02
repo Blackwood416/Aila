@@ -742,6 +742,7 @@ See [multi-gpu.md](../serving/multi-gpu.md) for deployment examples, mutual-excl
 | `AILA_MUSE_XMX_PREFILL_32KEY` | bool | `1` | Use 32-key tile variant in MuseGlimmer XMX prefill attention. |
 | `AILA_MUSE_XMX_PREFILL_4ROW` | bool | `1` | Use 4-row Q variant in MuseGlimmer XMX prefill attention. |
 | `AILA_MUSE_XMX_SINGLE_P` | bool | `1` | Use single-pass softmax scaling in MuseGlimmer XMX prefill attention. |
+| `AILA_MUSE_VISION` | bool | `0` | Enable opt-in 50-layer BF16 ViT-G vision encoder for MuseGlimmer image inputs. |
 
 ---
 
