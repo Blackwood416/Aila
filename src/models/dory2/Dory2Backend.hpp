@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct Dory2L0DecodePlan;
@@ -37,6 +38,10 @@ public:
         int Capacity() const noexcept override { return max_seq_len_; }
         std::size_t CacheBytes() const noexcept override { return cache_bytes_; }
         uint64_t SessionInstanceId() const noexcept override { return session_id_; }
+        std::size_t MaxSnapshots() const noexcept override { return max_snapshots_; }
+        bool HasSnapshotAt(int length) const noexcept override {
+            return snapshots_.find(length) != snapshots_.end();
+        }
 
     private:
         friend class Dory2Backend;
@@ -51,8 +56,17 @@ public:
             Tensor v_cache;     // attention: [nkv, max_seq, hd] bf16
         };
 
+        struct LayerStateSnapshot {
+            std::vector<bf16> conv_state;
+            std::vector<float> ssm_state;
+        };
+
+        struct StateSnapshot {
+            std::vector<LayerStateSnapshot> layers;
+        };
+
         Session(Context& ctx, const Dory2TextConfig& cfg, int loops, int max_seq_len,
-                std::shared_ptr<const SessionOwner> owner);
+                std::shared_ptr<const SessionOwner> owner, std::size_t max_snapshots);
 
         Context* context_ = nullptr;
         std::shared_ptr<const SessionOwner> owner_;
@@ -61,6 +75,8 @@ public:
         int max_seq_len_ = 0;
         int current_len_ = 0;
         std::size_t cache_bytes_ = 0;
+        std::size_t max_snapshots_ = 0;
+        std::unordered_map<int, StateSnapshot> snapshots_;
         std::unique_ptr<Dory2L0DecodePlan> l0_plan;
         bool l0_failed = false;
     };
@@ -83,11 +99,12 @@ public:
     int vocab_size() const override { return cfg_.vocab_size; }
     ModelFamily family() const override { return ModelFamily::Dory2; }
 
-    std::unique_ptr<Session> CreateSession(Context& ctx);
+    std::unique_ptr<Session> CreateSession(Context& ctx, std::size_t max_snapshots = 4);
     Tensor& Forward(Context& ctx, Session& session, const int* token_ids_device, int count,
                     const ForwardOptions& options = {});
     void Reset(Session& session);
     int Truncate(Session& session, int new_length);
+    void CaptureSnapshot(Context& ctx, Session& session, int next_length);
 
     void SetExecutionPolicy(const aila::ExecutionPolicy& policy) override { policy_ = policy; }
 
@@ -105,10 +122,10 @@ public:
         bool useInt8Kv, int& outVocabSize,
         aila::memory::SessionMemoryReservation& outReservation,
         std::string* errorMessage) const override;
+    bool SupportsRecurrentPrefillSplit() const noexcept override { return true; }
     std::unique_ptr<IBackendSession> CreateBackendSession(
         Context& ctx, size_t maxRecurrentSnapshots) override {
-        (void)maxRecurrentSnapshots;
-        return CreateSession(ctx);
+        return CreateSession(ctx, maxRecurrentSnapshots);
     }
     Tensor& ForwardSession(Context& ctx, IBackendSession& session,
                            const int* tokenIdsDevice, int count,
@@ -133,6 +150,7 @@ public:
         return 128;
     }
     bool PrefersHostTokenIds() const noexcept override { return true; }
+    bool SupportsRecurrentPrefillAnchor() const noexcept override { return true; }
     const char* FamilyLogTag(bool denseWeights) const noexcept override {
         (void)denseWeights;
         return "dory2";
@@ -212,6 +230,10 @@ private:
     void ExecuteLayer(Context& ctx, Session& session, int il, Tensor& h, int T, int kv_pos);
     void EmbedTokens(Context& ctx, const int* ids_device, const int* ids_host, int T,
                      Tensor& out);
+    static bool ShouldCaptureBoundarySnapshot(const ForwardOptions& options) noexcept {
+        return options.snapshot_policy == SnapshotPolicy::ReusablePrefix &&
+               (options.capture_snapshot || options.prefill_remaining == 0);
+    }
     // Native Level Zero decode graph (single-token decode).
     bool IsL0DecodeEligible(Context& ctx, const Session& session,
                             const ForwardOptions& options) const;

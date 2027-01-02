@@ -474,7 +474,7 @@ inline SessionMemoryReservation mistral_large5_session_memory(
 }
 
 inline SessionMemoryReservation dory2_session_memory(
-    const Dory2TextConfig& config, int capacity) {
+    const Dory2TextConfig& config, int capacity, size_t maxSnapshots = 0) {
     const size_t cap = positive_memory_dimension(capacity);
     const size_t loops = positive_memory_dimension(config.n_recurrent_loops);
     const size_t n_in = positive_memory_dimension(config.n_input_layers);
@@ -506,6 +506,7 @@ inline SessionMemoryReservation dory2_session_memory(
     const bool last_loop = (config.recurrent_kv_cache_mode == "last_loop");
 
     size_t total = 0;
+    size_t gdp_total = 0;
     const size_t virtual_layers = n_in + checked_memory_product(n_rec, loops) + n_out;
     for (size_t il = 0; il < virtual_layers; ++il) {
         size_t p = 0;
@@ -515,6 +516,7 @@ inline SessionMemoryReservation dory2_session_memory(
         const char kind = (p < pattern_len) ? config.layer_pattern[p] : '-';
         if (kind == 'M') {
             total = checked_memory_sum(total, gdp_bytes);
+            gdp_total = checked_memory_sum(gdp_total, gdp_bytes);
         } else if (kind == '*') {
             const bool recurrent_attn = (p >= n_in && p < n_in + n_rec);
             if (recurrent_attn && last_loop) {
@@ -526,7 +528,7 @@ inline SessionMemoryReservation dory2_session_memory(
             }
         }
     }
-    return {total, 0};
+    return {total, checked_memory_product(gdp_total, maxSnapshots)};
 }
 
 } // namespace aila::memory

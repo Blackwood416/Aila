@@ -658,6 +658,9 @@ bool Dory2Backend::TryForwardL0Decode(Context& ctx, Session& session,
         return false;
     }
     session.current_len_ += 1;
+    if (ShouldCaptureBoundarySnapshot(options)) {
+        CaptureSnapshot(ctx, session, session.current_len_);
+    }
     out_logits = &logits_;
     return true;
 }
