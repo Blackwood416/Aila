@@ -28,7 +28,7 @@ inline float greedy_margin(const GreedyResult& r) {
 // Delegated to Aurex 2-pass ESIMD greedy_stats_bf16.
 inline sycl::event greedy_bf16(Context& ctx, const sycl::ext::oneapi::bfloat16* logits, int vocab,
                                GreedyResult* partials, GreedyResult* result, int rows = 1) {
-    if (vocab <= 0 || rows < 1 || rows > 4 || !logits || !partials || !result) {
+    if (vocab <= 0 || rows < 1 || rows > 128 || !logits || !partials || !result) {
         throw std::invalid_argument("Invalid BF16 greedy buffers");
     }
     return aurex::greedy_stats_bf16(

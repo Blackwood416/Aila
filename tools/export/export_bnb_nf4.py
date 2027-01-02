@@ -105,15 +105,31 @@ def unique_preserve_order(values: list[str]) -> list[str]:
     return out
 
 
+# Muse Glimmer 1.5: the untied lm_head and the multimodal projector stack are
+# never quantized. Module names mirror the Muse checkpoint key layout
+# (model.vision_tower.*, model.vision_adapter.*, model.vision_projection.*).
+MUSE_GLIMMER_DENSE_MODULES: tuple[str, ...] = (
+    "lm_head",
+    "model.vision_tower",
+    "model.vision_adapter",
+    "model.vision_projection",
+)
+
+
 def resolve_keep_dense_modules(
     config: AutoConfig,
     vision: bool,
     requested_modules: list[str] | None,
 ) -> list[str]:
     modules = list(requested_modules or [])
+    model_type = getattr(config, "model_type", "unknown")
+    # Muse Glimmer keeps its untied lm_head dense and (when present) the whole
+    # multimodal projector stack dense regardless of --vision.
+    if model_type == "muse_glimmer":
+        modules.extend(MUSE_GLIMMER_DENSE_MODULES)
+        return unique_preserve_order(modules)
     if vision:
         modules.append("model.visual")
-    model_type = getattr(config, "model_type", "unknown")
     if model_type == "qwen3_asr":
         modules.append("thinker.audio_tower")
         # ForceAligner: classify_head is tiny (5000×1024 ≈ 10 MB) — keep it dense
@@ -190,8 +206,10 @@ def main() -> int:
         source_path = Path(source)  # not a local directory; keep for reference
 
     model_type = getattr(config, "model_type", "unknown")
-    multimodal = args.vision or (
-        model_type == "qwen3_5" and getattr(config, "vision_config", None) is not None
+    multimodal = (
+        args.vision
+        or (model_type == "qwen3_5" and getattr(config, "vision_config", None) is not None)
+        or (model_type == "muse_glimmer" and getattr(config, "vision_config", None) is not None)
     )
     keep_dense_modules = resolve_keep_dense_modules(config, multimodal, args.keep_dense_modules)
     quant_config = build_quant_config(keep_dense_modules)

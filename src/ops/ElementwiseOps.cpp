@@ -41,6 +41,10 @@ void apply_rope_partial(Context& ctx, Tensor& q, Tensor& k,
     bf16* k_ptr = static_cast<bf16*>(k.data());
     int q_dim = num_heads_q * head_dim;
     int k_dim = num_kv_heads * head_dim;
+    // NoPE layers (e.g. Muse Glimmer full-attention layers) carry no rotation
+    // at all: rotary_dim <= 0 or theta <= 0 skips RoPE instead of feeding a
+    // degenerate theta into pow()/cos() and rotating with garbage frequencies.
+    if (theta <= 0.0f || rotary_dim <= 0) return;
     int rot = std::max(2, std::min(head_dim, rotary_dim));
     if (rot & 1) --rot;
     if (!interleaved && !proportional && !pos_t && !pos_h && !pos_w &&
@@ -137,7 +141,10 @@ void decode_prepare_qkv_impl(Context& ctx,
     bf16* q_ptr = static_cast<bf16*>(q.data());
     bf16* k_ptr = static_cast<bf16*>(k.data());
     bf16* v_ptr = static_cast<bf16*>(v.data());
-    float* rope_freq_ptr = static_cast<float*>(rope_freq.data());
+    // theta <= 0 is the NoPE signal (Muse Glimmer full-attention layers):
+    // drop the frequency table and skip rotation entirely, so the fused
+    // kernel performs QK-norm + cache write with no cos/sin at all.
+    float* rope_freq_ptr = (theta <= 0.0f) ? nullptr : static_cast<float*>(rope_freq.data());
     bf16* qn_ptr = static_cast<bf16*>(q_norm_weight.data());
     bf16* kn_ptr = static_cast<bf16*>(k_norm_weight.data());
     void* k_cache_ptr = k_cache.data();
@@ -145,8 +152,6 @@ void decode_prepare_qkv_impl(Context& ctx,
     int max_seq_len = static_cast<int>(k_cache.shape(1));
     int half_dim = head_dim / 2;
     int wg_size = 128;
-
-    (void)theta;
 
     if (head_dim == 128) {
         constexpr int head_dim_const = 128;
@@ -182,16 +187,18 @@ void decode_prepare_qkv_impl(Context& ctx,
                         q1_vec[k] = bf16(static_cast<float>(q1_vec[k]) * q_inv_rms * static_cast<float>(qn1_vec[k]));
                     }
 
-                    for (int k = 0; k < 4; ++k) {
-                        int d = lid * 4 + k;
-                        float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
-                        float c = sycl::native::cos(angle);
-                        float s = sycl::native::sin(angle);
+                    if (rope_freq_ptr != nullptr) {
+                        for (int k = 0; k < 4; ++k) {
+                            int d = lid * 4 + k;
+                            float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
+                            float c = sycl::native::cos(angle);
+                            float s = sycl::native::sin(angle);
 
-                        float v0 = static_cast<float>(q0_vec[k]);
-                        float v1 = static_cast<float>(q1_vec[k]);
-                        q0_vec[k] = bf16(v0 * c - v1 * s);
-                        q1_vec[k] = bf16(v1 * c + v0 * s);
+                            float v0 = static_cast<float>(q0_vec[k]);
+                            float v1 = static_cast<float>(q1_vec[k]);
+                            q0_vec[k] = bf16(v0 * c - v1 * s);
+                            q1_vec[k] = bf16(v1 * c + v0 * s);
+                        }
                     }
 
                     reinterpret_cast<vec4*>(q_ptr + q_base)[lid] = q0_vec;
@@ -222,16 +229,18 @@ void decode_prepare_qkv_impl(Context& ctx,
                         k1_vec[k] = bf16(static_cast<float>(k1_vec[k]) * k_inv_rms * static_cast<float>(kn1_vec[k]));
                     }
 
-                    for (int k = 0; k < 4; ++k) {
-                        int d = lid * 4 + k;
-                        float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
-                        float c = sycl::native::cos(angle);
-                        float s = sycl::native::sin(angle);
+                    if (rope_freq_ptr != nullptr) {
+                        for (int k = 0; k < 4; ++k) {
+                            int d = lid * 4 + k;
+                            float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
+                            float c = sycl::native::cos(angle);
+                            float s = sycl::native::sin(angle);
 
-                        float v0 = static_cast<float>(k0_vec[k]);
-                        float v1 = static_cast<float>(k1_vec[k]);
-                        k0_vec[k] = bf16(v0 * c - v1 * s);
-                        k1_vec[k] = bf16(v1 * c + v0 * s);
+                            float v0 = static_cast<float>(k0_vec[k]);
+                            float v1 = static_cast<float>(k1_vec[k]);
+                            k0_vec[k] = bf16(v0 * c - v1 * s);
+                            k1_vec[k] = bf16(v1 * c + v0 * s);
+                        }
                     }
 
                     reinterpret_cast<vec4*>(k_ptr + kv_base)[lid] = k0_vec;
@@ -298,15 +307,17 @@ void decode_prepare_qkv_impl(Context& ctx,
                 }
                 item.barrier(sycl::access::fence_space::local_space);
 
-                for (int d = lid; d < half_dim; d += wg_size) {
-                    float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
-                    float c = sycl::native::cos(angle);
-                    float s = sycl::native::sin(angle);
+                if (rope_freq_ptr != nullptr) {
+                    for (int d = lid; d < half_dim; d += wg_size) {
+                        float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
+                        float c = sycl::native::cos(angle);
+                        float s = sycl::native::sin(angle);
 
-                    float q0 = static_cast<float>(q_ptr[q_base + d]);
-                    float q1 = static_cast<float>(q_ptr[q_base + d + half_dim]);
-                    q_ptr[q_base + d] = bf16(q0 * c - q1 * s);
-                    q_ptr[q_base + d + half_dim] = bf16(q1 * c + q0 * s);
+                        float q0 = static_cast<float>(q_ptr[q_base + d]);
+                        float q1 = static_cast<float>(q_ptr[q_base + d + half_dim]);
+                        q_ptr[q_base + d] = bf16(q0 * c - q1 * s);
+                        q_ptr[q_base + d + half_dim] = bf16(q1 * c + q0 * s);
+                    }
                 }
 
                 if (head >= num_kv_heads) {
@@ -337,15 +348,17 @@ void decode_prepare_qkv_impl(Context& ctx,
                 }
                 item.barrier(sycl::access::fence_space::local_space);
 
-                for (int d = lid; d < half_dim; d += wg_size) {
-                    float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
-                    float c = sycl::native::cos(angle);
-                    float s = sycl::native::sin(angle);
+                if (rope_freq_ptr != nullptr) {
+                    for (int d = lid; d < half_dim; d += wg_size) {
+                        float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
+                        float c = sycl::native::cos(angle);
+                        float s = sycl::native::sin(angle);
 
-                    float k0 = static_cast<float>(k_ptr[kv_base + d]);
-                    float k1 = static_cast<float>(k_ptr[kv_base + d + half_dim]);
-                    k_ptr[kv_base + d] = bf16(k0 * c - k1 * s);
-                    k_ptr[kv_base + d + half_dim] = bf16(k1 * c + k0 * s);
+                        float k0 = static_cast<float>(k_ptr[kv_base + d]);
+                        float k1 = static_cast<float>(k_ptr[kv_base + d + half_dim]);
+                        k_ptr[kv_base + d] = bf16(k0 * c - k1 * s);
+                        k_ptr[kv_base + d + half_dim] = bf16(k1 * c + k0 * s);
+                    }
                 }
                 item.barrier(sycl::access::fence_space::local_space);
 
@@ -407,9 +420,12 @@ void decode_prepare_qkv_rows_impl(Context& ctx,
                                   Tensor& q_norm_weight, Tensor& k_norm_weight,
                                   const DecodePrepareRowArgs& row_args, int row_count,
                                   int num_heads_q, int num_kv_heads, int head_dim,
-                                  float eps) {
+                                  float eps, float theta) {
     bf16* qkv_base = static_cast<bf16*>(qkv.data());
-    const float* rope_freq_ptr = static_cast<const float*>(rope_freq.data());
+    // theta <= 0 signals a NoPE layer: the frequency table is never read and
+    // both rotation stages are skipped, leaving QK-norm + cache write only.
+    const float* rope_freq_ptr =
+        (theta <= 0.0f) ? nullptr : static_cast<const float*>(rope_freq.data());
     const bf16* qn_ptr = static_cast<const bf16*>(q_norm_weight.data());
     const bf16* kn_ptr = static_cast<const bf16*>(k_norm_weight.data());
     const int q_dim = num_heads_q * head_dim;
@@ -460,16 +476,18 @@ void decode_prepare_qkv_rows_impl(Context& ctx,
                         q1_vec[k] = bf16(static_cast<float>(q1_vec[k]) * q_inv_rms * static_cast<float>(qn1_vec[k]));
                     }
 
-                    for (int k = 0; k < 4; ++k) {
-                        int d = lid * 4 + k;
-                        float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
-                        float c = sycl::native::cos(angle);
-                        float s = sycl::native::sin(angle);
+                    if (rope_freq_ptr != nullptr) {
+                        for (int k = 0; k < 4; ++k) {
+                            int d = lid * 4 + k;
+                            float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
+                            float c = sycl::native::cos(angle);
+                            float s = sycl::native::sin(angle);
 
-                        float v0 = static_cast<float>(q0_vec[k]);
-                        float v1 = static_cast<float>(q1_vec[k]);
-                        q0_vec[k] = bf16(v0 * c - v1 * s);
-                        q1_vec[k] = bf16(v1 * c + v0 * s);
+                            float v0 = static_cast<float>(q0_vec[k]);
+                            float v1 = static_cast<float>(q1_vec[k]);
+                            q0_vec[k] = bf16(v0 * c - v1 * s);
+                            q1_vec[k] = bf16(v1 * c + v0 * s);
+                        }
                     }
 
                     reinterpret_cast<vec4*>(q_ptr + q_base)[lid] = q0_vec;
@@ -500,16 +518,18 @@ void decode_prepare_qkv_rows_impl(Context& ctx,
                         k1_vec[k] = bf16(static_cast<float>(k1_vec[k]) * k_inv_rms * static_cast<float>(kn1_vec[k]));
                     }
 
-                    for (int k = 0; k < 4; ++k) {
-                        int d = lid * 4 + k;
-                        float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
-                        float c = sycl::native::cos(angle);
-                        float s = sycl::native::sin(angle);
+                    if (rope_freq_ptr != nullptr) {
+                        for (int k = 0; k < 4; ++k) {
+                            int d = lid * 4 + k;
+                            float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
+                            float c = sycl::native::cos(angle);
+                            float s = sycl::native::sin(angle);
 
-                        float v0 = static_cast<float>(k0_vec[k]);
-                        float v1 = static_cast<float>(k1_vec[k]);
-                        k0_vec[k] = bf16(v0 * c - v1 * s);
-                        k1_vec[k] = bf16(v1 * c + v0 * s);
+                            float v0 = static_cast<float>(k0_vec[k]);
+                            float v1 = static_cast<float>(k1_vec[k]);
+                            k0_vec[k] = bf16(v0 * c - v1 * s);
+                            k1_vec[k] = bf16(v1 * c + v0 * s);
+                        }
                     }
 
                     reinterpret_cast<vec4*>(k_ptr + kv_base)[lid] = k0_vec;
@@ -587,15 +607,17 @@ void decode_prepare_qkv_rows_impl(Context& ctx,
                 }
                 item.barrier(sycl::access::fence_space::local_space);
 
-                for (int d = lid; d < half_dim; d += wg_size) {
-                    float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
-                    float c = sycl::native::cos(angle);
-                    float s = sycl::native::sin(angle);
+                if (rope_freq_ptr != nullptr) {
+                    for (int d = lid; d < half_dim; d += wg_size) {
+                        float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
+                        float c = sycl::native::cos(angle);
+                        float s = sycl::native::sin(angle);
 
-                    float q0 = static_cast<float>(q_ptr[q_base + d]);
-                    float q1 = static_cast<float>(q_ptr[q_base + d + half_dim]);
-                    q_ptr[q_base + d] = bf16(q0 * c - q1 * s);
-                    q_ptr[q_base + d + half_dim] = bf16(q1 * c + q0 * s);
+                        float q0 = static_cast<float>(q_ptr[q_base + d]);
+                        float q1 = static_cast<float>(q_ptr[q_base + d + half_dim]);
+                        q_ptr[q_base + d] = bf16(q0 * c - q1 * s);
+                        q_ptr[q_base + d + half_dim] = bf16(q1 * c + q0 * s);
+                    }
                 }
 
                 if (head >= num_kv_heads) {
@@ -626,15 +648,17 @@ void decode_prepare_qkv_rows_impl(Context& ctx,
                 }
                 item.barrier(sycl::access::fence_space::local_space);
 
-                for (int d = lid; d < half_dim; d += wg_size) {
-                    float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
-                    float c = sycl::native::cos(angle);
-                    float s = sycl::native::sin(angle);
+                if (rope_freq_ptr != nullptr) {
+                    for (int d = lid; d < half_dim; d += wg_size) {
+                        float angle = static_cast<float>(start_pos) * rope_freq_ptr[d];
+                        float c = sycl::native::cos(angle);
+                        float s = sycl::native::sin(angle);
 
-                    float k0 = static_cast<float>(k_ptr[kv_base + d]);
-                    float k1 = static_cast<float>(k_ptr[kv_base + d + half_dim]);
-                    k_ptr[kv_base + d] = bf16(k0 * c - k1 * s);
-                    k_ptr[kv_base + d + half_dim] = bf16(k1 * c + k0 * s);
+                        float k0 = static_cast<float>(k_ptr[kv_base + d]);
+                        float k1 = static_cast<float>(k_ptr[kv_base + d + half_dim]);
+                        k_ptr[kv_base + d] = bf16(k0 * c - k1 * s);
+                        k_ptr[kv_base + d + half_dim] = bf16(k1 * c + k0 * s);
+                    }
                 }
                 item.barrier(sycl::access::fence_space::local_space);
 
@@ -703,10 +727,10 @@ void decode_prepare_qkv_rows(Context& ctx,
     }
     if (quantized) {
         decode_prepare_qkv_rows_impl<true>(ctx, qkv, qkv_row_stride, rope_freq,
-            q_norm_weight, k_norm_weight, args, row_count, num_heads_q, num_kv_heads, head_dim, eps);
+            q_norm_weight, k_norm_weight, args, row_count, num_heads_q, num_kv_heads, head_dim, eps, theta);
     } else {
         decode_prepare_qkv_rows_impl<false>(ctx, qkv, qkv_row_stride, rope_freq,
-            q_norm_weight, k_norm_weight, args, row_count, num_heads_q, num_kv_heads, head_dim, eps);
+            q_norm_weight, k_norm_weight, args, row_count, num_heads_q, num_kv_heads, head_dim, eps, theta);
     }
 }
 
@@ -830,6 +854,61 @@ void logit_softcap_inplace(Context& ctx, Tensor& input, float cap, int n) {
         [=](sycl::id<1> idx) {
             const int i = idx[0];
             ptr[i] = sycl::tanh(ptr[i] / cap) * cap;
+        });
+}
+
+// Muse Glimmer logits epilogue: logits = cap * tanh(logits * multiplier / cap).
+// One fp32 pass over the output-multiplier (1/sqrt(26)) and the 20-cap tanh,
+// matching the reference order (multiply first, then softcap).
+void logits_scale_softcap_inplace(Context& ctx, Tensor& logits, float multiplier,
+                                  float cap, int n) {
+    if (n <= 0) return;
+    if (logits.dtype() != aila::DType::f32) {
+        throw std::invalid_argument(
+            "logits_scale_softcap_inplace: logits must be f32");
+    }
+    if (cap <= 0.0f) {
+        throw std::invalid_argument(
+            "logits_scale_softcap_inplace: cap must be positive");
+    }
+    float* ptr = static_cast<float*>(logits.data());
+    ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(n)),
+        [=](sycl::id<1> idx) {
+            const size_t i = idx[0];
+            ptr[i] = sycl::tanh((ptr[i] * multiplier) / cap) * cap;
+        });
+}
+
+void logits_scale_softcap_bf16_inplace(Context& ctx, Tensor& logits_bf16,
+                                       float multiplier, float cap, int64_t n) {
+    if (n <= 0) return;
+    if (logits_bf16.dtype() != aila::DType::bf16) {
+        throw std::invalid_argument(
+            "logits_scale_softcap_bf16_inplace: logits must be bf16");
+    }
+    bf16* ptr = static_cast<bf16*>(logits_bf16.data());
+    const bool use_cap = (cap > 0.0f);
+    const bool vec8_ok = ((n & 7) == 0) &&
+                         ((reinterpret_cast<std::uintptr_t>(ptr) & 15u) == 0);
+    if (vec8_ok) {
+        using vec8 = sycl::vec<bf16, 8>;
+        const size_t groups = static_cast<size_t>(n / 8);
+        ctx.queue().parallel_for(sycl::range<1>(groups), [=](sycl::id<1> idx) {
+            vec8 v = *reinterpret_cast<const vec8*>(ptr + idx[0] * 8);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float x = static_cast<float>(v[k]) * multiplier;
+                v[k] = bf16(use_cap ? (sycl::tanh(x / cap) * cap) : x);
+            }
+            *reinterpret_cast<vec8*>(ptr + idx[0] * 8) = v;
+        });
+        return;
+    }
+    ctx.queue().parallel_for(sycl::range<1>(static_cast<size_t>(n)),
+        [=](sycl::id<1> idx) {
+            const size_t i = idx[0];
+            const float x = static_cast<float>(ptr[i]) * multiplier;
+            ptr[i] = bf16(use_cap ? (sycl::tanh(x / cap) * cap) : x);
         });
 }
 
@@ -985,12 +1064,23 @@ void decode_prepare_qkv_partial_impl(Context& ctx,
     int max_seq_len = static_cast<int>(k_cache.shape(1));
     int q_dim = num_heads_q * head_dim;
     int k_dim = num_kv_heads * head_dim;
-    int rot = std::max(2, std::min(head_dim, rotary_dim));
+    // theta <= 0 or rotary_dim <= 0 is a NoPE layer: rot 0 makes every
+    // rotation loop trip-count zero and disables the rotated fast path,
+    // so the fused kernel keeps QK-norm + cache write and nothing else.
+    int rot = (theta <= 0.0f || rotary_dim <= 0)
+                  ? 0
+                  : std::max(2, std::min(head_dim, rotary_dim));
     if (rot & 1) --rot;
     int half_dim = rot / 2;
+    // rot is the divisor of the frequency exponent, so guard it explicitly
+    // instead of relying on the rotation loops being empty when rot == 0.
+    const float rot_f = (rot > 0) ? static_cast<float>(rot) : 1.0f;
     int wg_size = (head_dim > 128 ? 256 : 128);
 
-    if (head_dim == 128 && rotary_dim == 128 && !interleaved) {
+    // The rotated fast path is selected for rot == 128 (rotary_dim <= head_dim),
+    // i.e. a full-head rotation on a 128-wide head; a shorter rotary_dim or a
+    // NoPE layer (rot == 0) stays on the generic kernel.
+    if (head_dim == 128 && rot == 128 && !interleaved) {
         constexpr int head_dim_const = 128;
         constexpr int half_dim_const = 64;
         constexpr int wg_size_const = 16;
@@ -1174,7 +1264,7 @@ void decode_prepare_qkv_partial_impl(Context& ctx,
 
                 for (int d = lid; d < half_dim; d += wg_size) {
                     float pos = rotary_position(d);
-                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / static_cast<float>(rot));
+                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / rot_f);
                     float angle = pos * freq;
                     float c = sycl::native::cos(angle);
                     float s = sycl::native::sin(angle);
@@ -1214,7 +1304,7 @@ void decode_prepare_qkv_partial_impl(Context& ctx,
 
                 for (int d = lid; d < half_dim; d += wg_size) {
                     float pos = rotary_position(d);
-                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / static_cast<float>(rot));
+                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / rot_f);
                     float angle = pos * freq;
                     float c = sycl::native::cos(angle);
                     float s = sycl::native::sin(angle);
@@ -1363,9 +1453,16 @@ void decode_prepare_qgkv_packed_partial_impl(Context& ctx,
     int effective_qkv_stride = qkv_row_stride > 0
         ? qkv_row_stride : (num_heads_q * packed_per_head + 2 * k_dim);
     int effective_rows = std::max(1, rows);
-    int rot = std::max(2, std::min(head_dim, rotary_dim));
+    // theta <= 0 or rotary_dim <= 0 is a NoPE layer: rot 0 leaves the
+    // rotation loops with a zero trip count (see decode_prepare_qkv_partial_impl).
+    int rot = (theta <= 0.0f || rotary_dim <= 0)
+                  ? 0
+                  : std::max(2, std::min(head_dim, rotary_dim));
     if (rot & 1) --rot;
     int half_dim = rot / 2;
+    // rot is the divisor of the frequency exponent, so guard it explicitly
+    // instead of relying on the rotation loops being empty when rot == 0.
+    const float rot_f = (rot > 0) ? static_cast<float>(rot) : 1.0f;
     int wg_size = (head_dim > 128 ? 256 : 128);
 
     ctx.queue().submit([&](sycl::handler& cgh) {
@@ -1454,7 +1551,7 @@ void decode_prepare_qgkv_packed_partial_impl(Context& ctx,
 
                 for (int d = lid; d < half_dim; d += wg_size) {
                     float pos = rotary_position(d);
-                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / static_cast<float>(rot));
+                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / rot_f);
                     float angle = pos * freq;
                     float c = sycl::native::cos(angle);
                     float s = sycl::native::sin(angle);
@@ -1494,7 +1591,7 @@ void decode_prepare_qgkv_packed_partial_impl(Context& ctx,
 
                 for (int d = lid; d < half_dim; d += wg_size) {
                     float pos = rotary_position(d);
-                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / static_cast<float>(rot));
+                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / rot_f);
                     float angle = pos * freq;
                     float c = sycl::native::cos(angle);
                     float s = sycl::native::sin(angle);
@@ -1683,12 +1780,22 @@ void decode_prepare_qkv_partial_rows_impl(Context& ctx,
     const bf16* kn_ptr = static_cast<const bf16*>(k_norm_weight.data());
     const int q_dim = num_heads_q * head_dim;
     const int k_dim = num_kv_heads * head_dim;
-    int rot = std::max(2, std::min(head_dim, rotary_dim));
+    // theta <= 0 or rotary_dim <= 0 is a NoPE layer: rot 0 leaves the
+    // rotation loops with a zero trip count and skips the rotated fast path.
+    int rot = (theta <= 0.0f || rotary_dim <= 0)
+                  ? 0
+                  : std::max(2, std::min(head_dim, rotary_dim));
     if (rot & 1) --rot;
     const int half_dim = rot / 2;
+    // rot is the divisor of the frequency exponent, so guard it explicitly
+    // instead of relying on the rotation loops being empty when rot == 0.
+    const float rot_f = (rot > 0) ? static_cast<float>(rot) : 1.0f;
     const int wg_size = (head_dim > 128 ? 256 : 128);
 
-    if (head_dim == 128 && rotary_dim == 128 && !interleaved) {
+    // The rotated fast path is selected for rot == 128 (rotary_dim <= head_dim),
+    // i.e. a full-head rotation on a 128-wide head; a shorter rotary_dim or a
+    // NoPE layer (rot == 0) stays on the generic kernel.
+    if (head_dim == 128 && rot == 128 && !interleaved) {
         constexpr int head_dim_const = 128;
         constexpr int half_dim_const = 64;
         constexpr int wg_size_const = 16;
@@ -1899,7 +2006,7 @@ void decode_prepare_qkv_partial_rows_impl(Context& ctx,
 
                 for (int d = lid; d < half_dim; d += wg_size) {
                     float pos = rotary_position(d);
-                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / static_cast<float>(rot));
+                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / rot_f);
                     float angle = pos * freq;
                     float c = sycl::native::cos(angle);
                     float s = sycl::native::sin(angle);
@@ -1939,7 +2046,7 @@ void decode_prepare_qkv_partial_rows_impl(Context& ctx,
 
                 for (int d = lid; d < half_dim; d += wg_size) {
                     float pos = rotary_position(d);
-                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / static_cast<float>(rot));
+                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / rot_f);
                     float angle = pos * freq;
                     float c = sycl::native::cos(angle);
                     float s = sycl::native::sin(angle);
@@ -1989,9 +2096,16 @@ void decode_prepare_qgkv_packed_partial_rows_impl(Context& ctx,
     const int q_proj_dim = num_heads_q * packed_per_head;
     const int q_row_dim = num_heads_q * head_dim;
     const int k_dim = num_kv_heads * head_dim;
-    int rot = std::max(2, std::min(head_dim, rotary_dim));
+    // theta <= 0 or rotary_dim <= 0 is a NoPE layer: rot 0 empties the
+    // rotation loops and disables the rotated fast path (rot == 128).
+    int rot = (theta <= 0.0f || rotary_dim <= 0)
+                  ? 0
+                  : std::max(2, std::min(head_dim, rotary_dim));
     if (rot & 1) --rot;
     const int half_dim = rot / 2;
+    // rot is the divisor of the frequency exponent, so guard it explicitly
+    // instead of relying on the rotation loops being empty when rot == 0.
+    const float rot_f = (rot > 0) ? static_cast<float>(rot) : 1.0f;
     const int wg_size = (head_dim > 128 ? 256 : 128);
 
     ctx.queue().submit([&](sycl::handler& cgh) {
@@ -2077,7 +2191,7 @@ void decode_prepare_qgkv_packed_partial_rows_impl(Context& ctx,
 
                 for (int d = lid; d < half_dim; d += wg_size) {
                     float pos = rotary_position(d);
-                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / static_cast<float>(rot));
+                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / rot_f);
                     float angle = pos * freq;
                     float c = sycl::native::cos(angle);
                     float s = sycl::native::sin(angle);
@@ -2117,7 +2231,7 @@ void decode_prepare_qgkv_packed_partial_rows_impl(Context& ctx,
 
                 for (int d = lid; d < half_dim; d += wg_size) {
                     float pos = rotary_position(d);
-                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / static_cast<float>(rot));
+                    float freq = 1.0f / sycl::pow(theta, (2.0f * d) / rot_f);
                     float angle = pos * freq;
                     float c = sycl::native::cos(angle);
                     float s = sycl::native::sin(angle);

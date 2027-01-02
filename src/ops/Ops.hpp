@@ -172,6 +172,14 @@ namespace ops {
     void rms_norm_unit_offset(Context& ctx, Tensor& input, Tensor& weight,
                               float eps, Tensor& output, int seq_len, int hidden_size);
 
+    // Post-sublayer residual with a weighted RMSNorm applied to the sublayer
+    // output BEFORE the residual add: hidden += rms_norm(sublayer, weight, eps).
+    // hidden, sublayer, norm_scratch: [rows, hidden_size] bf16; weight: [hidden_size] bf16.
+    // norm_scratch must not alias hidden or sublayer.
+    void post_norm_residual(Context& ctx, Tensor& hidden, Tensor& sublayer,
+                            Tensor& weight, float eps, Tensor& norm_scratch,
+                            int rows, int hidden_size);
+
     // LayerNorm: output = ((x - mean) / sqrt(var + eps)) * weight + bias
     // input/output: [rows, cols], weight/bias: [cols]
     void layer_norm(Context& ctx, Tensor& input, Tensor& weight, Tensor& bias,
@@ -361,6 +369,15 @@ namespace ops {
     // k_cache: [num_kv_heads, cached_len, head_dim]
     // v_cache: [num_kv_heads, cached_len, head_dim]
     // output:  [1, num_heads * head_dim]
+    // Per-call sliding-window override for attention_decode / attention_decode_rows.
+    // Replaces env-var window/sink settings outright for models mixing sliding and full layers.
+    struct DecodeAttnWindow {
+        int window = 0;
+        int sink = 0;
+        // Negative means apply the window immediately (tail is [q - window + 1, q]).
+        int window_start = -1;
+    };
+
     void attention_decode(Context& ctx,
                           Tensor& q, Tensor& k_cache, Tensor& v_cache,
                           Tensor& output, Tensor& scores_buf,
@@ -373,7 +390,8 @@ namespace ops {
                           const int* active_blocks = nullptr,
                           int num_active_blocks = 0,
                           const Tensor* k_scale = nullptr,
-                          const Tensor* v_scale = nullptr);
+                          const Tensor* v_scale = nullptr,
+                          const DecodeAttnWindow* window = nullptr);
 
     // Graph-safe Qwen4Exp block-native sparse-QSA decode.
     //
@@ -430,7 +448,9 @@ namespace ops {
                                Tensor& scores_buf, const DecodeRowGeometry* rows,
                                int row_count, int num_heads, int num_kv_heads,
                                int head_dim, int max_cached_len,
-                               Tensor* exact_partials_buf = nullptr);
+                               Tensor* exact_partials_buf = nullptr,
+                               const Tensor* gate_buf = nullptr,
+                               const DecodeAttnWindow* window = nullptr);
 
     // Batched multi-row sparse QSA decode attention for 1..4 verify rows
     // (head_dim == 256, block-native active_blocks at stride block_stride).
@@ -493,13 +513,18 @@ namespace ops {
     // mask: [q_len, kv_len] float (0.0 = attend, -inf = block)
     // output: [q_len, num_heads * head_dim] bf16
     // scores_buf: [num_heads, q_len, kv_len] float scratch
+    // scale <= 0 selects the default 1/sqrt(head_dim); the 1.0f default keeps
+    // the DiffusionGemma pre-scaled-Q behavior. gate_buf: [q_len, num_heads *
+    // head_dim] bf16 is multiplied into output as sigmoid(gate) when present.
     void attention_prefill_masked(Context& ctx,
                                   Tensor& q, Tensor& k, Tensor& v,
                                   Tensor& mask, Tensor& output,
                                   Tensor& scores_buf,
                                   int q_len, int kv_len,
                                   int num_heads, int num_kv_heads,
-                                  int head_dim);
+                                  int head_dim,
+                                  float scale = 1.0f,
+                                  const Tensor* gate_buf = nullptr);
 
     // Phase A4: Batched QSA Prefill Attention (Prompt > 2051)
     // q: [count, num_heads * head_dim] bf16
@@ -593,6 +618,16 @@ namespace ops {
 
     // In-place final logit softcap (fp32): x = tanh(x / cap) * cap
     void logit_softcap_inplace(Context& ctx, Tensor& input, float cap, int n);
+
+    // In-place fp32 logits epilogue: x = cap * tanh(x * multiplier / cap).
+    void logits_scale_softcap_inplace(Context& ctx, Tensor& logits,
+                                      float multiplier, float cap, int n);
+
+    // Fused in-place BF16 logits epilogue computed in FP32:
+    //   cap > 0  : x = bf16(cap * tanh(float(x) * multiplier / cap))
+    //   cap <= 0 : x = bf16(float(x) * multiplier)
+    void logits_scale_softcap_bf16_inplace(Context& ctx, Tensor& logits_bf16,
+                                           float multiplier, float cap, int64_t n);
 
     // Bias add: input[row, col] += bias[col] (in-place)
     void bias_add_inplace(Context& ctx, Tensor& input, Tensor& bias, int rows, int cols);

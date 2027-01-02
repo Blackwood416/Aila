@@ -10,6 +10,8 @@
 #include <unordered_set>
 #include <fstream>
 #include <iterator>
+#include <chrono>
+#include <thread>
 
 // ============================================================
 // ModelWeights 实现
@@ -1212,43 +1214,64 @@ ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx, bo
         weights.set_context(ctx);
     }
 
-    auto load_shard = [&](const fs::path& shard_path, size_t shard_idx) {
-        auto mmap = std::make_unique<MemoryMappedFile>(shard_path.string());
-        const SafetensorsHeaderView header = parse_safetensors_header_view(
-            mmap->data(), mmap->size(), shard_path.string());
-        const uint8_t* tensor_data_start = header.tensor_data_start;
-        const uint64_t tensor_data_offset = header.tensor_data_offset;
-
-        std::unordered_map<std::string, TensorMeta> metadata;
-        auto layer_names = ParseHeader(header.json_str, metadata);
-
-        for (const auto& name : layer_names) {
-            const auto& meta = metadata[name];
-            validate_tensor_meta(name, meta, header.remaining_file_bytes);
-            if (!include_visual && (name.rfind("model.visual.", 0) == 0 || name.rfind("visual.", 0) == 0)) {
-                continue;
-            }
-            HostTensorEntry entry;
-            entry.shard_index = shard_idx;
-            entry.meta = meta;
-            entry.tensor_data_start = tensor_data_start;
-            entry.data_ptr = tensor_data_start + meta.byte_offset_start;
-            entry.file_span.shard_id = static_cast<int32_t>(shard_idx);
-            entry.file_span.absolute_offset = tensor_data_offset + meta.byte_offset_start;
-            entry.file_span.bytes = meta.byte_offset_end - meta.byte_offset_start;
-            weights.host_index_[name] = entry;
-        }
-
-        weights.mmaps_.push_back(std::move(mmap));
-        weights.shard_paths_.push_back(shard_path.string());
+    struct ShardIndexResult {
+        std::unique_ptr<MemoryMappedFile> mmap;
+        std::string path;
+        std::vector<std::pair<std::string, HostTensorEntry>> entries;
+        std::string error;
     };
 
+    auto index_shard = [&](const fs::path& shard_path, size_t shard_idx) -> ShardIndexResult {
+        ShardIndexResult out;
+        try {
+            out.mmap = std::make_unique<MemoryMappedFile>(shard_path.string());
+            const SafetensorsHeaderView header = parse_safetensors_header_view(
+                out.mmap->data(), out.mmap->size(), shard_path.string());
+            const uint8_t* tensor_data_start = header.tensor_data_start;
+            const uint64_t tensor_data_offset = header.tensor_data_offset;
+
+            std::unordered_map<std::string, TensorMeta> metadata;
+            auto layer_names = ParseHeader(header.json_str, metadata);
+
+            out.entries.reserve(layer_names.size());
+            for (const auto& name : layer_names) {
+                const auto& meta = metadata[name];
+                validate_tensor_meta(name, meta, header.remaining_file_bytes);
+                if (!include_visual && (name.rfind("model.visual.", 0) == 0 || name.rfind("visual.", 0) == 0 ||
+                                        name.rfind("model.vision_tower.", 0) == 0 ||
+                                        name.rfind("model.vision_adapter.", 0) == 0 ||
+                                        name.rfind("model.vision_projection.", 0) == 0)) {
+                    continue;
+                }
+                HostTensorEntry entry;
+                entry.shard_index = shard_idx;
+                entry.meta = meta;
+                entry.tensor_data_start = tensor_data_start;
+                entry.data_ptr = tensor_data_start + meta.byte_offset_start;
+                entry.file_span.shard_id = static_cast<int32_t>(shard_idx);
+                entry.file_span.absolute_offset = tensor_data_offset + meta.byte_offset_start;
+                entry.file_span.bytes = meta.byte_offset_end - meta.byte_offset_start;
+                out.entries.emplace_back(name, entry);
+            }
+            out.path = shard_path.string();
+        } catch (const std::exception& ex) {
+            out.error = ex.what();
+        }
+        return out;
+    };
+
+    const auto t_idx0 = std::chrono::steady_clock::now();
     if (fs::exists(single)) {
         AILA_LOG_INFO("[SafeTensors] Lazily indexing single-file weights: %s", single.string().c_str());
-        load_shard(single, 0);
-        AILA_LOG_INFO("[SafeTensors] Lazy index complete: %zu host tensors", weights.host_size());
-        
-        
+        ShardIndexResult r = index_shard(single, 0);
+        if (!r.error.empty()) throw std::runtime_error(r.error);
+        for (auto& kv : r.entries) weights.host_index_[kv.first] = kv.second;
+        weights.mmaps_.push_back(std::move(r.mmap));
+        weights.shard_paths_.push_back(std::move(r.path));
+        const double idx_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_idx0).count();
+        AILA_LOG_INFO("[SafeTensors] Lazy index complete: %zu host tensors in %.1f ms",
+                      weights.host_size(), idx_ms);
         return weights;
     }
 
@@ -1265,13 +1288,38 @@ ModelWeights LoadModelWeightsLazy(const std::string& model_dir, Context* ctx, bo
     const fs::path canonical_base_dir = canonicalize_model_dir(dir);
 
     AILA_LOG_INFO("[SafeTensors] Lazily indexing sharded weights from %zu shard(s)", shards.size());
+    std::vector<fs::path> shard_paths(shards.size());
     for (size_t i = 0; i < shards.size(); ++i) {
-        const fs::path shard_path = resolve_contained_shard_path(canonical_base_dir, shards[i]);
-        load_shard(shard_path, weights.shard_paths_.size());
+        shard_paths[i] = resolve_contained_shard_path(canonical_base_dir, shards[i]);
+    }
+    const size_t n_shards = shard_paths.size();
+    std::vector<ShardIndexResult> results(n_shards);
+    if (n_shards >= 2) {
+        const size_t n_threads = std::min<size_t>(n_shards, 8u);
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads);
+        for (size_t t = 0; t < n_threads; ++t) {
+            workers.emplace_back([&, t]() {
+                for (size_t i = t; i < n_shards; i += n_threads) {
+                    results[i] = index_shard(shard_paths[i], i);
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+    } else {
+        results[0] = index_shard(shard_paths[0], 0);
+    }
+    for (size_t i = 0; i < n_shards; ++i) {
+        if (!results[i].error.empty()) throw std::runtime_error(results[i].error);
+        for (auto& kv : results[i].entries) weights.host_index_[kv.first] = kv.second;
+        weights.mmaps_.push_back(std::move(results[i].mmap));
+        weights.shard_paths_.push_back(std::move(results[i].path));
     }
 
-    AILA_LOG_INFO("[SafeTensors] Lazy index complete: %zu host tensors indexed across %zu shards",
-                  weights.host_size(), weights.mmaps_.size());
+    const double idx_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_idx0).count();
+    AILA_LOG_INFO("[SafeTensors] Lazy index complete: %zu host tensors indexed across %zu shards in %.1f ms",
+                  weights.host_size(), weights.mmaps_.size(), idx_ms);
     return weights;
 }
 
