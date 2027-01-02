@@ -7,6 +7,7 @@
 #include "templates/jinja/value.h"
 #include "simdjson.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +20,11 @@
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace aila::chat {
 namespace {
@@ -153,8 +159,15 @@ private:
         if (path_.empty()) return;
         try {
             std::filesystem::create_directories(path_.parent_path());
+            static std::atomic<uint64_t> s_tmp_seq{0};
+#if defined(_WIN32)
+            const unsigned long long pid = static_cast<unsigned long long>(_getpid());
+#else
+            const unsigned long long pid = static_cast<unsigned long long>(getpid());
+#endif
+            const uint64_t seq = s_tmp_seq.fetch_add(1, std::memory_order_relaxed);
             auto tmp = path_;
-            tmp += ".tmp";
+            tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
             {
                 std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
                 if (!out.is_open()) return;
@@ -176,6 +189,10 @@ private:
             if (ec) {
                 std::filesystem::remove(path_, ec);
                 std::filesystem::rename(tmp, path_, ec);
+                if (ec) {
+                    std::error_code rm_ec;
+                    std::filesystem::remove(tmp, rm_ec);
+                }
             }
         } catch (...) {
         }

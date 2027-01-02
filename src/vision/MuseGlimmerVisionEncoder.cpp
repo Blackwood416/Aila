@@ -921,6 +921,13 @@ bool MuseGlimmerVisionEncoder::load(Context& ctx,
     dynamic_layers_ = aila::env::read_flag("AILA_MUSE_VISION_DYNAMIC", false);
     layers_.resize(static_cast<size_t>(depth_));
     if (dynamic_layers_) {
+        struct DynamicLoadCleanup {
+            MuseGlimmerVisionEncoder* self = nullptr;
+            bool committed = false;
+            ~DynamicLoadCleanup() {
+                if (!committed && self) self->release();
+            }
+        } dyn_cleanup{this, false};
         // Compute total BF16 byte size for all 6 linear matrices across depth_ layers.
         const size_t qkv_proj_bytes = static_cast<size_t>(hidden_size_) * hidden_size_ * sizeof(bf16);
         const size_t fc_bytes = static_cast<size_t>(hidden_size_) * intermediate_size_ * sizeof(bf16);
@@ -1039,6 +1046,7 @@ bool MuseGlimmerVisionEncoder::load(Context& ctx,
                 return false;
             }
         }
+        dyn_cleanup.committed = true;
         AILA_LOG_INFO("[Vision] Dynamic 2-slot streaming enabled: %d layers kept on host (%.1f MiB, pinned=%d), VRAM saved ~%.1f MiB",
                       depth_, static_cast<double>(dyn_host_bytes_) / (1024.0 * 1024.0),
                       dyn_host_pinned_ ? 1 : 0,
