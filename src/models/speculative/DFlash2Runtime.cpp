@@ -857,7 +857,7 @@ int32_t DFlash2Runtime::PrefillMuseGlimmer(Context& ctx,
         aurex::sample_topk_topp_rows_bf16(
             ctx.aurex(), last_logits->data_as<bf16>(), 1, V,
             sampling->inv_temperature, eff_k, sampling->top_p, &u,
-            sample_ids_host_, target_topk_ids_host_, target_topk_probs_host_).wait_and_throw();
+            sample_ids_host_, nullptr, nullptr).wait_and_throw();
         return sample_ids_host_[0];
     }
     std::vector<int32_t> top1;
