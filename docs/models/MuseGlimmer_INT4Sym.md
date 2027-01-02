@@ -40,17 +40,38 @@ pwsh tools/server/start_muse_glimmer_2xa770.ps1 `
     -DraftDir <path-to-Muse-Glimmer-1.5-30B-assistant> `
     -Context 65536 -KvQsa -KvQsaDir <path-to-Muse-Glimmer-1.5-30B-KVQSA-13Global> -KvQsaTopK 256
 
-# High-concurrency decode peak (PP split 30,22, PairPP 4+4: c=8 ~162 t/s on 2x A770)
+# High-concurrency decode peak (PP split 30,22, PairPP 4+4: c=8 ~177 t/s on 2x A770 with Aurex native W4A8)
 pwsh tools/server/start_muse_glimmer_2xa770.ps1 `
     -ModelDir <path-to-Muse-Glimmer-1.5-30B-INT4Sym> `
     -DraftDir <path-to-Muse-Glimmer-1.5-30B-assistant> `
     -PpSplit 30,22 -Sessions 8 -DecodeBatch 4
+
+# Unified verification via scripts/verify.py (CLI + Vision + Server + Bench)
+python scripts/verify.py run --family muse_glimmer --tier real --model <path-to-Muse-Glimmer-1.5-30B-INT4Sym> `
+    --pp-devices 0,1 --pp-split 26,26 --vision
+python scripts/verify.py run --family muse_glimmer --tier server --model <path-to-Muse-Glimmer-1.5-30B-INT4Sym> `
+    --pp-devices 0,1 --pp-split 30,22 --dflash2-model <path-to-Muse-Glimmer-1.5-30B-assistant> `
+    --dflash2-quant int4sym-all --batch 8 --decode-batch-size 4 --skip-parity
 ```
 
+## Verified Benchmarks (`2× Intel Arc A770 16 GB`, Pure Aurex Native W4A8, Zero oneDNN)
+
+Measured end-to-end on Windows 11 (`PP=2`, `Aila.exe` / `AilaWorker.exe` verified `0` `dnnl` DLL dependencies) using public `Muse-Glimmer-1.5-30B-INT4Sym`, `Muse-Glimmer-1.5-30B-assistant` (`int4sym-all`), and `Muse-Glimmer-1.5-30B-KVQSA-13Global`:
+
+| Workload | Config (`PP=2`) | Result | Notes |
+| --- | --- | --- | --- |
+| CLI Prefill W4A16 baseline | `26,26`, `AILA_MUSE_W4A8_PREFILL=0`, `max-seq 4096` | `pp2048 = 1,471.25 t/s` (`1,392.0 ms`), `ttft = 1,432.5 ms`, `tg128 = 24.68 t/s` | Pure Aurex W4A16 baseline |
+| **CLI Prefill Aurex W4A8 (default)** | `26,26`, `AILA_MUSE_W4A8_PREFILL=1`, `max-seq 4096` | **`pp2048 = 2,468.42 t/s`** (`829.7 ms`, **+67.8% / 1.68×**), **`ttft = 870.2 ms`** (**-39.3%**), `tg128 = 24.69 t/s` | Zero repack, parallel load `7.84 s`, warmup `224.5 ms` |
+| **8K Long-Context + KVQSA** | `26,26`, `KVQSA-13Global` (`top_k=256`) | **`pp8192 = 2,714.58 t/s`** (`3,017.8 ms`, stddev `0.15 ms`), `tg64 = 23.11 t/s` | Sparse global attention |
+| **50L BF16 ViT-G Vision E2E** | `26,26`, `AILA_MUSE_VISION=1` | 1,852 tensors (`10.25 GB` VRAM), `256×256` -> 81 vision tokens | Exact color + shape recognition |
+| **Server `c=1` + DFlash-2** | `30,22`, `int4sym-all`, `AilaServer + AilaWorker` | **`67.82 t/s`** (`220` tok / `3.24 s`, **2.75×** vs non-speculative) | Warm ready `17.2–17.3 s` (36 cached prequant tensors) |
+| **Server `c=4` VerifyBatch** | `30,22`, `int4sym-all`, `DecodeBatch=4` | **`87.90 t/s`** (`880` tok / `10.01 s`, `5/5` ok) | Batched target verify + draft |
+| **Server `c=8` PairPP `4+4`** | `30,22`, `int4sym-all`, `Sessions=8`, `DecodeBatch=4` | **`176.95 t/s`** (`3,072` tok / `17.36 s`, `8/8` ok) | Exceeds prior oneDNN `s4_ba` peak (`161.12–162.50 t/s`, ~+9%) |
+
 ### `--pp-split` Trade-Off (`2x Intel Arc A770`, `52` layers)
-- **`30,22`** — decode peak (`c=2: 78.06 t/s`, `c=8: 161.12–162.50 t/s`, `69K PP: 2,501.8 t/s`); balances Stage 0 against Stage 1 + `lm_head` (`681 MiB`) + `DFlash-2 5L` (`1.46 GiB`).
-- **`28,24`** — balanced (`c=4: 93.72 t/s`, `c=8: 153.26 t/s`).
-- **`26,26`** — long prefill peak (`69K PP: 2,720–2,952 t/s` with `KVQSA top_k=256`, `subrows=768`).
+- **`30,22`** — decode peak (**`c=1: 67.82 t/s`**, **`c=4: 87.90 t/s`**, **`c=8: 176.95 t/s`** with Aurex native W4A8 + PairPP `4+4`; `69K PP: ~2,502 t/s`); balances Stage 0 against Stage 1 + `lm_head` (`681 MiB`) + `DFlash-2 5L` (`1.46 GiB`).
+- **`28,24`** — balanced (`c=4: ~93.7 t/s`, `c=8: ~153.3 t/s`).
+- **`26,26`** — prefill peak (**`pp2048: 2,468.4 t/s`**, **`pp8192 + KVQSA top_k=256: 2,714.6 t/s`**; `69K PP: 2,720–2,952 t/s` with `subrows=768`).
 
 ## Key Defaults & Flags
 
