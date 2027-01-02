@@ -419,6 +419,7 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
         render_messages.reserve(messages.size());
         std::vector<sycl::ext::oneapi::bfloat16> vision_embeddings_flat;
         size_t total_vision_tokens = 0;
+        std::vector<std::pair<std::string, std::string>> vision_placeholder_replacements;
         std::vector<sycl::ext::oneapi::bfloat16> audio_embeddings_flat;
         size_t total_audio_tokens = 0;
         using bf16 = sycl::ext::oneapi::bfloat16;
@@ -472,22 +473,33 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
                     AILA_LOG_INFO("[Vision] Encoded image '%s' -> %d tokens",
                                   p.uri.c_str(), encoded.token_count);
 
+                    std::string placeholder;
+                    placeholder.reserve(static_cast<size_t>(encoded.token_count) * 12u + 32u);
+                    if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
+                        placeholder += "<|image>";
+                        for (int i = 0; i < encoded.token_count; ++i) {
+                            placeholder += "<|image|>";
+                        }
+                        placeholder += "<image|>";
+                    } else if (impl_->model_spec_.family == ModelFamily::MuseGlimmer) {
+                        placeholder += "<|image_start|>";
+                        for (int i = 0; i < encoded.token_count; ++i) {
+                            placeholder += "<|patch|>";
+                        }
+                        placeholder += "<|image_end|>";
+                    } else {
+                        placeholder += "<|vision_start|>";
+                        for (int i = 0; i < encoded.token_count; ++i) {
+                            placeholder += "<|image_pad|>";
+                        }
+                        placeholder += "<|vision_end|>";
+                    }
+                    const std::string sentinel =
+                        "__AILA_VISION_SEG_" + std::to_string(vision_placeholder_replacements.size()) + "__";
+                    vision_placeholder_replacements.emplace_back(sentinel, std::move(placeholder));
                     ContentPart ph;
                     ph.type = ContentType::Text;
-                    ph.text.reserve(static_cast<size_t>(encoded.token_count) * 12u + 32u);
-                    if (impl_->model_spec_.family == ModelFamily::DiffusionGemma) {
-                        ph.text += "<|image>";
-                        for (int i = 0; i < encoded.token_count; ++i) {
-                            ph.text += "<|image|>";
-                        }
-                        ph.text += "<image|>";
-                    } else {
-                        ph.text += "<|vision_start|>";
-                        for (int i = 0; i < encoded.token_count; ++i) {
-                            ph.text += "<|image_pad|>";
-                        }
-                        ph.text += "<|vision_end|>";
-                    }
+                    ph.text = sentinel;
                     out_msg.content.push_back(std::move(ph));
 
                     total_vision_tokens += static_cast<size_t>(encoded.token_count);
@@ -616,6 +628,15 @@ std::string InferenceEngine::generate_messages(const std::vector<Message>& messa
             if (aila::env::read_flag("AILA_DEBUG_CHAT_TEMPLATE", false) ||
                 aila::env::read_flag("AILA_DEBUG_PROMPT_TEXT", false)) {
                 AILA_LOG_INFO("[ChatTemplate] source=%s", rendered.template_name.c_str());
+            }
+            for (const auto& [sentinel, replacement] : vision_placeholder_replacements) {
+                const size_t pos = rendered.text.find(sentinel);
+                if (pos == std::string::npos) {
+                    set_error(EngineErrorCode::TemplateError,
+                              "Vision placeholder sentinel missing after chat template render");
+                    return "";
+                }
+                rendered.text.replace(pos, sentinel.size(), replacement);
             }
             full_ids = impl_->tokenizer_.encode(rendered.text);
         }

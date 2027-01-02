@@ -550,6 +550,14 @@ public:
         ClearEmbeddingOverrides(static_cast<Session&>(session));
     }
 
+    // IModelBackend default-session multimodal bridge (used by CLI GenerateMessages).
+    bool supports_vision_embedding_override() const override { return vision_enabled_; }
+    void set_embedding_overrides(
+        const std::vector<int>& positions,
+        const std::vector<bf16>& embeddings,
+        int hidden_size) override;
+    void clear_embedding_overrides() override;
+
     // IAuxiliaryModelCapability
     bool PrefersLazyWeights(const ModelSpec& spec, bool hasLora) const noexcept override {
         (void)spec;
@@ -844,6 +852,9 @@ private:
     std::unique_ptr<aila::vision::IVisionEncoder> vision_encoder_;
     bool vision_enabled_ = false;
     int vision_image_token_id_ = -1;
+    std::vector<int> pending_default_override_positions_;
+    std::vector<bf16> pending_default_override_values_;
+    int pending_default_override_hidden_size_ = 0;
     const std::atomic<bool>* prefill_yield_flag_ = nullptr;
     size_t last_prefill_processed_ = 0;
 };

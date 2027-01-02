@@ -655,6 +655,9 @@ bool MuseGlimmerBnb4Backend::load(Context& ctx, ModelWeights& weights,
     lm_head_nf4_enabled_ = false;
     lm_head_int4sym_enabled_ = false;
     lm_head_int4sym_s4_ba_ = false;
+    pending_default_override_positions_.clear();
+    pending_default_override_values_.clear();
+    pending_default_override_hidden_size_ = 0;
     w4a8_scratch_.reset();
     logitsView_ = Tensor();
     buf_ = Buffers();
@@ -2433,7 +2436,16 @@ void MuseGlimmerBnb4Backend::ensure_verify_logits(Context& ctx, int rows) {
 }
 
 MuseGlimmerBnb4Backend::Session& MuseGlimmerBnb4Backend::DefaultSession(Context& ctx) {
-    if (!defaultSession_) defaultSession_ = CreateSessionInternal(ctx, /*markExplicit=*/false);
+    if (!defaultSession_) {
+        defaultSession_ = CreateSessionInternal(ctx, /*markExplicit=*/false);
+        if (!pending_default_override_positions_.empty()) {
+            SetEmbeddingOverrides(*defaultSession_, pending_default_override_positions_,
+                                  pending_default_override_values_, pending_default_override_hidden_size_);
+            pending_default_override_positions_.clear();
+            pending_default_override_values_.clear();
+            pending_default_override_hidden_size_ = 0;
+        }
+    }
     return *defaultSession_;
 }
 
@@ -3618,8 +3630,8 @@ Tensor& MuseGlimmerBnb4Backend::forward(Context& ctx, const int* token_ids_devic
         throw std::invalid_argument(
             "MuseGlimmerBnb4Backend::forward: token IDs must be non-null and seq_len positive");
     }
-    if (!defaultSession_) defaultSession_ = CreateSessionInternal(ctx, /*markExplicit=*/false);
-    return Forward(ctx, *defaultSession_, token_ids_device, seq_len);
+    auto& sess = DefaultSession(ctx);
+    return Forward(ctx, sess, token_ids_device, seq_len);
 }
 
 Tensor& MuseGlimmerBnb4Backend::forward(Context& ctx, const int* token_ids_device,
@@ -3628,8 +3640,8 @@ Tensor& MuseGlimmerBnb4Backend::forward(Context& ctx, const int* token_ids_devic
         throw std::invalid_argument(
             "MuseGlimmerBnb4Backend::forward: token IDs must be non-null and seq_len positive");
     }
-    if (!defaultSession_) defaultSession_ = CreateSessionInternal(ctx, /*markExplicit=*/false);
-    return Forward(ctx, *defaultSession_, token_ids_device, seq_len,
+    auto& sess = DefaultSession(ctx);
+    return Forward(ctx, sess, token_ids_device, seq_len,
                    options.host_token_ids,
                    options.skip_logits_d2d_if_l0_argmax,
                    options.keep_logits_on_tail_stage);
@@ -4858,6 +4870,39 @@ void MuseGlimmerBnb4Backend::ClearEmbeddingOverrides(Session& session) noexcept 
     session.embeddingOverrideValues_.clear();
     session.embeddingOverrideHiddenSize_ = 0;
     session.has_vision_ = false;
+}
+
+void MuseGlimmerBnb4Backend::set_embedding_overrides(
+    const std::vector<int>& positions,
+    const std::vector<bf16>& embeddings,
+    int hidden_size) {
+    if (defaultSession_) {
+        pending_default_override_positions_.clear();
+        pending_default_override_values_.clear();
+        pending_default_override_hidden_size_ = 0;
+        SetEmbeddingOverrides(*defaultSession_, positions, embeddings, hidden_size);
+        return;
+    }
+    if (positions.empty()) {
+        clear_embedding_overrides();
+        return;
+    }
+    if (hidden_size != cfg_.hidden_size ||
+        embeddings.size() != positions.size() * static_cast<size_t>(hidden_size)) {
+        throw std::invalid_argument("MuseGlimmerBnb4Backend::set_embedding_overrides: dimension mismatch");
+    }
+    pending_default_override_positions_ = positions;
+    pending_default_override_values_ = embeddings;
+    pending_default_override_hidden_size_ = hidden_size;
+}
+
+void MuseGlimmerBnb4Backend::clear_embedding_overrides() {
+    pending_default_override_positions_.clear();
+    pending_default_override_values_.clear();
+    pending_default_override_hidden_size_ = 0;
+    if (defaultSession_) {
+        ClearEmbeddingOverrides(*defaultSession_);
+    }
 }
 
 std::vector<aila::muse::MusePrefixCache::StageKvView>
