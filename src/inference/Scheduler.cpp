@@ -1,5 +1,7 @@
 #include "inference/Scheduler.hpp"
 #include "inference/RuntimeFault.hpp"
+#include "base/EnvUtils.hpp"
+#include "base/GpuWatchdog.hpp"
 
 #include <algorithm>
 #include <array>
@@ -433,7 +435,8 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
     // with GPU 1 (Capture1 + VerifyStageTail + Verify/Sample + UpdateDraftKV + Rollback1 + DraftNext
     // of inflight session), publishing all accepted tokens every beat and preserving 100%
     // speculative state validity across all sessions on exit.
-    uint64_t RunPipelineSpecPingPong(const std::list<std::shared_ptr<ScheduledRequestState>>& entries) noexcept {
+    uint64_t RunPipelineSpecPingPong(const std::list<std::shared_ptr<ScheduledRequestState>>& entries,
+                                     aila::base::GpuWatchdog* watchdog = nullptr) noexcept {
         const size_t total = entries.size();
         const uint64_t allCompleted = (total >= 64) ? ~uint64_t{0} : ((uint64_t{1} << total) - 1u);
         std::vector<std::shared_ptr<ScheduledRequestState>> allEntries(entries.begin(), entries.end());
@@ -497,6 +500,7 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
             auto pool = RequestState::BeginPipelineSpecPingPong(eligibleReqs);
 
             auto publishBeatSteps = [&](size_t origIdx, const std::vector<StepResult>& steps) -> bool {
+                if (watchdog) watchdog->beat("RunPipelineSpecPingPong");
                 const auto prog = allReqs[origIdx]->Progress();
                 if (prog.errorCode == ErrorCode::RuntimeFault) Fault(prog.ErrorMessage());
                 for (const auto& st : steps) {
@@ -721,7 +725,8 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
         return allCompleted;
     }
 
-    uint64_t RunPipelinePingPong(const std::list<std::shared_ptr<ScheduledRequestState>>& entries) noexcept {
+    uint64_t RunPipelinePingPong(const std::list<std::shared_ptr<ScheduledRequestState>>& entries,
+                                 aila::base::GpuWatchdog* watchdog = nullptr) noexcept {
         const size_t total = entries.size();
         const uint64_t allCompleted = (total >= 64) ? ~uint64_t{0} : ((uint64_t{1} << total) - 1u);
         std::vector<std::shared_ptr<ScheduledRequestState>> allEntries(entries.begin(), entries.end());
@@ -777,6 +782,7 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
             };
 
             auto publishGroup = [&](std::vector<size_t>& idxs, const std::vector<StepResult>& steps) {
+                if (watchdog) watchdog->beat("RunPipelinePingPong");
                 survivorsScratch.clear();
                 for (size_t k = 0; k < idxs.size(); ++k) {
                     const size_t orig = idxs[k];
@@ -797,6 +803,7 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
             uint32_t inflightSlot = 0;
             {
                 (void)RequestState::StepPipelinePingPongBeat(gatherReqsInto(groupIdx[0]), inflightSlot, states[0], nullptr, 0);
+                if (watchdog) watchdog->beat("RunPipelinePingPong");
             }
 
             // Steady-state Ping-Pong: overlap StageTail(inflight) with Stage0(next).
@@ -859,6 +866,9 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
             if (!v || !*v) return true;
             return (*v == '1' || *v == 't' || *v == 'T' || *v == 'y' || *v == 'Y');
         }();
+        static const double s_watchdog_s = static_cast<double>(
+            aila::env::read_int_raw("AILA_GPU_WATCHDOG_S", 0));
+        aila::base::GpuWatchdog watchdog("scheduler", s_watchdog_s);
         for (;;) {
             bool wasActive = false;
             {
@@ -975,11 +985,19 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
                     usePpPingPong = !usePpSpecPingPong && current.front()->request->SupportsPipelinePingPong();
                 }
             }
-            const uint64_t completed = current.size() == 1
-                ? (RunOne(current.front()) ? uint64_t{1} : uint64_t{0})
-                : (usePpSpecPingPong ? RunPipelineSpecPingPong(current)
-                                     : (usePpPingPong ? RunPipelinePingPong(current)
-                                                      : static_cast<uint64_t>(RunBatch(current))));
+            const char* wdStage = current.size() == 1
+                ? "RunOne"
+                : (usePpSpecPingPong ? "RunPipelineSpecPingPong"
+                                     : (usePpPingPong ? "RunPipelinePingPong" : "RunBatch"));
+            uint64_t completed = 0;
+            {
+                aila::base::GpuWatchdog::ScopedActive wdGuard(watchdog, wdStage);
+                completed = current.size() == 1
+                    ? (RunOne(current.front()) ? uint64_t{1} : uint64_t{0})
+                    : (usePpSpecPingPong ? RunPipelineSpecPingPong(current, &watchdog)
+                                         : (usePpPingPong ? RunPipelinePingPong(current, &watchdog)
+                                                          : static_cast<uint64_t>(RunBatch(current))));
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (wasActive) {

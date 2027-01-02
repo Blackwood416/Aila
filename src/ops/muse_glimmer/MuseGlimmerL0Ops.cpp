@@ -1,10 +1,12 @@
 #include "MuseGlimmerL0Ops.hpp"
+#include "base/EnvUtils.hpp"
 
 #include <aurex/ops.hpp>
 #include <sycl/ext/oneapi/group_local_memory.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -61,6 +63,12 @@ ze_kernel_handle_t get_or_load_mg_kernel(aurex::Context& actx, const char* name,
     }
     ze_kernel_properties_t props{ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES};
     mg_l0_check(zeKernelGetProperties(zk, &props), "zeKernelGetProperties");
+    if (aila::env::read_flag("AILA_L0_PROPS", false) ||
+        props.spillMemSize != 0 || props.privateMemSize != 0) {
+        std::fprintf(stderr, "[L0 %s] args=%u spill=%u priv=%u%s\n",
+                     name, props.numKernelArgs, props.spillMemSize, props.privateMemSize,
+                     (props.spillMemSize != 0 || props.privateMemSize != 0) ? " [WARN: SPILL/PRIV]" : "");
+    }
     if (props.numKernelArgs != expected_args) {
         std::ostringstream oss;
         oss << "MuseGlimmerL0Ops: ABI mismatch for " << name
