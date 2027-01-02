@@ -4369,6 +4369,72 @@ void TestSessionStateStoreAndPolicies() {
     Expect(clearedPinned.evictedCount == 1 && store.ListEntries().empty(),
            "Clear(All, true) must remove pinned entries");
 
+    // 6. Hardening regressions: DiskReadLease defers unlink while reader holds match,
+    //    DemoteDiskBackedRam never deletes unflushed RAM entries, SetPinned persists across restart,
+    //    and orphan .state/.tmp files are reclaimed on startup scan.
+    {
+        std::vector<int32_t> toksA(32, 77);
+        auto bytesA = makeValidEnvelope(toksA, aila::state::StateTruncationMode::Arbitrary, {}, std::string(2048, 'X'));
+        StateStoreRequest reqA;
+        reqA.fingerprint = fp;
+        reqA.tokens = toksA;
+        reqA.truncationMode = aila::state::StateTruncationMode::Arbitrary;
+        reqA.priority = StateEntryPriority::Normal;
+        reqA.forcePersistToDisk = true;
+        const uint64_t idA = store.StoreRam(reqA, bytesA);
+        store.WaitDiskIdle();
+        Expect(store.SetPinned(idA, true), "SetPinned(idA, true) must succeed");
+
+        // Hold a disk read lease via FindBestMatch, then evict while lease is held.
+        std::vector<int32_t> promptA = toksA;
+        promptA.push_back(9999);
+        auto leasedMatch = store.FindBestMatch(fp, promptA, {}, 1);
+        Expect(leasedMatch.has_value() && !leasedMatch->diskStatePath.empty(),
+               "Leased match must carry diskStatePath");
+        const fs::path leasedPath = leasedMatch->diskStatePath;
+        Expect(fs::exists(leasedPath), "Disk state file must exist before eviction");
+
+        // Reopen a second store on the same dir BEFORE evicting to verify SetPinned persistence + orphan cleanup.
+        const fs::path orphanState = leasedPath.parent_path() / "entry_999999.state";
+        {
+            std::ofstream ofs(orphanState, std::ios::binary);
+            ofs << "orphan";
+        }
+        Expect(fs::exists(orphanState), "Orphan file created");
+        {
+            SessionStateStore reloaded(cfg);
+            const auto list = reloaded.ListEntries();
+            Expect(list.size() == 1 && list[0].id == idA && list[0].pinned,
+                   "SetPinned must persist into .meta and survive reload");
+            Expect(!fs::exists(orphanState), "ScanDiskLocked must reclaim orphan .state files");
+        }
+
+        // Now evict idA on primary store while leasedMatch is still alive -> file must remain readable!
+        Expect(store.Evict(idA, true), "Evict(idA, true) must succeed");
+        Expect(fs::exists(leasedPath), "DiskReadLease must defer file deletion while match is in use");
+        leasedMatch.reset();
+        Expect(!fs::exists(leasedPath), "Releasing last DiskReadLease must delete deferred file");
+
+        // DemoteDiskBackedRam must NOT delete RAM-only entries when disk is disabled.
+        StateCacheConfig ramOnlyCfg = cfg;
+        ramOnlyCfg.diskBytes = 0;
+        SessionStateStore ramOnlyStore(ramOnlyCfg);
+        StateStoreRequest reqB;
+        reqB.fingerprint = fp;
+        reqB.tokens = toksA;
+        reqB.truncationMode = aila::state::StateTruncationMode::Arbitrary;
+        reqB.priority = StateEntryPriority::YieldPreserved;
+        const uint64_t idB = ramOnlyStore.StoreRam(reqB, bytesA);
+        Expect(idB != 0, "RAM-only store must admit YieldPreserved entry");
+        const auto demoted = ramOnlyStore.DemoteDiskBackedRam();
+        Expect(demoted.evictedCount == 0 && ramOnlyStore.ListEntries().size() == 1,
+               "DemoteDiskBackedRam must never discard entries that are not durably on disk");
+    }
+
+    // 7. Security policy regression: DELETE /api/cache/entries must require CSRF validation.
+    Expect(IsStateChangingApiPath("/api/cache/entries"),
+           "/api/cache/entries must be protected by CSRF state-changing policy");
+
     fs::remove_all(tmpDir, ec);
 }
 
@@ -4503,6 +4569,77 @@ void TestRuntimeLifecycleController() {
         const auto ensure = ctrl.EnsureActiveForRequest(std::chrono::milliseconds(5000));
         Expect(ensure.outcome == EnsureActiveOutcome::Ready && ctrl.StateFast() == RuntimePowerState::Active,
                "Auto-resume must transparently wake runtime when auto_resume=true and no lease is held");
+    }
+
+    // 7. Hardening regressions: monotonic Lease TTL auto-unblock, epoch timestamps,
+    //    default auto_resume=false when reason is set, repeat-yield cannot weaken lease,
+    //    L1->L2 upgrade failure rolls back to Suspended, and throwing hook never wedges state machine.
+    {
+        YieldRequest reqReason;
+        reqReason.level = YieldLevel::FullVramYield;
+        reqReason.reason = "comfyui_ttl_test";
+        reqReason.leaseTtlMs = 80; // Very short TTL to verify steady_clock unblock
+        const auto yr = ctrl.YieldRuntime(reqReason);
+        Expect(yr.ok && !yr.status.autoResume && yr.status.suspendedAtMs > 1700000000000ull &&
+               yr.status.leaseExpiresAtMs >= yr.status.suspendedAtMs,
+               "Reason-bearing yield must default auto_resume=false and report Unix epoch timestamps");
+        Expect(ctrl.IsAutoResumeBlocked(), "Lease must block auto-resume before TTL expires");
+
+        // Repeat yield trying to relax auto_resume=true must be rejected with 409 lease_held.
+        YieldRequest weakenReq;
+        weakenReq.level = YieldLevel::FullVramYield;
+        weakenReq.autoResume = true;
+        const auto wr = ctrl.YieldRuntime(weakenReq);
+        Expect(!wr.ok && wr.httpStatus == 409 && wr.errorCode == "lease_held",
+               "Repeat yield must not weaken an active blocking lease");
+
+        // Wait for short TTL to expire -> IsAutoResumeBlocked() must flip false!
+        std::this_thread::sleep_for(std::chrono::milliseconds(110));
+        Expect(!ctrl.IsAutoResumeBlocked(), "Expired TTL lease must unblock auto-resume");
+        const auto ensureAfterTtl = ctrl.EnsureActiveForRequest(std::chrono::milliseconds(5000));
+        Expect(ensureAfterTtl.outcome == EnsureActiveOutcome::Ready && ctrl.StateFast() == RuntimePowerState::Active,
+               "Auto-resume must wake runtime once lease TTL expires");
+
+        // L1 -> L2 upgrade preserve failure must roll back to Suspended (not Active).
+        YieldRequest l1Req;
+        l1Req.level = YieldLevel::KvOnly;
+        l1Req.autoResume = true;
+        Expect(ctrl.YieldRuntime(l1Req).ok, "L1 yield must succeed");
+        auto failHooks = hooks;
+        failHooks.preserveSessions = [](const YieldRequest&) {
+            SessionPreserveSummary s;
+            s.errorMessage = "simulated_preserve_err";
+            return s;
+        };
+        ctrl.SetHooks(failHooks);
+        YieldRequest l2FailReq;
+        l2FailReq.level = YieldLevel::FullVramYield;
+        const auto l2FailRes = ctrl.YieldRuntime(l2FailReq);
+        Expect(!l2FailRes.ok && ctrl.StateFast() == RuntimePowerState::Suspended,
+               "Failed L1->L2 upgrade must roll back to Suspended instead of Active");
+
+        // Throwing hook during Resume must transition cleanly to Failed (never wedged in Resuming).
+        auto throwHooks = hooks;
+        throwHooks.respawnWorkers = [](YieldLevel, YieldScope, RestoreSessionPolicy, size_t&, std::string&) -> bool {
+            throw std::runtime_error("boom_respawn");
+        };
+        ctrl.SetHooks(throwHooks);
+        bool threw = false;
+        try {
+            (void)ctrl.Resume(ResumeRequest{});
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Expect(threw && ctrl.StateFast() == RuntimePowerState::Failed,
+               "Throwing hook during Resume must transition cleanly to Failed instead of wedging");
+
+        // Recovery with force=true after restoring healthy hooks must succeed.
+        ctrl.SetHooks(hooks);
+        ResumeRequest forceReq;
+        forceReq.force = true;
+        const auto recRes = ctrl.Resume(forceReq);
+        Expect(recRes.ok && ctrl.StateFast() == RuntimePowerState::Active,
+               "Force resume after Failed state must recover cleanly");
     }
 }
 

@@ -3,6 +3,7 @@
 #include "base/Profiling.hpp"
 
 #include <algorithm>
+#include <unordered_set>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -59,11 +60,23 @@ bool AtomicRenameReplace(const std::filesystem::path& src, const std::filesystem
     std::filesystem::remove(dst, rmEc);
     ec.clear();
     std::filesystem::rename(src, dst, ec);
-    if (ec) {
-        std::filesystem::remove(src, rmEc);
-        return false;
+    if (!ec) return true;
+    // Cross-volume (EXDEV) fallback: copy to sibling tmp on destination filesystem, then rename.
+    auto copyTmp = dst;
+    copyTmp += ".xdev.tmp";
+    std::error_code cpEc;
+    std::filesystem::copy_file(src, copyTmp, std::filesystem::copy_options::overwrite_existing, cpEc);
+    if (!cpEc) {
+        ec.clear();
+        std::filesystem::rename(copyTmp, dst, ec);
+        if (!ec) {
+            std::filesystem::remove(src, rmEc);
+            return true;
+        }
+        std::filesystem::remove(copyTmp, rmEc);
     }
-    return true;
+    std::filesystem::remove(src, rmEc);
+    return false;
 }
 
 uint64_t HashFileFastChecksum(const std::filesystem::path& path, size_t* outSize = nullptr) {
@@ -181,7 +194,96 @@ size_t SessionStateStore::ComputeUsablePrefix(
     return 0;
 }
 
-SessionStateStore::SessionStateStore(StateCacheConfig config) {
+struct SessionStateStore::FileLeaseRegistry {
+    std::mutex mtx;
+    std::unordered_map<std::string, size_t> activeReads;
+    std::unordered_map<std::string, std::filesystem::path> deferredDeletes;
+
+    void TryFlushDeferredLocked() {
+        for (auto it = deferredDeletes.begin(); it != deferredDeletes.end();) {
+            if (activeReads.find(it->first) != activeReads.end()) {
+                ++it;
+                continue;
+            }
+            std::error_code ec;
+            const bool removed = std::filesystem::remove(it->second, ec);
+            if (removed || !std::filesystem::exists(it->second, ec)) {
+                it = deferredDeletes.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+};
+
+void SessionStateStore::DeleteOrDeferFiles(const std::vector<std::filesystem::path>& paths) {
+    if (!fileLeases_) {
+        DeleteFiles(paths);
+        return;
+    }
+    std::vector<std::filesystem::path> immediate;
+    {
+        std::lock_guard<std::mutex> lock(fileLeases_->mtx);
+        fileLeases_->TryFlushDeferredLocked();
+        for (const auto& p : paths) {
+            if (p.empty()) continue;
+            const std::string key = p.u8string();
+            if (fileLeases_->activeReads.find(key) != fileLeases_->activeReads.end()) {
+                fileLeases_->deferredDeletes[key] = p;
+            } else {
+                immediate.push_back(p);
+            }
+        }
+    }
+    for (const auto& p : immediate) {
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+        if (ec && std::filesystem::exists(p, ec)) {
+            std::lock_guard<std::mutex> lock(fileLeases_->mtx);
+            fileLeases_->deferredDeletes[p.u8string()] = p;
+        }
+    }
+}
+
+std::shared_ptr<void> SessionStateStore::AcquireDiskReadLease(const std::filesystem::path& statePath) {
+    if (!fileLeases_ || statePath.empty()) return nullptr;
+    const std::string key = statePath.u8string();
+    auto reg = fileLeases_;
+    {
+        std::lock_guard<std::mutex> lock(reg->mtx);
+        ++reg->activeReads[key];
+    }
+    return std::shared_ptr<void>(nullptr, [reg, key](void*) {
+        std::filesystem::path toRemove;
+        {
+            std::lock_guard<std::mutex> lock(reg->mtx);
+            auto it = reg->activeReads.find(key);
+            if (it != reg->activeReads.end()) {
+                if (it->second <= 1) {
+                    reg->activeReads.erase(it);
+                    auto dit = reg->deferredDeletes.find(key);
+                    if (dit != reg->deferredDeletes.end()) {
+                        toRemove = dit->second;
+                        reg->deferredDeletes.erase(dit);
+                    }
+                } else {
+                    --it->second;
+                }
+            }
+        }
+        if (!toRemove.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(toRemove, ec);
+            if (ec && std::filesystem::exists(toRemove, ec)) {
+                std::lock_guard<std::mutex> lock(reg->mtx);
+                reg->deferredDeletes[key] = toRemove;
+            }
+        }
+    });
+}
+
+SessionStateStore::SessionStateStore(StateCacheConfig config)
+    : fileLeases_(std::make_shared<FileLeaseRegistry>()) {
     Configure(std::move(config));
 }
 
@@ -198,7 +300,10 @@ SessionStateStore::~SessionStateStore() {
 }
 
 void SessionStateStore::EnsureDiskThreadStarted() {
-    if (!config_.enabled || config_.diskBytes == 0 || config_.diskDir.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!config_.enabled || config_.diskBytes == 0 || config_.diskDir.empty()) return;
+    }
     std::lock_guard<std::mutex> lock(diskMutex_);
     if (diskThreadStarted_) return;
     diskStop_ = false;
@@ -215,6 +320,7 @@ void SessionStateStore::Configure(StateCacheConfig config) {
     std::vector<std::filesystem::path> filesToDelete;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        ++storeGeneration_;
         config_ = std::move(config);
         entries_.clear();
         frequency_.clear();
@@ -229,7 +335,7 @@ void SessionStateStore::Configure(StateCacheConfig config) {
             if (!ec) ScanDiskLocked(filesToDelete);
         }
     }
-    DeleteFiles(filesToDelete);
+    DeleteOrDeferFiles(filesToDelete);
     EnsureDiskThreadStarted();
 }
 
@@ -521,11 +627,13 @@ uint64_t SessionStateStore::StoreRam(StateStoreRequest req,
 
         // Lineage deduplication (preserve pinned entries; supersede strictly shorter unpinned ancestors).
         bool redundant = false;
+        bool inheritedPinned = false;
         std::vector<uint64_t> replaceIds;
         for (const auto& [id, entry] : entries_) {
             if (entry.fingerprint != req.fingerprint) continue;
             if (entry.imageSpans.size() != req.imageSpans.size()) continue;
             if (entry.tokens == req.tokens) {
+                if (entry.pinned) inheritedPinned = true;
                 replaceIds.push_back(id);
                 continue;
             }
@@ -541,84 +649,88 @@ uint64_t SessionStateStore::StoreRam(StateStoreRequest req,
             }
         }
         if (redundant) {
-            DeleteFiles(filesToDelete);
             ++stats_.spillsRejected;
-            return 0;
-        }
-        for (uint64_t rid : replaceIds) {
-            auto old = entries_.find(rid);
-            if (old != entries_.end()) EraseEntryLocked(old, filesToDelete);
-        }
+        } else {
+            const StateEntryPriority effectivePrio = (inheritedPinned && req.priority != StateEntryPriority::YieldPreserved)
+                ? StateEntryPriority::Pinned : req.priority;
+            const int inRank = IncomingPriorityRank(req.tokens.size(), effectivePrio, config_.protectTokens);
+            const double inDensity = IncomingDensity(req.tokens.size(), payloadBytes, hits, effectivePrio);
+            const bool canFitRam = req.keepInRam && config_.ramBytes >= payloadBytes;
+            const bool diskEligible = config_.diskBytes > 0 && !config_.diskDir.empty() &&
+                payloadBytes <= config_.diskBytes &&
+                (req.forcePersistToDisk || effectivePrio == StateEntryPriority::YieldPreserved ||
+                 inheritedPinned || req.tokens.size() >= config_.diskMinTokens);
+            if (!canFitRam && !diskEligible) {
+                ++stats_.spillsRejected;
+            } else {
+                for (uint64_t rid : replaceIds) {
+                    auto old = entries_.find(rid);
+                    if (old != entries_.end()) EraseEntryLocked(old, filesToDelete);
+                }
+                const bool ramAdmitted = canFitRam &&
+                    AdmitRamLocked(payloadBytes, inRank, inDensity, filesToDelete);
+                const bool diskAdmitted = diskEligible &&
+                    ReserveDiskLocked(payloadBytes, inRank, inDensity, filesToDelete);
 
-        const int inRank = IncomingPriorityRank(req.tokens.size(), req.priority, config_.protectTokens);
-        const double inDensity = IncomingDensity(req.tokens.size(), payloadBytes, hits, req.priority);
-        const bool ramAdmitted = req.keepInRam && config_.ramBytes >= payloadBytes &&
-            AdmitRamLocked(payloadBytes, inRank, inDensity, filesToDelete);
-        const bool diskEligible = config_.diskBytes > 0 && !config_.diskDir.empty() &&
-            payloadBytes <= config_.diskBytes &&
-            (req.forcePersistToDisk || req.priority == StateEntryPriority::YieldPreserved ||
-             req.tokens.size() >= config_.diskMinTokens);
-        const bool diskAdmitted = diskEligible &&
-            ReserveDiskLocked(payloadBytes, inRank, inDensity, filesToDelete);
+                if (!ramAdmitted && !diskAdmitted) {
+                    ++stats_.spillsRejected;
+                } else {
+                    Entry entry;
+                    entry.id = nextId_++;
+                    entry.fingerprint = std::move(req.fingerprint);
+                    entry.blockHashes = ComputeBlockHashes(req.tokens);
+                    entry.tokens = std::move(req.tokens);
+                    entry.imageSpans = std::move(req.imageSpans);
+                    entry.truncationMode = req.truncationMode;
+                    entry.checkpointLengths = std::move(req.checkpointLengths);
+                    entry.priority = effectivePrio;
+                    entry.pinned = inheritedPinned || (effectivePrio == StateEntryPriority::Pinned);
+                    entry.yieldPreserved = (effectivePrio == StateEntryPriority::YieldPreserved);
+                    entry.hasDraftState = req.hasDraftState;
+                    entry.payloadBytes = payloadBytes;
+                    entry.payloadChecksum = payloadChecksum;
+                    entry.ramBytes = ramAdmitted ? bytes : nullptr;
+                    entry.diskWritePending = diskAdmitted;
+                    entry.lastUsedSeq = ++useSeq_;
+                    entry.hitCount = hits;
+                    entry.createdAtMs = nowMs;
+                    entry.contentKey = contentKey;
+                    if (ramAdmitted) ramBytesUsed_ += payloadBytes;
+                    resultId = entry.id;
 
-        if (!ramAdmitted && !diskAdmitted) {
-            DeleteFiles(filesToDelete);
-            ++stats_.spillsRejected;
-            return 0;
+                    if (diskAdmitted) {
+                        const auto fpDir = config_.diskDir / FingerprintDirName(entry.fingerprint);
+                        diskJob.id = entry.id;
+                        diskJob.fingerprint = entry.fingerprint;
+                        diskJob.tokens = entry.tokens;
+                        diskJob.imageSpans = entry.imageSpans;
+                        diskJob.truncationMode = entry.truncationMode;
+                        diskJob.checkpointLengths = entry.checkpointLengths;
+                        diskJob.priority = entry.priority;
+                        diskJob.pinned = entry.pinned;
+                        diskJob.yieldPreserved = entry.yieldPreserved;
+                        diskJob.hasDraftState = entry.hasDraftState;
+                        diskJob.bytes = bytes;
+                        diskJob.payloadBytes = payloadBytes;
+                        diskJob.payloadChecksum = payloadChecksum;
+                        diskJob.createdAtMs = nowMs;
+                        diskJob.stateFinalPath = fpDir / StateFileName(entry.id);
+                        diskJob.stateTmpPath = diskJob.stateFinalPath;
+                        diskJob.stateTmpPath += ".tmp";
+                        diskJob.metaFinalPath = fpDir / MetaFileName(entry.id);
+                        diskJob.metaTmpPath = diskJob.metaFinalPath;
+                        diskJob.metaTmpPath += ".tmp";
+                        diskPendingBytes_ += payloadBytes;
+                        scheduleDisk = true;
+                    }
+                    entries_.emplace(entry.id, std::move(entry));
+                    ++stats_.spillsStored;
+                }
+            }
         }
-
-        Entry entry;
-        entry.id = nextId_++;
-        entry.fingerprint = std::move(req.fingerprint);
-        entry.blockHashes = ComputeBlockHashes(req.tokens);
-        entry.tokens = std::move(req.tokens);
-        entry.imageSpans = std::move(req.imageSpans);
-        entry.truncationMode = req.truncationMode;
-        entry.checkpointLengths = std::move(req.checkpointLengths);
-        entry.priority = req.priority;
-        entry.pinned = (req.priority == StateEntryPriority::Pinned);
-        entry.yieldPreserved = (req.priority == StateEntryPriority::YieldPreserved);
-        entry.hasDraftState = req.hasDraftState;
-        entry.payloadBytes = payloadBytes;
-        entry.payloadChecksum = payloadChecksum;
-        entry.ramBytes = ramAdmitted ? bytes : nullptr;
-        entry.lastUsedSeq = ++useSeq_;
-        entry.hitCount = hits;
-        entry.createdAtMs = nowMs;
-        entry.contentKey = contentKey;
-        if (ramAdmitted) ramBytesUsed_ += payloadBytes;
-        resultId = entry.id;
-
-        if (diskAdmitted) {
-            const auto fpDir = config_.diskDir / FingerprintDirName(entry.fingerprint);
-            diskJob.id = entry.id;
-            diskJob.fingerprint = entry.fingerprint;
-            diskJob.tokens = entry.tokens;
-            diskJob.imageSpans = entry.imageSpans;
-            diskJob.truncationMode = entry.truncationMode;
-            diskJob.checkpointLengths = entry.checkpointLengths;
-            diskJob.priority = entry.priority;
-            diskJob.pinned = entry.pinned;
-            diskJob.yieldPreserved = entry.yieldPreserved;
-            diskJob.hasDraftState = entry.hasDraftState;
-            diskJob.bytes = bytes;
-            diskJob.payloadBytes = payloadBytes;
-            diskJob.payloadChecksum = payloadChecksum;
-            diskJob.createdAtMs = nowMs;
-            diskJob.stateFinalPath = fpDir / StateFileName(entry.id);
-            diskJob.stateTmpPath = diskJob.stateFinalPath;
-            diskJob.stateTmpPath += ".tmp";
-            diskJob.metaFinalPath = fpDir / MetaFileName(entry.id);
-            diskJob.metaTmpPath = diskJob.metaFinalPath;
-            diskJob.metaTmpPath += ".tmp";
-            diskPendingBytes_ += payloadBytes;
-            scheduleDisk = true;
-        }
-        entries_.emplace(entry.id, std::move(entry));
-        ++stats_.spillsStored;
     }
 
-    DeleteFiles(filesToDelete);
+    DeleteOrDeferFiles(filesToDelete);
     if (scheduleDisk) {
         EnsureDiskThreadStarted();
         {
@@ -660,6 +772,9 @@ uint64_t SessionStateStore::AdoptStagedFile(StateStoreRequest req,
 
     std::vector<std::filesystem::path> filesToDelete;
     uint64_t entryId = 0;
+    uint64_t adoptGen = 0;
+    bool adoptPinned = false;
+    StateEntryPriority adoptPriority = req.priority;
     std::filesystem::path finalStatePath;
     std::filesystem::path metaTmpPath;
     std::filesystem::path finalMetaPath;
@@ -674,29 +789,28 @@ uint64_t SessionStateStore::AdoptStagedFile(StateStoreRequest req,
             CleanupExpiredLocked(nowMs, filesToDelete);
             const uint64_t contentKey = ContentKey(req.tokens);
             const uint32_t hits = FrequencyForLocked(contentKey);
-            const int inRank = IncomingPriorityRank(req.tokens.size(), req.priority, config_.protectTokens);
-            const double inDensity = IncomingDensity(req.tokens.size(), payloadBytes, hits, req.priority);
-
-            // Replace exact/shorter unpinned ancestors.
-            std::vector<uint64_t> replaceIds;
+            bool inheritedPinned = false;
             for (const auto& [id, e] : entries_) {
-                if (e.fingerprint != req.fingerprint) continue;
-                if (e.tokens == req.tokens ||
-                    (!e.pinned && !e.yieldPreserved && e.tokens.size() < req.tokens.size() &&
-                     std::equal(e.tokens.begin(), e.tokens.end(), req.tokens.begin()))) {
-                    replaceIds.push_back(id);
+                (void)id;
+                if (e.fingerprint == req.fingerprint && e.tokens == req.tokens && e.pinned) {
+                    inheritedPinned = true;
+                    break;
                 }
             }
-            for (uint64_t rid : replaceIds) {
-                auto old = entries_.find(rid);
-                if (old != entries_.end()) EraseEntryLocked(old, filesToDelete);
-            }
+            const StateEntryPriority effPrio = (inheritedPinned && req.priority != StateEntryPriority::YieldPreserved)
+                ? StateEntryPriority::Pinned : req.priority;
+            const int effRank = IncomingPriorityRank(req.tokens.size(), effPrio, config_.protectTokens);
+            const double effDensity = IncomingDensity(req.tokens.size(), payloadBytes, hits, effPrio);
 
-            if (!ReserveDiskLocked(payloadBytes, inRank, inDensity, filesToDelete)) {
+            if (!ReserveDiskLocked(payloadBytes, effRank, effDensity, filesToDelete)) {
                 filesToDelete.push_back(stagingFilePath);
                 ++stats_.spillsRejected;
             } else {
                 entryId = nextId_++;
+                diskPendingBytes_ += payloadBytes;
+                adoptGen = storeGeneration_;
+                adoptPinned = inheritedPinned || (effPrio == StateEntryPriority::Pinned);
+                adoptPriority = effPrio;
                 const auto fpDir = config_.diskDir / FingerprintDirName(req.fingerprint);
                 std::error_code ec;
                 std::filesystem::create_directories(fpDir, ec);
@@ -707,53 +821,79 @@ uint64_t SessionStateStore::AdoptStagedFile(StateStoreRequest req,
             }
         }
     }
-    DeleteFiles(filesToDelete);
+    DeleteOrDeferFiles(filesToDelete);
     if (entryId == 0) return 0;
 
     if (!AtomicRenameReplace(stagingFilePath, finalStatePath) ||
         !WriteMetaFileAtomic(metaTmpPath, finalMetaPath, entryId, req.fingerprint, req.tokens,
                              req.imageSpans, req.truncationMode, req.checkpointLengths,
-                             req.priority, req.priority == StateEntryPriority::Pinned,
-                             req.priority == StateEntryPriority::YieldPreserved,
+                             adoptPriority, adoptPinned,
+                             adoptPriority == StateEntryPriority::YieldPreserved,
                              req.hasDraftState, payloadBytes, checksum, nowMs)) {
-        std::error_code ec;
-        std::filesystem::remove(finalStatePath, ec);
-        std::filesystem::remove(metaTmpPath, ec);
-        std::filesystem::remove(finalMetaPath, ec);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            diskPendingBytes_ -= (std::min)(diskPendingBytes_, payloadBytes);
+        }
+        DeleteOrDeferFiles({finalStatePath, metaTmpPath, finalMetaPath});
         NoteSpillFailure();
         return 0;
     }
 
+    std::vector<std::filesystem::path> postFilesToDelete;
+    bool committed = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        Entry entry;
-        entry.id = entryId;
-        entry.fingerprint = std::move(req.fingerprint);
-        entry.blockHashes = ComputeBlockHashes(req.tokens);
-        entry.tokens = std::move(req.tokens);
-        entry.imageSpans = std::move(req.imageSpans);
-        entry.truncationMode = req.truncationMode;
-        entry.checkpointLengths = std::move(req.checkpointLengths);
-        entry.priority = req.priority;
-        entry.pinned = (req.priority == StateEntryPriority::Pinned);
-        entry.yieldPreserved = (req.priority == StateEntryPriority::YieldPreserved);
-        entry.hasDraftState = req.hasDraftState;
-        entry.onDisk = true;
-        entry.diskStatePath = finalStatePath;
-        entry.diskMetaPath = finalMetaPath;
-        entry.payloadBytes = payloadBytes;
-        entry.payloadChecksum = checksum;
-        entry.lastUsedSeq = ++useSeq_;
-        entry.contentKey = ContentKey(entry.tokens);
-        entry.hitCount = FrequencyForLocked(entry.contentKey);
-        entry.createdAtMs = nowMs;
-        diskBytesUsed_ += payloadBytes;
-        entries_.emplace(entry.id, std::move(entry));
-        ++stats_.spillsStored;
-        ++stats_.directFileSpills;
-        ++stats_.diskWrites;
+        diskPendingBytes_ -= (std::min)(diskPendingBytes_, payloadBytes);
+        if (adoptGen != storeGeneration_ || !config_.enabled) {
+            postFilesToDelete.push_back(finalStatePath);
+            postFilesToDelete.push_back(finalMetaPath);
+        } else {
+            std::vector<uint64_t> replaceIds;
+            for (const auto& [id, e] : entries_) {
+                if (e.fingerprint != req.fingerprint) continue;
+                if (e.tokens == req.tokens) {
+                    if (e.pinned) adoptPinned = true;
+                    replaceIds.push_back(id);
+                } else if (!e.pinned && !e.yieldPreserved && e.tokens.size() < req.tokens.size() &&
+                           std::equal(e.tokens.begin(), e.tokens.end(), req.tokens.begin())) {
+                    replaceIds.push_back(id);
+                }
+            }
+            for (uint64_t rid : replaceIds) {
+                auto old = entries_.find(rid);
+                if (old != entries_.end()) EraseEntryLocked(old, postFilesToDelete);
+            }
+            Entry entry;
+            entry.id = entryId;
+            entry.fingerprint = std::move(req.fingerprint);
+            entry.blockHashes = ComputeBlockHashes(req.tokens);
+            entry.tokens = std::move(req.tokens);
+            entry.imageSpans = std::move(req.imageSpans);
+            entry.truncationMode = req.truncationMode;
+            entry.checkpointLengths = std::move(req.checkpointLengths);
+            entry.priority = adoptPriority;
+            entry.pinned = adoptPinned;
+            entry.yieldPreserved = (adoptPriority == StateEntryPriority::YieldPreserved);
+            entry.hasDraftState = req.hasDraftState;
+            entry.onDisk = true;
+            entry.diskStatePath = finalStatePath;
+            entry.diskMetaPath = finalMetaPath;
+            entry.payloadBytes = payloadBytes;
+            entry.payloadChecksum = checksum;
+            entry.lastUsedSeq = ++useSeq_;
+            entry.contentKey = ContentKey(entry.tokens);
+            entry.hitCount = FrequencyForLocked(entry.contentKey);
+            entry.createdAtMs = nowMs;
+            diskBytesUsed_ += payloadBytes;
+            entries_.emplace(entry.id, std::move(entry));
+            ++stats_.spillsStored;
+            ++stats_.directFileSpills;
+            ++stats_.diskWrites;
+            committed = true;
+        }
     }
-    return entryId;
+    DeleteOrDeferFiles(postFilesToDelete);
+    return committed ? entryId : 0;
 }
 
 std::optional<StateCacheMatch> SessionStateStore::FindBestMatch(
@@ -847,6 +987,9 @@ std::optional<StateCacheMatch> SessionStateStore::FindBestMatch(
                 m.checkpointLengths = e.checkpointLengths;
                 m.ramBytes = e.ramBytes; // Non-destructive shared ownership!
                 m.diskStatePath = e.onDisk ? e.diskStatePath : std::filesystem::path{};
+                if (e.onDisk && !e.diskStatePath.empty()) {
+                    m.diskReadLease = AcquireDiskReadLease(e.diskStatePath);
+                }
                 m.payloadBytes = e.payloadBytes;
                 m.usablePrefix = bestUsable;
                 m.exactPrefix = bestExact;
@@ -858,7 +1001,7 @@ std::optional<StateCacheMatch> SessionStateStore::FindBestMatch(
         }
     }
 
-    DeleteFiles(filesToDelete);
+    DeleteOrDeferFiles(filesToDelete);
     return result;
 }
 
@@ -912,7 +1055,7 @@ std::shared_ptr<const std::vector<uint8_t>> SessionStateStore::LoadVerifiedBytes
             auto it = entries_.find(match.id);
             if (it != entries_.end()) EraseEntryLocked(it, badFiles);
         }
-        DeleteFiles(badFiles);
+        DeleteOrDeferFiles(badFiles);
         return nullptr;
     }
 
@@ -931,7 +1074,7 @@ std::shared_ptr<const std::vector<uint8_t>> SessionStateStore::LoadVerifiedBytes
             }
         }
     }
-    DeleteFiles(evictedFiles);
+    DeleteOrDeferFiles(evictedFiles);
     return buf;
 }
 
@@ -963,6 +1106,9 @@ std::vector<StateCacheMatch> SessionStateStore::ListYieldPreserved(
         m.checkpointLengths = e->checkpointLengths;
         m.ramBytes = e->ramBytes;
         m.diskStatePath = e->onDisk ? e->diskStatePath : std::filesystem::path{};
+        if (e->onDisk && !e->diskStatePath.empty()) {
+            m.diskReadLease = AcquireDiskReadLease(e->diskStatePath);
+        }
         m.payloadBytes = e->payloadBytes;
         m.usablePrefix = e->tokens.size();
         m.exactPrefix = true;
@@ -1021,18 +1167,63 @@ std::vector<StateCacheEntryView> SessionStateStore::ListEntries() const {
 }
 
 bool SessionStateStore::SetPinned(uint64_t id, bool pinned) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = entries_.find(id);
-    if (it == entries_.end()) return false;
-    it->second.pinned = pinned;
-    if (pinned) {
-        it->second.priority = it->second.yieldPreserved
-            ? StateEntryPriority::YieldPreserved
-            : StateEntryPriority::Pinned;
-    } else if (!it->second.yieldPreserved) {
-        it->second.priority = it->second.tokens.size() >= config_.protectTokens
-            ? StateEntryPriority::LongConversation
-            : StateEntryPriority::Normal;
+    struct MetaRewrite {
+        bool needed = false;
+        std::filesystem::path metaFinal;
+        std::filesystem::path metaTmp;
+        uint64_t id = 0;
+        std::string fingerprint;
+        std::vector<int32_t> tokens;
+        std::vector<VisionTokenSpan> spans;
+        aila::state::StateTruncationMode truncMode = aila::state::StateTruncationMode::ExactOnly;
+        std::vector<uint32_t> checkpoints;
+        StateEntryPriority priority = StateEntryPriority::Normal;
+        bool pinned = false;
+        bool yieldPreserved = false;
+        bool hasDraftState = false;
+        size_t payloadBytes = 0;
+        uint64_t payloadChecksum = 0;
+        uint64_t createdAtMs = 0;
+    } rw;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = entries_.find(id);
+        if (it == entries_.end()) return false;
+        it->second.pinned = pinned;
+        if (pinned) {
+            it->second.priority = it->second.yieldPreserved
+                ? StateEntryPriority::YieldPreserved
+                : StateEntryPriority::Pinned;
+        } else if (!it->second.yieldPreserved) {
+            it->second.priority = it->second.tokens.size() >= config_.protectTokens
+                ? StateEntryPriority::LongConversation
+                : StateEntryPriority::Normal;
+        }
+        if (it->second.onDisk && !it->second.diskMetaPath.empty()) {
+            rw.needed = true;
+            rw.metaFinal = it->second.diskMetaPath;
+            rw.metaTmp = it->second.diskMetaPath;
+            rw.metaTmp += ".pin.tmp";
+            rw.id = it->second.id;
+            rw.fingerprint = it->second.fingerprint;
+            rw.tokens = it->second.tokens;
+            rw.spans = it->second.imageSpans;
+            rw.truncMode = it->second.truncationMode;
+            rw.checkpoints = it->second.checkpointLengths;
+            rw.priority = it->second.priority;
+            rw.pinned = it->second.pinned;
+            rw.yieldPreserved = it->second.yieldPreserved;
+            rw.hasDraftState = it->second.hasDraftState;
+            rw.payloadBytes = it->second.payloadBytes;
+            rw.payloadChecksum = it->second.payloadChecksum;
+            rw.createdAtMs = it->second.createdAtMs;
+        }
+    }
+    if (rw.needed) {
+        (void)WriteMetaFileAtomic(rw.metaTmp, rw.metaFinal, rw.id, rw.fingerprint, rw.tokens,
+                                  rw.spans, rw.truncMode, rw.checkpoints, rw.priority, rw.pinned,
+                                  rw.yieldPreserved, rw.hasDraftState, rw.payloadBytes,
+                                  rw.payloadChecksum, rw.createdAtMs);
     }
     return true;
 }
@@ -1049,7 +1240,7 @@ bool SessionStateStore::Evict(uint64_t id, bool includePinned) {
             removed = true;
         }
     }
-    DeleteFiles(filesToDelete);
+    DeleteOrDeferFiles(filesToDelete);
     return removed;
 }
 
@@ -1061,6 +1252,9 @@ SessionStateStore::ClearResult SessionStateStore::Clear(StateClearScope scope, b
     ClearResult res;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (scope == StateClearScope::Disk || scope == StateClearScope::All) {
+            ++storeGeneration_;
+        }
         for (auto it = entries_.begin(); it != entries_.end();) {
             Entry& e = it->second;
             if (!includePinned && (e.pinned || e.yieldPreserved)) {
@@ -1100,7 +1294,21 @@ SessionStateStore::ClearResult SessionStateStore::Clear(StateClearScope scope, b
             }
         }
     }
-    DeleteFiles(filesToDelete);
+    DeleteOrDeferFiles(filesToDelete);
+    return res;
+}
+
+SessionStateStore::ClearResult SessionStateStore::DemoteDiskBackedRam() {
+    ClearResult res;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& [id, e] : entries_) {
+        (void)id;
+        if (!e.onDisk || !e.ramBytes) continue;
+        res.freedRamBytes += e.payloadBytes;
+        ramBytesUsed_ -= (std::min)(ramBytesUsed_, e.payloadBytes);
+        e.ramBytes.reset();
+        ++res.evictedCount;
+    }
     return res;
 }
 
@@ -1113,7 +1321,7 @@ SessionStateStore::FlushResult SessionStateStore::FlushAllToDisk(bool includeSho
         if (!config_.enabled || config_.diskBytes == 0 || config_.diskDir.empty()) return res;
         for (auto& [id, e] : entries_) {
             (void)id;
-            if (e.onDisk || !e.ramBytes) continue;
+            if (e.onDisk || e.diskWritePending || !e.ramBytes) continue;
             if (!includeShort && !e.pinned && !e.yieldPreserved && e.tokens.size() < config_.diskMinTokens) {
                 continue;
             }
@@ -1142,13 +1350,14 @@ SessionStateStore::FlushResult SessionStateStore::FlushAllToDisk(bool includeSho
             job.metaFinalPath = fpDir / MetaFileName(e.id);
             job.metaTmpPath = job.metaFinalPath;
             job.metaTmpPath += ".tmp";
+            e.diskWritePending = true;
             diskPendingBytes_ += e.payloadBytes;
             ++res.scheduledCount;
             res.flushedBytes += e.payloadBytes;
             jobs.push_back(std::move(job));
         }
     }
-    DeleteFiles(filesToDelete);
+    DeleteOrDeferFiles(filesToDelete);
     if (!jobs.empty()) {
         EnsureDiskThreadStarted();
         {
@@ -1197,8 +1406,8 @@ StateCacheStats SessionStateStore::Stats() const {
 }
 
 void SessionStateStore::WaitDiskIdle() {
-    if (!diskThreadStarted_) return;
     std::unique_lock<std::mutex> lock(diskMutex_);
+    if (!diskThreadStarted_) return;
     diskCv_.wait(lock, [&] { return diskQueue_.empty() && diskInFlight_ == 0; });
 }
 
@@ -1211,7 +1420,7 @@ size_t SessionStateStore::CleanupExpired() {
         CleanupExpiredLocked(NowMs(), filesToDelete);
         removed = static_cast<size_t>(stats_.ttlExpirations - before);
     }
-    DeleteFiles(filesToDelete);
+    DeleteOrDeferFiles(filesToDelete);
     return removed;
 }
 
@@ -1317,7 +1526,9 @@ bool SessionStateStore::ReadMetaFile(const std::filesystem::path& metaPath, Entr
     }
     if (id == 0 || payloadBytes == 0 || tokenCount == 0 || tokenCount > (8u << 20) ||
         ckCount > aila::state::kMaxEnvelopeCheckpoints || spanCount > 1024 ||
-        fpLen == 0 || fpLen > 4096) {
+        fpLen == 0 || fpLen > 4096 ||
+        truncMode > static_cast<uint8_t>(aila::state::StateTruncationMode::Checkpoints) ||
+        prio > static_cast<uint8_t>(StateEntryPriority::YieldPreserved)) {
         return false;
     }
     outEntry.id = id;
@@ -1337,6 +1548,12 @@ bool SessionStateStore::ReadMetaFile(const std::filesystem::path& metaPath, Entr
     outEntry.checkpointLengths.resize(ckCount);
     if (ckCount > 0 && !take(outEntry.checkpointLengths.data(), static_cast<size_t>(ckCount) * sizeof(uint32_t))) {
         return false;
+    }
+    for (size_t i = 0; i < outEntry.checkpointLengths.size(); ++i) {
+        if (outEntry.checkpointLengths[i] > tokenCount ||
+            (i > 0 && outEntry.checkpointLengths[i] <= outEntry.checkpointLengths[i - 1])) {
+            return false;
+        }
     }
     outEntry.imageSpans.clear();
     outEntry.imageSpans.reserve(spanCount);
@@ -1407,6 +1624,9 @@ void SessionStateStore::DiskWriterLoop() {
             std::lock_guard<std::mutex> lock(mutex_);
             diskPendingBytes_ -= (std::min)(diskPendingBytes_, job.payloadBytes);
             auto it = entries_.find(job.id);
+            if (it != entries_.end()) {
+                it->second.diskWritePending = false;
+            }
             if (!ok) {
                 ++stats_.diskWriteFailures;
                 deleteAfter.push_back(job.stateTmpPath);
@@ -1415,14 +1635,16 @@ void SessionStateStore::DiskWriterLoop() {
                 deleteAfter.push_back(job.stateFinalPath);
                 deleteAfter.push_back(job.metaFinalPath);
             } else {
-                it->second.onDisk = true;
+                if (!it->second.onDisk) {
+                    it->second.onDisk = true;
+                    diskBytesUsed_ += job.payloadBytes;
+                }
                 it->second.diskStatePath = job.stateFinalPath;
                 it->second.diskMetaPath = job.metaFinalPath;
-                diskBytesUsed_ += job.payloadBytes;
                 ++stats_.diskWrites;
             }
         }
-        DeleteFiles(deleteAfter);
+        DeleteOrDeferFiles(deleteAfter);
         {
             std::lock_guard<std::mutex> lock(diskMutex_);
             if (diskInFlight_ > 0) --diskInFlight_;
@@ -1483,16 +1705,35 @@ void SessionStateStore::ScanDiskLocked(std::vector<std::filesystem::path>& files
         entries_.emplace(entry.id, std::move(entry));
     };
 
+    std::vector<std::filesystem::path> allRegularFiles;
     for (const auto& item : std::filesystem::directory_iterator(config_.diskDir, ec)) {
         if (ec) break;
         if (item.path().filename().u8string() == ".staging") continue;
         if (item.is_directory(ec)) {
             for (const auto& child : std::filesystem::directory_iterator(item.path(), ec)) {
                 if (ec) break;
-                if (child.is_regular_file(ec)) processMeta(child.path());
+                if (child.is_regular_file(ec)) {
+                    allRegularFiles.push_back(child.path());
+                    processMeta(child.path());
+                }
             }
         } else if (item.is_regular_file(ec)) {
+            allRegularFiles.push_back(item.path());
             processMeta(item.path());
+        }
+    }
+    // Reclaim orphaned .state and .tmp files that have no valid indexed .meta entry.
+    std::unordered_set<std::string> livePaths;
+    livePaths.reserve(entries_.size() * 2);
+    for (const auto& [id, e] : entries_) {
+        (void)id;
+        if (!e.diskStatePath.empty()) livePaths.insert(e.diskStatePath.u8string());
+        if (!e.diskMetaPath.empty()) livePaths.insert(e.diskMetaPath.u8string());
+    }
+    for (const auto& p : allRegularFiles) {
+        const auto ext = p.extension().u8string();
+        if ((ext == ".state" || ext == ".tmp") && livePaths.find(p.u8string()) == livePaths.end()) {
+            filesToDelete.push_back(p);
         }
     }
 

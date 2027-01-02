@@ -265,6 +265,7 @@ public:
                              std::chrono::milliseconds timeout,
                              uint32_t* outContextLength = nullptr);
     void NoteStateRestoreFailure() { stateStore_.NoteRestoreFailure(); }
+    bool ShouldAttemptSpill(size_t workerIndex, size_t tokenLen, bool hasImages, bool bypassMin = false) const;
 
     // VRAM Yield orchestration helpers (re-entrant across Yield/Resume cycles).
     SessionPreserveSummary PreserveAllCachedSessionsForYield(const YieldRequest& req);
@@ -296,7 +297,7 @@ public:
                           std::shared_ptr<runtime::InferenceClient> client,
                           std::string key) noexcept;
     void WaitForPendingPdRelease(size_t workerIndex, std::chrono::milliseconds timeout);
-    void StopPdReleaseThread() noexcept;
+    void StopPdReleaseThread(bool permanent = true) noexcept;
 
     // Captures pool-owned telemetry data under poolMutex_ (IPC snapshots passed in from outside).
     PoolTelemetryData CaptureTelemetryData(
@@ -318,7 +319,6 @@ private:
     };
     uint64_t EncodePublicSessionIdLocked(size_t workerIndex, uint64_t localSessionId) const noexcept;
     void PdReleaseLoop() noexcept;
-    bool ShouldAttemptSpill(size_t workerIndex, size_t tokenLen, bool hasImages, bool bypassMin = false) const;
     bool EnqueueSmartSpill(size_t workerIndex,
                            std::shared_ptr<runtime::InferenceSession> session,
                            std::vector<int32_t> tokens,
@@ -339,6 +339,7 @@ private:
     bool pdMode_ = false;
     std::atomic<bool> stopping_{false};
     bool shutdownCompleted_ = false;
+    bool permanentStopped_ = false;
     size_t rrCursor_ = 0;
     uint64_t cacheLruSeq_ = 0;
     uint64_t prefixHits_ = 0;

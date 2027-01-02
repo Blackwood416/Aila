@@ -291,6 +291,7 @@ public:
     RuntimePowerState RuntimePower() const noexcept { return runtimeLifecycle_.StateFast(); }
     EnsureActiveResult EnsureRuntimeActiveForRequest(std::chrono::milliseconds waitBudget);
     void CheckMediaAdmissionOrThrow() const;
+    bool HasPlannedMediaModality(MediaKind kind) const;
     Json::Value GetRuntimeStatusJson() const;
     LifecycleOpResult HandleRuntimeYield(std::string_view body);
     LifecycleOpResult HandleRuntimeResume(std::string_view body);

@@ -35,6 +35,19 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return active_.size();
     }
+    // Signals cancellation to all currently active/queued media jobs (e.g. VRAM yield drain_policy=cancel).
+    void RequestCancelAll() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& [id, rec] : active_) {
+            (void)id;
+            rec.cancelRequested = true;
+        }
+    }
+    bool IsCancelRequested(uint64_t id) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = active_.find(id);
+        return it != active_.end() && it->second.cancelRequested;
+    }
     Json::Value ToJson() const;
 
 private:
@@ -50,6 +63,7 @@ private:
         Clock::time_point startedAt{};
         Clock::time_point finishedAt{};
         std::string errorCode;
+        bool cancelRequested = false;
     };
 
     struct Counters {

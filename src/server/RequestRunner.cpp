@@ -1485,7 +1485,25 @@ void RequestRun::Execute() noexcept {
                     service->ObserveWorkerBound(this, *boundWorkerIndex);
                     session = std::move(acquired.session);
                     if (session) {
-                        SetSessionLocked(acquired.locked);
+                        // Spill displaced L1 victim to L2/L3 before Reset destroys its KV state.
+                        if (acquired.commonPrefix == 0 && !acquired.cachedTokenIds.empty() &&
+                            service->Pool().ShouldAttemptSpill(
+                                *boundWorkerIndex, acquired.cachedTokenIds.size(), !acquired.cachedImageSpans.empty())) {
+                            const auto spillPrio = acquired.locked
+                                ? StateEntryPriority::Pinned
+                                : (acquired.cachedTokenIds.size() >= detail::kLongConversationProtectTokens
+                                       ? StateEntryPriority::LongConversation
+                                       : StateEntryPriority::Normal);
+                            if (service->Pool().StateStore().WouldAdmit(acquired.cachedTokenIds.size(), 1, spillPrio, false)) {
+                                try {
+                                    (void)service->Pool().SpillSessionState(
+                                        *boundWorkerIndex, session, acquired.cachedTokenIds,
+                                        acquired.cachedImageSpans, std::chrono::milliseconds(10000),
+                                        spillPrio, YieldSnapshotTier::Auto);
+                                } catch (...) {}
+                            }
+                        }
+                        SetSessionLocked(acquired.commonPrefix > 0 ? acquired.locked : false);
                         if (!hasVisionRequest || visionMetaAllCached) {
                             alignSessionPrefix(acquired.cachedTokens, acquired.commonPrefix, false, budget);
                         } else if (acquired.commonPrefix == 0) {
@@ -1499,7 +1517,7 @@ void RequestRun::Execute() noexcept {
                         session = acquired.model->CreateSession(budget);
                     }
                     if (session && prepared.cachePrompt && (!hasVisionRequest || visionMetaAllCached) &&
-                        !prepared.promptIds.empty()) {
+                        !prepared.promptIds.empty() && (!sessionLocked_.load(std::memory_order_acquire) || cachedPromptTokens == 0)) {
                         const auto& spansRef = hasVisionRequest ? requestImageSpans : std::vector<VisionTokenSpan>{};
                         const size_t minWanted = static_cast<size_t>(cachedPromptTokens) + 1;
                         if (auto stateMatch = service->Pool().FindCachedState(
@@ -1532,6 +1550,7 @@ void RequestRun::Execute() noexcept {
                                     cachedPromptTokens = static_cast<uint64_t>(usableLen);
                                     lcpTokens = stateMatch->usablePrefix;
                                     truncRestored = usableLen;
+                                    SetSessionLocked(stateMatch->pinned);
                                     service->Pool().RecordCacheHit(*boundWorkerIndex, cachedPromptTokens);
                                     if (aila::env::read_flag("AILA_STATE_CACHE_DIAG", false) || usableLen >= 256) {
                                         DefaultServerLog().Info("state_cache",
@@ -1548,9 +1567,8 @@ void RequestRun::Execute() noexcept {
                                     truncRestored = 0;
                                     service->Pool().NoteStateRestoreFailure();
                                 }
-                            } else {
+                            } else if (cachedPromptTokens == 0) {
                                 try { (void)session->Reset(budget); } catch (...) {}
-                                cachedPromptTokens = 0;
                                 lcpTokens = 0;
                                 truncRestored = 0;
                             }
@@ -2801,12 +2819,8 @@ void RequestRunner::Handle(const drogon::HttpRequestPtr& request, HttpReply call
         throw ApiError(503, "runtime_suspending", "Runtime is yielding GPU VRAM; retry shortly");
     }
     if (powerState == RuntimePowerState::Suspended || powerState == RuntimePowerState::Resuming) {
-        const auto rtSnap = runtimeLifecycle_.Status();
-        const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count());
-        const bool leaseBlocking = (powerState == RuntimePowerState::Suspended) &&
-            (!rtSnap.autoResume || (!rtSnap.leaseId.empty() && rtSnap.leaseExpiresAtMs > nowMs));
-        if (leaseBlocking) {
+        if (runtimeLifecycle_.IsAutoResumeBlocked()) {
+            const auto rtSnap = runtimeLifecycle_.Status();
             throw ApiError(503, "runtime_suspended",
                 "Runtime GPU VRAM is yielded" +
                 (rtSnap.reason.empty() ? std::string{} : (" (reason=" + rtSnap.reason + ")")) +
@@ -3474,9 +3488,15 @@ bool RequestRunner::FinishShutdown() {
     if (logObserverInstalled_.exchange(false, std::memory_order_acq_rel)) {
         DefaultServerLog().SetObserver({});
     }
-    workerPool_.StopPdReleaseThread();
     telemetry_.StopTelemetrySampling();
     telemetry_.StopMemorySampling();
+    // Stop all dispatch pools FIRST so no concurrent Resume/Yield/inference thread can race worker teardown.
+    controlPool_.Stop();
+    pool_.Stop();
+    mediaPool_.Stop();
+    // Persist protected/long RAM cache entries to disk before shutting down.
+    (void)workerPool_.StateStore().FlushAllToDisk(/*includeShort=*/false);
+    workerPool_.FlushStateCache();
     const bool graceful = workerPool_.ShutdownAllWorkers(30s);
     const auto diffusion = DiffusionWorker();
     const auto asr = AsrWorker();
@@ -3488,10 +3508,6 @@ bool RequestRunner::FinishShutdown() {
     if (align) align->Shutdown();
     if (tts) tts->Shutdown();
     if (yolo) yolo->Shutdown();
-    workerPool_.FlushStateCache();
-    controlPool_.Stop();
-    pool_.Stop();
-    mediaPool_.Stop();
     const auto drainTimeout = DrainTimeout();
     std::unique_lock<std::mutex> lock(requestMutex_);
     const bool idleNow = idle_.wait_for(lock, drainTimeout, [&] {
@@ -4079,9 +4095,13 @@ void RequestRunner::InitStateCacheAndLifecycle() {
     cacheCfg.diskBytes = static_cast<size_t>(options_.cacheDiskMb) << 20;
     cacheCfg.enabled = (cacheCfg.ramBytes > 0 || cacheCfg.diskBytes > 0);
     cacheCfg.diskMinTokens = static_cast<size_t>(options_.cacheDiskMinTokens);
-    cacheCfg.diskDir = options_.cacheDir.empty()
-        ? (std::filesystem::temp_directory_path() / "aila_state_cache")
-        : options_.cacheDir;
+    if (!options_.cacheDir.empty()) {
+        cacheCfg.diskDir = options_.cacheDir;
+    } else {
+        const auto cfgPath = options_.configFile.empty() ? DefaultConfigPath() : options_.configFile;
+        const auto parent = cfgPath.has_parent_path() ? cfgPath.parent_path() : std::filesystem::current_path();
+        cacheCfg.diskDir = parent / "state-cache";
+    }
     if (!aila::env::read_flag("AILA_STATE_FILE_TRANSFER", true)) {
         cacheCfg.directFileThresholdBytes = static_cast<size_t>(-1);
     }
@@ -4114,6 +4134,7 @@ void RequestRunner::InitStateCacheAndLifecycle() {
         for (auto& r : runs) {
             r->Cancel(reason);
         }
+        mediaJobs_.RequestCancelAll();
     };
     hooks.preserveSessions = [this](const YieldRequest& req) -> SessionPreserveSummary {
         return workerPool_.PreserveAllCachedSessionsForYield(req);
@@ -4155,6 +4176,17 @@ EnsureActiveResult RequestRunner::EnsureRuntimeActiveForRequest(std::chrono::mil
     return runtimeLifecycle_.EnsureActiveForRequest(waitBudget);
 }
 
+bool RequestRunner::HasPlannedMediaModality(MediaKind kind) const {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    switch (kind) {
+        case MediaKind::Asr: return plannedModalities_.asr;
+        case MediaKind::Align: return plannedModalities_.align;
+        case MediaKind::Tts: return plannedModalities_.tts;
+        case MediaKind::Vision: return plannedModalities_.yolo;
+    }
+    return false;
+}
+
 void RequestRunner::CheckMediaAdmissionOrThrow() const {
     const auto powerState = runtimeLifecycle_.StateFast();
     if (powerState == RuntimePowerState::Draining || powerState == RuntimePowerState::Suspending) {
@@ -4165,11 +4197,7 @@ void RequestRunner::CheckMediaAdmissionOrThrow() const {
         if (rtSnap.yieldScope == YieldScope::Llm) {
             return; // Media workers were not yielded.
         }
-        const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count());
-        const bool leaseBlocking = !rtSnap.autoResume ||
-            (!rtSnap.leaseId.empty() && rtSnap.leaseExpiresAtMs > nowMs);
-        if (leaseBlocking) {
+        if (runtimeLifecycle_.IsAutoResumeBlocked()) {
             throw ApiError(503, "runtime_suspended",
                 "Runtime GPU VRAM is yielded" +
                 (rtSnap.reason.empty() ? std::string{} : (" (reason=" + rtSnap.reason + ")")) +
@@ -4223,6 +4251,7 @@ Json::Value RequestRunner::SerializeRuntimeLifecycleStatus(const RuntimeLifecycl
     out["lease_id"] = st.leaseId;
     out["reason"] = st.reason;
     out["lease_expires_at_ms"] = Json::UInt64(st.leaseExpiresAtMs);
+    out["lease_remaining_ms"] = Json::UInt64(st.leaseRemainingMs);
     out["suspended_at_ms"] = Json::UInt64(st.suspendedAtMs);
     out["last_resume_ms"] = Json::UInt64(st.lastResumeMs);
     out["preserved_sessions"] = Json::UInt64(st.preservedSessions);
@@ -4246,8 +4275,8 @@ Json::Value RequestRunner::GetRuntimeStatusJson() const {
 
 LifecycleOpResult RequestRunner::HandleRuntimeYield(std::string_view body) {
     YieldRequest req;
-    const auto cfgSnap = SnapshotConfig();
-    req.autoResume = cfgSnap->options.vramYieldAutoResume;
+    // Leave req.autoResume unset unless explicitly specified so RuntimeLifecycleController
+    // can apply the default policy (reason present -> false, otherwise server default).
 
     if (!body.empty()) {
         StrictJsonParseOptions parseOpts;
@@ -4287,7 +4316,11 @@ LifecycleOpResult RequestRunner::HandleRuntimeYield(std::string_view body) {
             if (!json["drain_timeout_ms"].isUInt64() && !json["drain_timeout_ms"].isInt64()) {
                 throw ApiError(400, "invalid_parameter", "drain_timeout_ms must be integer", "drain_timeout_ms");
             }
-            req.drainTimeoutMs = static_cast<uint64_t>(std::max<int64_t>(0, json["drain_timeout_ms"].asInt64()));
+            const int64_t rawMs = json["drain_timeout_ms"].asInt64();
+            if (rawMs < 0 || rawMs > 600000) {
+                throw ApiError(400, "invalid_parameter", "drain_timeout_ms must be between 0 and 600000", "drain_timeout_ms");
+            }
+            req.drainTimeoutMs = static_cast<uint64_t>(rawMs);
         }
         if (json.isMember("allow_state_loss")) {
             if (!json["allow_state_loss"].isBool()) throw ApiError(400, "invalid_parameter", "allow_state_loss must be boolean", "allow_state_loss");
@@ -4307,7 +4340,11 @@ LifecycleOpResult RequestRunner::HandleRuntimeYield(std::string_view body) {
             if (!json["lease_ttl_ms"].isUInt64() && !json["lease_ttl_ms"].isInt64()) {
                 throw ApiError(400, "invalid_parameter", "lease_ttl_ms must be integer", "lease_ttl_ms");
             }
-            req.leaseTtlMs = static_cast<uint64_t>(std::max<int64_t>(0, json["lease_ttl_ms"].asInt64()));
+            const int64_t rawTtl = json["lease_ttl_ms"].asInt64();
+            if (rawTtl < 0 || rawTtl > 86400000) {
+                throw ApiError(400, "invalid_parameter", "lease_ttl_ms must be between 0 and 86400000", "lease_ttl_ms");
+            }
+            req.leaseTtlMs = static_cast<uint64_t>(rawTtl);
         }
         if (json.isMember("reason")) {
             if (!json["reason"].isString()) throw ApiError(400, "invalid_parameter", "reason must be string", "reason");
@@ -4341,7 +4378,11 @@ LifecycleOpResult RequestRunner::HandleRuntimeResume(std::string_view body) {
             if (!json["timeout_ms"].isUInt64() && !json["timeout_ms"].isInt64()) {
                 throw ApiError(400, "invalid_parameter", "timeout_ms must be integer", "timeout_ms");
             }
-            req.timeoutMs = static_cast<uint64_t>(std::max<int64_t>(1000, json["timeout_ms"].asInt64()));
+            const int64_t rawTo = json["timeout_ms"].asInt64();
+            if (rawTo < 1000 || rawTo > 600000) {
+                throw ApiError(400, "invalid_parameter", "timeout_ms must be between 1000 and 600000", "timeout_ms");
+            }
+            req.timeoutMs = static_cast<uint64_t>(rawTo);
         }
     }
     return runtimeLifecycle_.Resume(req);
@@ -4446,7 +4487,13 @@ Json::Value RequestRunner::HandleCachePin(std::string_view body) {
     parseOpts.maxBytes = 64 * 1024;
     const Json::Value json = ParseStrictJsonObject(body, parseOpts);
     const uint64_t id = ParseCacheEntryId(json);
-    const bool pinned = json.isMember("pinned") ? json["pinned"].asBool() : true;
+    bool pinned = true;
+    if (json.isMember("pinned")) {
+        if (!json["pinned"].isBool()) {
+            throw ApiError(400, "invalid_parameter", "pinned must be boolean", "pinned");
+        }
+        pinned = json["pinned"].asBool();
+    }
     if (!workerPool_.StateStore().SetPinned(id, pinned)) {
         throw ApiError(404, "not_found", "Cache entry not found");
     }
@@ -4461,8 +4508,21 @@ Json::Value RequestRunner::HandleCacheEvict(std::string_view body) {
     StrictJsonParseOptions parseOpts;
     parseOpts.maxBytes = 64 * 1024;
     const Json::Value json = ParseStrictJsonObject(body, parseOpts);
-    const bool includePinned = json.isMember("include_pinned") && json["include_pinned"].asBool();
-    if (json.isMember("all") && json["all"].asBool()) {
+    bool includePinned = false;
+    if (json.isMember("include_pinned")) {
+        if (!json["include_pinned"].isBool()) {
+            throw ApiError(400, "invalid_parameter", "include_pinned must be boolean", "include_pinned");
+        }
+        includePinned = json["include_pinned"].asBool();
+    }
+    bool evictAll = false;
+    if (json.isMember("all")) {
+        if (!json["all"].isBool()) {
+            throw ApiError(400, "invalid_parameter", "all must be boolean", "all");
+        }
+        evictAll = json["all"].asBool();
+    }
+    if (evictAll) {
         StateClearScope scope = StateClearScope::All;
         if (json.isMember("scope") && json["scope"].isString()) {
             const std::string sc = json["scope"].asString();

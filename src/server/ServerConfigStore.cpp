@@ -579,8 +579,23 @@ void ApplyConfigPatch(const Json::Value& root, PersistentServerConfig& target,
             if (presence) presence->cacheDiskMinTokens = true;
         }
         if (rr.isMember("cache_dir")) {
-            target.restartRequired.cacheDir = RequireString(
+            const std::string dirStr = RequireString(
                 rr["cache_dir"], "restart_required.cache_dir", true, 4096);
+            if (!dirStr.empty()) {
+                if (dirStr.find('\0') != std::string::npos) {
+                    InvalidParam("restart_required.cache_dir", "cache_dir must not contain NUL bytes");
+                }
+                const auto p = std::filesystem::u8path(dirStr);
+                for (const auto& part : p) {
+                    if (part == "..") {
+                        InvalidParam("restart_required.cache_dir", "cache_dir must not contain '..' traversal segments");
+                    }
+                }
+                if (p.has_root_path() && p.lexically_normal() == p.root_path()) {
+                    InvalidParam("restart_required.cache_dir", "cache_dir must not point to filesystem root");
+                }
+            }
+            target.restartRequired.cacheDir = dirStr;
             if (presence) presence->cacheDir = true;
         }
         if (rr.isMember("vram_yield_auto_resume")) {

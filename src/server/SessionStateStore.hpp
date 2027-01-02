@@ -101,6 +101,8 @@ struct StateCacheMatch {
     std::shared_ptr<const std::vector<uint8_t>> ramBytes;
     // Non-empty when backed by a verified L3 disk .state file (direct worker import or on-demand read).
     std::filesystem::path diskStatePath;
+    // RAII read lease keeping diskStatePath alive on disk until direct import/read finishes.
+    std::shared_ptr<void> diskReadLease;
     size_t payloadBytes = 0;
     // Guaranteed-usable restored prefix length (exact tokens.size(), arbitrary LCP, or valid checkpoint <= LCP).
     size_t usablePrefix = 0;
@@ -191,6 +193,8 @@ public:
         size_t freedDiskBytes = 0;
     };
     ClearResult Clear(StateClearScope scope, bool includePinned = false);
+    // Safely releases RAM copies ONLY for entries already durably present on L3 disk.
+    ClearResult DemoteDiskBackedRam();
     // Forces all eligible RAM-only entries (e.g. pinned/long or all) to flush to disk immediately.
     struct FlushResult {
         size_t scheduledCount = 0;
@@ -230,6 +234,7 @@ private:
         bool hasDraftState = false;
         std::shared_ptr<const std::vector<uint8_t>> ramBytes;
         bool onDisk = false;
+        bool diskWritePending = false;
         std::filesystem::path diskStatePath;
         std::filesystem::path diskMetaPath;
         size_t payloadBytes = 0;
@@ -286,6 +291,8 @@ private:
     void EnsureDiskThreadStarted();
     void DiskWriterLoop();
     void ScanDiskLocked(std::vector<std::filesystem::path>& filesToDelete);
+    void DeleteOrDeferFiles(const std::vector<std::filesystem::path>& paths);
+    std::shared_ptr<void> AcquireDiskReadLease(const std::filesystem::path& statePath);
 
     static bool WriteMetaFileAtomic(const std::filesystem::path& tmpPath,
                                     const std::filesystem::path& finalPath,
@@ -305,9 +312,13 @@ private:
     static bool ReadMetaFile(const std::filesystem::path& metaPath, Entry& outEntry);
     static bool WriteDiskJobFiles(const DiskWriteJob& job);
 
+    struct FileLeaseRegistry;
+    std::shared_ptr<FileLeaseRegistry> fileLeases_;
+
     StateCacheConfig config_;
     mutable std::mutex mutex_;
     std::unordered_map<uint64_t, Entry> entries_;
+    uint64_t storeGeneration_ = 1;
     uint64_t nextId_ = 1;
     uint64_t useSeq_ = 0;
     size_t ramBytesUsed_ = 0;

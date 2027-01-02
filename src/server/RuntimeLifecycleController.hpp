@@ -150,6 +150,7 @@ struct ResumeRequest {
 struct SessionPreserveSummary {
     size_t preservedSessions = 0;
     size_t skippedUnsupported = 0;
+    size_t skippedOther = 0;
     uint64_t exportedBytes = 0;
     std::string errorMessage;
 };
@@ -170,6 +171,7 @@ struct RuntimeLifecycleStatus {
     std::string leaseId;
     std::string reason;
     uint64_t leaseExpiresAtMs = 0;
+    uint64_t leaseRemainingMs = 0;
     uint64_t suspendedAtMs = 0;
     uint64_t lastResumeMs = 0;
     size_t preservedSessions = 0;
@@ -246,6 +248,8 @@ public:
         return stateFast_.load(std::memory_order_acquire);
     }
     RuntimeLifecycleStatus Status() const;
+    // Authoritative monotonic-clock check used by request admission (immune to system_clock skew).
+    bool IsAutoResumeBlocked() const noexcept;
 
     // Executes Active -> Draining -> Suspending -> Suspended.
     LifecycleOpResult YieldRuntime(const YieldRequest& req);
@@ -258,8 +262,9 @@ public:
     EnsureActiveResult EnsureActiveForRequest(std::chrono::milliseconds waitBudget);
 
 private:
-    static uint64_t NowMs() noexcept;
-    bool IsLeaseBlockingAutoResumeLocked(uint64_t nowMs) const noexcept;
+    static uint64_t NowSteadyMs() noexcept;
+    static uint64_t NowEpochMs() noexcept;
+    bool IsLeaseBlockingAutoResumeLocked(uint64_t nowSteadyMs) const noexcept;
     void SetStateLocked(RuntimePowerState next) noexcept;
     LifecycleOpResult RunResumeInternal(const ResumeRequest& req, bool isAutoWake);
 
@@ -272,6 +277,7 @@ private:
     bool defaultAutoResume_ = true;
     uint64_t preflightMarginBytes_ = 512ull << 20;
     uint64_t leaseSeq_ = 0;
+    uint64_t leaseExpiresAtSteadyMs_ = 0;
 
     // Single-flight resume coordination.
     bool resumeInProgress_ = false;
