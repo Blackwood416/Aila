@@ -2,6 +2,8 @@
 
 #include "base/Profiling.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -85,16 +87,23 @@ public:
     std::optional<ServerLogEntry> LatestEntry() const;
 
 private:
+    static constexpr size_t kFlushByteThreshold = 16 * 1024;
+    static constexpr std::chrono::milliseconds kFlushInterval{500};
+
     const size_t maxEntries_;
+    std::atomic<aila::LogLevel> minLevel_{aila::LogLevel::Info};
     mutable std::mutex mutex_;
-    aila::LogLevel minLevel_ = aila::LogLevel::Info;
+    std::deque<ServerLogEntry> entries_;
+    uint64_t nextSeq_ = 1;
+    Observer observer_;
+
+    mutable std::mutex ioMutex_;
     bool stderrEnabled_ = true;
     std::filesystem::path allowedLogDir_;
     std::filesystem::path filePath_;
     std::ofstream file_;
-    std::deque<ServerLogEntry> entries_;
-    uint64_t nextSeq_ = 1;
-    Observer observer_;
+    size_t bufferedBytes_ = 0;
+    std::chrono::steady_clock::time_point lastFlushTime_;
 };
 
 ServerLog& DefaultServerLog();
