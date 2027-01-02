@@ -1257,6 +1257,15 @@ bool ValidateModelSpecForLoad(const ModelSpec& spec,
 
     const auto& quant = spec.quantization;
 
+    if (spec.is_ct_pack_int4()) {
+        if (spec.family == ModelFamily::Qwen4Exp &&
+            is_exact_qwen4exp_text_spec(spec.qwen4exp_text)) {
+            return true;
+        }
+        set_error(error, "compressed-tensors pack-quantized INT4 g128 is currently supported only for exact Qwen4Exp 35B/80B hybrid specs");
+        return false;
+    }
+
     if (spec.is_mlx_affine()) {
         if (quant.bits != 2 && quant.bits != 3 && quant.bits != 4 &&
             quant.bits != 5 && quant.bits != 6 && quant.bits != 8) {
@@ -1449,6 +1458,8 @@ bool ClassifyValidatedModelSpec(const ModelSpec& spec,
             resolvedTier = QuantizationTier::MlxAffine;
         } else if (spec.is_mlx_mxfp4()) {
             resolvedTier = QuantizationTier::MlxMxfp4;
+        } else if (spec.is_ct_pack_int4()) {
+            resolvedTier = QuantizationTier::CtPackInt4;
         } else {
             if (tier) *tier = QuantizationTier::None;
             set_error(detail, "unsupported quantization format");
@@ -1486,6 +1497,8 @@ bool ClassifyValidatedModelSpec(const ModelSpec& spec,
                 if (resolvedTier == QuantizationTier::BnbNf4) {
                     *detail = "model_type=" + spec.model_type + ", bnb_nf4" +
                               (spec.has_vision() ? ", vision" : "");
+                } else if (resolvedTier == QuantizationTier::CtPackInt4) {
+                    *detail = "model_type=" + spec.model_type + ", compressed_tensors_pack_int4_g128";
                 } else {
                     *detail = "model_type=" + spec.model_type + ", mlx_affine_4bit";
                 }

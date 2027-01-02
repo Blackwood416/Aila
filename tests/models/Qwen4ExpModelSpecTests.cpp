@@ -306,6 +306,16 @@ void test_synthetic_qwen4exp_awq_modelspec() {
     expect(spec.quantization.group_size == 128, "AWQ group_size mismatch");
     expect(spec.quantization.mode == "pack-quantized", "AWQ mode mismatch");
     expect(is_exact_qwen4exp_text_spec(spec.qwen4exp_text), "AWQ 35B spec should be exact");
+    aila::modelspec::ModelQuantValidationOptions opts;
+    std::string validation_error;
+    expect(aila::modelspec::ValidateModelSpecForLoad(spec, opts, &validation_error),
+           "AWQ validation failed: " + validation_error);
+    aila::modelspec::QuantizationTier tier = aila::modelspec::QuantizationTier::None;
+    std::string detail;
+    expect(aila::modelspec::ClassifyValidatedModelSpec(spec, opts, &tier, &detail) &&
+               tier == aila::modelspec::QuantizationTier::CtPackInt4 &&
+               detail.find("compressed_tensors_pack_int4_g128") != std::string::npos,
+           "AWQ classification/detail mismatch: " + detail);
     std::cout << "[Qwen4ExpModelSpecTests] Synthetic AWQ compressed-tensors fixture passed.\n";
 }
 
@@ -341,8 +351,7 @@ void test_mlx_host_quant_helper() {
                "MLX8 host quantizer round-trip error exceeds half step");
     }
     expect(max_err < 0.02f, "MLX8 host quantizer error unexpectedly large");
-    std::cout << "[Qwen4ExpModelSpecTests] MLX host quant helper passed.
-";
+    std::cout << "[Qwen4ExpModelSpecTests] MLX host quant helper passed.\n";
 }
 
 static std::string resolve_qwen4exp_model_dir(const std::string& cli_model_dir = {}) {
